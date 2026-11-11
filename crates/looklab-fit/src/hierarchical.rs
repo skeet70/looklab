@@ -4135,6 +4135,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
     if outer_iterations == completed_outer {
         converged = options.resume.as_ref().is_some_and(|state| state.converged);
     }
+    let gauge_before = body_states.clone();
     apply_component_gauges(
         &mut body_states,
         &groups,
@@ -4143,6 +4144,14 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         false,
         true,
     );
+    if crate::fit::fit_diag() {
+        let distance = gauge_before
+            .iter()
+            .zip(&body_states)
+            .map(|(before, after)| body_distance(before, after))
+            .fold(0.0_f64, f64::max);
+        eprintln!("hier post-loop gauge recenter body_distance {distance:.17e}");
+    }
     let mut native_body_certificate = Some(certify_bodies(
         input,
         &state_indices,

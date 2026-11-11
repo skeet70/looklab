@@ -638,11 +638,6 @@ pub(crate) fn run_look_only_rows(
         gradient_scale: initial_final_state.and_then(|state| state.gradient_reference),
         ..ConvergeState::default()
     };
-    let mut sample_evaluations = SampleEvaluations::default();
-    let used = (options.sweep_budget - *remaining).max(0.0);
-    if used > 0.0 {
-        sample_evaluations += used as usize;
-    }
     let look_stage = Stage {
         blocks: STAGES[4].blocks,
         active,
@@ -689,6 +684,11 @@ pub(crate) fn run_look_only_rows(
             stage.sweeps.min(options.max_sweeps.max(1))
         };
         if stage.converge {
+            let mut sample_evaluations = SampleEvaluations::default();
+            let used = (options.sweep_budget - *remaining).max(0.0);
+            if used > 0.0 {
+                sample_evaluations += used as usize;
+            }
             let mut operator_rows = 0usize;
             for sweep_index in 0..stage_sweeps {
                 let before = sample_evaluations.get();
@@ -724,7 +724,21 @@ pub(crate) fn run_look_only_rows(
                         break;
                     }
                     ConvergeOutcome::Infeasible => {
-                        if converge_state.recent.is_empty() && !converge_state.accepted_state {
+                        let samples = problem.samples.len();
+                        if *remaining >= samples as f64 {
+                            *remaining -= samples as f64;
+                        }
+                        let plain = problem.pass(
+                            &params,
+                            active,
+                            &mut Vec::new(),
+                            false,
+                            false,
+                            false,
+                            IntentFilter::NativeOnly,
+                        );
+                        evaluations += 1;
+                        if plain.infeasible {
                             return Err(FitError::RowContext(
                                 "retained rows left the evaluator domain".to_string(),
                             ));
@@ -752,7 +766,6 @@ pub(crate) fn run_look_only_rows(
                 break;
             }
             *remaining -= samples as f64;
-            sample_evaluations += samples;
             for block in &mut blocks {
                 block.reset();
             }
@@ -2454,7 +2467,6 @@ fn final_stage_step(
     cert_warm: &mut Option<Vec<f64>>,
     mask: &ResidualMask,
     residual_active: bool,
-    diag: &str,
 ) -> FinalOutcome {
     let model = match JointModel::new(
         layout, problem, params, options, blocks, penalties, lambdas, roles, pass, data_scale,
@@ -2464,7 +2476,7 @@ fn final_stage_step(
         Err(failure) => {
             if fit_diag() {
                 eprintln!(
-                    "{diag}fit stage {stage_index} sweep {sweep_index} joint model failed: {}",
+                    "fit stage {stage_index} sweep {sweep_index} joint model failed: {}",
                     failure.label()
                 );
             }
@@ -2496,7 +2508,6 @@ fn final_stage_step(
         cert_warm,
         mask,
         residual_active,
-        diag,
     )
 }
 
@@ -2717,6 +2728,13 @@ fn converge_sweep(
             return ConvergeOutcome::Converged(report);
         }
     }
+    if fit_diag() && !diag.is_empty() {
+        eprintln!(
+            "{diag}joint attempt stage {stage_index} sweep {sweep_index} cost {cost:.12e} radius {} gradient_reference {}",
+            state.trust_radius.map_or(f64::NAN, |radius| radius.get()),
+            state.gradient_scale.unwrap_or(f64::NAN)
+        );
+    }
     let outcome = final_stage_step(
         layout,
         problem,
@@ -2743,8 +2761,22 @@ fn converge_sweep(
         &mut state.cert_warm,
         &mask,
         residual_active,
-        diag,
     );
+    if fit_diag() && !diag.is_empty() {
+        let label = match &outcome {
+            FinalOutcome::Accepted(_) => "accepted",
+            FinalOutcome::Stationary(_) => "stationary",
+            FinalOutcome::SigmaRefresh => "sigma-refresh",
+            FinalOutcome::Unresolved(_) => "unresolved",
+            FinalOutcome::Budget => "budget",
+            FinalOutcome::Stalled => "stalled",
+        };
+        eprintln!(
+            "{diag}joint outcome {label} radius {} gradient_reference {}",
+            state.trust_radius.map_or(f64::NAN, |radius| radius.get()),
+            state.gradient_scale.unwrap_or(f64::NAN)
+        );
+    }
     match outcome {
         FinalOutcome::Accepted(trial) => {
             if sigma == SigmaPolicy::Live {
@@ -2847,7 +2879,6 @@ fn analytic_attempts(
     cert_warm: &mut Option<Vec<f64>>,
     mask: &ResidualMask,
     residual_active: bool,
-    diag: &str,
 ) -> FinalOutcome {
     use crate::trust_region::{TrustRegionError, TrustRegionTermination};
 
@@ -2856,7 +2887,7 @@ fn analytic_attempts(
         Err(failure) => {
             if fit_diag() {
                 eprintln!(
-                    "{diag}fit analytic model failed ({}) {failure:?}",
+                    "fit analytic model failed ({}) {failure:?}",
                     failure.label()
                 );
             }
@@ -2866,7 +2897,7 @@ fn analytic_attempts(
     if let Err(failure) = full.prepare(scratch) {
         if fit_diag() {
             eprintln!(
-                "{diag}fit analytic workspace failed ({}) {failure:?}",
+                "fit analytic workspace failed ({}) {failure:?}",
                 failure.label()
             );
         }
@@ -2896,10 +2927,7 @@ fn analytic_attempts(
         Ok(preconditioner) => preconditioner,
         Err(failure) => {
             if fit_diag() {
-                eprintln!(
-                    "{diag}fit analytic preconditioner failed ({})",
-                    failure.label()
-                );
+                eprintln!("fit analytic preconditioner failed ({})", failure.label());
             }
             return FinalOutcome::Stalled;
         }
@@ -2959,7 +2987,7 @@ fn analytic_attempts(
             Err(failure) => {
                 if fit_diag() {
                     eprintln!(
-                        "{diag}fit stage {stage_index} sweep {sweep_index} analytic solve failed {failure:?} radius {:.3e} attempt {attempt}",
+                        "fit stage {stage_index} sweep {sweep_index} analytic solve failed {failure:?} radius {:.3e} attempt {attempt}",
                         current_radius.get()
                     );
                 }
@@ -3006,7 +3034,7 @@ fn analytic_attempts(
             if let Err(failure) = full.apply(effective, product, hessian) {
                 if fit_diag() {
                     eprintln!(
-                        "{diag}fit analytic applied-step curvature failed ({}) {failure:?}",
+                        "fit analytic applied-step curvature failed ({}) {failure:?}",
                         failure.label()
                     );
                 }
@@ -3030,7 +3058,7 @@ fn analytic_attempts(
             Err(failure) => {
                 if fit_diag() {
                     eprintln!(
-                        "{diag}fit analytic Cauchy gradient curvature failed ({}) {failure:?}",
+                        "fit analytic Cauchy gradient curvature failed ({}) {failure:?}",
                         failure.label()
                     );
                 }
@@ -3073,7 +3101,7 @@ fn analytic_attempts(
                     if let Err(failure) = full.apply(cauchy_effective, cauchy_product, hessian) {
                         if fit_diag() {
                             eprintln!(
-                                "{diag}fit analytic Cauchy applied-step curvature failed ({}) {failure:?}",
+                                "fit analytic Cauchy applied-step curvature failed ({}) {failure:?}",
                                 failure.label()
                             );
                         }
@@ -3165,7 +3193,7 @@ fn analytic_attempts(
                     Err(failure) => {
                         if fit_diag() {
                             eprintln!(
-                                "{diag}fit analytic box applied-step curvature failed ({}) {failure:?}",
+                                "fit analytic box applied-step curvature failed ({}) {failure:?}",
                                 failure.label()
                             );
                         }
@@ -3286,7 +3314,7 @@ fn analytic_attempts(
                     TrustRegionTermination::ZeroGradient => "zero",
                 };
                 eprintln!(
-                    "{diag}fit stage {stage_index} sweep {sweep_index} accepted trial {trial_cost:.17e} ratio {ratio:.17e} prediction {prediction:.17e} step {step_max:.17e} at {worst} radius {:.17e} next_radius {:.17e} iterations {} residual {relative:.17e} tolerance {tolerance:.17e} stalled 0 failure none dim {} residual_coords {} history {history} solver analytic-tr termination {termination} proposal_residual {:.17e} scale {scale:.17e} selected {} gradient_reference {reference:.17e}",
+                    "fit stage {stage_index} sweep {sweep_index} accepted trial {trial_cost:.17e} ratio {ratio:.17e} prediction {prediction:.17e} step {step_max:.17e} at {worst} radius {:.17e} next_radius {:.17e} iterations {} residual {relative:.17e} tolerance {tolerance:.17e} stalled 0 failure none dim {} residual_coords {} history {history} solver analytic-tr termination {termination} proposal_residual {:.17e} scale {scale:.17e} selected {} gradient_reference {reference:.17e}",
                     current_radius.get(),
                     next.get(),
                     solution.iterations + products,
@@ -3309,7 +3337,7 @@ fn analytic_attempts(
         }
         if fit_diag() {
             eprintln!(
-                "{diag}fit stage {stage_index} sweep {sweep_index} rejected trial {trial_cost:.17e} current {cost:.17e} ratio {ratio:.17e} prediction {prediction:.17e} radius {:.17e} attempt {attempt} selected {} gradient_reference {reference:.17e}",
+                "fit stage {stage_index} sweep {sweep_index} rejected trial {trial_cost:.17e} current {cost:.17e} ratio {ratio:.17e} prediction {prediction:.17e} radius {:.17e} attempt {attempt} selected {} gradient_reference {reference:.17e}",
                 current_radius.get(),
                 selected.label()
             );
@@ -12704,7 +12732,6 @@ mod lifecycle_tests {
             &mut cert_warm,
             mask,
             residual_active,
-            "",
         )
     }
 
