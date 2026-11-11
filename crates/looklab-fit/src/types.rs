@@ -527,6 +527,20 @@ pub struct FitState {
     pub plateau: PlateauHistory,
 }
 
+/// Opaque state the final refinement carries between visits and across resumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FinalStageState {
+    /// Trust radius of the analytic step model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_radius: Option<crate::TrustRadius>,
+    /// Trust radius of the positive step model, reserved for that model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positive_trust_radius: Option<crate::TrustRadius>,
+    /// Gradient norm the relative inner tolerance is measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_reference: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeUncertainty {
     pub probes: Vec<ProbeEstimate>,

@@ -25,8 +25,8 @@ use crate::problem::{Problem, RowModel, Sample};
 use crate::solve::{factor_in_place, solve_in_place};
 use crate::types::{
     CertificateOrigin, CertificateTermination, CertificateWork, ContributorId, Density,
-    ExposureModeId, ExposureOffset, FitError, FitImage, FitOptions, FitStage, ImageIntent,
-    ImageNuisances, Nats, PreviousSupport, ProbeUncertainty, Result, StageLambdas,
+    ExposureModeId, ExposureOffset, FinalStageState, FitError, FitImage, FitOptions, FitStage,
+    ImageIntent, ImageNuisances, Nats, PreviousSupport, ProbeUncertainty, Result, StageLambdas,
     StationarityBounds, StationarityCertificate, StationarityReport,
 };
 
@@ -163,8 +163,8 @@ pub struct HierInput {
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Generation 3: family-scoped firmware keys, frozen retained rows and free/fixed body coordinates.
-    pub const CURRENT: Self = Self(3);
+    /// Generation 4: opaque final-stage state on family resume, with generation 3's layout.
+    pub const CURRENT: Self = Self(4);
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -190,6 +190,9 @@ pub struct FamilyResume {
     pub target: FamilyTargetId,
     pub theta: Vec<f64>,
     pub lambdas: StageLambdas,
+    /// Final-refinement state of the conditional Look solve, carried only when it certified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_state: Option<FinalStageState>,
 }
 
 /// Subject-bound hierarchical solver state for resuming an unfinished solve.
@@ -2574,6 +2577,22 @@ fn certified_reports(
     (certificate, certified)
 }
 
+/// Diagnostic line for a hierarchical family or body certificate.
+fn print_hier_certificate(scope: &str, family: Option<&LookId>, report: &StationarityReport) {
+    let (verdict, bound) = match report.certificate {
+        StationarityCertificate::CertifiedStationary { upper } => ("stationary", upper.get()),
+        StationarityCertificate::CertifiedNonstationary { lower } => ("nonstationary", lower.get()),
+        StationarityCertificate::Unresolved { termination } => {
+            eprintln!(
+                "hier {scope} {family:?} verdict unresolved termination {}",
+                termination.label()
+            );
+            return;
+        }
+    };
+    eprintln!("hier {scope} {family:?} verdict {verdict} bound {bound:.9e}");
+}
+
 fn apply_component_gauges(
     body_states: &mut [BodyState],
     groups: &[Vec<usize>],
@@ -3625,6 +3644,7 @@ struct ResumeTargets<'a> {
     firmware: &'a mut BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     family_theta: &'a mut BTreeMap<LookId, Vec<f64>>,
     family_lambdas: &'a mut BTreeMap<LookId, StageLambdas>,
+    family_final_state: &'a mut BTreeMap<LookId, FinalStageState>,
 }
 
 fn resume_states(
@@ -3640,6 +3660,7 @@ fn resume_states(
         firmware,
         family_theta,
         family_lambdas,
+        family_final_state,
     } = targets;
     for resume in &state.bodies {
         if let Some(index) = input.bodies.iter().position(|body| body.id == resume.id) {
@@ -3662,6 +3683,9 @@ fn resume_states(
     for resume in &state.families {
         family_theta.insert(resume.target.family.clone(), resume.theta.clone());
         family_lambdas.insert(resume.target.family.clone(), resume.lambdas);
+        if let Some(final_state) = resume.final_state {
+            family_final_state.insert(resume.target.family.clone(), final_state);
+        }
     }
     for (index, (_, variance)) in state.sigma.iter().enumerate() {
         if index < sigma.len() {
@@ -3769,6 +3793,7 @@ fn build_state(
             },
             theta: result.theta.clone(),
             lambdas: result.lambdas,
+            final_state: result.final_state,
         })
         .collect();
     HierState {
@@ -3848,6 +3873,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         options.firmware.iter().cloned().collect();
     let mut family_theta: BTreeMap<LookId, Vec<f64>> = BTreeMap::new();
     let mut family_lambdas: BTreeMap<LookId, StageLambdas> = BTreeMap::new();
+    let mut family_final_state: BTreeMap<LookId, FinalStageState> = BTreeMap::new();
     let mut family_results: BTreeMap<LookId, fit::LookOnlyResult> = BTreeMap::new();
     let mut look_map: BTreeMap<LookId, Look> = BTreeMap::new();
     let mut completed_outer = 0usize;
@@ -3866,6 +3892,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 firmware: &mut firmware,
                 family_theta: &mut family_theta,
                 family_lambdas: &mut family_lambdas,
+                family_final_state: &mut family_final_state,
             },
         );
     }
@@ -3897,6 +3924,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         };
         let theta = family_theta.get(family_id).map(Vec::as_slice);
         let lambdas = family_lambdas.get(family_id).copied();
+        let radius = family_final_state.get(family_id).copied();
         let scales = sigma_pairs(&contributors, &sigma);
         let result = fit::run_look_only_rows(
             &pool.images,
@@ -3907,10 +3935,16 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             family.previous_support.as_ref(),
             theta,
             lambdas,
+            radius,
             &scales,
             &mut remaining,
         )?;
         evaluations += result.evaluations;
+        if let Some(state) = result.final_state {
+            family_final_state.insert(family_id.clone(), state);
+        } else {
+            family_final_state.remove(family_id);
+        }
         look_map.insert(family_id.clone(), result.look.clone());
         family_results.insert(family_id.clone(), result);
     }
@@ -3995,8 +4029,14 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 .map(|(current, previous)| (current - previous).abs())
                 .fold(0.0_f64, f64::max),
         );
+        // Move every non-Look parameter first: the body step, sigma, firmware and gauge
+        // recentre all precede the Look solves, so the last move before certification is
+        // a Look solve.
         for family in &input.families {
             let family_id = &family.target.family;
+            let Some(look) = look_map.get(family_id) else {
+                continue;
+            };
             let designated_body = family_designated(&input.bodies, &groups, &gauges, family_id);
             let pool = family_pool(
                 family_id,
@@ -4012,32 +4052,8 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             if pool.images.is_empty() {
                 continue;
             }
-            let warm = look_map.get(family_id);
-            let theta = if iteration == completed_outer {
-                family_theta.get(family_id).map(Vec::as_slice)
-            } else {
-                None
-            };
-            let result = fit::run_look_only_rows(
-                &pool.images,
-                &options.fit,
-                warm,
-                pool.nominal_clip.unwrap_or(0.03),
-                &pool.rows,
-                family.previous_support.as_ref(),
-                theta,
-                family_lambdas.get(family_id).copied(),
-                &sigma_pairs(&contributors, &sigma),
-                &mut remaining,
-            )?;
-            evaluations += result.evaluations;
-            if let Some(previous) = warm {
-                change = change.max(look_distance(previous, &result.look));
-            }
-            family_theta.insert(family_id.clone(), result.theta.clone());
-            family_lambdas.insert(family_id.clone(), result.lambdas);
             let offsets = estimate_firmware(
-                &result.look,
+                look,
                 &pool.images,
                 &pool.firmware,
                 &pool.clips,
@@ -4056,6 +4072,49 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     *offset,
                 );
             }
+        }
+        for family in &input.families {
+            let family_id = &family.target.family;
+            let designated_body = family_designated(&input.bodies, &groups, &gauges, family_id);
+            let pool = family_pool(
+                family_id,
+                None,
+                &input.bodies,
+                &state_indices,
+                &body_states,
+                &realization_states,
+                false,
+                designated_body.as_deref(),
+                &firmware,
+            );
+            if pool.images.is_empty() {
+                continue;
+            }
+            let warm = look_map.get(family_id);
+            let result = fit::run_look_only_rows(
+                &pool.images,
+                &options.fit,
+                warm,
+                pool.nominal_clip.unwrap_or(0.03),
+                &pool.rows,
+                family.previous_support.as_ref(),
+                family_theta.get(family_id).map(Vec::as_slice),
+                family_lambdas.get(family_id).copied(),
+                family_final_state.get(family_id).copied(),
+                &sigma_pairs(&contributors, &sigma),
+                &mut remaining,
+            )?;
+            evaluations += result.evaluations;
+            if let Some(state) = result.final_state {
+                family_final_state.insert(family_id.clone(), state);
+            } else {
+                family_final_state.remove(family_id);
+            }
+            if let Some(previous) = warm {
+                change = change.max(look_distance(previous, &result.look));
+            }
+            family_theta.insert(family_id.clone(), result.theta.clone());
+            family_lambdas.insert(family_id.clone(), result.lambdas);
             look_map.insert(family_id.clone(), result.look.clone());
             family_results.insert(family_id.clone(), result);
         }
@@ -4082,7 +4141,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         false,
         true,
     );
-    let native_body_certificate = Some(certify_bodies(
+    let mut native_body_certificate = Some(certify_bodies(
         input,
         &state_indices,
         &body_states,
@@ -4098,9 +4157,9 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         false,
         &mut remaining,
     ));
-    let native_body_certified =
+    let mut native_body_certified =
         native_body_certificate.is_some_and(|report| report.certificate.is_certified_stationary());
-    let native_family_reports = certify_families(
+    let mut native_family_reports = certify_families(
         input,
         &state_indices,
         &body_states,
@@ -4117,7 +4176,127 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         &mut evaluations,
         &mut remaining,
     )?;
-    let (family_certificate, certified_families) = certified_reports(&native_family_reports);
+    let (mut family_certificate, mut certified_families) =
+        certified_reports(&native_family_reports);
+    if crate::fit::fit_diag() {
+        for (family, report) in &native_family_reports {
+            print_hier_certificate("family final before", Some(family), report);
+        }
+        if let Some(report) = &native_body_certificate {
+            print_hier_certificate("body native before", None, report);
+        }
+    }
+    // One final conditional Look solve per family that is not certified in the native
+    // row context, followed by one recertification. The recipe stage, when present, holds
+    // the Look fixed and does not change the published family quantities.
+    let mut refined_families = false;
+    if remaining > 0.0 {
+        for family in &input.families {
+            let family_id = &family.target.family;
+            let Some(report) = native_family_reports.get(family_id) else {
+                continue;
+            };
+            if report.certificate.is_certified_stationary() {
+                continue;
+            }
+            if remaining <= 0.0 {
+                break;
+            }
+            let Some(result) = family_results.get(family_id) else {
+                continue;
+            };
+            let warm = result.look.clone();
+            let designated_body = family_designated(&input.bodies, &groups, &gauges, family_id);
+            let pool = family_pool(
+                family_id,
+                None,
+                &input.bodies,
+                &state_indices,
+                &body_states,
+                &realization_states,
+                false,
+                designated_body.as_deref(),
+                &firmware,
+            );
+            if pool.images.is_empty() {
+                continue;
+            }
+            let scales = sigma_pairs(&contributors, &sigma);
+            let solved = match fit::run_look_only_rows(
+                &pool.images,
+                &options.fit,
+                Some(&warm),
+                pool.nominal_clip.unwrap_or(0.03),
+                &pool.rows,
+                family.previous_support.as_ref(),
+                family_theta.get(family_id).map(Vec::as_slice),
+                family_lambdas.get(family_id).copied(),
+                family_final_state.get(family_id).copied(),
+                &scales,
+                &mut remaining,
+            ) {
+                Ok(solved) => solved,
+                Err(_) => continue,
+            };
+            evaluations += solved.evaluations;
+            if let Some(radius) = solved.final_state {
+                family_final_state.insert(family_id.clone(), radius);
+            } else {
+                family_final_state.remove(family_id);
+            }
+            family_theta.insert(family_id.clone(), solved.theta.clone());
+            family_lambdas.insert(family_id.clone(), solved.lambdas);
+            look_map.insert(family_id.clone(), solved.look.clone());
+            family_results.insert(family_id.clone(), solved);
+            refined_families = true;
+        }
+    }
+    if refined_families {
+        native_family_reports = certify_families(
+            input,
+            &state_indices,
+            &body_states,
+            &realization_states,
+            &firmware,
+            &groups,
+            &gauges,
+            &sigma,
+            &contributors,
+            &family_theta,
+            &family_lambdas,
+            &family_results,
+            options,
+            &mut evaluations,
+            &mut remaining,
+        )?;
+        (family_certificate, certified_families) = certified_reports(&native_family_reports);
+        native_body_certificate = Some(certify_bodies(
+            input,
+            &state_indices,
+            &body_states,
+            &realization_states,
+            &look_map,
+            &firmware,
+            &groups,
+            &gauges,
+            &designated,
+            &sigma,
+            &contributors,
+            options,
+            false,
+            &mut remaining,
+        ));
+        native_body_certified = native_body_certificate
+            .is_some_and(|report| report.certificate.is_certified_stationary());
+        if crate::fit::fit_diag() {
+            for (family, report) in &native_family_reports {
+                print_hier_certificate("family final after", Some(family), report);
+            }
+            if let Some(report) = &native_body_certificate {
+                print_hier_certificate("body native after", None, report);
+            }
+        }
+    }
     let mut final_family_publications: BTreeMap<LookId, (ProbeUncertainty, Density, RgbSpace)> =
         BTreeMap::new();
     let mut probes_bound = true;
@@ -4458,6 +4637,7 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
         options.firmware.iter().cloned().collect();
     let mut family_theta = BTreeMap::new();
     let mut family_lambdas = BTreeMap::new();
+    let mut family_final_state = BTreeMap::new();
     let mut completed_outer = 0usize;
     let mut last_body_decrement = None;
     if let Some(state) = &options.resume {
@@ -4474,6 +4654,7 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
                 firmware: &mut firmware,
                 family_theta: &mut family_theta,
                 family_lambdas: &mut family_lambdas,
+                family_final_state: &mut family_final_state,
             },
         );
     }

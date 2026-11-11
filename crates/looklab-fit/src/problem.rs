@@ -162,6 +162,8 @@ pub(crate) struct Problem {
     pub response_groups: Vec<ResponseGroup>,
     /// Per-image clip when rows carry their own realization clip.
     pub row_clip: Option<Vec<f64>>,
+    /// Contributor variance is supplied by the caller and is not a free coordinate.
+    pub sigma_frozen: bool,
     /// Per-image constant firmware offset on `(T, log G)`.
     pub firmware: Vec<[f64; 2]>,
     pub terms: Vec<Vec<ResponseTerm>>,
@@ -751,6 +753,7 @@ impl Problem {
             parameter_ids,
             response_groups,
             row_clip,
+            sigma_frozen: per_row_clip,
             firmware,
             terms,
             settings,

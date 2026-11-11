@@ -20,11 +20,11 @@ use crate::problem::{
 use crate::solve::{factor_in_place, select_lambda, select_lambda_diagonal, solve_in_place};
 use crate::types::{
     CertificateOrigin, CertificateTermination, CertificateWork, ContributorId, ControlResponseFit,
-    Diagnostics, ExcludeReason, ExcludedImage, ExposureOffset, FitError, FitImage, FitOptions,
-    FitResult, FitState, FitStateGeneration, ImageIntent, ImageNuisances, Nats, PLATEAU_SAMPLES,
-    PlateauHistory, PlateauObjective, PreviousSupport, ProbeUncertainty, Realization, Result,
-    SampleEvaluations, StageLambdas, StationarityBounds, StationarityCertificate,
-    StationarityReport, Verdict,
+    Diagnostics, ExcludeReason, ExcludedImage, ExposureOffset, FinalStageState, FitError, FitImage,
+    FitOptions, FitResult, FitState, FitStateGeneration, ImageIntent, ImageNuisances, Nats,
+    PLATEAU_SAMPLES, PlateauHistory, PlateauObjective, PreviousSupport, ProbeUncertainty,
+    Realization, Result, SampleEvaluations, StageLambdas, StationarityBounds,
+    StationarityCertificate, StationarityReport, Verdict,
 };
 use crate::uncertainty;
 
@@ -260,6 +260,38 @@ pub(crate) fn fit_diag() -> bool {
     std::env::var_os("LOOKLAB_FIT_DIAG").is_some()
 }
 
+/// Diagnostic line for a conditional Look-only certificate; `label` names its source.
+fn print_look_certificate(label: &str, report: &StationarityReport) {
+    let (verdict, kind) = match report.certificate {
+        StationarityCertificate::CertifiedStationary { .. } => ("stationary", "upper"),
+        StationarityCertificate::CertifiedNonstationary { .. } => ("nonstationary", "lower"),
+        StationarityCertificate::Unresolved { .. } => ("unresolved", "none"),
+    };
+    let termination = match report.certificate {
+        StationarityCertificate::Unresolved { termination } => termination.label(),
+        _ => "resolved",
+    };
+    let (lower, upper) = report.bounds.map_or((f64::NAN, f64::NAN), |bounds| {
+        (bounds.lower.get(), bounds.upper.get())
+    });
+    let work = report.work.map_or_else(
+        || "none".to_string(),
+        |work| {
+            format!(
+                "iterations {} residual {:.3e} dim {} residual_coords {}",
+                work.iterations,
+                work.relative_residual.unwrap_or(f64::NAN),
+                work.dim,
+                work.residual_coordinates
+            )
+        },
+    );
+    eprintln!(
+        "lookfit certificate {label} verdict {verdict} kind {kind} termination {termination} lower {lower:.9e} upper {upper:.9e} origin {:?} work {work}",
+        report.origin
+    );
+}
+
 pub(crate) fn filter_spatial(
     images: &[FitImage],
     schema: &ControlSchema,
@@ -471,6 +503,8 @@ pub(crate) struct LookOnlyResult {
     /// Full solver state of the conditional block, for subject-bound resume.
     pub theta: Vec<f64>,
     pub lambdas: StageLambdas,
+    /// Final-refinement state, carried only when the visit certified.
+    pub final_state: Option<FinalStageState>,
 }
 
 /// Seed the conditional Look solve from a warm Look, the live row context and the frozen scales.
@@ -572,6 +606,7 @@ pub(crate) fn run_look_only_rows(
     previous: Option<&PreviousSupport>,
     initial_theta: Option<&[f64]>,
     initial_lambdas: Option<StageLambdas>,
+    initial_final_state: Option<FinalStageState>,
     sigma: &[(ContributorId, f64)],
     remaining: &mut f64,
 ) -> Result<LookOnlyResult> {
@@ -594,9 +629,45 @@ pub(crate) fn run_look_only_rows(
         response: false,
     };
     let mut lambdas = initial_lambdas.unwrap_or(options.initial_lambdas);
+    let warm = initial_theta.is_some() && initial_lambdas.is_some();
     let roles = prior_roles(&problem, &layout);
     let mut evaluations = 0usize;
-    for stage in &STAGES {
+    let mut converge_state = ConvergeState {
+        trust_radius: initial_final_state.and_then(|state| state.trust_radius),
+        positive_trust_radius: initial_final_state.and_then(|state| state.positive_trust_radius),
+        gradient_scale: initial_final_state.and_then(|state| state.gradient_reference),
+        ..ConvergeState::default()
+    };
+    let mut sample_evaluations = SampleEvaluations::default();
+    let used = (options.sweep_budget - *remaining).max(0.0);
+    if used > 0.0 {
+        sample_evaluations += used as usize;
+    }
+    let look_stage = Stage {
+        blocks: STAGES[4].blocks,
+        active,
+        neutral: false,
+        sweeps: 3,
+        gcv: false,
+        converge: true,
+    };
+    if fit_diag() {
+        eprintln!(
+            "lookfit start images {} samples {} budget_remaining {:.3e} theta {} sigma {} radius {} warm {}",
+            problem.images.len(),
+            problem.samples.len(),
+            *remaining,
+            params.theta.len(),
+            problem.contributors.len(),
+            converge_state
+                .trust_radius
+                .map_or(f64::NAN, |radius| radius.get()),
+            warm
+        );
+    }
+    let start_stage = if warm { 4 } else { 0 };
+    for stage_index in start_stage..STAGES.len() {
+        let stage = &STAGES[stage_index];
         let kinds: Vec<BlockKind> = stage
             .blocks
             .iter()
@@ -612,23 +683,76 @@ pub(crate) fn run_look_only_rows(
             .iter()
             .map(|block| block_penalty(&problem, block))
             .collect();
-        let mut damping: f64 = 1e-3;
-        let mut previous: Option<(f64, Params)> = None;
-        let mut gcv_done = false;
-        let mut recent: Vec<f64> = Vec::new();
-        let mut stepped = false;
         let stage_sweeps = if stage.converge {
             options.max_sweeps.max(1)
         } else {
             stage.sweeps.min(options.max_sweeps.max(1))
         };
+        if stage.converge {
+            let mut operator_rows = 0usize;
+            for sweep_index in 0..stage_sweeps {
+                let before = sample_evaluations.get();
+                let outcome = converge_sweep(
+                    &layout,
+                    &problem,
+                    &problem,
+                    &look_stage,
+                    options,
+                    &mut params,
+                    &mut blocks,
+                    &penalties,
+                    &lambdas,
+                    &roles,
+                    &mut evaluations,
+                    &mut sample_evaluations,
+                    problem.samples.len(),
+                    stage_index,
+                    sweep_index,
+                    1e-3,
+                    &mut operator_rows,
+                    &mut converge_state,
+                    SigmaPolicy::Frozen,
+                    InfeasiblePolicy::Report,
+                    "lookfit ",
+                );
+                let spent = sample_evaluations.get().saturating_sub(before);
+                *remaining = (*remaining - spent as f64).max(0.0);
+                match outcome {
+                    ConvergeOutcome::Continue => {}
+                    ConvergeOutcome::Stationary(report) | ConvergeOutcome::Converged(report) => {
+                        converge_state.certificate = Some(report);
+                        break;
+                    }
+                    ConvergeOutcome::Infeasible => {
+                        if converge_state.recent.is_empty() && !converge_state.accepted_state {
+                            return Err(FitError::RowContext(
+                                "retained rows left the evaluator domain".to_string(),
+                            ));
+                        }
+                        break;
+                    }
+                    ConvergeOutcome::Budget
+                    | ConvergeOutcome::Stalled
+                    | ConvergeOutcome::Unresolved(_)
+                    | ConvergeOutcome::PlateauUnresolved(_) => break,
+                }
+            }
+            continue;
+        }
+        let mut damping: f64 = 1e-3;
+        let mut previous: Option<(f64, Params)> = None;
+        let mut gcv_done = false;
+        let mut recent: Vec<f64> = Vec::new();
+        let mut stepped = false;
+        let stage_sweeps = stage.sweeps.min(options.max_sweeps.max(1));
         for _ in 0..stage_sweeps {
             stepped = false;
-            let samples = problem.samples.len() as f64;
-            if *remaining < samples {
+            let samples = problem.samples.len();
+            if *remaining < samples as f64 {
                 break;
             }
-            *remaining -= samples;
+            *remaining -= samples as f64;
+            sample_evaluations += samples;
             for block in &mut blocks {
                 block.reset();
             }
@@ -770,7 +894,7 @@ pub(crate) fn run_look_only_rows(
             }
         }
     }
-    certify_look(
+    let certificate = certify_look(
         &problem,
         &mut params,
         options,
@@ -779,6 +903,31 @@ pub(crate) fn run_look_only_rows(
         remaining,
         false,
     );
+    // A state from a visit that did not certify is not a useful step scale for the next
+    // row context; hand back `None` so the next visit initializes from its own gradient.
+    let final_state =
+        certificate
+            .certificate
+            .is_certified_stationary()
+            .then_some(FinalStageState {
+                trust_radius: converge_state.trust_radius,
+                positive_trust_radius: converge_state.positive_trust_radius,
+                gradient_reference: converge_state.gradient_scale,
+            });
+    if fit_diag() {
+        print_look_certificate("final", &certificate);
+        eprintln!(
+            "lookfit end evaluations {} budget_remaining {:.3e} radius {} carried {}",
+            evaluations,
+            *remaining,
+            converge_state
+                .trust_radius
+                .map_or(f64::NAN, |radius| radius.get()),
+            final_state
+                .and_then(|state| state.trust_radius)
+                .map_or(f64::NAN, |radius| radius.get())
+        );
+    }
     let (probes, density, output_space) =
         look_only_probes(&problem, &params, &lambdas, previous, options)?;
     evaluations += 1;
@@ -791,6 +940,7 @@ pub(crate) fn run_look_only_rows(
         evaluations,
         theta: params.theta,
         lambdas,
+        final_state,
     })
 }
 
@@ -1433,7 +1583,6 @@ fn run_inner(
     let mut cert_warm: Option<Vec<f64>> = None;
     let mut recent: Vec<f64> = Vec::new();
     let mut trust_radius = resume.and_then(|state| state.trust_radius);
-    let mut final_scratch = FinalScratch::default();
     let start_stage = resume.map_or(0, |state| state.stage.min(STAGES.len()));
     for (stage_index, stage) in STAGES.iter().enumerate() {
         if stage_index < start_stage {
@@ -1467,7 +1616,7 @@ fn run_inner(
         let mut last_cost: Option<f64> = None;
         let mut gcv_done = false;
         let mut accepted_state = false;
-        let mut gradient_scale: Option<f64> = None;
+        let gradient_scale: Option<f64> = None;
         recent.clear();
         if resuming && let Some(state) = resume {
             let objective = plateau_objective(&problem, &params, &lambdas, stage_index, options);
@@ -1480,7 +1629,122 @@ fn run_inner(
                 start_sweep >= stage_sweeps
             );
         }
+        let mut converge_state: Option<ConvergeState> = None;
         for sweep_index in start_sweep..stage_sweeps {
+            if stage.converge {
+                let state = converge_state.get_or_insert_with(|| ConvergeState {
+                    recent: recent.clone(),
+                    accepted_state,
+                    certificate,
+                    trust_radius,
+                    gradient_scale,
+                    cert_warm: cert_warm.clone(),
+                    ..ConvergeState::default()
+                });
+                let outcome = converge_sweep(
+                    &layout,
+                    &problem,
+                    stage_problem,
+                    stage,
+                    options,
+                    &mut params,
+                    &mut blocks,
+                    &penalties,
+                    &lambdas,
+                    &roles,
+                    &mut evaluations,
+                    &mut sample_evaluations,
+                    stage_problem.samples.len(),
+                    stage_index,
+                    sweep_index,
+                    damping,
+                    &mut operator_rows,
+                    state,
+                    SigmaPolicy::Live,
+                    InfeasiblePolicy::Proceed,
+                    "",
+                );
+                match outcome {
+                    ConvergeOutcome::Continue => continue,
+                    ConvergeOutcome::Stationary(report) => {
+                        state.certificate = Some(report);
+                        state.accepted_state = true;
+                        continue;
+                    }
+                    ConvergeOutcome::Converged(report) => {
+                        state.certificate = Some(report);
+                        final_converged = true;
+                        break;
+                    }
+                    ConvergeOutcome::Infeasible => {
+                        unreachable!("the single-body policy proceeds past an infeasible pass")
+                    }
+                    ConvergeOutcome::Budget => {
+                        if fit_diag() {
+                            eprintln!(
+                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason budget damping {damping:.3e}"
+                            );
+                        }
+                        resume_state = Some(checkpoint_state(
+                            &problem,
+                            &params,
+                            lambdas,
+                            stage_index,
+                            sweep_index,
+                            damping,
+                            options,
+                            &state.recent,
+                            state.accepted_state,
+                        ));
+                        break;
+                    }
+                    ConvergeOutcome::PlateauUnresolved(report) => {
+                        state.certificate = Some(report);
+                        break;
+                    }
+                    ConvergeOutcome::Unresolved(report) => {
+                        state.certificate = Some(report);
+                        if fit_diag() {
+                            eprintln!(
+                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason certificate damping {damping:.3e} history {}",
+                                state.recent.len()
+                            );
+                        }
+                        resume_state = Some(checkpoint_state(
+                            &problem,
+                            &params,
+                            lambdas,
+                            stage_index,
+                            sweep_index,
+                            damping,
+                            options,
+                            &state.recent,
+                            state.accepted_state,
+                        ));
+                        break;
+                    }
+                    ConvergeOutcome::Stalled => {
+                        if fit_diag() {
+                            eprintln!(
+                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason joint damping {damping:.3e} history {}",
+                                state.recent.len()
+                            );
+                        }
+                        resume_state = Some(checkpoint_state(
+                            &problem,
+                            &params,
+                            lambdas,
+                            stage_index,
+                            sweep_index,
+                            damping,
+                            options,
+                            &state.recent,
+                            state.accepted_state,
+                        ));
+                        break;
+                    }
+                }
+            }
             let samples_per_pass = stage_problem.samples.len();
             if sample_evaluations.get() as f64 + 2.0 * samples_per_pass as f64
                 > options.sweep_budget
@@ -1507,64 +1771,20 @@ fn run_inner(
             for block in &mut blocks {
                 block.reset();
             }
-            let pass = if stage.converge {
-                let rows = if stage_problem.samples.len() <= FULL_ROW_LIMIT {
-                    crate::problem::HessianRows::All
-                } else {
-                    crate::problem::HessianRows::Retained
-                };
-                stage_problem.pass_with_analytic_rows(
-                    &params,
-                    stage.active,
-                    &mut blocks,
-                    false,
-                    false,
-                    stage.neutral,
-                    IntentFilter::NativeOnly,
-                    rows,
-                )
-            } else {
-                stage_problem.pass(
-                    &params,
-                    stage.active,
-                    &mut blocks,
-                    false,
-                    false,
-                    stage.neutral,
-                    IntentFilter::NativeOnly,
-                )
-            };
+            let pass = stage_problem.pass(
+                &params,
+                stage.active,
+                &mut blocks,
+                false,
+                false,
+                stage.neutral,
+                IntentFilter::NativeOnly,
+            );
             evaluations += 1;
-            if stage.converge {
-                operator_rows = pass.hessian_rows;
-            }
             let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
-            let residual_active = kinds.contains(&BlockKind::Residual);
-            let mask = if stage.converge && residual_active {
-                ResidualMask::from_samples(&pass.residual_samples)
-            } else {
-                ResidualMask::empty()
-            };
-            if stage.converge
-                && residual_active
-                && mask.has_pinned_value(&params.theta[layout.residual.clone()])
-            {
-                mask.pin(&mut params.theta[layout.residual.clone()]);
-                certificate = None;
-                accepted_state = true;
-                continue;
-            }
             let mut cost =
                 pass.cost + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options);
-            if stage.converge {
-                if accepted_state {
-                    recent.push(cost);
-                    if recent.len() > 5 {
-                        recent.remove(0);
-                    }
-                    accepted_state = false;
-                }
-            } else if last_cost.is_none_or(|previous| cost < previous) {
+            if last_cost.is_none_or(|previous| cost < previous) {
                 recent.push(cost);
                 if recent.len() > 5 {
                     recent.remove(0);
@@ -1573,22 +1793,6 @@ fn run_inner(
                 recent.clear();
             }
             last_cost = Some(cost);
-
-            if fit_diag() && stage.converge {
-                eprintln!(
-                    "fit stage {stage_index} sweep {sweep_index} cost {cost:.12e} history {} damping {damping:.3e} active {} hessian {} scale {hessian_scale:.6}",
-                    recent.len(),
-                    pass.active_samples,
-                    pass.hessian_rows
-                );
-                print_cost_breakdown(
-                    &problem, &params, &blocks, &penalties, &lambdas, options, &pass,
-                );
-                print_block_gradients(
-                    "current", &layout, &problem, &params, options, &blocks, &penalties, &lambdas,
-                    &roles,
-                );
-            }
 
             if stage.gcv && !gcv_done && options.run_gcv {
                 choose_lambdas(
@@ -1609,148 +1813,9 @@ fn run_inner(
             }
 
             if converged(&recent) {
-                if !stage.converge {
-                    break;
-                }
-                match conditional_sigma_state(&problem, &mut params, &pass, options) {
-                    SigmaState::Settled => {}
-                    SigmaState::Refresh => {
-                        certificate = None;
-                        accepted_state = true;
-                        continue;
-                    }
-                    SigmaState::Unresolved(termination) => {
-                        certificate = Some(StationarityReport {
-                            origin: CertificateOrigin::FinalStage,
-                            certificate: StationarityCertificate::Unresolved { termination },
-                            work: None,
-                            bounds: None,
-                        });
-                        break;
-                    }
-                }
-                let report = match certificate {
-                    Some(report) => report,
-                    None => stationarity_bound(
-                        &layout,
-                        &problem,
-                        &params,
-                        options,
-                        &blocks,
-                        &penalties,
-                        &lambdas,
-                        &roles,
-                        &pass,
-                        hessian_scale,
-                        &mut cert_warm,
-                        &mask,
-                        CertificateOrigin::FinalStage,
-                    ),
-                };
-                if fit_diag() {
-                    eprintln!(
-                        "fit stage {stage_index} sweep {sweep_index} plateau threshold {STATIONARY_DECREMENT_NATS:.3e}"
-                    );
-                    print_block_gradients(
-                        "plateau", &layout, &problem, &params, options, &blocks, &penalties,
-                        &lambdas, &roles,
-                    );
-                }
-                let stationary = report.certificate.is_certified_stationary();
-                certificate = Some(report);
-                if stationary {
-                    final_converged = true;
-                    break;
-                }
+                break;
             }
 
-            if stage.converge {
-                match final_stage_step(
-                    &layout,
-                    &problem,
-                    stage_problem,
-                    stage,
-                    options,
-                    &mut params,
-                    &blocks,
-                    &penalties,
-                    &lambdas,
-                    &roles,
-                    &pass,
-                    hessian_scale,
-                    cost,
-                    &mut trust_radius,
-                    &mut gradient_scale,
-                    &mut evaluations,
-                    &mut sample_evaluations,
-                    samples_per_pass,
-                    stage_index,
-                    sweep_index,
-                    recent.len(),
-                    &mut final_scratch,
-                    &mut cert_warm,
-                    &mask,
-                    residual_active,
-                ) {
-                    FinalOutcome::Accepted(trial) => {
-                        update_sigma(stage_problem, &mut params, &trial, options);
-                        certificate = None;
-                        accepted_state = true;
-                        continue;
-                    }
-                    FinalOutcome::Stationary(report) => {
-                        certificate = Some(report);
-                        accepted_state = true;
-                        continue;
-                    }
-                    FinalOutcome::SigmaRefresh => {
-                        certificate = None;
-                        accepted_state = true;
-                        continue;
-                    }
-                    FinalOutcome::Unresolved(report) => {
-                        certificate = Some(report);
-                        if fit_diag() {
-                            eprintln!(
-                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason certificate damping {damping:.3e} history {}",
-                                recent.len()
-                            );
-                        }
-                        resume_state = Some(checkpoint_state(
-                            &problem,
-                            &params,
-                            lambdas,
-                            stage_index,
-                            sweep_index,
-                            damping,
-                            options,
-                            &recent,
-                            accepted_state,
-                        ));
-                        break;
-                    }
-                    FinalOutcome::Budget | FinalOutcome::Stalled => {
-                        if fit_diag() {
-                            eprintln!(
-                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason joint damping {damping:.3e} history {}",
-                                recent.len()
-                            );
-                        }
-                        resume_state = Some(checkpoint_state(
-                            &problem,
-                            &params,
-                            lambdas,
-                            stage_index,
-                            sweep_index,
-                            damping,
-                            options,
-                            &recent,
-                            accepted_state,
-                        ));
-                        break;
-                    }
-                }
-            }
             let step_params = params.clone();
             let mut step = vec![0.0_f64; layout.total];
             for (index, block) in blocks.iter().enumerate() {
@@ -1835,6 +1900,13 @@ fn run_inner(
             update_sigma(stage_problem, &mut params, &trial, options);
             certificate = None;
             accepted_state = true;
+        }
+        if let Some(state) = converge_state {
+            recent = state.recent;
+            accepted_state = state.accepted_state;
+            certificate = state.certificate;
+            trust_radius = state.trust_radius;
+            cert_warm = state.cert_warm;
         }
         if resume_state.is_some() {
             break;
@@ -2382,6 +2454,7 @@ fn final_stage_step(
     cert_warm: &mut Option<Vec<f64>>,
     mask: &ResidualMask,
     residual_active: bool,
+    diag: &str,
 ) -> FinalOutcome {
     let model = match JointModel::new(
         layout, problem, params, options, blocks, penalties, lambdas, roles, pass, data_scale,
@@ -2391,7 +2464,7 @@ fn final_stage_step(
         Err(failure) => {
             if fit_diag() {
                 eprintln!(
-                    "fit stage {stage_index} sweep {sweep_index} joint model failed: {}",
+                    "{diag}fit stage {stage_index} sweep {sweep_index} joint model failed: {}",
                     failure.label()
                 );
             }
@@ -2423,6 +2496,7 @@ fn final_stage_step(
         cert_warm,
         mask,
         residual_active,
+        diag,
     )
 }
 
@@ -2455,6 +2529,248 @@ fn shrink_trust_radius(radius: &mut Option<crate::TrustRadius>) -> bool {
     };
     *radius = Some(next);
     true
+}
+
+/// Whether the conditional sigma root is part of the visited objective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigmaPolicy {
+    /// Single-body fit: `log sigma` is a free coordinate refreshed at each linearization.
+    Live,
+    /// Conditional Look solve: the caller owns sigma and it stays fixed.
+    Frozen,
+}
+
+/// State the converge-stage driver carries between sweeps.
+#[derive(Default)]
+struct ConvergeState {
+    recent: Vec<f64>,
+    accepted_state: bool,
+    certificate: Option<StationarityReport>,
+    trust_radius: Option<crate::TrustRadius>,
+    positive_trust_radius: Option<crate::TrustRadius>,
+    gradient_scale: Option<f64>,
+    cert_warm: Option<Vec<f64>>,
+    scratch: FinalScratch,
+}
+
+/// What one converge sweep decided.
+enum ConvergeOutcome {
+    /// The sweep moved or pinned the state; run the next sweep.
+    Continue,
+    /// `final_stage_step` returned a certified stationary state.
+    Stationary(StationarityReport),
+    /// The plateau check certified stationarity.
+    Converged(StationarityReport),
+    /// The linearization left the evaluator domain before any step.
+    Infeasible,
+    /// The plateau check could not resolve the conditional sigma state.
+    PlateauUnresolved(StationarityReport),
+    Budget,
+    Stalled,
+    Unresolved(StationarityReport),
+}
+
+/// Whether an infeasible linearization stops the driver or proceeds to the step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InfeasiblePolicy {
+    /// Single-body fit: keep the original order and let the joint step return Stalled.
+    Proceed,
+    /// Conditional Look solve: report the infeasible pass to the caller.
+    Report,
+}
+
+/// One converge-stage sweep: analytic pass, residual mask, plateau certificate, joint step.
+#[allow(clippy::too_many_arguments)]
+fn converge_sweep(
+    layout: &Layout,
+    problem: &Problem,
+    stage_problem: &Problem,
+    stage: &Stage,
+    options: &FitOptions,
+    params: &mut Params,
+    blocks: &mut [BlockAcc],
+    penalties: &[Vec<f64>],
+    lambdas: &StageLambdas,
+    roles: &[Role],
+    evaluations: &mut usize,
+    sample_evaluations: &mut SampleEvaluations,
+    samples_per_pass: usize,
+    stage_index: usize,
+    sweep_index: usize,
+    damping: f64,
+    operator_rows: &mut usize,
+    state: &mut ConvergeState,
+    sigma: SigmaPolicy,
+    infeasible: InfeasiblePolicy,
+    diag: &str,
+) -> ConvergeOutcome {
+    if sample_evaluations.get() as f64 + 2.0 * samples_per_pass as f64 > options.sweep_budget {
+        return ConvergeOutcome::Budget;
+    }
+    *sample_evaluations += samples_per_pass;
+    for block in blocks.iter_mut() {
+        block.reset();
+    }
+    let rows = if stage_problem.samples.len() <= FULL_ROW_LIMIT {
+        crate::problem::HessianRows::All
+    } else {
+        crate::problem::HessianRows::Retained
+    };
+    let pass = stage_problem.pass_with_analytic_rows(
+        params,
+        stage.active,
+        blocks,
+        false,
+        false,
+        stage.neutral,
+        IntentFilter::NativeOnly,
+        rows,
+    );
+    *evaluations += 1;
+    *operator_rows = pass.hessian_rows;
+    if pass.infeasible && infeasible == InfeasiblePolicy::Report {
+        return ConvergeOutcome::Infeasible;
+    }
+    let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
+    let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
+    let mask = if residual_active {
+        ResidualMask::from_samples(&pass.residual_samples)
+    } else {
+        ResidualMask::empty()
+    };
+    if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
+        mask.pin(&mut params.theta[layout.residual.clone()]);
+        state.certificate = None;
+        state.accepted_state = true;
+        return ConvergeOutcome::Continue;
+    }
+    let cost = pass.cost + total_cost(problem, params, blocks, penalties, lambdas, options);
+    if state.accepted_state {
+        state.recent.push(cost);
+        if state.recent.len() > 5 {
+            state.recent.remove(0);
+        }
+        state.accepted_state = false;
+    }
+    if fit_diag() {
+        eprintln!(
+            "{diag}fit stage {stage_index} sweep {sweep_index} cost {cost:.12e} history {} damping {damping:.3e} active {} hessian {} scale {hessian_scale:.6}",
+            state.recent.len(),
+            pass.active_samples,
+            pass.hessian_rows
+        );
+        print_cost_breakdown(problem, params, blocks, penalties, lambdas, options, &pass);
+        print_block_gradients(
+            "current", layout, problem, params, options, blocks, penalties, lambdas, roles,
+        );
+    }
+    if converged(&state.recent) {
+        if sigma == SigmaPolicy::Live {
+            match conditional_sigma_state(problem, params, &pass, options) {
+                SigmaState::Settled => {}
+                SigmaState::Refresh => {
+                    state.certificate = None;
+                    state.accepted_state = true;
+                    return ConvergeOutcome::Continue;
+                }
+                SigmaState::Unresolved(termination) => {
+                    let report = StationarityReport {
+                        origin: CertificateOrigin::FinalStage,
+                        certificate: StationarityCertificate::Unresolved { termination },
+                        work: None,
+                        bounds: None,
+                    };
+                    state.certificate = Some(report);
+                    return ConvergeOutcome::PlateauUnresolved(report);
+                }
+            }
+        }
+        let report = match state.certificate {
+            Some(report) => report,
+            None => stationarity_bound(
+                layout,
+                problem,
+                params,
+                options,
+                blocks,
+                penalties,
+                lambdas,
+                roles,
+                &pass,
+                hessian_scale,
+                &mut state.cert_warm,
+                &mask,
+                CertificateOrigin::FinalStage,
+            ),
+        };
+        if fit_diag() {
+            eprintln!(
+                "{diag}fit stage {stage_index} sweep {sweep_index} plateau threshold {STATIONARY_DECREMENT_NATS:.3e}"
+            );
+            print_block_gradients(
+                "plateau", layout, problem, params, options, blocks, penalties, lambdas, roles,
+            );
+        }
+        let stationary = report.certificate.is_certified_stationary();
+        state.certificate = Some(report);
+        if stationary {
+            return ConvergeOutcome::Converged(report);
+        }
+    }
+    let outcome = final_stage_step(
+        layout,
+        problem,
+        stage_problem,
+        stage,
+        options,
+        params,
+        blocks,
+        penalties,
+        lambdas,
+        roles,
+        &pass,
+        hessian_scale,
+        cost,
+        &mut state.trust_radius,
+        &mut state.gradient_scale,
+        evaluations,
+        sample_evaluations,
+        samples_per_pass,
+        stage_index,
+        sweep_index,
+        state.recent.len(),
+        &mut state.scratch,
+        &mut state.cert_warm,
+        &mask,
+        residual_active,
+        diag,
+    );
+    match outcome {
+        FinalOutcome::Accepted(trial) => {
+            if sigma == SigmaPolicy::Live {
+                update_sigma(stage_problem, params, &trial, options);
+            }
+            state.certificate = None;
+            state.accepted_state = true;
+            ConvergeOutcome::Continue
+        }
+        FinalOutcome::Stationary(report) => {
+            state.certificate = Some(report);
+            state.accepted_state = true;
+            ConvergeOutcome::Stationary(report)
+        }
+        FinalOutcome::SigmaRefresh => {
+            state.certificate = None;
+            state.accepted_state = true;
+            ConvergeOutcome::Continue
+        }
+        FinalOutcome::Unresolved(report) => {
+            state.certificate = Some(report);
+            ConvergeOutcome::Unresolved(report)
+        }
+        FinalOutcome::Budget => ConvergeOutcome::Budget,
+        FinalOutcome::Stalled => ConvergeOutcome::Stalled,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2531,6 +2847,7 @@ fn analytic_attempts(
     cert_warm: &mut Option<Vec<f64>>,
     mask: &ResidualMask,
     residual_active: bool,
+    diag: &str,
 ) -> FinalOutcome {
     use crate::trust_region::{TrustRegionError, TrustRegionTermination};
 
@@ -2539,7 +2856,7 @@ fn analytic_attempts(
         Err(failure) => {
             if fit_diag() {
                 eprintln!(
-                    "fit analytic model failed ({}) {failure:?}",
+                    "{diag}fit analytic model failed ({}) {failure:?}",
                     failure.label()
                 );
             }
@@ -2549,7 +2866,7 @@ fn analytic_attempts(
     if let Err(failure) = full.prepare(scratch) {
         if fit_diag() {
             eprintln!(
-                "fit analytic workspace failed ({}) {failure:?}",
+                "{diag}fit analytic workspace failed ({}) {failure:?}",
                 failure.label()
             );
         }
@@ -2579,7 +2896,10 @@ fn analytic_attempts(
         Ok(preconditioner) => preconditioner,
         Err(failure) => {
             if fit_diag() {
-                eprintln!("fit analytic preconditioner failed ({})", failure.label());
+                eprintln!(
+                    "{diag}fit analytic preconditioner failed ({})",
+                    failure.label()
+                );
             }
             return FinalOutcome::Stalled;
         }
@@ -2639,7 +2959,7 @@ fn analytic_attempts(
             Err(failure) => {
                 if fit_diag() {
                     eprintln!(
-                        "fit stage {stage_index} sweep {sweep_index} analytic solve failed {failure:?} radius {:.3e} attempt {attempt}",
+                        "{diag}fit stage {stage_index} sweep {sweep_index} analytic solve failed {failure:?} radius {:.3e} attempt {attempt}",
                         current_radius.get()
                     );
                 }
@@ -2686,7 +3006,7 @@ fn analytic_attempts(
             if let Err(failure) = full.apply(effective, product, hessian) {
                 if fit_diag() {
                     eprintln!(
-                        "fit analytic applied-step curvature failed ({}) {failure:?}",
+                        "{diag}fit analytic applied-step curvature failed ({}) {failure:?}",
                         failure.label()
                     );
                 }
@@ -2710,7 +3030,7 @@ fn analytic_attempts(
             Err(failure) => {
                 if fit_diag() {
                     eprintln!(
-                        "fit analytic Cauchy gradient curvature failed ({}) {failure:?}",
+                        "{diag}fit analytic Cauchy gradient curvature failed ({}) {failure:?}",
                         failure.label()
                     );
                 }
@@ -2753,7 +3073,7 @@ fn analytic_attempts(
                     if let Err(failure) = full.apply(cauchy_effective, cauchy_product, hessian) {
                         if fit_diag() {
                             eprintln!(
-                                "fit analytic Cauchy applied-step curvature failed ({}) {failure:?}",
+                                "{diag}fit analytic Cauchy applied-step curvature failed ({}) {failure:?}",
                                 failure.label()
                             );
                         }
@@ -2845,7 +3165,7 @@ fn analytic_attempts(
                     Err(failure) => {
                         if fit_diag() {
                             eprintln!(
-                                "fit analytic box applied-step curvature failed ({}) {failure:?}",
+                                "{diag}fit analytic box applied-step curvature failed ({}) {failure:?}",
                                 failure.label()
                             );
                         }
@@ -2966,7 +3286,7 @@ fn analytic_attempts(
                     TrustRegionTermination::ZeroGradient => "zero",
                 };
                 eprintln!(
-                    "fit stage {stage_index} sweep {sweep_index} accepted trial {trial_cost:.17e} ratio {ratio:.17e} prediction {prediction:.17e} step {step_max:.17e} at {worst} radius {:.17e} next_radius {:.17e} iterations {} residual {relative:.17e} tolerance {tolerance:.17e} stalled 0 failure none dim {} residual_coords {} history {history} solver analytic-tr termination {termination} proposal_residual {:.17e} scale {scale:.17e} selected {} gradient_reference {reference:.17e}",
+                    "{diag}fit stage {stage_index} sweep {sweep_index} accepted trial {trial_cost:.17e} ratio {ratio:.17e} prediction {prediction:.17e} step {step_max:.17e} at {worst} radius {:.17e} next_radius {:.17e} iterations {} residual {relative:.17e} tolerance {tolerance:.17e} stalled 0 failure none dim {} residual_coords {} history {history} solver analytic-tr termination {termination} proposal_residual {:.17e} scale {scale:.17e} selected {} gradient_reference {reference:.17e}",
                     current_radius.get(),
                     next.get(),
                     solution.iterations + products,
@@ -2989,7 +3309,7 @@ fn analytic_attempts(
         }
         if fit_diag() {
             eprintln!(
-                "fit stage {stage_index} sweep {sweep_index} rejected trial {trial_cost:.17e} current {cost:.17e} ratio {ratio:.17e} prediction {prediction:.17e} radius {:.17e} attempt {attempt} selected {} gradient_reference {reference:.17e}",
+                "{diag}fit stage {stage_index} sweep {sweep_index} rejected trial {trial_cost:.17e} current {cost:.17e} ratio {ratio:.17e} prediction {prediction:.17e} radius {:.17e} attempt {attempt} selected {} gradient_reference {reference:.17e}",
                 current_radius.get(),
                 selected.label()
             );
@@ -8803,6 +9123,9 @@ fn conditional_sigma_state(
     pass: &PassOutput,
     options: &FitOptions,
 ) -> SigmaState {
+    if problem.sigma_frozen {
+        return SigmaState::Settled;
+    }
     let nu = problem.nu;
     let prior = options.sigma_prior;
     let bracket_width = 2.0 * SIGMA_RANGE / (1u64 << SIGMA_BRACKET_STEPS) as f64;
@@ -12381,6 +12704,7 @@ mod lifecycle_tests {
             &mut cert_warm,
             mask,
             residual_active,
+            "",
         )
     }
 
@@ -14030,6 +14354,7 @@ mod look_only_domain_tests {
             None,
             None,
             None,
+            None,
             &[],
             &mut remaining,
         )
@@ -14068,6 +14393,7 @@ mod look_only_domain_tests {
             &rows,
             None,
             Some(&theta),
+            None,
             None,
             &[],
             &mut remaining,
