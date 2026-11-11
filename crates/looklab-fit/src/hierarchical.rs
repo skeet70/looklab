@@ -3946,6 +3946,8 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             family_final_state.remove(family_id);
         }
         look_map.insert(family_id.clone(), result.look.clone());
+        family_theta.insert(family_id.clone(), result.theta.clone());
+        family_lambdas.insert(family_id.clone(), result.lambdas);
         family_results.insert(family_id.clone(), result);
     }
 
