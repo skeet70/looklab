@@ -585,15 +585,217 @@ pub(crate) fn certify_look_rows(
         initial_theta,
         sigma,
     )?;
-    Ok(certify_look(
+    certify_look(
         &problem,
         &mut params,
         options,
         &lambdas,
+        sigma,
         evaluations,
         remaining,
         true,
-    ))
+        None,
+    )
+}
+
+/// Rows a later block evaluates under the same frozen Look state.
+pub(crate) struct LookFeasibilityRows<'a, 'm> {
+    pub images: &'a [FitImage],
+    pub rows: &'a [RowModel<'m>],
+    pub clip_k: f64,
+}
+
+const LOOK_ONLY: ActiveColumns = ActiveColumns {
+    image: false,
+    mode: false,
+    wb: false,
+    clip: false,
+    response: false,
+};
+
+/// A built problem over [`LookFeasibilityRows`]. When the input carries recipe images its
+/// rows are a superset of the conditional solve's native rows.
+struct FeasibilityPool<'a, 'm> {
+    problem: Problem,
+    rows: &'a [RowModel<'m>],
+    clip_k: f64,
+}
+
+impl<'a, 'm> FeasibilityPool<'a, 'm> {
+    fn new(rows: LookFeasibilityRows<'a, 'm>, options: &FitOptions) -> Result<Self> {
+        Ok(Self {
+            problem: Problem::new_with_rows(rows.images, rows.rows, options)?,
+            rows: rows.rows,
+            clip_k: rows.clip_k,
+        })
+    }
+
+    /// Whether `look` keeps every row inside the evaluator domain. A pool that cannot
+    /// afford the pass is not verified, and an unverified trial is not kept.
+    fn feasible(
+        &self,
+        look: &looklab_model::Look,
+        options: &FitOptions,
+        sigma: &[(ContributorId, f64)],
+        budget: &mut FeasibilityBudget<'_>,
+        evaluations: &mut usize,
+    ) -> Result<bool> {
+        let samples = self.problem.samples.len();
+        if !budget.charge(samples) {
+            return Ok(false);
+        }
+        let params = seed_look_only_params(
+            &self.problem,
+            options,
+            Some(look),
+            self.clip_k,
+            self.rows,
+            None,
+            sigma,
+        )?;
+        let mut blocks = vec![make_block(&self.problem, BlockKind::Tone, LOOK_ONLY)];
+        let pass = self.problem.pass(
+            &params,
+            LOOK_ONLY,
+            &mut blocks,
+            false,
+            false,
+            false,
+            IntentFilter::All,
+        );
+        *evaluations += 1;
+        Ok(!pass.infeasible)
+    }
+}
+
+/// Where a feasibility pass charges its sample work.
+enum FeasibilityBudget<'a> {
+    /// The staged solve's remaining sample budget.
+    Remaining(&'a mut f64),
+    /// The converge driver's spent counter against the total sweep budget.
+    Spent {
+        spent: &'a mut SampleEvaluations,
+        limit: f64,
+    },
+}
+
+impl FeasibilityBudget<'_> {
+    fn charge(&mut self, samples: usize) -> bool {
+        match self {
+            Self::Remaining(remaining) => {
+                if **remaining < samples as f64 {
+                    return false;
+                }
+                **remaining -= samples as f64;
+                true
+            }
+            Self::Spent { spent, limit } => {
+                if spent.get() as f64 + samples as f64 > *limit {
+                    return false;
+                }
+                **spent += samples;
+                true
+            }
+        }
+    }
+}
+
+/// Whether `look` keeps every row of `images`/`rows` inside the evaluator domain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn look_rows_feasible(
+    images: &[FitImage],
+    rows: &[RowModel<'_>],
+    clip_k: f64,
+    look: &looklab_model::Look,
+    options: &FitOptions,
+    sigma: &[(ContributorId, f64)],
+    remaining: &mut f64,
+    evaluations: &mut usize,
+) -> Result<bool> {
+    let pool = FeasibilityPool::new(
+        LookFeasibilityRows {
+            images,
+            rows,
+            clip_k,
+        },
+        options,
+    )?;
+    pool.feasible(
+        look,
+        options,
+        sigma,
+        &mut FeasibilityBudget::Remaining(remaining),
+        evaluations,
+    )
+}
+
+/// Whether a trial state keeps every row a later block evaluates inside the evaluator
+/// domain. The recipe pool, when present, also covers the solve's native rows.
+#[allow(clippy::too_many_arguments)]
+fn trial_feasible(
+    problem: &Problem,
+    params: &Params,
+    active: ActiveColumns,
+    extra: Option<&FeasibilityPool<'_, '_>>,
+    options: &FitOptions,
+    sigma: &[(ContributorId, f64)],
+    budget: &mut FeasibilityBudget<'_>,
+    evaluations: &mut usize,
+) -> Result<bool> {
+    let samples = problem.samples.len();
+    if !budget.charge(samples) {
+        return Ok(false);
+    }
+    let mut blocks = vec![make_block(problem, BlockKind::Tone, active)];
+    let pass = problem.pass(
+        params,
+        active,
+        &mut blocks,
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+    );
+    *evaluations += 1;
+    if pass.infeasible {
+        return Ok(false);
+    }
+    match extra {
+        Some(extra) => extra.feasible(&params.look(), options, sigma, budget, evaluations),
+        None => Ok(true),
+    }
+}
+
+/// Zero the coordinates the data does not reach, keeping the pin only when every row a
+/// later block evaluates stays feasible.
+#[allow(clippy::too_many_arguments)]
+fn pin_residual_trial(
+    problem: &Problem,
+    params: &mut Params,
+    mask: &ResidualMask,
+    extra: Option<&FeasibilityPool<'_, '_>>,
+    options: &FitOptions,
+    sigma: &[(ContributorId, f64)],
+    budget: &mut FeasibilityBudget<'_>,
+    evaluations: &mut usize,
+) -> Result<bool> {
+    let before = params.clone();
+    mask.pin(&mut params.theta[problem.layout.residual.clone()]);
+    if trial_feasible(
+        problem,
+        params,
+        LOOK_ONLY,
+        extra,
+        options,
+        sigma,
+        budget,
+        evaluations,
+    )? {
+        Ok(true)
+    } else {
+        *params = before;
+        Ok(false)
+    }
 }
 
 /// Optimize only θ_L over rows that carry their own realization clip and control response.
@@ -604,6 +806,7 @@ pub(crate) fn run_look_only_rows(
     initial: Option<&looklab_model::Look>,
     clip_k: f64,
     rows: &[RowModel<'_>],
+    feasibility: Option<LookFeasibilityRows<'_, '_>>,
     previous: Option<&PreviousSupport>,
     initial_theta: Option<&[f64]>,
     initial_lambdas: Option<StageLambdas>,
@@ -612,6 +815,10 @@ pub(crate) fn run_look_only_rows(
     remaining: &mut f64,
 ) -> Result<LookOnlyResult> {
     let problem = Problem::new_with_rows(images, rows, options)?;
+    let feasibility = match feasibility {
+        Some(rows) => Some(FeasibilityPool::new(rows, options)?),
+        None => None,
+    };
     let layout = problem.layout.clone();
     let mut params = seed_look_only_params(
         &problem,
@@ -714,8 +921,10 @@ pub(crate) fn run_look_only_rows(
                     &mut converge_state,
                     SigmaPolicy::Frozen,
                     InfeasiblePolicy::Report,
+                    feasibility.as_ref(),
+                    sigma,
                     "lookfit ",
-                );
+                )?;
                 let spent = sample_evaluations.get().saturating_sub(before);
                 *remaining = (*remaining - spent as f64).max(0.0);
                 match outcome {
@@ -758,10 +967,11 @@ pub(crate) fn run_look_only_rows(
         let mut previous: Option<(f64, Params)> = None;
         let mut gcv_done = false;
         let mut recent: Vec<f64> = Vec::new();
-        let mut stepped = false;
         let stage_sweeps = stage.sweeps.min(options.max_sweeps.max(1));
+        // The stage entry was validated by the previous stage's kept step, or is the
+        // seed whose typed error stands.
+        let entry = params.clone();
         for _ in 0..stage_sweeps {
-            stepped = false;
             let samples = problem.samples.len();
             if *remaining < samples as f64 {
                 break;
@@ -781,14 +991,8 @@ pub(crate) fn run_look_only_rows(
             );
             evaluations += 1;
             if pass.infeasible {
-                if let Some((_, previous_params)) = &previous {
-                    params = previous_params.clone();
-                    damping = (damping * 10.0).min(1e6);
-                    if damping >= 1e6 {
-                        break;
-                    }
-                    continue;
-                }
+                // Every kept step is checked on all rows, so an infeasible entry state
+                // can only be the seed or a bug.
                 return Err(FitError::RowContext(
                     "retained rows left the evaluator domain".to_string(),
                 ));
@@ -877,35 +1081,28 @@ pub(crate) fn run_look_only_rows(
                 }
             }
             apply_step(&mut params, &step);
-            stepped = true;
             if let Some(mask) = &residual_mask {
                 mask.pin(&mut params.theta[layout.residual.clone()]);
             }
-            damping = (damping * 0.3).max(1e-6);
-        }
-        // A stage ends on a step that no pass has evaluated, and the next stage starts
-        // without an accepted state to revert to. Validate the state the stage leaves
-        // behind on every retained row, and drop the step when it left the domain.
-        if stepped {
-            let samples = problem.samples.len() as f64;
-            if *remaining >= samples {
-                *remaining -= samples;
-                let pass = problem.pass(
-                    &params,
-                    active,
-                    &mut Vec::new(),
-                    false,
-                    false,
-                    false,
-                    IntentFilter::NativeOnly,
-                );
-                evaluations += 1;
-                if pass.infeasible
-                    && let Some((_, before)) = &previous
-                {
-                    params = before.clone();
-                }
+            // A row constrains every block whatever its weight in one of them: keep the
+            // step only when every row a later block evaluates stays feasible.
+            let feasible = trial_feasible(
+                &problem,
+                &params,
+                active,
+                feasibility.as_ref(),
+                options,
+                sigma,
+                &mut FeasibilityBudget::Remaining(remaining),
+                &mut evaluations,
+            )?;
+            if !feasible {
+                params = previous
+                    .as_ref()
+                    .map_or_else(|| entry.clone(), |(_, before)| before.clone());
+                break;
             }
+            damping = (damping * 0.3).max(1e-6);
         }
     }
     let certificate = certify_look(
@@ -913,10 +1110,12 @@ pub(crate) fn run_look_only_rows(
         &mut params,
         options,
         &lambdas,
+        sigma,
         &mut evaluations,
         remaining,
         false,
-    );
+        feasibility.as_ref(),
+    )?;
     // A state from a visit that did not certify is not a useful step scale for the next
     // row context; hand back `None` so the next visit initializes from its own gradient.
     let final_state =
@@ -1025,15 +1224,18 @@ fn pinned_residual_blocks(mask: &ResidualMask, theta: &[f64], fail_closed: bool)
     fail_closed && mask.has_pinned_value(theta)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn certify_look(
     problem: &Problem,
     params: &mut Params,
     options: &FitOptions,
     lambdas: &StageLambdas,
+    sigma: &[(ContributorId, f64)],
     evaluations: &mut usize,
     remaining: &mut f64,
     fail_closed_on_pin: bool,
-) -> StationarityReport {
+    feasibility: Option<&FeasibilityPool<'_, '_>>,
+) -> Result<StationarityReport> {
     let report =
         |certificate: StationarityCertificate, work: Option<CertificateWork>| StationarityReport {
             origin: CertificateOrigin::PostFitRecertification,
@@ -1070,12 +1272,12 @@ fn certify_look(
     let mut warm = None;
     for _ in 0..3 {
         if *remaining < samples as f64 {
-            return report(
+            return Ok(report(
                 StationarityCertificate::Unresolved {
                     termination: CertificateTermination::WorkLimit,
                 },
                 None,
-            );
+            ));
         }
         *remaining -= samples as f64;
         for block in &mut blocks {
@@ -1094,12 +1296,12 @@ fn certify_look(
         );
         *evaluations += 1;
         if pass.infeasible || !pass.cost.is_finite() {
-            return report(
+            return Ok(report(
                 StationarityCertificate::Unresolved {
                     termination: CertificateTermination::InvalidObjective,
                 },
                 None,
-            );
+            ));
         }
         let data_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
         let mask = ResidualMask::from_samples(&pass.residual_samples);
@@ -1110,17 +1312,33 @@ fn certify_look(
                 &params.theta[layout.residual.clone()],
                 fail_closed_on_pin,
             ) {
-                return report(
+                return Ok(report(
                     StationarityCertificate::Unresolved {
                         termination: CertificateTermination::PinViolation,
                     },
                     None,
-                );
+                ));
             }
-            mask.pin(&mut params.theta[layout.residual.clone()]);
+            if !pin_residual_trial(
+                problem,
+                params,
+                &mask,
+                feasibility,
+                options,
+                sigma,
+                &mut FeasibilityBudget::Remaining(remaining),
+                evaluations,
+            )? {
+                return Ok(report(
+                    StationarityCertificate::Unresolved {
+                        termination: CertificateTermination::InvalidObjective,
+                    },
+                    None,
+                ));
+            }
             continue;
         }
-        return stationarity_bound(
+        return Ok(stationarity_bound(
             &layout,
             problem,
             params,
@@ -1134,14 +1352,14 @@ fn certify_look(
             &mut warm,
             &mask,
             CertificateOrigin::PostFitRecertification,
-        );
+        ));
     }
-    report(
+    Ok(report(
         StationarityCertificate::Unresolved {
             termination: CertificateTermination::WorkLimit,
         },
         None,
-    )
+    ))
 }
 
 pub(crate) struct ConditionedNuisances {
@@ -1678,8 +1896,10 @@ fn run_inner(
                     state,
                     SigmaPolicy::Live,
                     InfeasiblePolicy::Proceed,
+                    None,
+                    &[],
                     "",
-                );
+                )?;
                 match outcome {
                     ConvergeOutcome::Continue => continue,
                     ConvergeOutcome::Stationary(report) => {
@@ -2612,10 +2832,12 @@ fn converge_sweep(
     state: &mut ConvergeState,
     sigma: SigmaPolicy,
     infeasible: InfeasiblePolicy,
+    feasibility: Option<&FeasibilityPool<'_, '_>>,
+    sigma_pairs: &[(ContributorId, f64)],
     diag: &str,
-) -> ConvergeOutcome {
+) -> Result<ConvergeOutcome> {
     if sample_evaluations.get() as f64 + 2.0 * samples_per_pass as f64 > options.sweep_budget {
-        return ConvergeOutcome::Budget;
+        return Ok(ConvergeOutcome::Budget);
     }
     *sample_evaluations += samples_per_pass;
     for block in blocks.iter_mut() {
@@ -2639,7 +2861,7 @@ fn converge_sweep(
     *evaluations += 1;
     *operator_rows = pass.hessian_rows;
     if pass.infeasible && infeasible == InfeasiblePolicy::Report {
-        return ConvergeOutcome::Infeasible;
+        return Ok(ConvergeOutcome::Infeasible);
     }
     let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
     let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
@@ -2649,10 +2871,28 @@ fn converge_sweep(
         ResidualMask::empty()
     };
     if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
-        mask.pin(&mut params.theta[layout.residual.clone()]);
+        if infeasible == InfeasiblePolicy::Report {
+            if !pin_residual_trial(
+                problem,
+                params,
+                &mask,
+                feasibility,
+                options,
+                sigma_pairs,
+                &mut FeasibilityBudget::Spent {
+                    spent: sample_evaluations,
+                    limit: options.sweep_budget,
+                },
+                evaluations,
+            )? {
+                return Ok(ConvergeOutcome::Stalled);
+            }
+        } else {
+            mask.pin(&mut params.theta[layout.residual.clone()]);
+        }
         state.certificate = None;
         state.accepted_state = true;
-        return ConvergeOutcome::Continue;
+        return Ok(ConvergeOutcome::Continue);
     }
     let cost = pass.cost + total_cost(problem, params, blocks, penalties, lambdas, options);
     if state.accepted_state {
@@ -2681,7 +2921,7 @@ fn converge_sweep(
                 SigmaState::Refresh => {
                     state.certificate = None;
                     state.accepted_state = true;
-                    return ConvergeOutcome::Continue;
+                    return Ok(ConvergeOutcome::Continue);
                 }
                 SigmaState::Unresolved(termination) => {
                     let report = StationarityReport {
@@ -2691,7 +2931,7 @@ fn converge_sweep(
                         bounds: None,
                     };
                     state.certificate = Some(report);
-                    return ConvergeOutcome::PlateauUnresolved(report);
+                    return Ok(ConvergeOutcome::PlateauUnresolved(report));
                 }
             }
         }
@@ -2724,7 +2964,7 @@ fn converge_sweep(
         let stationary = report.certificate.is_certified_stationary();
         state.certificate = Some(report);
         if stationary {
-            return ConvergeOutcome::Converged(report);
+            return Ok(ConvergeOutcome::Converged(report));
         }
     }
     if fit_diag() && !diag.is_empty() {
@@ -2734,6 +2974,7 @@ fn converge_sweep(
             state.gradient_scale.unwrap_or(f64::NAN)
         );
     }
+    let trial_before = (infeasible == InfeasiblePolicy::Report).then(|| params.clone());
     let outcome = final_stage_step(
         layout,
         problem,
@@ -2777,8 +3018,24 @@ fn converge_sweep(
             state.gradient_scale.unwrap_or(f64::NAN)
         );
     }
-    match outcome {
+    Ok(match outcome {
         FinalOutcome::Accepted(trial) => {
+            if let (Some(before), Some(extra)) = (trial_before, feasibility) {
+                let feasible = extra.feasible(
+                    &params.look(),
+                    options,
+                    sigma_pairs,
+                    &mut FeasibilityBudget::Spent {
+                        spent: sample_evaluations,
+                        limit: options.sweep_budget,
+                    },
+                    evaluations,
+                )?;
+                if !feasible {
+                    *params = before;
+                    return Ok(ConvergeOutcome::Stalled);
+                }
+            }
             if sigma == SigmaPolicy::Live {
                 update_sigma(stage_problem, params, &trial, options);
             }
@@ -2802,7 +3059,7 @@ fn converge_sweep(
         }
         FinalOutcome::Budget => ConvergeOutcome::Budget,
         FinalOutcome::Stalled => ConvergeOutcome::Stalled,
-    }
+    })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppliedStep {
@@ -15579,6 +15836,7 @@ mod look_only_domain_tests {
             None,
             None,
             None,
+            None,
             &[],
             &mut remaining,
         )
@@ -15616,6 +15874,7 @@ mod look_only_domain_tests {
             CLIP_K,
             &rows,
             None,
+            None,
             Some(&theta),
             None,
             None,
@@ -15629,5 +15888,113 @@ mod look_only_domain_tests {
             matches!(error, FitError::RowContext(_)),
             "unexpected error: {error:?}"
         );
+    }
+
+    /// Append dark chromatic rows whose black target pulls the tone black point down; the
+    /// neutral stage's own passes skip them.
+    fn append_chromatic_rows(image: &mut FitImage, count: usize) {
+        let mut header = image.samples.header().clone();
+        let mut in_rgb = image.samples.in_rgb().to_vec();
+        let mut out_rgb = image.samples.out_rgb().to_vec();
+        let mut density = image.samples.density_w().to_vec();
+        let mut flags = image.samples.flags().to_vec();
+        for _ in 0..count {
+            in_rgb.push([2.0e-3, 1.0e-3, 1.0e-3]);
+            out_rgb.push([0.0, 0.0, 0.0]);
+            density.push(1.0);
+            flags.push(looklab_samples::SampleFlags::NONE);
+        }
+        header.n = in_rgb.len() as u32;
+        image.samples = looklab_samples::SampleSet::new(header, in_rgb, out_rgb, density, flags)
+            .expect("fixture samples");
+    }
+
+    #[test]
+    fn a_residual_pin_that_leaves_the_domain_is_dropped() {
+        let (images, rows, options) = fixture();
+        let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
+        let base = looklab_model::Look::colorimetric_spline().expect("colorimetric spline");
+        let outside = crate::hierarchical::firmware_look(&base, [-0.5, 0.0]);
+        let mut params =
+            seed_look_only_params(&problem, &options, Some(&outside), CLIP_K, &rows, None, &[])
+                .expect("seed params");
+        params.theta[problem.layout.residual.start] = 0.1;
+        let before = params.theta.clone();
+        let mask = ResidualMask::from_samples(&[]);
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        let feasible = pin_residual_trial(
+            &problem,
+            &mut params,
+            &mask,
+            None,
+            &options,
+            &[],
+            &mut FeasibilityBudget::Remaining(&mut remaining),
+            &mut evaluations,
+        )
+        .expect("pin trial");
+        assert!(!feasible, "the pinned state outside the domain is rejected");
+        assert_eq!(params.theta, before, "the rejected pin is not kept");
+    }
+
+    #[test]
+    fn a_residual_pin_that_stays_inside_the_domain_is_kept() {
+        let (images, rows, options) = fixture();
+        let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
+        let mut params = seed_look_only_params(&problem, &options, None, CLIP_K, &rows, None, &[])
+            .expect("seed params");
+        params.theta[problem.layout.residual.start] = 1.0e-6;
+        let mask = ResidualMask::from_samples(&[]);
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        let feasible = pin_residual_trial(
+            &problem,
+            &mut params,
+            &mask,
+            None,
+            &options,
+            &[],
+            &mut FeasibilityBudget::Remaining(&mut remaining),
+            &mut evaluations,
+        )
+        .expect("pin trial");
+        assert!(feasible, "the pin inside the domain is kept");
+        assert_eq!(
+            params.theta[problem.layout.residual.start], 0.0,
+            "the accepted pin removed the residual coordinate"
+        );
+        assert!(evaluations > 0, "the pin trial ran a feasibility pass");
+    }
+
+    #[test]
+    fn a_neutral_stage_step_that_leaves_the_domain_on_a_chromatic_row_is_dropped() {
+        let (mut images, rows, options) = fixture();
+        append_chromatic_rows(&mut images[0], 24);
+        let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
+        assert!(
+            problem
+                .samples
+                .iter()
+                .any(|sample| !sample.neutral && sample.target.ucs.j < 1e-6),
+            "the fixture must retain a chromatic black-target row"
+        );
+        let mut remaining = f64::MAX;
+        let result = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &mut remaining,
+        )
+        .expect("the neutral stage must reject the domain-exiting step");
+        assert_feasible(&images, &rows, &options, &result.theta);
     }
 }
