@@ -2946,15 +2946,23 @@ fn apply_family_model_error(
             true
         }
         Err(FitError::NoModelErrorEvidence) => {
-            for probe in &mut probes.probes {
-                probe.supported_evidence = false;
-                probe.supported = false;
-            }
-            probes.supported_fraction = 0.0;
+            clear_published_support(probes);
             true
         }
-        Err(_) => false,
+        Err(_) => {
+            clear_published_support(probes);
+            false
+        }
     }
+}
+
+/// A mask that did not pass the estimator never publishes support.
+fn clear_published_support(probes: &mut ProbeUncertainty) {
+    for probe in &mut probes.probes {
+        probe.supported_evidence = false;
+        probe.supported = false;
+    }
+    probes.supported_fraction = 0.0;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4356,11 +4364,11 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             Some((probes, density, output_space)) => {
                 ((*probes).clone(), (*density).clone(), *output_space)
             }
-            None => (
-                result.probes.clone(),
-                result.density.clone(),
-                result.output_space,
-            ),
+            None => {
+                let mut probes = result.probes.clone();
+                clear_published_support(&mut probes);
+                (probes, result.density.clone(), result.output_space)
+            }
         };
         families.push(FamilyParameters {
             target: family.target.clone(),
