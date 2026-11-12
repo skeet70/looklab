@@ -31,9 +31,14 @@ pub struct ProbeSupport {
     /// `|b_p|` passed the enter or the exit threshold.
     pub bias: bool,
     /// Independent held-out model-error evidence exists for the probe's output
-    /// encoding and colour/exposure cell.
-    #[serde(default)]
+    /// encoding and colour/exposure cell. Records written before this cause existed
+    /// deserialize as satisfied; their published support stands.
+    #[serde(default = "evidence_default")]
     pub evidence: bool,
+}
+
+fn evidence_default() -> bool {
+    true
 }
 
 impl ProbeSupport {

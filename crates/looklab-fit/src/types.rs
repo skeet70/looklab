@@ -16,6 +16,8 @@ pub enum FitError {
     NoSamples,
     #[error("held-out model error has no evidence")]
     NoModelErrorEvidence,
+    #[error("held-out model error could not be estimated")]
+    ModelErrorFailed,
     #[error(
         "probe {}: non-finite covariance, sigma, bias or pre-clip value",
         .probe.as_str()

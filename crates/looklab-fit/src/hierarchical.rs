@@ -1257,6 +1257,8 @@ fn body_pass(
             }
             cost += 0.5 * value * quadratic;
         }
+    }
+    if include_body_terms {
         for (position, mode) in layout.mode_ids.iter().enumerate() {
             if let Some(index) = layout.xi[position] {
                 let value = body_state.xi(*mode);
@@ -1876,6 +1878,30 @@ fn fit_body(
         .iter()
         .map(|block| realization_states[block.state_index].clone())
         .collect();
+    let recipe_check = if !include_recipe
+        && body.realizations.iter().any(|realization| {
+            realization
+                .images
+                .iter()
+                .any(|tag| tag.image.intent == ImageIntent::Recipe)
+        }) {
+        let mut check_states = realization_states.to_vec();
+        let mut check_body = body_state.clone();
+        Some(build_body_objective(
+            body,
+            state_indices,
+            &mut check_states,
+            &mut check_body,
+            gauge,
+            designated,
+            delta_free,
+            options,
+            true,
+            fixed_body,
+        )?)
+    } else {
+        None
+    };
     let mut exhausted = false;
     let mut trial_slot = vec![usize::MAX; realization_states.len()];
     for (position, block) in objective.blocks.iter().enumerate() {
@@ -1930,7 +1956,36 @@ fn fit_body(
         )?;
         evaluations += 1;
         let trial_cost: f64 = trial_passes.iter().map(|pass| pass.cost).sum();
-        let trial_feasible = trial_passes.iter().all(|pass| !pass.infeasible);
+        let mut trial_feasible = trial_passes.iter().all(|pass| !pass.infeasible);
+        if trial_feasible && let Some(check) = &recipe_check {
+            if *remaining < check.sample_cost {
+                trial_feasible = false;
+            } else {
+                *remaining -= check.sample_cost;
+                let check_passes = body_pass_objective(
+                    check,
+                    body,
+                    &trial_body,
+                    |index| {
+                        let slot = trial_slot[index];
+                        if slot == usize::MAX {
+                            &realization_states[index]
+                        } else {
+                            &trial_states[slot]
+                        }
+                    },
+                    looks,
+                    firmware,
+                    sigma,
+                    contributors,
+                    options,
+                    &precision,
+                    fixed_body,
+                )?;
+                evaluations += 1;
+                trial_feasible = check_passes.iter().all(|pass| !pass.infeasible);
+            }
+        }
         if trial_feasible && trial_cost <= cost + 1e-12 {
             *body_state = trial_body;
             for (block, state) in objective.blocks.iter().zip(trial_states) {
@@ -2042,7 +2097,7 @@ fn fit_body(
                 pairs,
                 evaluations,
                 decrement: None,
-                exhausted: true,
+                exhausted: false,
                 plateau: false,
             });
         }
@@ -3551,8 +3606,9 @@ fn family_pool<'a>(
 }
 
 /// Adds the held-out model-error term and its evidence cause to a family's probes
-/// (docs/02 §5). Returns false when the estimator failed for a reason other than a
-/// pool with no held-out fold, which blocks numerical publication.
+/// (docs/02 §5). A pool with fewer than two held-out units publishes all-unsupported.
+/// A fold fit or nuisance conditioning failure is not converged this round and returns
+/// false, which blocks numerical publication.
 #[allow(clippy::too_many_arguments)]
 fn apply_family_model_error(
     probes: &mut ProbeUncertainty,
@@ -3581,6 +3637,10 @@ fn apply_family_model_error(
         Err(FitError::NoModelErrorEvidence) => {
             clear_published_support(probes);
             true
+        }
+        Err(FitError::ModelErrorFailed) => {
+            clear_published_support(probes);
+            false
         }
         Err(_) => {
             clear_published_support(probes);
@@ -6520,6 +6580,105 @@ mod feasibility_trial_tests {
     }
 
     #[test]
+    fn a_one_body_keeps_non_gauge_mode_and_wb_priors() {
+        let options = options();
+        let mut fixture = fixture_parts(0, 0);
+        let image = &mut fixture.input.bodies[0].realizations[0].images[0];
+        image.image.exposure_mode = ExposureModeId(1);
+        image.wb_mode = WbModeClass(1);
+        fixture.body_states[0].xi = vec![(ExposureModeId(1), 0.5)];
+        fixture.body_states[0].omega = vec![(WbModeClass(1), [0.3, -0.2])];
+        let look = Look::colorimetric_spline().expect("colorimetric spline");
+        let looks = look_map(&fixture, look);
+        let precision = fixture.input.bodies[0]
+            .transform
+            .covariance()
+            .precision()
+            .expect("delta precision");
+        let mut states = fixture.realization_states.clone();
+        let mut body_state = fixture.body_states[0].clone();
+        let objective = build_body_objective(
+            &fixture.input.bodies[0],
+            &fixture.state_indices[0],
+            &mut states,
+            &mut body_state,
+            &fixture.gauges[0],
+            true,
+            false,
+            &options,
+            false,
+            false,
+        )
+        .expect("one-body objective");
+        let passes = body_pass_objective(
+            &objective,
+            &fixture.input.bodies[0],
+            &body_state,
+            |index| &states[index],
+            &looks,
+            &fixture.firmware,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            &precision,
+            false,
+        )
+        .expect("one-body pass");
+        let layouts: Vec<BodyLayout> = objective
+            .blocks
+            .iter()
+            .map(|block| block.layout.clone())
+            .collect();
+        let without_priors = body_pass_objective(
+            &objective,
+            &fixture.input.bodies[0],
+            &body_state,
+            |index| &states[index],
+            &looks,
+            &fixture.firmware,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            &precision,
+            true,
+        )
+        .expect("one-body pass without priors");
+        let mode_sd = options.fit.exposure_mode_prior_sd;
+        let wb_sd = options.fit.wb_prior_sd;
+        let prior =
+            0.5 * (0.5 * 0.5 / (mode_sd * mode_sd) + (0.3 * 0.3 + 0.2 * 0.2) / (wb_sd * wb_sd));
+        assert!(
+            (passes[0].cost - without_priors[0].cost - prior).abs() < 1e-6,
+            "the exposure-mode and WB-class priors are missing from the cost"
+        );
+        let (floors_shared, floors_local) = body_floors(&objective, &precision, &options);
+        let report = certify_body_pass(&passes, &layouts, &floors_shared, &floors_local);
+        assert!(
+            matches!(
+                report.certificate,
+                StationarityCertificate::CertifiedNonstationary { .. }
+            ),
+            "a non-stationary one-body state was certified: {:?}",
+            report.certificate
+        );
+    }
+
+    #[test]
+    fn a_generation_four_state_round_trips_and_resumes() {
+        let (input, _) = fixture(0, 0);
+        let fit = fit_hierarchical(&input, &options()).expect("the component fit completes");
+        let bytes = serde_json::to_vec(&fit.state).expect("state json");
+        let state: HierState = serde_json::from_slice(&bytes).expect("state round trip");
+        assert_eq!(state.generation, HierStateGeneration::CURRENT);
+        assert_eq!(state.outer_iterations, fit.state.outer_iterations);
+        assert_eq!(state.families.len(), fit.state.families.len());
+        let mut resumed_options = options();
+        resumed_options.resume = Some(state);
+        let resumed = fit_hierarchical(&input, &resumed_options).expect("resume");
+        assert_eq!(resumed.state.generation, HierStateGeneration::CURRENT);
+    }
+
+    #[test]
     fn a_firmware_offset_that_leaves_the_domain_is_rejected() {
         let (input, shifted) = fixture(0, 24);
         set_firmware_estimate_override(vec![
@@ -6805,8 +6964,11 @@ mod feasibility_trial_tests {
                 &mut remaining,
             )
             .expect("body fit");
-            eprintln!("body recipe xi {c}: exhausted {}", outcome.exhausted);
-            if outcome.exhausted {
+            eprintln!(
+                "body recipe xi {c}: exhausted {} decrement {:?}",
+                outcome.exhausted, outcome.decrement
+            );
+            if !outcome.exhausted && outcome.decrement.is_none() {
                 found = true;
                 break;
             }

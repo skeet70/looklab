@@ -3061,93 +3061,104 @@ fn converge_sweep(
             state.gradient_scale.unwrap_or(f64::NAN)
         );
     }
-    let trial_before = (infeasible == InfeasiblePolicy::Report).then(|| params.clone());
-    let outcome = final_stage_step(
-        layout,
-        problem,
-        stage_problem,
-        stage,
-        options,
-        params,
-        blocks,
-        penalties,
-        lambdas,
-        roles,
-        &pass,
-        hessian_scale,
-        cost,
-        &mut state.trust_radius,
-        &mut state.positive_trust_radius,
-        &mut state.gradient_scale,
-        evaluations,
-        sample_evaluations,
-        samples_per_pass,
-        stage_index,
-        sweep_index,
-        state.recent.len(),
-        &mut state.scratch,
-        &mut state.cert_warm,
-        &mask,
-        residual_active,
-    );
-    if fit_diag() && !diag.is_empty() {
-        let label = match &outcome {
-            FinalOutcome::Accepted(_) => "accepted",
-            FinalOutcome::Stationary(_) => "stationary",
-            FinalOutcome::SigmaRefresh => "sigma-refresh",
-            FinalOutcome::Unresolved(_) => "unresolved",
-            FinalOutcome::Budget => "budget",
-            FinalOutcome::Stalled => "stalled",
-        };
-        eprintln!(
-            "{diag}joint outcome {label} radius {} gradient_reference {}",
-            state.trust_radius.map_or(f64::NAN, |radius| radius.get()),
-            state.gradient_scale.unwrap_or(f64::NAN)
+    let recipe_before = feasibility.is_some().then(|| params.clone());
+    loop {
+        let outcome = final_stage_step(
+            layout,
+            problem,
+            stage_problem,
+            stage,
+            options,
+            params,
+            blocks,
+            penalties,
+            lambdas,
+            roles,
+            &pass,
+            hessian_scale,
+            cost,
+            &mut state.trust_radius,
+            &mut state.positive_trust_radius,
+            &mut state.gradient_scale,
+            evaluations,
+            sample_evaluations,
+            samples_per_pass,
+            stage_index,
+            sweep_index,
+            state.recent.len(),
+            &mut state.scratch,
+            &mut state.cert_warm,
+            &mask,
+            residual_active,
         );
-    }
-    Ok(match outcome {
-        FinalOutcome::Accepted(trial) => {
-            if let (Some(before), Some(extra)) = (trial_before, feasibility) {
-                let feasible = extra.feasible(
-                    &params.look(),
-                    options,
-                    sigma_pairs,
-                    &mut FeasibilityBudget::Spent {
-                        spent: sample_evaluations,
-                        limit: options.sweep_budget,
-                    },
-                    evaluations,
-                    IntentFilter::RecipeOnly,
-                )?;
-                if !feasible {
-                    *params = before;
-                    return Ok(ConvergeOutcome::Stalled);
+        if fit_diag() && !diag.is_empty() {
+            let label = match &outcome {
+                FinalOutcome::Accepted(_) => "accepted",
+                FinalOutcome::Stationary(_) => "stationary",
+                FinalOutcome::SigmaRefresh => "sigma-refresh",
+                FinalOutcome::Unresolved(_) => "unresolved",
+                FinalOutcome::Budget => "budget",
+                FinalOutcome::Stalled => "stalled",
+            };
+            eprintln!(
+                "{diag}joint outcome {label} radius {} gradient_reference {}",
+                state.trust_radius.map_or(f64::NAN, |radius| radius.get()),
+                state.gradient_scale.unwrap_or(f64::NAN)
+            );
+        }
+        match outcome {
+            FinalOutcome::Accepted(trial) => {
+                if let (Some(before), Some(extra)) = (recipe_before.as_ref(), feasibility) {
+                    let feasible = extra.feasible(
+                        &params.look(),
+                        options,
+                        sigma_pairs,
+                        &mut FeasibilityBudget::Spent {
+                            spent: sample_evaluations,
+                            limit: options.sweep_budget,
+                        },
+                        evaluations,
+                        IntentFilter::RecipeOnly,
+                    )?;
+                    if !feasible {
+                        *params = before.clone();
+                        let next = state.trust_radius.and_then(|radius| radius.shrink(0.25));
+                        let next_positive = state
+                            .positive_trust_radius
+                            .and_then(|radius| radius.shrink(0.25));
+                        if next.is_none() && next_positive.is_none() {
+                            return Ok(ConvergeOutcome::Stalled);
+                        }
+                        state.trust_radius = next;
+                        state.positive_trust_radius = next_positive;
+                        continue;
+                    }
                 }
+                if sigma == SigmaPolicy::Live {
+                    update_sigma(stage_problem, params, &trial, options);
+                }
+                state.certificate = None;
+                state.accepted_state = true;
+                return Ok(ConvergeOutcome::Continue);
             }
-            if sigma == SigmaPolicy::Live {
-                update_sigma(stage_problem, params, &trial, options);
+            FinalOutcome::Stationary(report) => {
+                state.certificate = Some(report);
+                state.accepted_state = true;
+                return Ok(ConvergeOutcome::Stationary(report));
             }
-            state.certificate = None;
-            state.accepted_state = true;
-            ConvergeOutcome::Continue
+            FinalOutcome::SigmaRefresh => {
+                state.certificate = None;
+                state.accepted_state = true;
+                return Ok(ConvergeOutcome::Continue);
+            }
+            FinalOutcome::Unresolved(report) => {
+                state.certificate = Some(report);
+                return Ok(ConvergeOutcome::Unresolved(report));
+            }
+            FinalOutcome::Budget => return Ok(ConvergeOutcome::Budget),
+            FinalOutcome::Stalled => return Ok(ConvergeOutcome::Stalled),
         }
-        FinalOutcome::Stationary(report) => {
-            state.certificate = Some(report);
-            state.accepted_state = true;
-            ConvergeOutcome::Stationary(report)
-        }
-        FinalOutcome::SigmaRefresh => {
-            state.certificate = None;
-            state.accepted_state = true;
-            ConvergeOutcome::Continue
-        }
-        FinalOutcome::Unresolved(report) => {
-            state.certificate = Some(report);
-            ConvergeOutcome::Unresolved(report)
-        }
-        FinalOutcome::Budget => ConvergeOutcome::Budget,
-        FinalOutcome::Stalled => ConvergeOutcome::Stalled,
-    })
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppliedStep {

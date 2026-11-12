@@ -387,6 +387,31 @@ fn a_sigma_jump_that_loses_support_fails() {
 }
 
 #[test]
+fn a_legacy_support_record_without_evidence_stays_supported() {
+    let mut value = serde_json::to_value(probe(50, [50.0, 0.0, 0.0], 0.2)).expect("probe json");
+    value["support"]
+        .as_object_mut()
+        .expect("support object")
+        .remove("evidence");
+    let legacy: ProbeEstimate = serde_json::from_value(value).expect("legacy probe");
+    assert!(legacy.support.evidence);
+    assert!(legacy.supported());
+
+    let mut input = baseline();
+    input.candidate.probes[50] = with_sigma(&input.candidate.probes[50], 2.8);
+    input.previous.probes[50] = legacy.clone();
+    input.anchor.probes[50] = legacy;
+    let report = gate_release(&TrustParams::default(), &input);
+
+    assert_eq!(report.supported_regressions, vec![ProbeId::new("p50")]);
+    assert!(report.coverage_changes.is_empty());
+    assert!(violations_contain(&report, |violation| matches!(
+        violation,
+        Violation::SupportedToUnsupported { probe, .. } if probe == &ProbeId::new("p50")
+    )));
+}
+
+#[test]
 fn a_probe_supported_only_in_the_anchor_still_fails_when_it_loses_support() {
     let mut input = baseline();
     input.previous.probes[50] = with_sigma(&input.previous.probes[50], 2.0);

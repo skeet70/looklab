@@ -647,7 +647,7 @@ pub fn estimate_model_error(
         }
     }
     if failed {
-        return Err(crate::types::FitError::NoModelErrorEvidence);
+        return Err(crate::types::FitError::ModelErrorFailed);
     }
     if let Some(units_by_cell) = single_body_units {
         for (indexed, units) in units_by_cell.iter().enumerate() {
@@ -1145,5 +1145,30 @@ mod review_tests {
         let field =
             estimate_model_error(&data.images, &[], None, &options, 0.03).expect("image folds");
         assert!(field.held_out_mean_rms.iter().any(|value| *value > 0.0));
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn a_failed_fold_is_not_reported_as_no_evidence() {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 4,
+            samples_per_image: 200,
+            ..crate::synth::SynthConfig::default()
+        });
+        let mut images = data.images;
+        for image in &mut images {
+            image.transform = looklab_color::linalg::Mat3([[f64::NAN; 3]; 3]);
+        }
+        let options = FitOptions {
+            max_samples_per_image: 200,
+            hessian_samples: 500,
+            max_sweeps: 64,
+            sweep_budget: 2_000_000.0,
+            ..FitOptions::default()
+        };
+        assert!(matches!(
+            estimate_model_error(&images, &[], None, &options, 0.03),
+            Err(crate::types::FitError::ModelErrorFailed)
+        ));
     }
 }
