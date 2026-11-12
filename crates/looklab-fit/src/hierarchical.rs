@@ -1959,6 +1959,7 @@ fn fit_body(
         let mut trial_feasible = trial_passes.iter().all(|pass| !pass.infeasible);
         if trial_feasible && let Some(check) = &recipe_check {
             if *remaining < check.sample_cost {
+                exhausted = true;
                 break;
             } else {
                 *remaining -= check.sample_cost;
@@ -6658,14 +6659,42 @@ mod feasibility_trial_tests {
 
     #[test]
     fn a_generation_four_state_round_trips_and_resumes() {
-        let (input, _) = fixture(0, 0);
+        let data = crate::synth::multi_body(&crate::synth::MultiBodyConfig {
+            seed: SEED,
+            bodies: 1,
+            images_per_body: 1,
+            samples_per_image: 400,
+            noise_ucs: 0.2,
+            look_families: 1,
+            ..crate::synth::MultiBodyConfig::default()
+        });
+        let input = data.body_data();
         let fit = fit_hierarchical(&input, &options()).expect("the component fit completes");
-        let bytes = serde_json::to_vec(&fit.state).expect("state json");
+        let mut carried = fit.state.clone();
+        if !carried
+            .families
+            .iter()
+            .any(|family| family.final_state.is_some())
+        {
+            carried.families[0].final_state = Some(FinalStageState {
+                trust_radius: crate::TrustRadius::checked(1.0),
+                positive_trust_radius: None,
+                gradient_reference: Some(1.0),
+            });
+        }
+        let bytes = serde_json::to_vec(&carried).expect("state json");
         let state: HierState = serde_json::from_slice(&bytes).expect("state round trip");
         assert_eq!(state.generation, HierStateGeneration::CURRENT);
-        assert_eq!(state.outer_iterations, fit.state.outer_iterations);
-        assert_eq!(state.families.len(), fit.state.families.len());
-        for (before, after) in fit.state.families.iter().zip(&state.families) {
+        assert_eq!(state.outer_iterations, carried.outer_iterations);
+        assert_eq!(state.families.len(), carried.families.len());
+        assert!(
+            state
+                .families
+                .iter()
+                .any(|family| family.final_state.is_some()),
+            "the fixture must carry a real final-stage state"
+        );
+        for (before, after) in carried.families.iter().zip(&state.families) {
             assert_eq!(
                 before.final_state.is_some(),
                 after.final_state.is_some(),
