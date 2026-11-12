@@ -5838,6 +5838,124 @@ mod feasibility_trial_tests {
     }
 
     #[test]
+    fn a_one_body_component_certifies_with_delta_at_the_gauge() {
+        let options = options();
+        let mut fixture = fixture_parts(0, 0);
+        let look = Look::colorimetric_spline().expect("colorimetric spline");
+        let looks = look_map(&fixture, look.clone());
+        fixture.body_states[0].delta =
+            Delta6::new([0.01, -0.02, 0.03, -0.04, 0.05, -0.06]).expect("delta");
+        apply_component_gauge(&mut fixture.body_states, &[0], &fixture.input.bodies, false);
+        assert!(
+            fixture.body_states[0]
+                .delta
+                .params()
+                .iter()
+                .all(|value| value.abs() < 1e-12),
+            "the one-body gauge must fix Delta"
+        );
+        let mut remaining = f64::MAX;
+        for _ in 0..32 {
+            let outcome = fit_body(
+                &fixture.input.bodies[0],
+                &fixture.state_indices[0],
+                &mut fixture.realization_states,
+                &mut fixture.body_states[0],
+                &looks,
+                &fixture.firmware,
+                &fixture.gauges[0],
+                true,
+                false,
+                &fixture.sigma,
+                &fixture.contributors,
+                &options,
+                false,
+                &mut remaining,
+            )
+            .expect("body fit");
+            if outcome.plateau {
+                break;
+            }
+        }
+        let report = certify_bodies(
+            &fixture.input,
+            &fixture.state_indices,
+            &fixture.body_states,
+            &fixture.realization_states,
+            &looks,
+            &fixture.firmware,
+            &fixture.groups,
+            &fixture.gauges,
+            &[true],
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            false,
+            &mut remaining,
+        );
+        assert!(
+            report.certificate.is_certified_stationary(),
+            "the gauge-constrained body certificate is not stationary: {:?}",
+            report.certificate
+        );
+        assert!(
+            fixture.body_states[0]
+                .delta
+                .params()
+                .iter()
+                .all(|value| value.abs() < 1e-12),
+            "the one-body Delta is not at the gauge"
+        );
+
+        let precision = fixture.input.bodies[0]
+            .transform
+            .covariance()
+            .precision()
+            .expect("delta precision");
+        let mut states = fixture.realization_states.clone();
+        let mut body_state = fixture.body_states[0].clone();
+        let objective = build_body_objective(
+            &fixture.input.bodies[0],
+            &fixture.state_indices[0],
+            &mut states,
+            &mut body_state,
+            &fixture.gauges[0],
+            true,
+            true,
+            &options,
+            false,
+            false,
+        )
+        .expect("unconstrained body objective");
+        let passes = body_pass_objective(
+            &objective,
+            &fixture.input.bodies[0],
+            &body_state,
+            |index| &states[index],
+            &looks,
+            &fixture.firmware,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            &precision,
+            false,
+        )
+        .expect("unconstrained body pass");
+        let layouts: Vec<BodyLayout> = objective
+            .blocks
+            .iter()
+            .map(|block| block.layout.clone())
+            .collect();
+        let (floors_shared, floors_local) = body_floors(&objective, &precision, &options);
+        let unconstrained = certify_body_pass(&passes, &layouts, &floors_shared, &floors_local);
+        assert!(
+            !unconstrained.certificate.is_certified_stationary(),
+            "the unconstrained certificate at the gauge state must not be stationary: {:?}",
+            unconstrained.certificate
+        );
+    }
+
+    #[test]
     fn a_firmware_offset_that_leaves_the_domain_is_rejected() {
         let (input, shifted) = fixture(0, 24);
         let fit = fit_hierarchical(&input, &options()).expect("the component fit completes");
