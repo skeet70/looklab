@@ -746,6 +746,8 @@ struct BodyLayout {
     mode_ids: Vec<ExposureModeId>,
     wb_ids: Vec<WbModeClass>,
     fixed: bool,
+    /// Whether the shared `Δ` coordinates are free; a one-body component fixes them at the gauge.
+    delta_free: bool,
     clip: usize,
     image: Vec<[usize; 3]>,
     active: Vec<usize>,
@@ -847,6 +849,7 @@ fn body_layout(
     wb_modes: &[WbModeClass],
     gauge: &ComponentGauge,
     designated: bool,
+    delta_free: bool,
     fixed: bool,
     response_count: usize,
     offset: usize,
@@ -857,10 +860,14 @@ fn body_layout(
         next += 1;
         index
     };
-    let (delta, xi, omega, mode_ids, wb_ids) = if fixed {
-        ([0usize; 6], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    let delta = if fixed || !delta_free {
+        [0usize; 6]
     } else {
-        let delta = core::array::from_fn(|_| alloc());
+        core::array::from_fn(|_| alloc())
+    };
+    let (xi, omega, mode_ids, wb_ids) = if fixed {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    } else {
         let xi: Vec<Option<usize>> = modes
             .iter()
             .map(|mode| {
@@ -881,7 +888,7 @@ fn body_layout(
                 }
             })
             .collect();
-        (delta, xi, omega, modes.to_vec(), wb_modes.to_vec())
+        (xi, omega, modes.to_vec(), wb_modes.to_vec())
     };
     let clip = alloc();
     let image = active.iter().map(|_| [alloc(), alloc(), alloc()]).collect();
@@ -893,6 +900,7 @@ fn body_layout(
         mode_ids,
         wb_ids,
         fixed,
+        delta_free: delta_free && !fixed,
         clip,
         image,
         active: active.to_vec(),
@@ -1125,7 +1133,9 @@ fn body_pass(
                     .map(|index| index + layout.offset)
             },
             clip_extra: Some(layout.clip + layout.offset),
-            delta: (!layout.fixed).then(|| layout.delta.map(|index| index + layout.offset)),
+            delta: layout
+                .delta_free
+                .then(|| layout.delta.map(|index| index + layout.offset)),
             second: false,
             curvature: false,
             clip_geometry: crate::predict::ClipGeometry::Linear,
@@ -1231,7 +1241,7 @@ fn body_pass(
     let exposure_sd = options.fit.exposure_prior_sd;
     let wb_sd = options.fit.wb_prior_sd;
     let mode_sd = options.fit.exposure_mode_prior_sd;
-    if include_body_terms {
+    if include_body_terms && layout.delta_free {
         let delta_params = body_state.delta.params();
         for (index, value) in delta_params.iter().enumerate() {
             let mut quadratic = 0.0;
@@ -1303,7 +1313,7 @@ fn body_pass(
         }
     }
 
-    if include_body_terms && !body.charts.is_empty() {
+    if include_body_terms && layout.delta_free && !body.charts.is_empty() {
         let transform = body
             .transform
             .with_delta(body_state.delta, body.transform.covariance());
@@ -1356,8 +1366,10 @@ fn body_pass(
 
 fn local_indices(layout: &BodyLayout) -> Vec<usize> {
     let mut indices = Vec::new();
-    if !layout.fixed {
+    if layout.delta_free {
         indices.extend(layout.delta);
+    }
+    if !layout.fixed {
         indices.extend(layout.xi.iter().flatten().copied());
         for pair in &layout.omega {
             indices.extend(pair.iter().flatten().copied());
@@ -1489,14 +1501,16 @@ fn apply_shared_step(
     step: &[f64],
     factor: f64,
 ) -> bool {
-    let mut params = body_state.delta.params();
-    for index in 0..6 {
-        params[index] += factor * step[layout.delta[index]];
+    if layout.delta_free {
+        let mut params = body_state.delta.params();
+        for index in 0..6 {
+            params[index] += factor * step[layout.delta[index]];
+        }
+        let Ok(delta) = Delta6::new(params) else {
+            return false;
+        };
+        body_state.delta = delta;
     }
-    let Ok(delta) = Delta6::new(params) else {
-        return false;
-    };
-    body_state.delta = delta;
     for (position, id) in layout.mode_ids.iter().enumerate() {
         if let Some(index) = layout.xi[position]
             && let Some((_, value)) = body_state
@@ -1586,6 +1600,7 @@ fn build_body_objective(
     body_state: &mut BodyState,
     gauge: &ComponentGauge,
     designated: bool,
+    delta_free: bool,
     options: &HierOptions,
     include_recipe: bool,
     fixed_body: bool,
@@ -1684,6 +1699,7 @@ fn build_body_objective(
             &wb_modes,
             gauge,
             designated,
+            delta_free,
             fixed_body,
             response_count,
             problem.layout.total,
@@ -1780,6 +1796,7 @@ fn fit_body(
     firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     gauge: &ComponentGauge,
     designated: bool,
+    delta_free: bool,
     sigma: &[f64],
     contributors: &[ContributorId],
     options: &HierOptions,
@@ -1801,6 +1818,7 @@ fn fit_body(
         body_state,
         gauge,
         designated,
+        delta_free,
         options,
         include_recipe,
         fixed_body,
@@ -1988,6 +2006,7 @@ fn fit_body(
             &mut check_body,
             gauge,
             designated,
+            delta_free,
             options,
             true,
             fixed_body,
@@ -2471,6 +2490,10 @@ fn certify_bodies(
             &mut body_state,
             gauge,
             designated[body_index],
+            groups
+                .iter()
+                .find(|members| members.contains(&body_index))
+                .is_some_and(|members| members.len() > 1),
             options,
             include_recipe,
             fixed_body,
@@ -4271,6 +4294,12 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         let mut body_decrement: Option<f64> = Some(0.0);
         let mut body_plateau = true;
         for (component, members) in groups.iter().enumerate() {
+            if crate::fit::fit_diag() {
+                eprintln!(
+                    "hier component {component} bodies {} recipe false",
+                    members.len()
+                );
+            }
             let gauge = &gauges[component];
             for index in members {
                 let outcome = fit_body(
@@ -4282,6 +4311,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     &firmware,
                     gauge,
                     designated[*index],
+                    members.len() > 1,
                     &sigma,
                     &contributors,
                     options,
@@ -4801,6 +4831,12 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
     if recipe {
         let mut recipe_decrement: Option<f64> = Some(0.0);
         'recipe: for (component, members) in groups.iter().enumerate() {
+            if crate::fit::fit_diag() {
+                eprintln!(
+                    "hier component {component} bodies {} recipe true",
+                    members.len()
+                );
+            }
             let gauge = &gauges[component];
             for index in members {
                 let outcome = fit_body(
@@ -4812,6 +4848,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     &firmware,
                     gauge,
                     designated[*index],
+                    members.len() > 1,
                     &sigma,
                     &contributors,
                     options,
@@ -5168,6 +5205,7 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
                     &firmware,
                     gauge,
                     designated[*index],
+                    members.len() > 1,
                     &sigma,
                     &contributors,
                     options,
@@ -5273,6 +5311,7 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
                     &firmware,
                     gauge,
                     designated[*index],
+                    members.len() > 1,
                     &sigma,
                     &contributors,
                     options,
@@ -5411,6 +5450,7 @@ mod review_tests {
             mode_ids: Vec::new(),
             wb_ids: Vec::new(),
             fixed: false,
+            delta_free: true,
             clip: 6,
             image: vec![[7, 8, 9]],
             active: vec![1],
@@ -5441,6 +5481,7 @@ mod review_tests {
             mode_ids: Vec::new(),
             wb_ids: Vec::new(),
             fixed: false,
+            delta_free: true,
             clip: 6,
             image: Vec::new(),
             active: Vec::new(),
@@ -5482,6 +5523,7 @@ mod review_tests {
             mode_ids: Vec::new(),
             wb_ids: Vec::new(),
             fixed: false,
+            delta_free: true,
             clip: 6,
             image: Vec::new(),
             active: Vec::new(),
@@ -6062,6 +6104,7 @@ mod feasibility_trial_tests {
                 &BTreeMap::new(),
                 &fixture.gauges[0],
                 true,
+                false,
                 &fixture.sigma,
                 &fixture.contributors,
                 &options(),
@@ -6101,6 +6144,7 @@ mod feasibility_trial_tests {
             &BTreeMap::new(),
             &fixture.gauges[0],
             true,
+            false,
             &fixture.sigma,
             &fixture.contributors,
             &options(),
