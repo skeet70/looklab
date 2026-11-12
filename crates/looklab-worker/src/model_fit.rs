@@ -9190,7 +9190,7 @@ mod tests {
             "a probe with no v1 definition published support"
         );
         assert!(
-            bits[1..].iter().any(|bit| *bit == 1.0),
+            bits[1..].contains(&1.0),
             "no feasible probe published support"
         );
 
