@@ -5947,10 +5947,17 @@ mod feasibility_trial_tests {
             .map(|block| block.layout.clone())
             .collect();
         let (floors_shared, floors_local) = body_floors(&objective, &precision, &options);
+        assert!(
+            !passes.iter().any(|pass| pass.infeasible),
+            "the unconstrained pass must stay feasible"
+        );
         let unconstrained = certify_body_pass(&passes, &layouts, &floors_shared, &floors_local);
         assert!(
-            !unconstrained.certificate.is_certified_stationary(),
-            "the unconstrained certificate at the gauge state must not be stationary: {:?}",
+            matches!(
+                unconstrained.certificate,
+                StationarityCertificate::CertifiedNonstationary { .. }
+            ),
+            "the unconstrained certificate at the gauge state must be nonstationary: {:?}",
             unconstrained.certificate
         );
     }
