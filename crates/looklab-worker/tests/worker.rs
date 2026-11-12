@@ -3965,16 +3965,6 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let other = looklab_fit::synth::dataset_with(
-        &SynthConfig {
-            seed: 22,
-            images: 4,
-            samples_per_image: 300,
-            ..SynthConfig::default()
-        },
-        &dataset.truth,
-        &LookSelector::Single(&dataset.truth),
-    );
     std::fs::write(
         worker.config().transforms.join("fujifilm-x-t4.yaml"),
         TRANSFORM,
@@ -3985,7 +3975,7 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
     add_contribution_for_body(
         worker,
         &credential,
-        &other,
+        &dataset,
         &[0, 1, 2, 3],
         101,
         OTHER_BODY,
