@@ -508,6 +508,68 @@ pub(crate) struct LookOnlyResult {
     pub final_state: Option<FinalStageState>,
 }
 
+/// Diagnostic: the conditional Look objective and its sample term at a supplied state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diag_look_cost(
+    images: &[FitImage],
+    options: &FitOptions,
+    look: Option<&looklab_model::Look>,
+    clip_k: f64,
+    rows: &[RowModel<'_>],
+    theta: Option<&[f64]>,
+    initial_nuisances: Option<&[[f64; 3]]>,
+    lambdas: StageLambdas,
+    sigma: &[(ContributorId, f64)],
+) -> Result<(f64, f64)> {
+    let problem = Problem::new_with_rows(images, rows, options)?;
+    let params = seed_look_only_params(
+        &problem,
+        options,
+        look,
+        clip_k,
+        rows,
+        theta,
+        initial_nuisances,
+        sigma,
+    )?;
+    let active = ActiveColumns {
+        image: false,
+        mode: false,
+        wb: false,
+        clip: false,
+        response: false,
+    };
+    let kinds: Vec<BlockKind> = STAGES[4]
+        .blocks
+        .iter()
+        .copied()
+        .filter(|kind| !is_response_kind(*kind))
+        .filter(|kind| options.fit_residual || *kind != BlockKind::Residual)
+        .collect();
+    let mut blocks: Vec<BlockAcc> = kinds
+        .iter()
+        .map(|kind| make_block(&problem, *kind, active))
+        .collect();
+    let penalties: Vec<Vec<f64>> = blocks
+        .iter()
+        .map(|block| block_penalty(&problem, block))
+        .collect();
+    let pass = problem.pass(
+        &params,
+        active,
+        &mut blocks,
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+    );
+    let sample = pass.cost;
+    Ok((
+        sample + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options),
+        sample,
+    ))
+}
+
 /// Seed the conditional Look solve from a warm Look, the live row context and the frozen scales.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seed_look_only_params(
@@ -517,6 +579,7 @@ pub(crate) fn seed_look_only_params(
     clip_k: f64,
     rows: &[RowModel<'_>],
     initial_theta: Option<&[f64]>,
+    initial_nuisances: Option<&[[f64; 3]]>,
     sigma: &[(ContributorId, f64)],
 ) -> Result<Params> {
     let layout = problem.layout.clone();
@@ -547,9 +610,15 @@ pub(crate) fn seed_look_only_params(
     }
     for index in 0..problem.images.len() {
         let range = layout.image(index);
-        params.theta[range.start] = problem.images[index].exposure_hint.clamp(-8.0, 8.0);
-        params.theta[range.start + 1] = 0.0;
-        params.theta[range.start + 2] = 0.0;
+        if let Some(nuisances) = initial_nuisances.and_then(|values| values.get(index)) {
+            params.theta[range.start] = nuisances[0];
+            params.theta[range.start + 1] = nuisances[1];
+            params.theta[range.start + 2] = nuisances[2];
+        } else {
+            params.theta[range.start] = problem.images[index].exposure_hint.clamp(-8.0, 8.0);
+            params.theta[range.start + 1] = 0.0;
+            params.theta[range.start + 2] = 0.0;
+        }
     }
     params.theta[layout.clip] = crate::layout::zeta_from_clip(clip_k);
     seed_row_responses(problem, &mut params, rows);
@@ -570,6 +639,7 @@ pub(crate) fn certify_look_rows(
     clip_k: f64,
     rows: &[RowModel<'_>],
     initial_theta: Option<&[f64]>,
+    initial_nuisances: Option<&[[f64; 3]]>,
     lambdas: StageLambdas,
     sigma: &[(ContributorId, f64)],
     evaluations: &mut usize,
@@ -583,13 +653,22 @@ pub(crate) fn certify_look_rows(
         clip_k,
         rows,
         initial_theta,
+        initial_nuisances,
         sigma,
     )?;
+    let active = ActiveColumns {
+        image: true,
+        mode: false,
+        wb: true,
+        clip: false,
+        response: false,
+    };
     Ok(certify_look(
         &problem,
         &mut params,
         options,
         &lambdas,
+        active,
         evaluations,
         remaining,
         true,
@@ -606,8 +685,10 @@ pub(crate) fn run_look_only_rows(
     rows: &[RowModel<'_>],
     previous: Option<&PreviousSupport>,
     initial_theta: Option<&[f64]>,
+    initial_nuisances: Option<&[[f64; 3]]>,
     initial_lambdas: Option<StageLambdas>,
     initial_final_state: Option<FinalStageState>,
+    free_nuisances: bool,
     sigma: &[(ContributorId, f64)],
     remaining: &mut f64,
 ) -> Result<LookOnlyResult> {
@@ -620,12 +701,13 @@ pub(crate) fn run_look_only_rows(
         clip_k,
         rows,
         initial_theta,
+        initial_nuisances,
         sigma,
     )?;
     let active = ActiveColumns {
-        image: false,
+        image: free_nuisances,
         mode: false,
-        wb: false,
+        wb: free_nuisances,
         clip: false,
         response: false,
     };
@@ -671,10 +753,7 @@ pub(crate) fn run_look_only_rows(
             .filter(|kind| !is_response_kind(*kind))
             .filter(|kind| options.fit_residual || *kind != BlockKind::Residual)
             .collect();
-        let mut blocks: Vec<BlockAcc> = kinds
-            .iter()
-            .map(|kind| make_block(&problem, *kind, active))
-            .collect();
+        let mut blocks: Vec<BlockAcc> = look_only_blocks(&problem, &kinds, active);
         let penalties: Vec<Vec<f64>> = blocks
             .iter()
             .map(|block| block_penalty(&problem, block))
@@ -913,6 +992,7 @@ pub(crate) fn run_look_only_rows(
         &mut params,
         options,
         &lambdas,
+        active,
         &mut evaluations,
         remaining,
         false,
@@ -1030,6 +1110,7 @@ fn certify_look(
     params: &mut Params,
     options: &FitOptions,
     lambdas: &StageLambdas,
+    active: ActiveColumns,
     evaluations: &mut usize,
     remaining: &mut f64,
     fail_closed_on_pin: bool,
@@ -1051,17 +1132,7 @@ fn certify_look(
         .filter(|kind| !is_response_kind(*kind))
         .filter(|kind| options.fit_residual || *kind != BlockKind::Residual)
         .collect();
-    let active = ActiveColumns {
-        image: false,
-        mode: false,
-        wb: false,
-        clip: false,
-        response: false,
-    };
-    let mut blocks: Vec<BlockAcc> = kinds
-        .iter()
-        .map(|kind| make_block(problem, *kind, active))
-        .collect();
+    let mut blocks: Vec<BlockAcc> = look_only_blocks(problem, &kinds, active);
     let penalties: Vec<Vec<f64>> = blocks
         .iter()
         .map(|block| block_penalty(problem, block))
@@ -5824,6 +5895,31 @@ fn make_image_block(layout: &Layout, index: usize, active: ActiveColumns) -> Blo
     let mut block = BlockAcc::new(BlockKind::Nuisance, params, layout.total);
     block.image = Some(index);
     block
+}
+
+/// Look-only blocks with the same nuisance split `stage_blocks` applies.
+fn look_only_blocks(
+    problem: &Problem,
+    kinds: &[BlockKind],
+    active: ActiveColumns,
+) -> Vec<BlockAcc> {
+    let split = problem.images.len() > 64;
+    let mut blocks: Vec<BlockAcc> = kinds
+        .iter()
+        .map(|kind| {
+            if *kind == BlockKind::Tone && !split {
+                make_joint_tone_block(problem, active)
+            } else {
+                make_block(problem, *kind, active)
+            }
+        })
+        .collect();
+    if split && (active.image || active.wb) {
+        for index in 0..problem.images.len() {
+            blocks.push(make_image_block(&problem.layout, index, active));
+        }
+    }
+    blocks
 }
 
 /// Mode offsets and the clip parameter.
@@ -15467,6 +15563,8 @@ mod look_only_domain_tests {
             None,
             None,
             None,
+            None,
+            true,
             &[],
             &mut remaining,
         )
@@ -15480,9 +15578,17 @@ mod look_only_domain_tests {
         let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
         let mut theta = initial_params(&problem, &options).theta;
         theta[problem.layout.tone_c0] += 1.0e6;
-        let seed =
-            seed_look_only_params(&problem, &options, None, CLIP_K, &rows, Some(&theta), &[])
-                .expect("seed params");
+        let seed = seed_look_only_params(
+            &problem,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            Some(&theta),
+            None,
+            &[],
+        )
+        .expect("seed params");
         let pass = problem.pass(
             &seed,
             frozen(),
@@ -15507,6 +15613,8 @@ mod look_only_domain_tests {
             Some(&theta),
             None,
             None,
+            None,
+            true,
             &[],
             &mut remaining,
         ) {
