@@ -464,6 +464,9 @@ pub fn estimate_model_error(
             .map(|group| group.images.clone())
             .collect()
     } else {
+        if image_units(images).len() < 2 {
+            return Err(crate::types::FitError::NoModelErrorEvidence);
+        }
         image_folds(images)
     };
     if folds.is_empty() {

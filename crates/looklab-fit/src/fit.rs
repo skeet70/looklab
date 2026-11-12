@@ -2619,6 +2619,14 @@ fn run_inner(
                 }
                 probe_result.supported_fraction = 0.0;
             }
+            Err(FitError::ModelErrorFailed) => {
+                for probe in &mut probe_result.probes {
+                    probe.supported_evidence = false;
+                    probe.supported = false;
+                }
+                probe_result.supported_fraction = 0.0;
+                final_converged = false;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -3129,8 +3137,12 @@ fn converge_sweep(
                         if next.is_none() && next_positive.is_none() {
                             return Ok(ConvergeOutcome::Stalled);
                         }
-                        state.trust_radius = next;
-                        state.positive_trust_radius = next_positive;
+                        if next.is_some() {
+                            state.trust_radius = next;
+                        }
+                        if next_positive.is_some() {
+                            state.positive_trust_radius = next_positive;
+                        }
                         continue;
                     }
                 }
@@ -16031,6 +16043,85 @@ mod look_only_domain_tests {
             matches!(error, FitError::RowContext(_)),
             "unexpected error: {error:?}"
         );
+    }
+
+    #[test]
+    fn a_warm_visit_is_refinement_only() {
+        let (images, rows, options) = fixture();
+        let mut remaining = f64::MAX;
+        let cold = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &mut remaining,
+        )
+        .expect("cold look solve");
+        let mut remaining = f64::MAX;
+        let warm = run_look_only_rows(
+            &images,
+            &options,
+            Some(&cold.look),
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            Some(&cold.theta),
+            None,
+            Some(cold.lambdas),
+            cold.final_state,
+            false,
+            &[],
+            &mut remaining,
+        )
+        .expect("warm look solve");
+        assert!(
+            warm.evaluations < cold.evaluations,
+            "the warm visit ran the cold stages: warm {} cold {}",
+            warm.evaluations,
+            cold.evaluations
+        );
+    }
+
+    #[test]
+    fn a_free_nuisance_visit_moves_exposure_and_wb() {
+        let (images, rows, options) = fixture();
+        let initial = vec![[0.2_f64, 0.1, -0.1]];
+        let mut remaining = f64::MAX;
+        let result = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            Some(&initial),
+            None,
+            None,
+            true,
+            &[],
+            &mut remaining,
+        )
+        .expect("free-nuisance look solve");
+        let layout = Problem::new_with_rows(&images, &rows, &options)
+            .expect("problem")
+            .layout;
+        let columns = layout.image(0);
+        let moved = (result.theta[columns.start] - initial[0][0]).abs()
+            + (result.theta[columns.start + 1] - initial[0][1]).abs()
+            + (result.theta[columns.start + 2] - initial[0][2]).abs();
+        assert!(moved > 1e-6, "the Look solve did not move the nuisances");
     }
 
     /// Append dark chromatic rows whose black target pulls the tone black point down; the

@@ -1959,7 +1959,7 @@ fn fit_body(
         let mut trial_feasible = trial_passes.iter().all(|pass| !pass.infeasible);
         if trial_feasible && let Some(check) = &recipe_check {
             if *remaining < check.sample_cost {
-                trial_feasible = false;
+                break;
             } else {
                 *remaining -= check.sample_cost;
                 let check_passes = body_pass_objective(
@@ -2042,8 +2042,6 @@ fn fit_body(
             }
         }
     }
-    // A later recipe block evaluates this body's recipe rows at the state this fit leaves,
-    // so the final state is the trial for those rows.
     if !include_recipe
         && body.realizations.iter().any(|realization| {
             realization
@@ -2066,11 +2064,7 @@ fn fit_body(
             true,
             fixed_body,
         )?;
-        let reject = if check.blocks.is_empty() {
-            false
-        } else if *remaining < check.sample_cost {
-            true
-        } else {
+        if !check.blocks.is_empty() && *remaining >= check.sample_cost {
             *remaining -= check.sample_cost;
             let check_passes = body_pass_objective(
                 &check,
@@ -2086,20 +2080,19 @@ fn fit_body(
                 fixed_body,
             )?;
             evaluations += 1;
-            check_passes.iter().any(|pass| pass.infeasible)
-        };
-        if reject {
-            *body_state = entry_body;
-            for (block, state) in objective.blocks.iter().zip(entry_states) {
-                realization_states[block.state_index] = state;
+            if check_passes.iter().any(|pass| pass.infeasible) {
+                *body_state = entry_body;
+                for (block, state) in objective.blocks.iter().zip(entry_states) {
+                    realization_states[block.state_index] = state;
+                }
+                return Ok(BodyOutcome {
+                    pairs,
+                    evaluations,
+                    decrement: None,
+                    exhausted: false,
+                    plateau: false,
+                });
             }
-            return Ok(BodyOutcome {
-                pairs,
-                evaluations,
-                decrement: None,
-                exhausted: false,
-                plateau: false,
-            });
         }
     }
     for pass in &passes {
@@ -6672,6 +6665,14 @@ mod feasibility_trial_tests {
         assert_eq!(state.generation, HierStateGeneration::CURRENT);
         assert_eq!(state.outer_iterations, fit.state.outer_iterations);
         assert_eq!(state.families.len(), fit.state.families.len());
+        for (before, after) in fit.state.families.iter().zip(&state.families) {
+            assert_eq!(
+                before.final_state.is_some(),
+                after.final_state.is_some(),
+                "the final-stage state did not survive the round trip"
+            );
+        }
+        assert_eq!(serde_json::to_vec(&state).expect("state json"), bytes);
         let mut resumed_options = options();
         resumed_options.resume = Some(state);
         let resumed = fit_hierarchical(&input, &resumed_options).expect("resume");
