@@ -1960,6 +1960,15 @@ fn fit_body(
             realization_states[block.state_index].response = Some(response);
         }
     }
+    #[cfg(test)]
+    if let Some((state, states)) = take_body_final() {
+        *body_state = state;
+        for (index, state) in states.into_iter().enumerate() {
+            if index < realization_states.len() {
+                realization_states[index] = state;
+            }
+        }
+    }
     // A later recipe block evaluates this body's recipe rows at the state this fit leaves,
     // so the final state is the trial for those rows.
     if !include_recipe
@@ -2710,6 +2719,22 @@ fn apply_component_gauge(
     for (position, index) in members.iter().enumerate() {
         body_states[*index] = local[position].clone();
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BODY_FINAL: std::cell::RefCell<Option<(BodyState, Vec<RealizationState>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only injection of the state a body fit leaves, before its recipe-row check.
+#[cfg(test)]
+fn set_body_final(state: Option<(BodyState, Vec<RealizationState>)>) {
+    BODY_FINAL.with(|slot| *slot.borrow_mut() = state);
+}
+
+#[cfg(test)]
+fn take_body_final() -> Option<(BodyState, Vec<RealizationState>)> {
+    BODY_FINAL.with(|slot| slot.borrow_mut().take())
 }
 
 /// Everything a trial rebuilds before it can evaluate the rows a later block sees.
@@ -5679,6 +5704,10 @@ mod feasibility_trial_tests {
 
     fn fixture_parts(black_rows: usize, recipe_black_rows: usize) -> Fixture {
         let (input, shifted) = fixture(black_rows, recipe_black_rows);
+        fixture_parts_from(input, shifted)
+    }
+
+    fn fixture_parts_from(input: HierInput, shifted: FirmwareId) -> Fixture {
         let state_indices = state_indices(&input.bodies);
         let groups = components(&input.bodies);
         let gauges: Vec<ComponentGauge> = gauge_bindings(&input.bodies, &groups, &[], &[])
@@ -5978,6 +6007,109 @@ mod feasibility_trial_tests {
             rejected[0].delta, delta,
             "the rejected recentre is not committed"
         );
+    }
+
+    fn append_bright_rows(image: &mut FitImage, count: usize) {
+        let mut header = image.samples.header().clone();
+        let mut in_rgb = image.samples.in_rgb().to_vec();
+        let mut out_rgb = image.samples.out_rgb().to_vec();
+        let mut density = image.samples.density_w().to_vec();
+        let mut flags = image.samples.flags().to_vec();
+        for _ in 0..count {
+            in_rgb.push([0.98, 0.98, 0.98]);
+            out_rgb.push([0.98, 0.98, 0.98]);
+            density.push(1.0);
+            flags.push(SampleFlags::NONE);
+        }
+        header.n = in_rgb.len() as u32;
+        image.samples =
+            SampleSet::new(header, in_rgb, out_rgb, density, flags).expect("bright samples");
+    }
+
+    /// Native rows in mode 0 and bright near-white recipe rows in mode 1.
+    fn seam_parts() -> Fixture {
+        let (mut input, shifted) = fixture(0, 0);
+        let mut recipe = input.bodies[0].realizations[0].images[0].image.clone();
+        recipe.intent = ImageIntent::Recipe;
+        recipe.exposure_mode = ExposureModeId(1);
+        append_bright_rows(&mut recipe, 24);
+        input.bodies[0].realizations[0].images.push(HierImage {
+            image: recipe,
+            firmware: shifted.clone(),
+            wb_mode: WbModeClass(0),
+        });
+        fixture_parts_from(input, shifted)
+    }
+
+    #[test]
+    fn the_body_recipe_trial_rejects_a_state_that_leaves_the_recipe_rows() {
+        let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let mut found = false;
+        for c in [2.0, 3.0, 4.0, 5.0, 6.0, 8.0] {
+            let mut fixture = seam_parts();
+            let looks = look_map(&fixture, base.clone());
+            let mut body_state = fixture.body_states[0].clone();
+            body_state.xi.push((ExposureModeId(1), c));
+            let states = fixture.realization_states.clone();
+            set_body_final(Some((body_state, states)));
+            let mut remaining = f64::MAX;
+            let outcome = fit_body(
+                &fixture.input.bodies[0],
+                &fixture.state_indices[0],
+                &mut fixture.realization_states,
+                &mut fixture.body_states[0],
+                &looks,
+                &BTreeMap::new(),
+                &fixture.gauges[0],
+                true,
+                &fixture.sigma,
+                &fixture.contributors,
+                &options(),
+                false,
+                &mut remaining,
+            )
+            .expect("body fit");
+            eprintln!("body recipe xi {c}: exhausted {}", outcome.exhausted);
+            if outcome.exhausted {
+                found = true;
+                break;
+            }
+        }
+        set_body_final(None);
+        assert!(
+            found,
+            "no injected body state leaves the bright recipe rows"
+        );
+    }
+
+    #[test]
+    fn the_body_recipe_trial_keeps_a_state_inside_the_domain() {
+        let mut fixture = seam_parts();
+        let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let looks = look_map(&fixture, base);
+        let mut body_state = fixture.body_states[0].clone();
+        body_state.xi.push((ExposureModeId(1), 0.1));
+        let states = fixture.realization_states.clone();
+        set_body_final(Some((body_state, states)));
+        let mut remaining = f64::MAX;
+        let outcome = fit_body(
+            &fixture.input.bodies[0],
+            &fixture.state_indices[0],
+            &mut fixture.realization_states,
+            &mut fixture.body_states[0],
+            &looks,
+            &BTreeMap::new(),
+            &fixture.gauges[0],
+            true,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options(),
+            false,
+            &mut remaining,
+        )
+        .expect("body fit");
+        set_body_final(None);
+        assert!(!outcome.exhausted, "the feasible recipe state is kept");
     }
 
     #[test]
