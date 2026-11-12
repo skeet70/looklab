@@ -537,7 +537,7 @@ pub struct FinalStageState {
     /// Trust radius of the analytic step model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_radius: Option<crate::TrustRadius>,
-    /// Trust radius of the positive step model, reserved for that model.
+    /// Trust radius of the positive step model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub positive_trust_radius: Option<crate::TrustRadius>,
     /// Gradient norm the relative inner tolerance is measured against.
