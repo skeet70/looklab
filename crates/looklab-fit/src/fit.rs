@@ -741,9 +741,6 @@ fn trial_feasible(
     budget: &mut FeasibilityBudget<'_>,
     evaluations: &mut usize,
 ) -> Result<bool> {
-    if let Some(extra) = extra {
-        return extra.feasible(&params.look(), options, sigma, budget, evaluations);
-    }
     let samples = problem.samples.len();
     if !budget.charge(samples) {
         return Ok(false);
@@ -759,7 +756,13 @@ fn trial_feasible(
         IntentFilter::NativeOnly,
     );
     *evaluations += 1;
-    Ok(!pass.infeasible)
+    if pass.infeasible {
+        return Ok(false);
+    }
+    match extra {
+        Some(extra) => extra.feasible(&params.look(), options, sigma, budget, evaluations),
+        None => Ok(true),
+    }
 }
 
 /// Zero the coordinates the data does not reach, keeping the pin only when every row a
@@ -3017,12 +3020,9 @@ fn converge_sweep(
     }
     Ok(match outcome {
         FinalOutcome::Accepted(trial) => {
-            if let Some(before) = trial_before {
-                let feasible = trial_feasible(
-                    problem,
-                    params,
-                    stage.active,
-                    feasibility,
+            if let (Some(before), Some(extra)) = (trial_before, feasibility) {
+                let feasible = extra.feasible(
+                    &params.look(),
                     options,
                     sigma_pairs,
                     &mut FeasibilityBudget::Spent {
@@ -14747,7 +14747,7 @@ mod look_only_domain_tests {
         let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
         let mut params = seed_look_only_params(&problem, &options, None, CLIP_K, &rows, None, &[])
             .expect("seed params");
-        let theta = params.theta.clone();
+        params.theta[problem.layout.residual.start] = 1.0e-6;
         let mask = ResidualMask::from_samples(&[]);
         let mut remaining = f64::MAX;
         let mut evaluations = 0usize;
@@ -14762,8 +14762,12 @@ mod look_only_domain_tests {
             &mut evaluations,
         )
         .expect("pin trial");
-        assert!(feasible, "the seed state has no residual to remove");
-        assert_eq!(params.theta, theta, "the accepted pin keeps the state");
+        assert!(feasible, "the pin inside the domain is kept");
+        assert_eq!(
+            params.theta[problem.layout.residual.start], 0.0,
+            "the accepted pin removed the residual coordinate"
+        );
+        assert!(evaluations > 0, "the pin trial ran a feasibility pass");
     }
 
     #[test]

@@ -1935,6 +1935,31 @@ fn fit_body(
             }
         }
     }
+    let decrement = body_decrement(&passes, &layouts);
+    let plateau = fit::converged(&recent)
+        || decrement.is_some_and(|value| value <= fit::STATIONARY_DECREMENT_NATS);
+    for block in &objective.blocks {
+        realization_states[block.state_index].damping = damping;
+        if let Some(template) = &block.template {
+            let state = &realization_states[block.state_index];
+            let mut params = Params::initial(
+                block.problem.layout.clone(),
+                block.problem.contributors.len(),
+            );
+            for (index, value) in state.coefficients.iter().enumerate() {
+                params.theta[block.problem.layout.response.start + index] = *value;
+            }
+            let response = fit::build_control_response(
+                template.clone(),
+                &block.problem,
+                &params,
+                block.problem.parameter_ids.clone(),
+                Vec::new(),
+            )
+            .model;
+            realization_states[block.state_index].response = Some(response);
+        }
+    }
     // A later recipe block evaluates this body's recipe rows at the state this fit leaves,
     // so the final state is the trial for those rows.
     if !include_recipe
@@ -1992,31 +2017,6 @@ fn fit_body(
                 exhausted: true,
                 plateau: false,
             });
-        }
-    }
-    let decrement = body_decrement(&passes, &layouts);
-    let plateau = fit::converged(&recent)
-        || decrement.is_some_and(|value| value <= fit::STATIONARY_DECREMENT_NATS);
-    for block in &objective.blocks {
-        realization_states[block.state_index].damping = damping;
-        if let Some(template) = &block.template {
-            let state = &realization_states[block.state_index];
-            let mut params = Params::initial(
-                block.problem.layout.clone(),
-                block.problem.contributors.len(),
-            );
-            for (index, value) in state.coefficients.iter().enumerate() {
-                params.theta[block.problem.layout.response.start + index] = *value;
-            }
-            let response = fit::build_control_response(
-                template.clone(),
-                &block.problem,
-                &params,
-                block.problem.parameter_ids.clone(),
-                Vec::new(),
-            )
-            .model;
-            realization_states[block.state_index].response = Some(response);
         }
     }
     for pass in &passes {
@@ -5831,30 +5831,87 @@ mod feasibility_trial_tests {
         );
     }
 
-    fn with_gauge_coordinates(fixture: &mut Fixture, exposure: f64, wb: [f64; 2]) {
+    /// Set the designated exposure coordinate to `c` and compensate the per-image exposure
+    /// nuisance so the pool hint, and therefore the entry state, is unchanged.
+    fn exposure_compensated(fixture: &mut Fixture, c: f64) {
         for (component, members) in fixture.groups.iter().enumerate() {
             let gauge = &fixture.gauges[component];
             for index in members {
                 fixture.body_states[*index]
                     .xi
-                    .push((gauge.exposure_mode, exposure));
-                fixture.body_states[*index].omega.push((gauge.wb_mode, wb));
+                    .push((gauge.exposure_mode, c));
+            }
+        }
+        for state in &mut fixture.realization_states {
+            for nuisance in &mut state.nuisances {
+                nuisance[0] = -c;
             }
         }
     }
 
     #[test]
     fn a_pin_that_leaves_the_domain_is_rejected() {
-        let mut fixture = fixture_parts(24, 0);
-        with_gauge_coordinates(&mut fixture, 1.0e-3, [1.0e-3, 1.0e-3]);
         let options = options();
         let base = Look::colorimetric_spline().expect("colorimetric spline");
-        let feasible_looks = look_map(&fixture, base.clone());
+        let mut found = false;
+        for c in [-8.0, -6.0, -4.0, 8.0, 6.0, 4.0] {
+            let mut fixture = fixture_parts(24, 0);
+            exposure_compensated(&mut fixture, c);
+            let looks = look_map(&fixture, base.clone());
+            let mut remaining = f64::MAX;
+            let mut evaluations = 0usize;
+            {
+                let trial = trial(&fixture, &looks, &options);
+                let mut work = TrialWork {
+                    remaining: &mut remaining,
+                    evaluations: &mut evaluations,
+                };
+                if !trial
+                    .states_feasible(&fixture.body_states, &fixture.groups[0], &mut work)
+                    .expect("entry state")
+                {
+                    continue;
+                }
+            }
+            let mut rejected = fixture.body_states.clone();
+            let pinned = {
+                let trial = trial(&fixture, &looks, &options);
+                let mut work = TrialWork {
+                    remaining: &mut remaining,
+                    evaluations: &mut evaluations,
+                };
+                trial
+                    .apply_pins(&mut rejected, &mut work)
+                    .expect("pin trial")
+            };
+            if !pinned {
+                assert_eq!(
+                    rejected[0]
+                        .xi
+                        .iter()
+                        .find(|(mode, _)| *mode == fixture.gauges[0].exposure_mode),
+                    Some(&(fixture.gauges[0].exposure_mode, c)),
+                    "the rejected pin is not committed"
+                );
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no exposure pin on this fixture leaves the domain");
+    }
+
+    #[test]
+    fn a_pin_that_stays_inside_the_domain_is_kept() {
+        let mut fixture = fixture_parts(24, 0);
+        exposure_compensated(&mut fixture, 0.1);
+        let options = options();
+        let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let looks = look_map(&fixture, base);
         let mut accepted = fixture.body_states.clone();
         let mut remaining = f64::MAX;
         let mut evaluations = 0usize;
         let pinned = {
-            let trial = trial(&fixture, &feasible_looks, &options);
+            let trial = trial(&fixture, &looks, &options);
             let mut work = TrialWork {
                 remaining: &mut remaining,
                 evaluations: &mut evaluations,
@@ -5871,27 +5928,6 @@ mod feasibility_trial_tests {
                 .find(|(mode, _)| *mode == fixture.gauges[0].exposure_mode),
             Some(&(fixture.gauges[0].exposure_mode, 0.0)),
             "the accepted pin zeroes the reference coordinate"
-        );
-        let infeasible_looks = look_map(&fixture, firmware_look(&base, [-0.5, 0.0]));
-        let mut rejected = fixture.body_states.clone();
-        let rejected_pin = {
-            let trial = trial(&fixture, &infeasible_looks, &options);
-            let mut work = TrialWork {
-                remaining: &mut remaining,
-                evaluations: &mut evaluations,
-            };
-            trial
-                .apply_pins(&mut rejected, &mut work)
-                .expect("pin trial")
-        };
-        assert!(!rejected_pin, "the pin that leaves the domain is rejected");
-        assert_eq!(
-            rejected[0]
-                .xi
-                .iter()
-                .find(|(mode, _)| *mode == fixture.gauges[0].exposure_mode),
-            Some(&(fixture.gauges[0].exposure_mode, 1.0e-3)),
-            "the rejected pin is not committed"
         );
     }
 
