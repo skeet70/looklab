@@ -2623,6 +2623,7 @@ fn certify_families(
             body_states,
             realization_states,
             false,
+            false,
             designated_body.as_deref(),
             firmware,
         );
@@ -2630,6 +2631,7 @@ fn certify_families(
             continue;
         }
         let theta = family_theta.get(family_id).map(Vec::as_slice);
+        let nuisances = pool_nuisances(&pool, realization_states);
         let lambdas = family_lambdas
             .get(family_id)
             .copied()
@@ -2641,6 +2643,7 @@ fn certify_families(
             pool.nominal_clip.unwrap_or(0.03),
             &pool.rows,
             theta,
+            Some(&nuisances),
             lambdas,
             &sigma_pairs(contributors, sigma),
             evaluations,
@@ -2690,6 +2693,362 @@ fn print_hier_certificate(scope: &str, family: Option<&LookId>, report: &Station
         }
     };
     eprintln!("hier {scope} {family:?} verdict {verdict} bound {bound:.9e}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diag_body_cost(
+    input: &HierInput,
+    state_indices: &[Vec<usize>],
+    body_states: &[BodyState],
+    realization_states: &[RealizationState],
+    looks: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    groups: &[Vec<usize>],
+    gauges: &[ComponentGauge],
+    designated: &[bool],
+    sigma: &[f64],
+    contributors: &[ContributorId],
+    options: &HierOptions,
+) -> f64 {
+    let mut cost = 0.0;
+    for (body_index, body) in input.bodies.iter().enumerate() {
+        let Some(component) = groups
+            .iter()
+            .position(|members| members.contains(&body_index))
+        else {
+            continue;
+        };
+        let mut states = realization_states.to_vec();
+        let mut body_state = body_states[body_index].clone();
+        let Ok(precision) = body.transform.covariance().precision() else {
+            continue;
+        };
+        let Ok(objective) = build_body_objective(
+            body,
+            &state_indices[body_index],
+            &mut states,
+            &mut body_state,
+            &gauges[component],
+            designated[body_index],
+            groups[component].len() > 1,
+            options,
+            false,
+            options.body_pin.fixed(),
+        ) else {
+            continue;
+        };
+        let Ok(passes) = body_pass_objective(
+            &objective,
+            body,
+            &body_state,
+            |index| &states[index],
+            looks,
+            firmware,
+            sigma,
+            contributors,
+            options,
+            &precision,
+            options.body_pin.fixed(),
+        ) else {
+            continue;
+        };
+        cost += passes.iter().map(|pass| pass.cost).sum::<f64>();
+    }
+    cost
+}
+
+/// One shifted state: body cost at the re-solved Look, the Look objective, its sample term,
+/// the body cost at the baseline Look, the solved Look and its theta.
+#[allow(clippy::too_many_arguments)]
+struct ShiftState {
+    body_cost: f64,
+    look_cost: f64,
+    sample: f64,
+    fixed_look_body: f64,
+    /// Look objective and sample term at the shifted pool with the baseline Look.
+    fixed_look_cost: f64,
+    fixed_look_sample: f64,
+    look: Look,
+    theta: Vec<f64>,
+    lambdas: StageLambdas,
+    final_state: Option<FinalStageState>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diag_shift_state(
+    input: &HierInput,
+    state_indices: &[Vec<usize>],
+    body_states: &[BodyState],
+    realization_states: &[RealizationState],
+    look_map: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    groups: &[Vec<usize>],
+    gauges: &[ComponentGauge],
+    designated: &[bool],
+    sigma: &[f64],
+    contributors: &[ContributorId],
+    options: &HierOptions,
+    family: &FamilyData,
+    warm: &Look,
+    theta: Option<&[f64]>,
+    lambdas: StageLambdas,
+    final_state: Option<FinalStageState>,
+    shift: f64,
+) -> Option<ShiftState> {
+    let family_id = &family.target.family;
+    let designated_body = family_designated(&input.bodies, groups, gauges, family_id);
+    let mut shifted = realization_states.to_vec();
+    for (body_index, body) in input.bodies.iter().enumerate() {
+        for (realization_index, realization) in body.realizations.iter().enumerate() {
+            let state_index = state_indices[body_index][realization_index];
+            for (image_index, tag) in realization.images.iter().enumerate() {
+                if tag.image.intent == ImageIntent::Native {
+                    shifted[state_index].nuisances[image_index][0] += shift;
+                }
+            }
+        }
+    }
+    let pool = family_pool(
+        family_id,
+        None,
+        &input.bodies,
+        state_indices,
+        body_states,
+        &shifted,
+        false,
+        false,
+        designated_body.as_deref(),
+        firmware,
+    );
+    if pool.images.is_empty() {
+        return None;
+    }
+    let clip_k = pool.nominal_clip.unwrap_or(0.03);
+    let scales = sigma_pairs(contributors, sigma);
+    let nuisances = pool_nuisances(&pool, &shifted);
+    let mut budget = f64::INFINITY;
+    let solved = fit::run_look_only_rows(
+        &pool.images,
+        &options.fit,
+        Some(warm),
+        clip_k,
+        &pool.rows,
+        None,
+        family.previous_support.as_ref(),
+        theta,
+        Some(&nuisances),
+        Some(lambdas),
+        final_state,
+        false,
+        &scales,
+        &mut budget,
+    )
+    .ok()?;
+    let mut shifted_looks = look_map.clone();
+    shifted_looks.insert(family_id.clone(), solved.look.clone());
+    let body_cost = diag_body_cost(
+        input,
+        state_indices,
+        body_states,
+        &shifted,
+        &shifted_looks,
+        firmware,
+        groups,
+        gauges,
+        designated,
+        sigma,
+        contributors,
+        options,
+    );
+    let fixed_look_body = diag_body_cost(
+        input,
+        state_indices,
+        body_states,
+        &shifted,
+        look_map,
+        firmware,
+        groups,
+        gauges,
+        designated,
+        sigma,
+        contributors,
+        options,
+    );
+    let (look_cost, sample) = fit::diag_look_cost(
+        &pool.images,
+        &options.fit,
+        Some(&solved.look),
+        clip_k,
+        &pool.rows,
+        Some(&solved.theta),
+        Some(&nuisances),
+        solved.lambdas,
+        &scales,
+    )
+    .ok()?;
+    let (fixed_look_cost, fixed_look_sample) = fit::diag_look_cost(
+        &pool.images,
+        &options.fit,
+        Some(warm),
+        clip_k,
+        &pool.rows,
+        theta,
+        Some(&nuisances),
+        lambdas,
+        &scales,
+    )
+    .ok()?;
+    Some(ShiftState {
+        body_cost,
+        look_cost,
+        sample,
+        fixed_look_body,
+        fixed_look_cost,
+        fixed_look_sample,
+        look: solved.look,
+        theta: solved.theta,
+        lambdas: solved.lambdas,
+        final_state: solved.final_state,
+    })
+}
+
+/// Shift every native image's exposure nuisance, re-solve the Look with the body held,
+/// and report the total objective at each state.
+#[allow(clippy::too_many_arguments)]
+fn diag_exposure_shift(
+    input: &HierInput,
+    state_indices: &[Vec<usize>],
+    body_states: &[BodyState],
+    realization_states: &[RealizationState],
+    look_map: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    groups: &[Vec<usize>],
+    gauges: &[ComponentGauge],
+    designated: &[bool],
+    sigma: &[f64],
+    contributors: &[ContributorId],
+    options: &HierOptions,
+    family_theta: &BTreeMap<LookId, Vec<f64>>,
+    family_lambdas: &BTreeMap<LookId, StageLambdas>,
+    family_final_state: &BTreeMap<LookId, FinalStageState>,
+) {
+    for family in &input.families {
+        let family_id = &family.target.family;
+        let Some(warm) = look_map.get(family_id) else {
+            continue;
+        };
+        let theta = family_theta.get(family_id).map(Vec::as_slice);
+        let lambdas = family_lambdas
+            .get(family_id)
+            .copied()
+            .unwrap_or(options.fit.initial_lambdas);
+        let final_state = family_final_state.get(family_id).copied();
+        let report = |label: &str, shift: f64, state: &ShiftState| {
+            eprintln!(
+                "hier shift {label} {shift:+.3} family {family_id} total {:.12e} body {:.12e} look {:.12e} sample {:.12e} fixed_look_total {:.12e} fixed_look_body {:.12e} fixed_look_look {:.12e} fixed_look_sample {:.12e}",
+                state.body_cost + state.look_cost - state.sample,
+                state.body_cost,
+                state.look_cost,
+                state.sample,
+                state.fixed_look_body + state.fixed_look_cost - state.fixed_look_sample,
+                state.fixed_look_body,
+                state.fixed_look_cost,
+                state.fixed_look_sample
+            );
+        };
+        let Some(base) = diag_shift_state(
+            input,
+            state_indices,
+            body_states,
+            realization_states,
+            look_map,
+            firmware,
+            groups,
+            gauges,
+            designated,
+            sigma,
+            contributors,
+            options,
+            family,
+            warm,
+            theta,
+            lambdas,
+            final_state,
+            0.0,
+        ) else {
+            continue;
+        };
+        report("baseline", 0.0, &base);
+        let baseline_total = base.body_cost + base.look_cost - base.sample;
+        let baseline_fixed_total =
+            base.fixed_look_body + base.fixed_look_cost - base.fixed_look_sample;
+        let mut last: Option<(f64, ShiftState)> = None;
+        for shift in [0.02_f64, 0.05, 0.1, -0.02, -0.05, -0.1] {
+            let Some(state) = diag_shift_state(
+                input,
+                state_indices,
+                body_states,
+                realization_states,
+                look_map,
+                firmware,
+                groups,
+                gauges,
+                designated,
+                sigma,
+                contributors,
+                options,
+                family,
+                warm,
+                theta,
+                lambdas,
+                final_state,
+                shift,
+            ) else {
+                continue;
+            };
+            report("warm-from-baseline", shift, &state);
+            eprintln!(
+                "hier shift slope {shift:+.3} envelope_slope {:.6e} fixed_look_slope {:.6e}",
+                (state.body_cost + state.look_cost - state.sample - baseline_total) / shift,
+                (state.fixed_look_body + state.fixed_look_cost
+                    - state.fixed_look_sample
+                    - baseline_fixed_total)
+                    / shift
+            );
+            if shift < -0.09 {
+                last = Some((shift, state));
+            }
+        }
+        if let Some((_, state)) = last {
+            let Some(returned) = diag_shift_state(
+                input,
+                state_indices,
+                body_states,
+                realization_states,
+                look_map,
+                firmware,
+                groups,
+                gauges,
+                designated,
+                sigma,
+                contributors,
+                options,
+                family,
+                &state.look,
+                Some(&state.theta),
+                state.lambdas,
+                state.final_state,
+                0.0,
+            ) else {
+                continue;
+            };
+            report("return-to-zero", 0.0, &returned);
+            eprintln!(
+                "hier shift return-to-zero delta_from_baseline {:.12e}",
+                returned.body_cost + returned.look_cost - returned.sample - baseline_total
+            );
+        }
+    }
 }
 
 fn apply_delta_gauge(states: &mut [BodyState], active: &[Vec<usize>]) {
@@ -2812,6 +3171,7 @@ impl TrialContext<'_> {
                 self.state_indices,
                 candidate,
                 self.realization_states,
+                true,
                 true,
                 designated_body.as_deref(),
                 self.firmware,
@@ -3037,6 +3397,32 @@ pub fn firmware_probe_basis(look: &Look) -> Vec<[[f64; 3]; FIRMWARE_PARAMETERS]>
     out
 }
 
+fn pool_nuisances(pool: &FamilyPool<'_>, realization_states: &[RealizationState]) -> Vec<[f64; 3]> {
+    pool.origins
+        .iter()
+        .map(|(state_index, image_index, xi)| {
+            let nuisance = realization_states[*state_index].nuisances[*image_index];
+            [xi + nuisance[0], nuisance[1], nuisance[2]]
+        })
+        .collect()
+}
+
+fn apply_family_theta(
+    theta: &[f64],
+    layout: &Layout,
+    origins: &[(usize, usize, f64)],
+    realization_states: &mut [RealizationState],
+) {
+    for (index, (state_index, image_index, xi)) in origins.iter().enumerate() {
+        let range = layout.image(index);
+        realization_states[*state_index].nuisances[*image_index] = [
+            theta[range.start] - xi,
+            theta[range.start + 1],
+            theta[range.start + 2],
+        ];
+    }
+}
+
 struct FamilyPool<'a> {
     images: Vec<FitImage>,
     rows: Vec<RowModel<'a>>,
@@ -3044,6 +3430,8 @@ struct FamilyPool<'a> {
     groups: Vec<BodyGroup>,
     firmware: Vec<FirmwareId>,
     nominal_clip: Option<f64>,
+    /// `(realization state index, image index within the realization, body mode offset)` per pool image.
+    origins: Vec<(usize, usize, f64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3055,6 +3443,7 @@ fn family_pool<'a>(
     body_states: &[BodyState],
     realization_states: &'a [RealizationState],
     include_recipe: bool,
+    bake_nuisances: bool,
     designated: Option<&str>,
     firmware_offsets: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
 ) -> FamilyPool<'a> {
@@ -3063,6 +3452,7 @@ fn family_pool<'a>(
     let mut clips = Vec::new();
     let mut groups = Vec::new();
     let mut firmware = Vec::new();
+    let mut origins = Vec::new();
     let mut nominal_clip = None;
     let mut group = 0usize;
     for (body_index, body) in bodies.iter().enumerate() {
@@ -3086,11 +3476,21 @@ fn family_pool<'a>(
                 }
                 let omega = body_state.omega(tag.wb_mode);
                 let nuisance = state.nuisances[index];
-                let gain = Mat3::diag([
-                    libm::exp(omega[0] + nuisance[1]),
-                    1.0,
-                    libm::exp(omega[1] + nuisance[2]),
-                ]);
+                let (wb_r, wb_b, exposure) = if bake_nuisances {
+                    (
+                        omega[0] + nuisance[1],
+                        omega[1] + nuisance[2],
+                        body_state.xi(tag.image.exposure_mode) + nuisance[0].clamp(-8.0, 8.0),
+                    )
+                } else {
+                    (
+                        omega[0],
+                        omega[1],
+                        body_state.xi(tag.image.exposure_mode)
+                            + tag.image.exposure_hint.clamp(-8.0, 8.0),
+                    )
+                };
+                let gain = Mat3::diag([libm::exp(wb_r), 1.0, libm::exp(wb_b)]);
                 let mut image = tag.image.clone();
                 if let Some(weights) = image.stage_weights.look() {
                     image.trust_weight = weights.trust_weight;
@@ -3101,11 +3501,11 @@ fn family_pool<'a>(
                     .transform
                     .mul(&body_state.delta.transform())
                     .mul(&gain);
-                image.exposure_hint =
-                    body_state.xi(image.exposure_mode) + nuisance[0].clamp(-8.0, 8.0);
+                image.exposure_hint = exposure;
                 image.exposure_mode = ExposureModeId(0);
                 indices.push(images.len());
                 images.push(image);
+                origins.push((state_index, index, body_state.xi(tag.image.exposure_mode)));
                 rows.push(RowModel {
                     group,
                     model: state.response.as_ref(),
@@ -3146,6 +3546,7 @@ fn family_pool<'a>(
         groups,
         firmware,
         nominal_clip,
+        origins,
     }
 }
 
@@ -3299,6 +3700,7 @@ fn feasibility_pool<'a>(
         state_indices,
         body_states,
         realization_states,
+        true,
         true,
         designated_body.as_deref(),
         firmware,
@@ -4208,6 +4610,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             &body_states,
             &realization_states,
             false,
+            false,
             designated_body.as_deref(),
             &firmware,
         );
@@ -4219,6 +4622,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             FamilyMode::Pinned(_) => unreachable!("validated free family mode"),
         };
         let theta = family_theta.get(family_id).map(Vec::as_slice);
+        let nuisances = pool_nuisances(&pool, &realization_states);
         let lambdas = family_lambdas.get(family_id).copied();
         let radius = family_final_state.get(family_id).copied();
         let scales = sigma_pairs(&contributors, &sigma);
@@ -4246,12 +4650,18 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             feasibility,
             family.previous_support.as_ref(),
             theta,
+            Some(&nuisances),
             lambdas,
             radius,
+            true,
             &scales,
             &mut remaining,
         )?;
         evaluations += result.evaluations;
+        let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?.layout;
+        let origins = pool.origins.clone();
+        drop(pool);
+        apply_family_theta(&result.theta, &layout, &origins, &mut realization_states);
         if let Some(state) = result.final_state {
             family_final_state.insert(family_id.clone(), state);
         } else {
@@ -4402,6 +4812,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 &body_states,
                 &realization_states,
                 false,
+                true,
                 designated_body.as_deref(),
                 &firmware,
             );
@@ -4482,6 +4893,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 &body_states,
                 &realization_states,
                 false,
+                false,
                 designated_body.as_deref(),
                 &firmware,
             );
@@ -4504,6 +4916,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 rows: &full.rows,
                 clip_k: full.nominal_clip.unwrap_or(0.03),
             });
+            let nuisances = pool_nuisances(&pool, &realization_states);
             let result = fit::run_look_only_rows(
                 &pool.images,
                 &options.fit,
@@ -4513,12 +4926,18 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 feasibility,
                 family.previous_support.as_ref(),
                 family_theta.get(family_id).map(Vec::as_slice),
+                Some(&nuisances),
                 family_lambdas.get(family_id).copied(),
                 family_final_state.get(family_id).copied(),
+                true,
                 &sigma_pairs(&contributors, &sigma),
                 &mut remaining,
             )?;
             evaluations += result.evaluations;
+            let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?.layout;
+            let origins = pool.origins.clone();
+            drop(pool);
+            apply_family_theta(&result.theta, &layout, &origins, &mut realization_states);
             if let Some(state) = result.final_state {
                 family_final_state.insert(family_id.clone(), state);
             } else {
@@ -4658,6 +5077,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 &body_states,
                 &realization_states,
                 false,
+                false,
                 designated_body.as_deref(),
                 &firmware,
             );
@@ -4680,6 +5100,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 rows: &full.rows,
                 clip_k: full.nominal_clip.unwrap_or(0.03),
             });
+            let nuisances = pool_nuisances(&pool, &realization_states);
             let solved = match fit::run_look_only_rows(
                 &pool.images,
                 &options.fit,
@@ -4689,8 +5110,10 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 feasibility,
                 family.previous_support.as_ref(),
                 family_theta.get(family_id).map(Vec::as_slice),
+                Some(&nuisances),
                 family_lambdas.get(family_id).copied(),
                 family_final_state.get(family_id).copied(),
+                true,
                 &scales,
                 &mut remaining,
             ) {
@@ -4698,6 +5121,10 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 Err(_) => continue,
             };
             evaluations += solved.evaluations;
+            let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?.layout;
+            let origins = pool.origins.clone();
+            drop(pool);
+            apply_family_theta(&solved.theta, &layout, &origins, &mut realization_states);
             if let Some(radius) = solved.final_state {
                 family_final_state.insert(family_id.clone(), radius);
             } else {
@@ -4756,6 +5183,25 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             }
         }
     }
+    if crate::fit::fit_diag() && std::env::var_os("LOOKLAB_HIER_SHIFT").is_some() {
+        diag_exposure_shift(
+            input,
+            &state_indices,
+            &body_states,
+            &realization_states,
+            &look_map,
+            &firmware,
+            &groups,
+            &gauges,
+            &designated,
+            &sigma,
+            &contributors,
+            options,
+            &family_theta,
+            &family_lambdas,
+            &family_final_state,
+        );
+    }
     let mut final_family_publications: BTreeMap<LookId, (ProbeUncertainty, Density, RgbSpace)> =
         BTreeMap::new();
     let mut probes_bound = true;
@@ -4773,6 +5219,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             &body_states,
             &realization_states,
             false,
+            false,
             designated_body.as_deref(),
             &firmware,
         );
@@ -4787,6 +5234,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             }
         };
         let theta = family_theta.get(family_id).map(Vec::as_slice);
+        let nuisances = pool_nuisances(&pool, &realization_states);
         let lambdas = family_lambdas
             .get(family_id)
             .copied()
@@ -4798,6 +5246,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             pool.nominal_clip.unwrap_or(0.03),
             &pool.rows,
             theta,
+            Some(&nuisances),
             &sigma_pairs(&contributors, &sigma),
         ) {
             Ok(params) => params,
@@ -4959,6 +5408,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             &native_body_states,
             &native_realization_states,
             false,
+            true,
             designated_body.as_deref(),
             &firmware,
         );
@@ -5793,6 +6243,7 @@ mod feasibility_trial_tests {
             &fixture.body_states,
             &fixture.realization_states,
             include_recipe,
+            false,
             None,
             &BTreeMap::new(),
         )

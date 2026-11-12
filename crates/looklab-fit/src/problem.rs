@@ -79,13 +79,15 @@ pub(crate) struct ResponseGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntentFilter {
     NativeOnly,
+    RecipeOnly,
     All,
 }
 
 impl IntentFilter {
-    fn includes(self, intent: ImageIntent) -> bool {
+    pub(crate) fn includes(self, intent: ImageIntent) -> bool {
         match self {
             Self::NativeOnly => intent == ImageIntent::Native,
+            Self::RecipeOnly => intent == ImageIntent::Recipe,
             Self::All => true,
         }
     }
