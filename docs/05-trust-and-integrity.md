@@ -126,9 +126,9 @@ When no historical comparison exists, the corresponding gate is initialization/n
 - post-clip `σ ≤ 1.5` entering and `σ > 1.65` leaving;
 - its bias is at most `0.33 × 1.5` ΔE entering and above `1.1 ×` that leaving;
 - its region reaches the absolute density floor (tempered effective weight per bin, not a share of the mean bin) and it has at least 3 distinct-image clusters. Neither has hysteresis.
-- independent held-out model-error evidence for that output encoding and colour/exposure cell.
+- independent held-out model-error evidence for that output encoding and colour/exposure cell, recorded per probe as its own cause alongside the other four.
 
-Enter and exit thresholds differ so that honest boundary jitter does not flip a probe between versions, and the previous published version's per-cause state is an input to marking. The first version uses the enter rule only. The absolute floor means data uploaded elsewhere cannot push a rare region below it.
+Enter and exit thresholds differ so that honest boundary jitter does not flip a probe between versions, and the previous published version's per-cause state is an input to marking. The first version uses the enter rule only. The absolute floor means data uploaded elsewhere cannot push a rare region below it. The published mask is the conjunction of the five recorded causes; trust gates read the flags and never re-derive a threshold.
 
 A native-family pool with fewer than two independent capture groups cannot hold out a fold and keep an image, so no probe can meet the held-out evidence cause and the version supports no probe. Its convergence and every numerical gate above are unchanged, and it still publishes: status `published`, no qualification report on the family head, scope `Experimental`, an active request for the missing independent captures, a firmware card marked experimental, and a version notice. This zero-support subset of source-limited targets is never a qualified target; a source-limited target with supported probes keeps the existing same-camera qualified path.
 
@@ -148,7 +148,7 @@ A candidate target or realization is eligible for publication only if its requir
    - **every** probe the reference version identifies keeps its pre-clip lightness shift |ΔJ′| and hue-angle shift `ΔH_ab = 2·sqrt(C₁·C₂)·sin(Δh/2)` (CIEDE2000's hue difference, UCS units scaled by chroma) within C; identification is the reference encoding's soft clip keeping a per-channel derivative of at least 0.25 at the reference prediction, so a candidate cannot exempt a probe by pushing its own prediction into the clip shoulder. An unidentified pre-clip value takes its variance through the prior floor and is gated on its post-clip ΔE only; `J′` and hue survive the reference encoding into exports and card renders ([04 §8.1](04-matching-and-export.md));
    - **no** probe that was supported leaves support because its σ rose: the candidate fails the σ test at the exit threshold (`σ_cand > 1.65`) and `σ_cand > (1 + 0.1)·σ_ref`, where σ_ref is the post-clip σ in the version that supported it. Conflicting uploads raise σ well past that margin; honest boundary jitter does not. Since b_p sits at its ceiling for such a probe, only C bounds it. Such probes count as violations and go to moderation.
 
-   A support loss for any other cause (density floor, cluster count, bias, or σ within the margin) is a **coverage change**: it is reported in the gate report and stays in the gated union. Neither kind of loss removes a probe from drift gating.
+   A support loss for any other cause (density floor, cluster count, bias, held-out evidence, or σ within the margin) is a **coverage change**: it is reported in the gate report and stays in the gated union. Neither kind of loss removes a probe from drift gating.
 
    The floor keeps well-measured regions tight. The ceiling keeps the gate meaningful in uncertain, provisional regions, which is where a nudging attacker would aim.
 

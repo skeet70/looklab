@@ -3550,6 +3550,54 @@ fn family_pool<'a>(
     }
 }
 
+/// Adds the held-out model-error term and its evidence cause to a family's probes
+/// (docs/02 §5). Returns false when the estimator failed for a reason other than a
+/// pool with no held-out fold, which blocks numerical publication.
+#[allow(clippy::too_many_arguments)]
+fn apply_family_model_error(
+    probes: &mut ProbeUncertainty,
+    pool: &FamilyPool<'_>,
+    look: &Look,
+    density: &Density,
+    space: RgbSpace,
+    options: &FitOptions,
+    clip_k: f64,
+    previous: Option<&PreviousSupport>,
+) -> bool {
+    // The family fit is look-only, so the held-out refits carry no shared response model.
+    match crate::model_error::estimate_model_error(
+        &pool.images,
+        &pool.groups,
+        None,
+        options,
+        clip_k,
+    ) {
+        Ok(field) => {
+            crate::model_error::apply_model_error(
+                probes, &field, look, density, space, options, clip_k, previous,
+            );
+            true
+        }
+        Err(FitError::NoModelErrorEvidence) => {
+            clear_published_support(probes);
+            true
+        }
+        Err(_) => {
+            clear_published_support(probes);
+            false
+        }
+    }
+}
+
+/// A mask that did not pass the estimator never publishes support.
+fn clear_published_support(probes: &mut ProbeUncertainty) {
+    for probe in &mut probes.probes {
+        probe.supported_evidence = false;
+        probe.supported = false;
+    }
+    probes.supported_fraction = 0.0;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn estimate_firmware(
     base_look: &Look,
@@ -5304,8 +5352,18 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             family.previous_support.as_ref(),
             &options.fit,
         ) {
-            Ok((probes, density, output_space)) => {
+            Ok((mut probes, density, output_space)) => {
                 evaluations += 1;
+                probes_bound &= apply_family_model_error(
+                    &mut probes,
+                    &pool,
+                    &result.look,
+                    &density,
+                    output_space,
+                    &options.fit,
+                    result.clip_k,
+                    family.previous_support.as_ref(),
+                );
                 final_family_publications
                     .insert(family_id.clone(), (probes, density, output_space));
             }
@@ -5486,11 +5544,11 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             Some((probes, density, output_space)) => {
                 ((*probes).clone(), (*density).clone(), *output_space)
             }
-            None => (
-                result.probes.clone(),
-                result.density.clone(),
-                result.output_space,
-            ),
+            None => {
+                let mut probes = result.probes.clone();
+                clear_published_support(&mut probes);
+                (probes, result.density.clone(), result.output_space)
+            }
         };
         families.push(FamilyParameters {
             target: family.target.clone(),

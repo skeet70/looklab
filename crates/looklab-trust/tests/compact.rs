@@ -27,6 +27,7 @@ fn rooted(seed: u64) -> Sim {
         ContributionKind::Chart,
         ContributionKind::Gradient,
         ContributionKind::Pattern,
+        ContributionKind::Chart,
     ]
     .into_iter()
     .enumerate()

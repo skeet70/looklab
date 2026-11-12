@@ -35,9 +35,9 @@ pub use error::{Result, TrustError};
 pub use evidence::{EvidenceGrid, coverage_gain, evidence};
 pub use gates::{
     DriftGateReport, GateInput, GateReference, GateReport, GatedProbe, GatedUnion,
-    IDENTIFIED_CLIP_DERIVATIVE, ProbeEstimate, ProbePrediction, ProbeSupport, RootGateReport,
-    RootObservation, SupportThresholds, VersionProbes, VersionRole, Violation,
-    convert_exposure_gauge, exposure_gauge_excluded, gate_release,
+    IDENTIFIED_CLIP_DERIVATIVE, ProbeEstimate, ProbeSupport, RootGateReport, RootObservation,
+    VersionProbes, VersionRole, Violation, convert_exposure_gauge, exposure_gauge_excluded,
+    gate_release,
 };
 pub use ids::{
     ArtifactHash, ContributionId, CredentialId, EffectiveContributorId, ImageRef, SerialLink,
