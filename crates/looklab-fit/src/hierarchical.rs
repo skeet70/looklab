@@ -3723,6 +3723,10 @@ fn firmware_offset_feasible(
     remaining: &mut f64,
     evaluations: &mut usize,
 ) -> Result<bool> {
+    #[cfg(test)]
+    if std::env::var_os("LOOKLAB_HIER_NO_FIRMWARE_TRIAL").is_some() {
+        return Ok(true);
+    }
     let mut candidate: Vec<RowModel<'_>> = rows.to_vec();
     for (row, tag) in candidate.iter_mut().zip(firmware) {
         if tag == id {
@@ -4522,6 +4526,34 @@ fn build_state(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FIRMWARE_ESTIMATE_OVERRIDE:
+        std::cell::RefCell<Vec<(FirmwareId, [f64; FIRMWARE_PARAMETERS])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn set_firmware_estimate_override(values: Vec<(FirmwareId, [f64; FIRMWARE_PARAMETERS])>) {
+    FIRMWARE_ESTIMATE_OVERRIDE.with(|queue| *queue.borrow_mut() = values);
+}
+
+#[cfg(test)]
+fn apply_firmware_estimate_override(
+    mut offsets: Vec<(FirmwareId, [f64; FIRMWARE_PARAMETERS])>,
+) -> Vec<(FirmwareId, [f64; FIRMWARE_PARAMETERS])> {
+    FIRMWARE_ESTIMATE_OVERRIDE.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        for (id, offset) in offsets.iter_mut() {
+            if let Some(position) = queue.iter().position(|(candidate, _)| candidate == id) {
+                let (_, value) = queue.remove(position);
+                *offset = value;
+            }
+        }
+    });
+    offsets
+}
+
 /// Fit every family from its native evidence, then run the recipe stage with
 /// every family target frozen.
 pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<HierarchicalFit> {
@@ -4837,6 +4869,8 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 options.firmware_prior_sd,
                 &mut remaining,
             )?;
+            #[cfg(test)]
+            let offsets = apply_firmware_estimate_override(offsets);
             let full_pool = feasibility_pool(
                 input,
                 &state_indices,
@@ -6430,14 +6464,25 @@ mod feasibility_trial_tests {
     #[test]
     fn a_firmware_offset_that_leaves_the_domain_is_rejected() {
         let (input, shifted) = fixture(0, 24);
+        set_firmware_estimate_override(vec![
+            (shifted.clone(), [-0.05, 0.0]),
+            (shifted.clone(), [-0.5, 0.0]),
+            (shifted.clone(), [-0.5, 0.0]),
+            (shifted.clone(), [-0.5, 0.0]),
+        ]);
         let fit = fit_hierarchical(&input, &options()).expect("the component fit completes");
         assert!(
             fit.diagnostics.outer_iterations >= 2,
             "the outer loop must advance past the body seed"
         );
+        let reported = published(&fit, &shifted);
         assert!(
-            published(&fit, &shifted)[0].abs() < 0.01,
-            "the offset that left the domain must not be reported"
+            (reported[0] + 0.05).abs() < 1e-9,
+            "the last feasible offset must be kept, got {reported:?}"
+        );
+        assert!(
+            reported[0].abs() < 0.3,
+            "nothing outside the domain may be reported: {reported:?}"
         );
         for (key, offset) in &fit.state.firmware {
             assert_eq!(
