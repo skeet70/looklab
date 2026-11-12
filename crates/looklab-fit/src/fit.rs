@@ -1105,6 +1105,7 @@ fn pinned_residual_blocks(mask: &ResidualMask, theta: &[f64], fail_closed: bool)
     fail_closed && mask.has_pinned_value(theta)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn certify_look(
     problem: &Problem,
     params: &mut Params,
