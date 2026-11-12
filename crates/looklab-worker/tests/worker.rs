@@ -4023,16 +4023,14 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
         .expect("support scalars")
         .values;
     let release = read_release(&fixture, 1);
-    let bodies: Vec<&str> = release
+    let bodies: std::collections::BTreeMap<&str, u32> = release
         .provenance
         .bodies
         .iter()
-        .map(|body| body.body.as_str())
+        .map(|body| (body.body.as_str(), body.images))
         .collect();
-    assert!(
-        bodies.contains(&BODY) && bodies.contains(&OTHER_BODY),
-        "the family pool did not span both capture groups: {bodies:?}"
-    );
+    assert_eq!(bodies.get(BODY), Some(&4), "{bodies:?}");
+    assert_eq!(bodies.get(OTHER_BODY), Some(&4), "{bodies:?}");
     assert_eq!(mask.len(), release.probes.len());
     let definitions = looklab_model::probes::v1();
     let mut compared = 0usize;
@@ -4044,6 +4042,11 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
             .map(|definition| definition.xyz)
             .expect("every release probe has a v1 definition");
         if looklab_export::checked_appearance(&document.look, xyz).is_err() {
+            assert!(
+                !probe.support.supported() && !probe.support.evidence,
+                "infeasible probe {} recorded support",
+                probe.id.as_str()
+            );
             continue;
         }
         compared += 1;
