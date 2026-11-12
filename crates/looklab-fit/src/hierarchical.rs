@@ -3729,7 +3729,7 @@ fn firmware_offset_feasible(
             row.firmware = offset;
         }
     }
-    fit::look_rows_feasible(
+    let feasible = fit::look_rows_feasible(
         images,
         &candidate,
         clip_k,
@@ -3738,7 +3738,11 @@ fn firmware_offset_feasible(
         sigma,
         remaining,
         evaluations,
-    )
+    );
+    if crate::fit::fit_diag() {
+        eprintln!("hier firmware trial {id:?} offset {offset:?} feasible {feasible:?}");
+    }
+    feasible
 }
 
 fn solve_2x2(matrix: [[f64; 2]; 2], rhs: [f64; 2]) -> Option<[f64; 2]> {
@@ -4676,6 +4680,8 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
     let mut outer_iterations = completed_outer;
     let mut converged = false;
     let mut exhausted = false;
+    let mut last_change = f64::INFINITY;
+    let mut last_body_plateau = false;
     let invocation_end = completed_outer + options.outer_iterations.max(1);
     for iteration in completed_outer..invocation_end {
         outer_iterations = iteration + 1;
@@ -4954,6 +4960,8 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         if remaining <= 0.0 {
             exhausted = true;
         }
+        last_change = change;
+        last_body_plateau = body_plateau;
         if change < 1e-5 && body_plateau && !exhausted {
             converged = true;
             break;
@@ -5392,6 +5400,12 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
     }
     let certified_body = native_body_certified && published_body_certified;
     let numerically_converged = converged && certified_families && certified_body && probes_bound;
+    if crate::fit::fit_diag() {
+        eprintln!(
+            "hier converge terms converged {converged} families {certified_families} body {certified_body} probes {probes_bound} numerically {numerically_converged} outer {} completed {completed_outer} change {last_change:.3e} body_plateau {last_body_plateau} exhausted {exhausted} body_decrement {:?}",
+            outer_iterations, last_body_decrement
+        );
+    }
 
     let mut families = Vec::new();
     for family in &input.families {
