@@ -7114,7 +7114,7 @@ fn look_document(
     let mut sigma = Vec::with_capacity(count);
     let mut sigma_post = Vec::with_capacity(count);
     let mut pre_reliable = Vec::with_capacity(count);
-    let mut support = Vec::with_capacity(count);
+    let support = published_support(&family.look, &family.probes);
     let mut density = Vec::with_capacity(count);
     for probe in &family.probes.probes {
         for row in &probe.covariance {
@@ -7127,7 +7127,6 @@ fn look_document(
         sigma.push(probe.sigma_de);
         sigma_post.push(probe.post_sigma_de);
         pre_reliable.push(if probe.pre_clip_reliable { 1.0 } else { 0.0 });
-        support.push(if probe.supported { 1.0 } else { 0.0 });
         density.push(probe.density);
     }
     document = document.with_uncertainty(UncertaintyData {
@@ -7154,6 +7153,26 @@ fn probe_xyz() -> BTreeMap<ProbeId, looklab_color::Xyz> {
         .probes
         .into_iter()
         .map(|probe| (probe.id, probe.xyz))
+        .collect()
+}
+
+/// Published support bits. A probe outside the Look's renderable domain never publishes support.
+fn published_support(look: &Look, probes: &ProbeUncertainty) -> Vec<f64> {
+    let xyz = probe_xyz();
+    probes
+        .ids
+        .iter()
+        .zip(&probes.probes)
+        .map(|(id, probe)| {
+            let feasible = xyz
+                .get(id)
+                .is_some_and(|xyz| checked_appearance(look, *xyz).is_ok());
+            if feasible && probe.supported {
+                1.0
+            } else {
+                0.0
+            }
+        })
         .collect()
 }
 
@@ -9122,12 +9141,9 @@ mod tests {
         SubjectKey::for_family(&LookId::new("classic-chrome").expect("family"))
     }
 
-    #[test]
-    fn a_published_mask_requires_the_evidence_cause() {
-        const MID_GRAY: usize = 30;
-        let look = looklab_model::Look::colorimetric_spline().expect("look");
+    fn all_supported_probes(look: &looklab_model::Look) -> ProbeUncertainty {
         let ids = looklab_model::probes::v1();
-        let mut probes = ProbeUncertainty {
+        ProbeUncertainty {
             probes: ids
                 .probes
                 .iter()
@@ -9156,7 +9172,34 @@ mod tests {
                 .collect(),
             ids: ids.probes.iter().map(|probe| probe.id.clone()).collect(),
             supported_fraction: 1.0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_published_mask_requires_a_renderable_probe() {
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let mut probes = all_supported_probes(&look);
+        probes.ids[0] = looklab_model::ProbeId::new("not-a-v1-probe");
+        let bits = published_support(&look, &probes);
+        assert_eq!(
+            bits[0], 0.0,
+            "a probe with no v1 definition published support"
+        );
+        assert!(
+            bits[1..].iter().any(|bit| *bit == 1.0),
+            "no feasible probe published support"
+        );
+
+        probes.ids[0] = looklab_model::probes::v1().probes[0].id.clone();
+        probes.probes[0].supported = false;
+        assert_eq!(published_support(&look, &probes)[0], 0.0);
+    }
+
+    #[test]
+    fn a_published_mask_requires_the_evidence_cause() {
+        const MID_GRAY: usize = 30;
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let mut probes = all_supported_probes(&look);
         probes.probes[MID_GRAY].supported_evidence = false;
         probes.probes[MID_GRAY].supported = false;
 
