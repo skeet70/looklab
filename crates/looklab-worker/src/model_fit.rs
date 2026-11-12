@@ -7164,6 +7164,7 @@ fn clear_family_support(family: &mut looklab_fit::hierarchical::FamilyParameters
         probe.supported_density = false;
         probe.supported_clusters = false;
         probe.supported_bias = false;
+        probe.supported_evidence = false;
     }
 }
 
@@ -7193,6 +7194,7 @@ fn stored_probes(look: &Look, probes: &ProbeUncertainty) -> Vec<StoredProbe> {
                         density: probe.supported_density,
                         clusters: probe.supported_clusters,
                         bias: probe.supported_bias,
+                        evidence: probe.supported_evidence,
                     }
                 } else {
                     TrustProbeSupport::default()
@@ -7243,6 +7245,7 @@ fn candidate_estimates(
                             density: probe.supported_density,
                             clusters: probe.supported_clusters,
                             bias: probe.supported_bias,
+                            evidence: probe.supported_evidence,
                         }
                     } else {
                         TrustProbeSupport::default()
@@ -9119,6 +9122,58 @@ mod tests {
         SubjectKey::for_family(&LookId::new("classic-chrome").expect("family"))
     }
 
+    #[test]
+    fn a_published_mask_requires_the_evidence_cause() {
+        const MID_GRAY: usize = 30;
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let ids = looklab_model::probes::v1();
+        let mut probes = ProbeUncertainty {
+            probes: ids
+                .probes
+                .iter()
+                .enumerate()
+                .map(|(index, probe)| looklab_fit::ProbeEstimate {
+                    id_hint: index,
+                    ucs: look.eval(probe.xyz),
+                    covariance: [[0.0; 3]; 3],
+                    sigma_de: 0.0,
+                    post_ucs: look.eval(probe.xyz),
+                    post_covariance: [[0.0; 3]; 3],
+                    post_sigma_de: 0.0,
+                    bias_de: 0.0,
+                    pre_clip_reliable: true,
+                    gamut_edge: false,
+                    density: 1.0,
+                    supported_sigma: true,
+                    supported_density: true,
+                    supported_clusters: true,
+                    supported_bias: true,
+                    supported_evidence: true,
+                    supported: true,
+                    support_withheld: false,
+                    clusters: 5,
+                })
+                .collect(),
+            ids: ids.probes.iter().map(|probe| probe.id.clone()).collect(),
+            supported_fraction: 1.0,
+        };
+        probes.probes[MID_GRAY].supported_evidence = false;
+        probes.probes[MID_GRAY].supported = false;
+
+        let stored = stored_probes(&look, &probes);
+        let probe = &stored[MID_GRAY].support;
+        assert!(!probe.evidence);
+        assert!(!probe.supported(), "the mask ignored the evidence cause");
+        assert!(probe.sigma && probe.density && probe.clusters && probe.bias);
+        assert!(stored.iter().any(|probe| probe.support.supported()));
+
+        let candidate = candidate_estimates(&look, &probes, looklab_color::RgbSpace::Srgb);
+        let probe = &candidate.probes[MID_GRAY].support;
+        assert!(!probe.evidence);
+        assert!(!probe.supported(), "the mask ignored the evidence cause");
+        assert!(candidate.probes.iter().any(|probe| probe.supported()));
+    }
+
     #[tokio::test]
     async fn no_data_pending_is_drained_and_a_new_arrival_queues_a_successor() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9724,6 +9779,7 @@ epochs:
                         density: true,
                         clusters: true,
                         bias: true,
+                        evidence: true,
                     }
                 } else {
                     TrustProbeSupport::default()

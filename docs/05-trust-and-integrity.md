@@ -126,9 +126,9 @@ When no historical comparison exists, the corresponding gate is initialization/n
 - post-clip `σ ≤ 1.5` entering and `σ > 1.65` leaving;
 - its bias is at most `0.33 × 1.5` ΔE entering and above `1.1 ×` that leaving;
 - its region reaches the absolute density floor (tempered effective weight per bin, not a share of the mean bin) and it has at least 3 distinct-image clusters. Neither has hysteresis.
-- independent held-out model-error evidence for that output encoding and colour/exposure cell.
+- independent held-out model-error evidence for that output encoding and colour/exposure cell, recorded per probe as its own cause alongside the other four.
 
-Enter and exit thresholds differ so that honest boundary jitter does not flip a probe between versions, and the previous published version's per-cause state is an input to marking. The first version uses the enter rule only. The absolute floor means data uploaded elsewhere cannot push a rare region below it.
+Enter and exit thresholds differ so that honest boundary jitter does not flip a probe between versions, and the previous published version's per-cause state is an input to marking. The first version uses the enter rule only. The absolute floor means data uploaded elsewhere cannot push a rare region below it. The published mask is the conjunction of the five recorded causes; trust gates read the flags and never re-derive a threshold.
 
 A native-family pool with fewer than two independent capture groups cannot hold out a fold and keep an image, so no probe can meet the held-out evidence cause and the version supports no probe. Its convergence and every numerical gate above are unchanged, and it still publishes: status `published`, no qualification report on the family head, scope `Experimental`, an active request for the missing independent captures, no firmware card, and a version notice. This zero-support subset of source-limited targets is never a qualified target; a source-limited target with supported probes keeps the existing same-camera qualified path.
 
