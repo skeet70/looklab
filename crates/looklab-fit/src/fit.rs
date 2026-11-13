@@ -6298,23 +6298,29 @@ pub(crate) fn params_from_look(problem: &Problem, look: &looklab_model::Look) ->
     params
 }
 
-fn apply_look(problem: &Problem, params: &mut Params, look: &looklab_model::Look) {
-    let layout = look.layout();
+pub(crate) fn look_theta(layout: &Layout, look: &looklab_model::Look) -> Vec<f64> {
+    let look_layout = look.layout();
     let coef = look.coef_vector();
+    let mut theta = vec![0.0_f64; layout.total];
     if let looklab_model::Tone::Spline { c0, beta } = look.tone {
-        params.theta[problem.layout.tone_c0] = c0;
+        theta[layout.tone_c0] = c0;
         for (k, value) in beta.iter().enumerate() {
-            params.theta[problem.layout.tone_beta.start + k] =
-                crate::layout::softplus_inverse(*value);
+            theta[layout.tone_beta.start + k] = crate::layout::softplus_inverse(*value);
         }
     }
-    params.theta[problem.layout.tint_a.clone()].copy_from_slice(&coef[layout.tint_a.clone()]);
-    params.theta[problem.layout.tint_b.clone()].copy_from_slice(&coef[layout.tint_b.clone()]);
-    params.theta[problem.layout.g.clone()].copy_from_slice(&coef[layout.g.clone()]);
-    params.theta[problem.layout.r.clone()].copy_from_slice(&coef[layout.r.clone()]);
-    params.theta[problem.layout.lambda.clone()].copy_from_slice(&coef[layout.lambda.clone()]);
-    params.theta[problem.layout.residual.clone()].copy_from_slice(&coef[layout.residual.clone()]);
-    params.theta[problem.layout.clip] = crate::layout::zeta_from_clip(look.clip.k);
+    theta[layout.tint_a.clone()].copy_from_slice(&coef[look_layout.tint_a.clone()]);
+    theta[layout.tint_b.clone()].copy_from_slice(&coef[look_layout.tint_b.clone()]);
+    theta[layout.g.clone()].copy_from_slice(&coef[look_layout.g.clone()]);
+    theta[layout.r.clone()].copy_from_slice(&coef[look_layout.r.clone()]);
+    theta[layout.lambda.clone()].copy_from_slice(&coef[look_layout.lambda.clone()]);
+    theta[layout.residual.clone()].copy_from_slice(&coef[look_layout.residual.clone()]);
+    theta[layout.clip] = crate::layout::zeta_from_clip(look.clip.k);
+    theta
+}
+
+fn apply_look(problem: &Problem, params: &mut Params, look: &looklab_model::Look) {
+    let theta = look_theta(&problem.layout, look);
+    params.theta.copy_from_slice(&theta);
 }
 
 pub(crate) fn seed_mode_params(
@@ -7709,7 +7715,7 @@ fn stationarity_bound(
 }
 
 /// Full stationarity interval for an already-built undamped solve of `model`.
-fn certified_bound(
+pub(crate) fn certified_bound(
     model: &JointModel<'_>,
     solve: &JointSolve,
     warm: &mut Option<Vec<f64>>,
@@ -7899,7 +7905,7 @@ const CERTIFICATE_TOLERANCE: f64 = 1e-10;
 
 /// Why a joint step was not returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SolveFailure {
+pub(crate) enum SolveFailure {
     /// The iteration limit or the stall detector stopped the solve.
     WorkLimit,
     /// The operator lost positive curvature.
@@ -7953,56 +7959,258 @@ fn penalty_pair(
     sum
 }
 
-struct JointRow {
-    columns: Vec<(u32, [f64; 3])>,
+pub(crate) struct JointRow {
+    pub(crate) columns: Vec<(u32, [f64; 3])>,
     /// Image slot of the row's image columns.
-    image: Option<u32>,
+    pub(crate) image: Option<u32>,
     /// Residual-grid columns `(local residual index, derivative, Jᵀr, ∂axis/∂θ)`.
-    residual_columns: Vec<(u32, [f64; 3], f64, [f64; DOMAIN_AXES])>,
-    weight: f64,
+    pub(crate) residual_columns: Vec<(u32, [f64; 3], f64, [f64; DOMAIN_AXES])>,
+    pub(crate) weight: f64,
     /// `Jᵀr` per column.
-    robust_terms: Vec<f64>,
+    pub(crate) robust_terms: Vec<f64>,
     /// `−2(ν+3)/q²` times the sample weight and the data scale.
-    robust: f64,
+    pub(crate) robust: f64,
     /// `∂axis/∂θ` per column.
-    axis_terms: Vec<[f64; DOMAIN_AXES]>,
+    pub(crate) axis_terms: Vec<[f64; DOMAIN_AXES]>,
     /// `weight * P` for the Hessian-vector product.
-    penalty: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
+    pub(crate) penalty: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
     /// `weight * P_gn` for the SPD preconditioner.
-    penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
+    pub(crate) penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
     /// Layer value each column moves, `None` when it mixes layers.
-    layers: Vec<Option<Layer>>,
+    pub(crate) layers: Vec<Option<Layer>>,
     /// `∂(t, n_a, n_b)/∂θ` in the first three slots and `∂layer/∂θ` of `layers` in
     /// the fourth.
-    layer_weights: Vec<[f64; 4]>,
+    pub(crate) layer_weights: Vec<[f64; 4]>,
     /// `∂²layer/∂θ²` of a tone column, `∂w_m/∂t` of a tint column, zero otherwise.
-    layer_slopes: Vec<f64>,
+    pub(crate) layer_slopes: Vec<f64>,
     /// `α w r·∂p/∂l_k` for `k = 0, 1, 2`, scaled.
-    motion: [f64; 3],
+    pub(crate) motion: [f64; 3],
     /// `Σ_m w''_m a_m`, `Σ_m w''_m b_m`, `Σ_m w'_m a_m`, `Σ_m w'_m b_m`.
-    tint: [f64; 4],
+    pub(crate) tint: [f64; 4],
     /// `α w Σ_c r_c ∂²p_c/∂l_k∂l_l`, scaled by `data_scale`.
-    second: Box<[f64; 81]>,
+    pub(crate) second: Box<[f64; 81]>,
+    /// Contracted prediction and penalty curvature for the analytic operator.
+    pub(crate) curvature: Option<crate::predict::SampleCurvature>,
 }
 
-struct JointGroup {
+pub(crate) struct JointGroup {
     /// First outer index of the group.
-    start: usize,
+    pub(crate) start: usize,
     /// Sampled data curvature plus `λ·P` over the group's coordinates.
-    matrix: Vec<f64>,
+    pub(crate) matrix: Vec<f64>,
+}
+
+/// A joint linearization assembled outside the single-Look path.
+pub(crate) struct JointModelParts {
+    /// Per image: joint indices of exposure, `log w_R` and `log w_B`.
+    pub images: Vec<Vec<usize>>,
+    /// Global parameter of each joint coordinate.
+    pub globals: Vec<usize>,
+    /// Retained rows, columns already mapped to joint coordinates.
+    pub rows: Vec<JointRow>,
+    /// `-g` over the joint space, priors and penalties included.
+    pub rhs: Vec<f64>,
+    /// Prior curvature diagonal.
+    pub fixed: Vec<f64>,
+    /// Diagonal lower bound on the prior curvature.
+    pub floor: Vec<f64>,
+    /// `λ·P` curvature entries.
+    pub penalty: Vec<(u32, u32, f64)>,
+    /// `λ·P` diagonal, for the preconditioner's prior fallback.
+    pub penalty_diagonal: Vec<f64>,
+    /// Full-data curvature diagonal, for LM damping.
+    pub data_diagonal: Vec<f64>,
+    /// Preconditioner blocks over the outer coordinates.
+    pub groups: Vec<JointGroup>,
+    pub outer_count: usize,
+    pub border_count: usize,
+    pub image_width: usize,
+    pub robust: bool,
+    pub second: bool,
+}
+
+impl JointModelParts {
+    /// Builds the reduced linearization from rows whose columns are joint indices.
+    pub(crate) fn into_model<'a>(self) -> Result<JointModel<'a>, SolveFailure> {
+        let JointModelParts {
+            images,
+            globals,
+            rows,
+            rhs,
+            fixed,
+            floor,
+            penalty,
+            penalty_diagonal,
+            data_diagonal,
+            groups,
+            outer_count,
+            border_count,
+            image_width,
+            robust,
+            second,
+        } = self;
+        let dim = globals.len();
+        if fixed.len() != dim
+            || floor.len() != dim
+            || rhs.len() != dim
+            || data_diagonal.len() != dim
+            || penalty_diagonal.len() != dim
+            || images.iter().flatten().any(|index| *index >= dim)
+            || groups.iter().any(|group| {
+                group.start + (group.matrix.len() as f64).sqrt() as usize > outer_count
+            })
+        {
+            return Err(SolveFailure::Nonfinite);
+        }
+        if fixed
+            .iter()
+            .chain(floor.iter())
+            .chain(rhs.iter())
+            .chain(data_diagonal.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(SolveFailure::Nonfinite);
+        }
+        let mut joint_image = vec![u32::MAX; dim];
+        let mut joint_local = vec![0u32; dim];
+        for (slot, globals_of_image) in images.iter().enumerate() {
+            for (local, &global) in globals_of_image.iter().enumerate() {
+                joint_image[global] = slot as u32;
+                joint_local[global] = local as u32;
+            }
+        }
+        let mut image_outer: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * outer_count])
+            .collect();
+        let mut image_border: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * border_count])
+            .collect();
+        let mut image_data: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len().pow(2)])
+            .collect();
+        let mut outer_border = vec![0.0_f64; outer_count * border_count];
+        let mut border_data = vec![0.0_f64; border_count * border_count];
+        let mut row_outer: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+        let mut row_border: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+        let mut row_image: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+        for row in &rows {
+            row_outer.clear();
+            row_border.clear();
+            row_image.clear();
+            let mut slot = u32::MAX;
+            for (position, (joint, derivative)) in row.columns.iter().enumerate() {
+                let index = *joint as usize;
+                let robust_term = row.robust_terms[position];
+                let axis = row.axis_terms[position];
+                if index < outer_count {
+                    row_outer.push((index, *derivative, robust_term, axis));
+                } else if index < outer_count + border_count {
+                    row_border.push((index - outer_count, *derivative, robust_term, axis));
+                } else {
+                    slot = joint_image[index];
+                    row_image.push((joint_local[index] as usize, *derivative, robust_term, axis));
+                }
+            }
+            let weight = row.weight;
+            let robust = if robust { row.robust } else { 0.0 };
+            let penalty = &row.penalty_gn;
+            let pair = |left: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES]),
+                        right: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES])|
+             -> f64 {
+                let mut curvature = 0.0;
+                for (a, left) in left.3.iter().enumerate() {
+                    if *left == 0.0 {
+                        continue;
+                    }
+                    for (b, right) in right.3.iter().enumerate() {
+                        curvature += penalty[a][b] * left * right;
+                    }
+                }
+                weight * dot3(left.1, right.1) + robust * left.2 * right.2 + curvature
+            };
+            if slot != u32::MAX {
+                let slot = slot as usize;
+                let width = images[slot].len();
+                for left in &row_image {
+                    for right in &row_image {
+                        image_data[slot][left.0 * width + right.0] += pair(left, right);
+                    }
+                    for right in &row_outer {
+                        image_outer[slot][left.0 * outer_count + right.0] += pair(left, right);
+                    }
+                    for right in &row_border {
+                        image_border[slot][left.0 * border_count + right.0] += pair(left, right);
+                    }
+                }
+            }
+            for left in &row_outer {
+                for right in &row_border {
+                    outer_border[left.0 * border_count + right.0] += pair(left, right);
+                }
+            }
+            for left in &row_border {
+                for right in &row_border {
+                    border_data[left.0 * border_count + right.0] += pair(left, right);
+                }
+            }
+        }
+        let image_range: Vec<(usize, usize)> = images
+            .iter()
+            .map(|globals_of_image| {
+                (
+                    globals_of_image.first().copied().unwrap_or(0),
+                    globals_of_image.len(),
+                )
+            })
+            .collect();
+        Ok(JointModel {
+            images,
+            globals,
+            rows,
+            rhs,
+            fixed,
+            floor,
+            penalty,
+            penalty_diagonal,
+            data_diagonal,
+            image_outer,
+            image_border,
+            image_data,
+            outer_border,
+            border_data,
+            image_range,
+            joint_image,
+            joint_local,
+            groups,
+            outer_count,
+            border_count,
+            residual_start: dim,
+            residual_count: 0,
+            residual_local_of: Vec::new(),
+            residual_data_scale: 1.0,
+            residual_samples: &[],
+            image_width,
+            dim,
+            robust,
+            second,
+        })
+    }
 }
 
 /// Frozen final-stage linearization: full-data penalized gradient and undamped joint
 /// curvature. Image blocks and the border are eliminated, so the solve runs over Look coefficients.
-struct JointModel<'a> {
+pub(crate) struct JointModel<'a> {
     /// Per image: global indices of exposure, `log w_R` and `log w_B`.
-    images: Vec<Vec<usize>>,
+    pub(crate) images: Vec<Vec<usize>>,
     /// Global parameter of each joint coordinate.
-    globals: Vec<usize>,
+    pub(crate) globals: Vec<usize>,
     /// Retained rows, columns already mapped to joint coordinates.
-    rows: Vec<JointRow>,
+    pub(crate) rows: Vec<JointRow>,
     /// `-g` over the joint space, priors and penalties included.
-    rhs: Vec<f64>,
+    pub(crate) rhs: Vec<f64>,
     /// Prior and identity curvature diagonal.
     fixed: Vec<f64>,
     /// Diagonal lower bound on the prior curvature: [`Self::fixed`] plus `2λ` for a
@@ -8032,8 +8240,8 @@ struct JointModel<'a> {
     joint_local: Vec<u32>,
     /// Preconditioner blocks over the outer coordinates.
     groups: Vec<JointGroup>,
-    outer_count: usize,
-    border_count: usize,
+    pub(crate) outer_count: usize,
+    pub(crate) border_count: usize,
     /// First joint index of the compact free residual block.
     residual_start: usize,
     /// Free residual coordinates in the joint vector, zero when the block is absent.
@@ -8045,12 +8253,12 @@ struct JointModel<'a> {
     /// Linearization samples of the residual data block.
     residual_samples: &'a [ResidualSample],
     /// Largest image block width, for scratch sizing.
-    image_width: usize,
-    dim: usize,
+    pub(crate) image_width: usize,
+    pub(crate) dim: usize,
     /// Whether the rows carry the Student-t robust-weight correction.
-    robust: bool,
+    pub(crate) robust: bool,
     /// Whether the rows carry the prediction's second derivative.
-    second: bool,
+    pub(crate) second: bool,
 }
 
 impl<'a> JointModel<'a> {
@@ -8323,6 +8531,7 @@ impl<'a> JointModel<'a> {
                 motion,
                 tint: row.tint,
                 second: scaled,
+                curvature: None,
             });
         }
 
@@ -8440,12 +8649,12 @@ impl<'a> JointModel<'a> {
 
     /// Retained-row curvature: GN, the Student-t correction when `self.robust`, the
     /// penalty, and the prediction's second derivative when `self.second`.
-    fn apply_rows(&self, v: &[f64], out: &mut [f64]) {
+    pub(crate) fn apply_rows(&self, v: &[f64], out: &mut [f64]) {
         self.apply_rows_with(v, out, true);
     }
 
     /// [`Self::apply_rows`] with the second-order term forced on or off.
-    fn apply_rows_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
+    pub(crate) fn apply_rows_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
         let second = self.second && with_second;
         for row in &self.rows {
             let mut projected = [0.0_f64; 3];
@@ -8576,12 +8785,12 @@ impl<'a> JointModel<'a> {
     }
 
     /// Undamped joint curvature: retained rows, the fixed diagonal and `λ·P`.
-    fn apply_undamped(&self, v: &[f64], out: &mut [f64]) {
+    pub(crate) fn apply_undamped(&self, v: &[f64], out: &mut [f64]) {
         self.apply_undamped_with(v, out, true);
     }
 
     /// [`Self::apply_undamped`] with the second-order term forced on or off.
-    fn apply_undamped_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
+    pub(crate) fn apply_undamped_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
         out.fill(0.0);
         self.apply_rows_with(v, out, with_second);
         if self.residual_count > 0 {
@@ -8615,7 +8824,7 @@ impl<'a> JointModel<'a> {
 
     /// Positive Gauss-Newton curvature: retained rows and residual data with `penalty_gn`,
     /// the fixed diagonal and `λ·P`.
-    fn apply_positive(&self, v: &[f64], out: &mut [f64]) {
+    pub(crate) fn apply_positive(&self, v: &[f64], out: &mut [f64]) {
         out.fill(0.0);
         self.apply_rows_positive(v, out);
         if self.residual_count > 0 {
@@ -8997,7 +9206,7 @@ struct NoPreconditionerObserver;
 impl PreconditionerObserver for NoPreconditionerObserver {}
 
 /// The damped joint system with the per-image blocks and the border eliminated.
-struct JointSolve {
+pub(crate) struct JointSolve {
     image_factor: Vec<Vec<f64>>,
     border_factor: Vec<f64>,
     /// Eliminated outer/border coupling, `q × k`.
@@ -9017,7 +9226,7 @@ struct JointSolve {
 }
 
 impl JointSolve {
-    fn new(model: &JointModel<'_>, damping: f64) -> Result<Self, SolveFailure> {
+    pub(crate) fn new(model: &JointModel<'_>, damping: f64) -> Result<Self, SolveFailure> {
         Self::build_observed(
             model,
             damping,
@@ -9576,7 +9785,7 @@ impl JointSolve {
         }
     }
 
-    fn precondition_full(
+    pub(crate) fn precondition_full(
         &self,
         model: &JointModel<'_>,
         residual: &[f64],
@@ -10514,6 +10723,114 @@ fn sigma_bracket(pairs: &[(f64, f64)], prior: (f64, f64), nu: f64) -> Option<(f6
         }
     }
     Some((low, high))
+}
+
+/// `λ·P` entries over the Look coefficients for one family, in local layout indices.
+pub(crate) fn look_penalty_entries(
+    layout: &Layout,
+    lambdas: &StageLambdas,
+) -> Vec<(usize, usize, f64)> {
+    let mut entries = Vec::new();
+    let kinds = [
+        BlockKind::Tone,
+        BlockKind::Tint,
+        BlockKind::G,
+        BlockKind::R,
+        BlockKind::Lambda,
+    ];
+    for kind in kinds {
+        let penalty = penalty_for(kind);
+        let params: Vec<usize> = match kind {
+            BlockKind::Tone => {
+                let mut out = vec![layout.tone_c0];
+                out.extend(layout.tone_beta.clone());
+                out
+            }
+            BlockKind::Tint => {
+                let mut out: Vec<usize> = layout.tint_a.clone().collect();
+                out.extend(layout.tint_b.clone());
+                out
+            }
+            BlockKind::G => layout.g.clone().collect(),
+            BlockKind::R => layout.r.clone().collect(),
+            BlockKind::Lambda => layout.lambda.clone().collect(),
+            _ => unreachable!(),
+        };
+        let lambda = lam(lambdas, kind);
+        if lambda == 0.0 {
+            continue;
+        }
+        let n = params.len();
+        for row in 0..n {
+            for column in 0..n {
+                let value = lambda * penalty[row * n + column];
+                if value != 0.0 {
+                    entries.push((params[row], params[column], value));
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// `λ·P` entries over one realization's response coefficients, in local response indices.
+pub(crate) fn response_penalty_entries(
+    problem: &Problem,
+    lambdas: &StageLambdas,
+) -> Vec<(usize, usize, f64)> {
+    let n = problem.parameter_ids.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let dense = response_penalty_all(problem, lambdas, n);
+    let mut entries = Vec::new();
+    for row in 0..n {
+        for column in 0..n {
+            let value = dense[row * n + column];
+            if value != 0.0 {
+                entries.push((row, column, value));
+            }
+        }
+    }
+    entries
+}
+
+/// Residual smoothness entries `2λ·P` over the free residual coordinates, and the diagonal
+/// of the same stencil. Free coordinates are local residual indices.
+pub(crate) fn residual_prior_entries(
+    free: &[bool],
+    ridge: f64,
+) -> (Vec<(usize, usize, f64)>, Vec<f64>) {
+    let diagonal = residual_penalty_diagonal();
+    let mut entries = Vec::new();
+    let mut free_diagonal = vec![0.0_f64; diagonal.len()];
+    for local in 0..RESIDUAL_COEFS {
+        if !free.get(local).copied().unwrap_or(false) {
+            continue;
+        }
+        free_diagonal[local] = ridge * diagonal[local];
+        entries.push((local, local, ridge * diagonal[local]));
+        let node = local / 3;
+        let channel = local % 3;
+        for axis in 0..3 {
+            let (before, after) = neighbours(node, axis);
+            for neighbour in [before, after].into_iter().flatten() {
+                let other = neighbour * 3 + channel;
+                if free.get(other).copied().unwrap_or(false) {
+                    entries.push((local, other, -ridge));
+                }
+            }
+        }
+    }
+    (entries, free_diagonal)
+}
+
+/// `λ·P` curvature over a Look coefficient.
+pub(crate) fn look_identity_diagonal(layout: &Layout, local: usize) -> (f64, f64) {
+    (
+        layout.identity_scale * kind_of(layout, local).map_or(0.0, identity_weight),
+        layout.identity_mean(local),
+    )
 }
 
 fn update_sigma(problem: &Problem, params: &mut Params, pass: &PassOutput, options: &FitOptions) {

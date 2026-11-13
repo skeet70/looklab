@@ -30,6 +30,9 @@ use crate::types::{
     StationarityBounds, StationarityCertificate, StationarityReport,
 };
 
+#[path = "hierarchical_component.rs"]
+mod component;
+
 /// Two firmware offset coordinates: a constant `T` shift and a constant `log G` shift.
 pub const FIRMWARE_PARAMETERS: usize = 2;
 
@@ -163,7 +166,9 @@ pub struct HierInput {
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Generation 4: opaque final-stage state on family resume, with generation 3's layout.
+    /// Generation 4: family-scoped firmware keys, frozen retained rows, free/fixed body
+    /// coordinates, the four-wall domain penalty and the opaque final-stage state on family
+    /// resume.
     pub const CURRENT: Self = Self(4);
 }
 
