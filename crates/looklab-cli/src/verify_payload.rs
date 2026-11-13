@@ -19,11 +19,12 @@ use looklab_prep_module::{
     PrepareRequest, PrepareResponse, PriorTransformSpec, Response, VersionResponse,
 };
 use looklab_schema::{
-    ConfirmationScope as SchemaConfirmationScope, Finding as SchemaFinding, LookId,
-    MAX_CONFIRMATION_BYTES, MakernoteValues, ManualCatalog, MappingError, MonoFilter,
-    RenderClass as SchemaRenderClass, SettingSource, Sha256Hex, SimKey, applicable_controls,
-    classify_card_render, classify_render, merge_manual_catalogs, settings_from_makernote_for,
-    sim_from_makernote, validate_manual_catalog,
+    BodyId as SchemaBodyId, CapabilityKey, ConfirmationScope as SchemaConfirmationScope,
+    Finding as SchemaFinding, LookId, MAX_CONFIRMATION_BYTES, MakernoteValues, ManualCatalog,
+    ManualUrl, MappingError, ModeratorEvidence, ModeratorEvidenceKind, ModeratorFirmwareScope,
+    MonoFilter, RenderClass as SchemaRenderClass, SettingSource, Sha256Hex, SimKey,
+    applicable_controls, classify_card_render, classify_render, merge_manual_catalogs,
+    settings_from_makernote_for, sim_from_makernote, validate_manual_catalog,
 };
 use looklab_server::StatusToken;
 use looklab_server::body_schema::{Bodies, BodyRecord, resolve_epoch, validate_settings};
@@ -32,12 +33,12 @@ use looklab_upload::{
     ContributionKind, ControlEntry, ControlKey, ControlSettings, DEFAULT_MAX_ATTESTATIONS,
     DEFAULT_MAX_BATCHES, Envelope, EnvelopeParts, EnvelopeV4, ExpectedAssertion, FirmwareId,
     FirmwareVersion, FirmwareVersionString, Intent, Limits, LookSlug, ManifestHash, ManifestImage,
-    ManifestMetadata, ManualWithdrawalRequest, MonochromeAuthorization, Nonce, PowParams,
-    RawSerial as UploadSerial, RenderClass, RequestDomain, SendManifest, SessionPublicKey,
-    SessionSignature, SignatureAlgorithm, StepIndex, StructuralVerdict, TopOriginReview, VERSION,
-    VERSION_V4, WebAuthnAssertion, canonical_manifest_bytes, canonical_send_manifest_bytes,
-    check_structure, encode_envelope, parse_envelope_strict, parse_envelope_v4, request_digest,
-    send_manifest_hash, verify as verify_pow,
+    ManifestMetadata, ManualModeration, ManualWithdrawalRequest, MonochromeAuthorization, Nonce,
+    PowParams, RawSerial as UploadSerial, RenderClass, RequestDomain, SendManifest,
+    SessionPublicKey, SessionSignature, SignatureAlgorithm, StepIndex, StructuralVerdict,
+    TopOriginReview, VERSION, VERSION_V4, WebAuthnAssertion, canonical_manifest_bytes,
+    canonical_send_manifest_bytes, check_structure, encode_envelope, parse_envelope_strict,
+    parse_envelope_v4, request_digest, send_manifest_hash, verify as verify_pow,
 };
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::Deserialize;
@@ -513,13 +514,18 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
             .iter()
             .any(|entry| classify(&entry.request, &origin) == RequestClass::Upload)
     });
-    let has_withdrawals = hars.iter().any(|(_, har)| {
-        har.log
-            .entries
-            .iter()
-            .any(|entry| classify(&entry.request, &origin) == RequestClass::ManualWithdrawal)
+    let has_manual_requests = hars.iter().any(|(_, har)| {
+        har.log.entries.iter().any(|entry| {
+            matches!(
+                classify(&entry.request, &origin),
+                RequestClass::ManualWithdrawal
+                    | RequestClass::ManualConfirmation
+                    | RequestClass::ManualModeration
+                    | RequestClass::ManualSummary
+            )
+        })
     });
-    let manuals = if has_withdrawals {
+    let manuals = if has_manual_requests {
         Some(load_manual_catalog(&args.data)?)
     } else {
         None
@@ -1946,6 +1952,139 @@ fn parse_confirmation(
     })
 }
 
+/// The `{make}/{model}/{key}` a manual moderation path names.
+fn manual_moderation_path(path: &str) -> Option<(String, String, String)> {
+    let rest = path.strip_prefix("/api/manual-confirmations/")?;
+    let rest = rest.strip_suffix("/moderate")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    Some((
+        parts[0].to_owned(),
+        parts[1].to_owned(),
+        parts[2].to_owned(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualModerationBody {
+    nonce: String,
+    session_signature: SessionSignature,
+    definition_digest: Sha256Hex,
+    confirmed: bool,
+    evidence: ManualModerationEvidence,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualModerationEvidence {
+    kind: ModeratorEvidenceKind,
+    #[serde(default)]
+    url: Option<String>,
+    description: String,
+    firmware_scope: ModeratorFirmwareScope,
+}
+
+fn audit_manual_moderation(
+    request: &HarRequest,
+    service: &Service<'_>,
+    session: Option<SessionPublicKey>,
+    findings: &mut Findings,
+) {
+    let raw = match request.body() {
+        Ok(body) => body,
+        Err(error) => {
+            findings.fail(format!(
+                "the manual moderation body could not be extracted: {error}"
+            ));
+            return;
+        }
+    };
+    let body: ManualModerationBody = match serde_json::from_slice(&raw) {
+        Ok(body) => body,
+        Err(error) => {
+            findings.fail(format!(
+                "the manual moderation is not the canonical request object: {error}"
+            ));
+            return;
+        }
+    };
+    let Some((make, model, key)) = UrlParts::parse(&request.url)
+        .map(|parts| parts.path().to_owned())
+        .and_then(|path| manual_moderation_path(&path))
+    else {
+        findings.fail("the manual moderation path does not name a camera and control");
+        return;
+    };
+    let camera = match SchemaBodyId::try_from(format!("{make}/{model}")) {
+        Ok(camera) => camera,
+        Err(_) => {
+            findings.fail("the manual moderation path camera is not a body id");
+            return;
+        }
+    };
+    let Ok(key) = key.parse::<CapabilityKey>() else {
+        findings.fail("the manual moderation path control is not a capability key");
+        return;
+    };
+    let Some(manuals) = service.manuals else {
+        findings.fail(
+            "the manual moderation has no local documented manual catalog to resolve its camera",
+        );
+        return;
+    };
+    if manuals.camera(&camera).is_none() {
+        findings.fail(format!(
+            "the manual moderation names camera {}, which is not in the local documented manual catalog",
+            escaped(camera.as_str())
+        ));
+        return;
+    }
+    let url = match body.evidence.url.as_deref().map(ManualUrl::new).transpose() {
+        Ok(url) => url,
+        Err(_) => {
+            findings.fail("the manual moderation evidence URL is not a manual URL");
+            return;
+        }
+    };
+    let moderation = ManualModeration {
+        camera,
+        key,
+        definition_digest: body.definition_digest,
+        confirmed: body.confirmed,
+        evidence: ModeratorEvidence {
+            kind: body.evidence.kind,
+            url,
+            description: body.evidence.description,
+            firmware_scope: body.evidence.firmware_scope,
+        },
+    };
+    let canonical = moderation.canonical_bytes();
+    let Some(nonce) =
+        decode_confirmation_field(&body.nonce, 32).and_then(|bytes| Nonce::from_slice(&bytes))
+    else {
+        findings.fail("the manual moderation's nonce is not 32 base64url bytes");
+        return;
+    };
+    let digest = request_digest(RequestDomain::ModerateManualConfirmation, &canonical);
+    match session {
+        Some(key) => {
+            verify_session_signature(
+                Challenge::new(&nonce, &digest),
+                key,
+                &body.session_signature,
+                "manual moderation",
+                findings,
+            );
+        }
+        None => findings.review(
+            "the manual moderation's session signature cannot be verified; the HAR has no recorded sign-in and the state pins no session public key",
+        ),
+    }
+}
+
 fn audit_withdrawal(
     request: &HarRequest,
     service: &Service<'_>,
@@ -3330,6 +3469,9 @@ fn audit_request(
             audit_registration(request, &["handle", "credential"], findings);
         }
         RequestClass::ManualWithdrawal => audit_withdrawal(request, service, session, findings),
+        RequestClass::ManualModeration => {
+            audit_manual_moderation(request, service, session, findings)
+        }
         RequestClass::ManualSummary => audit_manual_summary(request, service, findings),
         RequestClass::Upload | RequestClass::ManualConfirmation | RequestClass::Unexpected => {}
     }
@@ -4116,6 +4258,7 @@ enum RequestClass {
     Upload,
     ManualConfirmation,
     ManualWithdrawal,
+    ManualModeration,
     ManualSummary,
     Session,
     SessionRead,
@@ -4141,6 +4284,7 @@ impl RequestClass {
             Self::Upload
                 | Self::ManualConfirmation
                 | Self::ManualWithdrawal
+                | Self::ManualModeration
                 | Self::SessionRead
                 | Self::SessionStatus
                 | Self::SessionRevoke
@@ -4221,6 +4365,7 @@ fn classify(request: &HarRequest, origin: &Origin) -> RequestClass {
         ("POST", REGISTER_START_PATH) => RequestClass::RegisterStart,
         ("POST", REGISTER_FINISH_PATH) => RequestClass::RegisterFinish,
         ("GET", path) if manual_summary_camera(path).is_some() => RequestClass::ManualSummary,
+        ("POST", path) if manual_moderation_path(path).is_some() => RequestClass::ManualModeration,
         _ => RequestClass::Unexpected,
     }
 }

@@ -1010,7 +1010,7 @@ async function contribute(size) {
         typeof decision.nonce === 'string' && typeof decision.session_signature === 'string',
         `${size}: the moderation decision carries a nonce and a session signature`,
       );
-      await page.getByText(/Moderator confirm recorded/).waitFor({ timeout: 60_000 });
+      await page.getByText(/Moderator confirmation recorded/).waitFor({ timeout: 60_000 });
       check(await page.evaluate(() => window.__looklabWebauthnGets) === 0, `${size}: the moderation decision asks for no passkey prompt`);
       if (signCountAfterSignIn !== null) {
         const finalCredential = (await session.authenticator.cdp.send('WebAuthn.getCredentials', {
@@ -1321,6 +1321,9 @@ async function verifyContributionPayload(size, summary) {
   await writeFile(`${snapshot}/bodies/${filename}.body.yaml`, JSON.stringify(entity));
   await writeFile(`${snapshot}/bodies/${filename}.yaml`, schema);
   await cp(`${options.state}/community`, `${snapshot}/community`, { recursive: true });
+  // The HAR now carries a camera confirmation and a moderator decision, so the
+  // verifier needs the documented manual catalog to resolve the camera.
+  await cp(`${REPO_ROOT}/data/manuals`, `${snapshot}/manuals`, { recursive: true });
   const args = [
     'verify-payload',
     '--seeds', summary.seeds,
@@ -2306,6 +2309,22 @@ async function account() {
         }
       }
     }
+    await page.goto(`${options.origin}/review`);
+    await page
+      .locator('#mod-queue')
+      .or(page.getByText('Nothing is waiting for moderation.', { exact: true }))
+      .first()
+      .waitFor({ timeout: 60_000 });
+    check(
+      (await page.getByText(/Confirm it's you|review session ended/i).count()) === 0,
+      'The review queue opens with no re-confirmation prompt',
+    );
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.screenshot({ path: `${options.out}/account-review-queue-desktop.png`, fullPage: true });
+    await page.setViewportSize(VIEWPORTS.mobile);
+    await page.screenshot({ path: `${options.out}/account-review-queue-mobile.png`, fullPage: true });
+    await page.setViewportSize(VIEWPORTS.desktop);
     await accountMenu.click();
     await page.getByRole('button', { name: 'Sign out everywhere', exact: true }).click();
     await page.getByRole('button', { name: 'Sign in', exact: true }).first().waitFor();

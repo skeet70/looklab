@@ -3525,6 +3525,110 @@ fn withdrawal_har_is_recognized_and_bound_to_the_camera() {
     );
 }
 
+fn manual_moderation_body(
+    signer: &Site,
+    nonce: &Nonce,
+    camera: &looklab_schema::ManualCamera,
+) -> Vec<u8> {
+    let key = looklab_schema::CapabilityKey::NativeSimulations;
+    let capability = camera
+        .capabilities
+        .iter()
+        .find(|capability| capability.key == key)
+        .expect("documented control");
+    let definition_digest = capability.definition_digest(camera);
+    let moderation = looklab_upload::ManualModeration {
+        camera: camera.id.clone(),
+        key,
+        definition_digest,
+        confirmed: true,
+        evidence: looklab_schema::ModeratorEvidence {
+            kind: looklab_schema::ModeratorEvidenceKind::Physical,
+            url: None,
+            description: "Body review confirms the documented control.".to_owned(),
+            firmware_scope: looklab_schema::ModeratorFirmwareScope::Unspecified {},
+        },
+    };
+    let digest = request_digest(
+        RequestDomain::ModerateManualConfirmation,
+        &moderation.canonical_bytes(),
+    );
+    let signature = signer.sign(&Challenge::new(nonce, &digest));
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    serde_json::to_vec(&json!({
+        "nonce": engine.encode(nonce.as_bytes()),
+        "session_signature": signature.to_base64url(),
+        "definition_digest": definition_digest,
+        "confirmed": true,
+        "evidence": {
+            "kind": "physical",
+            "description": "Body review confirms the documented control.",
+            "firmware_scope": {"kind": "unspecified"},
+        },
+    }))
+    .expect("moderation body")
+}
+
+fn manual_moderation_har(site: &Site, signer: &Site) -> (String, HarBuilder) {
+    let fixture = fixture();
+    let camera = manual_camera(fixture);
+    let confirmation = manual_confirmation(fixture);
+    let (send, signature) = confirmation_send(site, &confirmation);
+    let confirmed = confirmation_body(&site.nonce, &send, &signature, &confirmation);
+    let nonce = Nonce::from_bytes([0x59; 32]);
+    let body = manual_moderation_body(signer, &nonce, &camera);
+    let url = format!(
+        "https://looklab.test/api/manual-confirmations/{}/{}/moderate",
+        camera.id.as_str(),
+        "native_simulations"
+    );
+    let har = HarBuilder::new()
+        .post("https://looklab.test/api/nonce")
+        .sign_in(site)
+        .upload(site.body_with(&site.nonce, &send, &signature))
+        .confirmation(&confirmed)
+        .post_auth(&url, &body)
+        .manual_summary(camera.id.as_str());
+    (url, har)
+}
+
+#[test]
+fn accepts_a_manual_moderation_with_a_session_signature() {
+    let fixture = fixture();
+    let site = Site::from_fixture(fixture);
+    let (url, har) = manual_moderation_har(&site, &site);
+    let har = har_path("manual-moderation", &har.json());
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("manual-moderation"));
+    assert!(success, "{output}");
+    assert!(
+        output.contains(&url),
+        "the moderation is not printed: {output}"
+    );
+    assert!(
+        output.contains("manual moderation"),
+        "the moderation is not audited: {output}"
+    );
+}
+
+#[test]
+fn fails_when_a_manual_moderation_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::from_fixture(fixture);
+    let other = site.clone().with_session_seed(OTHER_SESSION_SEED);
+    let (_url, har) = manual_moderation_har(&site, &other);
+    let har = har_path("manual-moderation-wrong-key", &har.json());
+    let (success, output) = run(
+        fixture,
+        &[har.as_path()],
+        &state_path("manual-moderation-wrong-key"),
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
+    );
+}
+
 #[test]
 fn the_camera_summary_request_is_checked() {
     let fixture = fixture();
