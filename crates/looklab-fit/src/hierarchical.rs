@@ -5270,6 +5270,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         let mut cert_warm = None;
         let mut recent: Vec<f64> = Vec::new();
         let mut certified = false;
+        let mut joint_sweeps = 0usize;
         let mut linear = match problem.linearize() {
             Ok(linear) => linear,
             Err(_) => {
@@ -5277,7 +5278,8 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 continue;
             }
         };
-        for _ in 0..options.fit.max_sweeps {
+        for sweep in 0..options.fit.max_sweeps {
+            joint_sweeps += 1;
             let mut next_sigma = sigma.clone();
             update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
             let moved = next_sigma
@@ -5338,6 +5340,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     &mut scratch,
                 )
             };
+            let before_evaluations = evaluations;
             let outcome = fit::component_attempts(
                 &linear.model,
                 &theta,
@@ -5353,6 +5356,21 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 &mut evaluate,
                 &mut full,
             );
+            if crate::fit::fit_diag() {
+                let (label, step, iterations) = match &outcome {
+                    fit::ComponentStepOutcome::Accepted {
+                        step, iterations, ..
+                    } => ("Accepted", *step, *iterations),
+                    fit::ComponentStepOutcome::Stationary(_) => ("Stationary", "-", 0),
+                    fit::ComponentStepOutcome::Stalled => ("Stalled", "-", 0),
+                    fit::ComponentStepOutcome::Budget => ("Budget", "-", 0),
+                };
+                eprintln!(
+                    "hier joint component {component} sweep {sweep} outcome {label} step {step} iterations {iterations} evaluations {} rows {} remaining {remaining:.3e}",
+                    evaluations - before_evaluations,
+                    linear.model.rows.len()
+                );
+            }
             match outcome {
                 fit::ComponentStepOutcome::Accepted { theta, .. } => {
                     problem.set_theta(theta);
@@ -5378,6 +5396,11 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     break;
                 }
             }
+        }
+        if crate::fit::fit_diag() {
+            eprintln!(
+                "hier joint component {component} sweeps {joint_sweeps} certified {certified}"
+            );
         }
         if !certified {
             joint_converged = false;

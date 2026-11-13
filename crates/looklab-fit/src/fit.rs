@@ -4752,7 +4752,12 @@ fn analytic_attempts(
 /// One component joint trust-region attempt.
 #[derive(Debug)]
 pub(crate) enum ComponentStepOutcome {
-    Accepted { theta: Vec<f64>, cost: f64 },
+    Accepted {
+        theta: Vec<f64>,
+        cost: f64,
+        step: &'static str,
+        iterations: usize,
+    },
     Stationary(StationarityReport),
     Stalled,
     Budget,
@@ -4764,6 +4769,7 @@ struct StepCandidate {
     feasible: bool,
     prediction: f64,
     metric_norm: f64,
+    iterations: usize,
 }
 
 /// One joint step on a component linearization. The analytic and positive models,
@@ -5083,6 +5089,7 @@ pub(crate) fn component_attempts(
                         step: selected,
                         cost: trial_cost,
                         feasible,
+                        iterations: solution.iterations,
                         prediction,
                         metric_norm,
                     });
@@ -5152,6 +5159,7 @@ pub(crate) fn component_attempts(
                                     step: AppliedStep::Positive,
                                     cost: trial_cost,
                                     feasible,
+                                    iterations: solution.iterations,
                                     prediction,
                                     metric_norm,
                                 });
@@ -5262,6 +5270,8 @@ pub(crate) fn component_attempts(
             return ComponentStepOutcome::Accepted {
                 theta: shifted(theta, step),
                 cost: applied_candidate.cost,
+                step: applied.label(),
+                iterations: applied_candidate.iterations,
             };
         }
         if applied_candidate.feasible

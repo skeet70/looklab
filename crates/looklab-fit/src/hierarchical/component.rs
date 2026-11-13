@@ -1992,7 +1992,7 @@ mod tests {
             &mut full,
         );
         match outcome {
-            crate::fit::ComponentStepOutcome::Accepted { theta, cost } => {
+            crate::fit::ComponentStepOutcome::Accepted { theta, cost, .. } => {
                 assert!(cost < initial_cost, "{cost} vs {initial_cost}");
                 let next = component.linearize_at(&theta).expect("next linearization");
                 let solve = crate::fit::JointSolve::new(&next.model, 0.0).expect("factor");
