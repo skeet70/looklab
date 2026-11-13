@@ -1533,6 +1533,86 @@ async fn startup_quarantines_stored_excluded_images() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn startup_repair_invalidates_claims_that_used_an_excluded_row() {
+    let server = TestServer::start().await;
+    let credential = server.add_credential().await;
+    let contribution = looklab_server::ContributionId::new();
+    sqlx::query(
+        "INSERT INTO contributions
+         (id, credential_id, batch_manifest_hash, signature, pow, kind, intent, body_id,
+          firmware_version, sim_key, settings, normalized_settings, status, created_at)
+         VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5', '2.10',
+                 'classic_chrome', '[]', '[]', 'accepted', 0)",
+    )
+    .bind(contribution.as_str())
+    .bind(&credential)
+    .execute(&server.db)
+    .await
+    .expect("contribution");
+    let mut editor = metadata();
+    editor.software = Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    editor.look = None;
+    let image = "00000000-0000-4000-8000-000000000010";
+    sqlx::query(
+        "INSERT INTO contribution_images
+         (id, contribution_id, samples_hash, n_samples, meta, status)
+         VALUES (?, ?, ?, 10, ?, 'accepted')",
+    )
+    .bind(image)
+    .bind(contribution.as_str())
+    .bind([10_u8; 32].as_slice())
+    .bind(serde_json::to_string(&editor).expect("metadata"))
+    .execute(&server.db)
+    .await
+    .expect("image");
+    sqlx::query(
+        "INSERT INTO model_dependencies
+         (owner_kind, owner_id, kind, target, required, generation)
+         VALUES ('report', 'report-1', 'contribution', ?, 1, 0)",
+    )
+    .bind(contribution.as_str())
+    .execute(&server.db)
+    .await
+    .expect("dependency");
+
+    looklab_server::quarantine_excluded_images(&server.db)
+        .await
+        .expect("intake repair");
+    let (image_status, contribution_status): (String, String) = sqlx::query_as(
+        "SELECT i.status, c.status FROM contribution_images i
+         JOIN contributions c ON c.id = i.contribution_id WHERE i.id = ?",
+    )
+    .bind(image)
+    .fetch_one(&server.db)
+    .await
+    .expect("statuses");
+    assert_eq!(image_status, "quarantined");
+    assert_eq!(contribution_status, "quarantined");
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_invalidation_events
+         WHERE kind = 'contribution' AND target = ? AND reason = 'exclusion'",
+    )
+    .bind(contribution.as_str())
+    .fetch_one(&server.db)
+    .await
+    .expect("invalidation events");
+    assert_eq!(events, 1);
+
+    looklab_server::quarantine_excluded_images(&server.db)
+        .await
+        .expect("idempotent intake repair");
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_invalidation_events
+         WHERE kind = 'contribution' AND target = ? AND reason = 'exclusion'",
+    )
+    .bind(contribution.as_str())
+    .fetch_one(&server.db)
+    .await
+    .expect("invalidation events");
+    assert_eq!(events, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn invalid_signature_is_rejected() {
     let mut server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());

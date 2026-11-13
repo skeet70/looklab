@@ -910,16 +910,19 @@ pub async fn insert_contribution(
 /// Quarantines stored images whose metadata now classifies as excluded.
 ///
 /// Idempotent. Withdrawn contributions and already-quarantined images are left
-/// untouched.
+/// untouched. A contribution that changes loses its scoped claims through the
+/// same exclusion event a moderator rejection uses.
 pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Error> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT i.id, i.meta FROM contribution_images i
+    let mut tx = db.begin().await?;
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT i.id, i.contribution_id, i.meta FROM contribution_images i
          JOIN contributions c ON c.id = i.contribution_id
          WHERE i.status != 'quarantined' AND c.status != 'withdrawn'",
     )
-    .fetch_all(db)
+    .fetch_all(&mut *tx)
     .await?;
-    for (id, meta) in rows {
+    let mut changed = BTreeSet::new();
+    for (id, contribution, meta) in rows {
         let Ok(metadata) = serde_json::from_str::<ManifestMetadata>(&meta) else {
             continue;
         };
@@ -932,9 +935,33 @@ pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Err
         )
         .bind(reason)
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+        changed.insert(contribution);
     }
+    let now = now_unix();
+    for contribution in changed {
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM contribution_images
+             WHERE contribution_id = ? AND status != 'quarantined'",
+        )
+        .bind(&contribution)
+        .fetch_one(&mut *tx)
+        .await?;
+        if remaining == 0 {
+            sqlx::query(
+                "UPDATE contributions SET status = 'quarantined'
+                 WHERE id = ? AND status != 'withdrawn'",
+            )
+            .bind(&contribution)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let id = ContributionId::try_from(contribution.as_str())
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        crate::model_events::contribution_rejected(&mut tx, &id, now).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
