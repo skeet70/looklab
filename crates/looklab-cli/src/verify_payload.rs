@@ -25,18 +25,21 @@ use looklab_schema::{
     classify_card_render, classify_render, merge_manual_catalogs, settings_from_makernote_for,
     sim_from_makernote, validate_manual_catalog,
 };
+use looklab_server::StatusToken;
 use looklab_server::body_schema::{Bodies, BodyRecord, resolve_epoch, validate_settings};
-use looklab_server::{RequestDomain, StatusToken, request_digest};
 use looklab_upload::{
     BatchManifest, BlobKind, BodyId, CardDeclaration, Challenge, CommunitySnapshotVersion,
     ContributionKind, ControlEntry, ControlKey, ControlSettings, DEFAULT_MAX_ATTESTATIONS,
-    DEFAULT_MAX_BATCHES, Envelope, EnvelopeParts, ExpectedAssertion, FirmwareId, FirmwareVersion,
-    FirmwareVersionString, Intent, Limits, LookSlug, ManifestHash, ManifestImage, ManifestMetadata,
-    ManualWithdrawalRequest, MonochromeAuthorization, Nonce, PowParams, RawSerial as UploadSerial,
-    RenderClass, SendManifest, SignatureAlgorithm, StepIndex, StructuralVerdict, TopOriginReview,
-    WebAuthnAssertion, canonical_send_manifest_bytes, check_structure, encode_envelope,
-    parse_envelope_strict, send_manifest_hash, verify as verify_pow,
+    DEFAULT_MAX_BATCHES, Envelope, EnvelopeParts, EnvelopeV4, ExpectedAssertion, FirmwareId,
+    FirmwareVersion, FirmwareVersionString, Intent, Limits, LookSlug, ManifestHash, ManifestImage,
+    ManifestMetadata, ManualWithdrawalRequest, MonochromeAuthorization, Nonce, PowParams,
+    RawSerial as UploadSerial, RenderClass, RequestDomain, SendManifest, SessionPublicKey,
+    SessionSignature, SignatureAlgorithm, StepIndex, StructuralVerdict, TopOriginReview, VERSION,
+    VERSION_V4, WebAuthnAssertion, canonical_manifest_bytes, canonical_send_manifest_bytes,
+    check_structure, encode_envelope, parse_envelope_strict, parse_envelope_v4, request_digest,
+    send_manifest_hash, verify as verify_pow,
 };
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use wasmtime::{Engine, Instance, Module, Store};
@@ -48,18 +51,29 @@ const MANUAL_WITHDRAWAL_PATH: &str = "/api/manual-confirmations/withdraw";
 const MANUAL_SUMMARY_PREFIX: &str = "/api/manual-confirmations/";
 const NONCE_PATH: &str = "/api/nonce";
 const SESSION_PATH: &str = "/api/session";
+const SESSION_STATUS_PATH: &str = "/api/session/status";
+const SESSION_REVOKE_PATH: &str = "/api/session/revoke";
+const WITHDRAW_PATH: &str = "/api/withdraw";
+const MOD_QUEUE_PATH: &str = "/api/mod/queue";
+const MOD_DECISION_PATH: &str = "/api/mod/decision";
+const MOD_BLOCK_PATH: &str = "/api/mod/credential/block";
+const MOD_MESSAGE_PATH: &str = "/api/mod/proposal-message";
+const MOD_PROPOSAL_PREFIX: &str = "/api/mod/proposal/";
+const MOD_LOOK_PREFIX: &str = "/api/mod/look/";
 const REGISTER_START_PATH: &str = "/api/passkey/register/start";
 const REGISTER_FINISH_PATH: &str = "/api/passkey/register/finish";
-const STATUS_PREFIX: &str = "/status/";
 const FILM_MODE_TAG: &str = "FilmMode";
+const SESSION_TOKEN_WARNING: &str = "WARNING: this HAR carries a live session token with that credential's action rights; revoke it with DELETE /api/session, or Sign out, before sharing.";
 
 /// The residual channels [docs/06 §5](../../../docs/06-privacy-and-payload.md)
 /// documents as not closed.
 const RESIDUAL_CHANNELS: &[&str] = &[
     "Residual channels (documented, not closed):",
     "- a client can choose which valid proof-of-work solutions it sends, leaking a few bits per batch at exponentially more work;",
-    "- the signature itself: one signature per send, because every batch must carry the same assertion; a site that forges keys can choose its bytes freely (tens to hundreds of bytes per send, depending on algorithm);",
-    "- the credential ID chosen at passkey registration: a forged-key site picks it once (≤ 255 bytes, a one-time leak; it's then fixed by the identical-ID check);",
+    "- the session token: one server-chosen 32-byte value per browser that must match a recorded issue or the pinned hash;",
+    "- the session public key: 65 client-chosen bytes per sign-in;",
+    "- one randomized 64-byte ECDSA signature per action;",
+    "- the credential ID chosen at passkey registration: a forged-key site picks it once (≤ 255 bytes, a one-time leak; it is then pinned across runs);",
     "- timing.",
 ];
 
@@ -188,6 +202,7 @@ struct Findings {
     lines: Vec<String>,
     review: Vec<String>,
     failures: Vec<String>,
+    session_token: bool,
 }
 
 impl Findings {
@@ -243,6 +258,231 @@ fn print_report(findings: &Findings) {
     for line in RESIDUAL_CHANNELS {
         println!("{line}");
     }
+    if findings.session_token {
+        println!();
+        println!("{SESSION_TOKEN_WARNING}");
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SignIn {
+    credential_id: Vec<u8>,
+    assertion: WebAuthnAssertion,
+    public_key: SessionPublicKey,
+    challenge: Challenge,
+    token: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct RunSession {
+    credential_id: Option<Vec<u8>>,
+    public_key: Option<SessionPublicKey>,
+    token: Option<String>,
+}
+
+impl RunSession {
+    fn observe_sign_in(&mut self, sign_in: &SignIn, findings: &mut Findings) {
+        self.observe_credential(&sign_in.credential_id, findings);
+        if self.public_key.is_none() {
+            self.public_key = Some(sign_in.public_key);
+        }
+        if self.token.is_none() {
+            self.token = sign_in.token.clone();
+        }
+    }
+
+    fn observe_v4_credential(&mut self, credential_id: &[u8], findings: &mut Findings) {
+        self.observe_credential(credential_id, findings);
+    }
+
+    fn observe_credential(&mut self, credential_id: &[u8], findings: &mut Findings) {
+        match &self.credential_id {
+            None => self.credential_id = Some(credential_id.to_vec()),
+            Some(existing) if existing.as_slice() == credential_id => {}
+            Some(existing) => findings.fail(format!(
+                "the recorded sign-ins and v4 assertions name different credential ids: {} and {}",
+                hex(existing),
+                hex(credential_id)
+            )),
+        }
+    }
+}
+
+/// The token and header-signature expectations one HAR's requests are held to.
+struct AuthExpectation {
+    expected: Option<String>,
+    pinned_hash: Option<String>,
+    seen: Option<String>,
+    pinned_reviewed: bool,
+}
+
+impl AuthExpectation {
+    fn new(expected: Option<String>, pinned_hash: Option<String>) -> Self {
+        Self {
+            expected,
+            pinned_hash,
+            seen: None,
+            pinned_reviewed: false,
+        }
+    }
+}
+
+struct SignInFields {
+    nonce: Nonce,
+    credential_id: Vec<u8>,
+    authenticator_data: Vec<u8>,
+    client_data_json: Vec<u8>,
+    signature: Vec<u8>,
+    public_key: SessionPublicKey,
+}
+
+fn decode_sign_in(raw: &[u8]) -> std::result::Result<SignInFields, String> {
+    let value: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|error| format!("the sign-in body is not JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "the sign-in body is not a JSON object".to_owned())?;
+    const FIELDS: &[&str] = &[
+        "nonce",
+        "credential_id",
+        "authenticator_data",
+        "client_data_json",
+        "signature",
+        "public_key",
+        "pow",
+    ];
+    for key in object.keys() {
+        if !FIELDS.contains(&key.as_str()) {
+            return Err(format!(
+                "the sign-in body carries an unaccounted key {key:?}"
+            ));
+        }
+    }
+    let field = |name: &str| -> std::result::Result<&str, String> {
+        object
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("the sign-in body has no {name}"))
+    };
+    let decode = |name: &str, max: usize| -> std::result::Result<Vec<u8>, String> {
+        let bytes = decode_url_field(field(name)?)
+            .map_err(|error| format!("the sign-in body's {name} is not base64url: {error}"))?;
+        if bytes.is_empty() || bytes.len() > max {
+            return Err(format!(
+                "the sign-in body's {name} is {} bytes, outside 1..={max}",
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    };
+    let nonce_bytes = decode_url_field(field("nonce")?)
+        .map_err(|error| format!("the sign-in body's nonce is not base64url: {error}"))?;
+    let nonce = Nonce::from_slice(&nonce_bytes)
+        .ok_or_else(|| "the sign-in body's nonce is not 32 base64url bytes".to_owned())?;
+    let public_key = SessionPublicKey::from_base64url(field("public_key")?)
+        .ok_or_else(|| "the sign-in body's public_key is not a 65-byte SEC1 point".to_owned())?;
+    if let Some(pow) = object.get("pow")
+        && !pow.as_array().is_some_and(|values| {
+            values.len() == looklab_upload::POW_K && values.iter().all(serde_json::Value::is_u64)
+        })
+    {
+        return Err(format!(
+            "the sign-in body's pow is not {POW_K} unsigned integers",
+            POW_K = looklab_upload::POW_K
+        ));
+    }
+    Ok(SignInFields {
+        nonce,
+        credential_id: decode("credential_id", 255)?,
+        authenticator_data: decode("authenticator_data", 512)?,
+        client_data_json: decode("client_data_json", 1024)?,
+        signature: decode("signature", 512)?,
+        public_key,
+    })
+}
+
+fn sign_in_from_fields(fields: SignInFields) -> SignIn {
+    let digest = request_digest(RequestDomain::Session, &[]);
+    let challenge = Challenge::for_sign_in(&fields.nonce, &digest, fields.public_key.as_bytes());
+    SignIn {
+        credential_id: fields.credential_id.clone(),
+        assertion: WebAuthnAssertion {
+            credential_id: fields.credential_id,
+            authenticator_data: fields.authenticator_data,
+            client_data_json: fields.client_data_json,
+            signature: fields.signature,
+        },
+        public_key: fields.public_key,
+        challenge,
+        token: None,
+    }
+}
+
+fn parse_sign_in(request: &HarRequest) -> Option<SignIn> {
+    let body = request.body().ok()?;
+    decode_sign_in(&body).ok().map(sign_in_from_fields)
+}
+
+fn har_sign_in(har: &Har, origin: &Origin) -> Option<SignIn> {
+    for entry in &har.log.entries {
+        if classify(&entry.request, origin) != RequestClass::Session {
+            continue;
+        }
+        let mut sign_in = parse_sign_in(&entry.request)?;
+        sign_in.token = session_response_token(entry);
+        return Some(sign_in);
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct SessionResponse {
+    status_token: String,
+}
+
+fn response_body(response: &HarResponse) -> Option<Vec<u8>> {
+    let text = response.content.text.as_ref()?;
+    match response.content.encoding.as_deref() {
+        Some("base64") => decode_base64(text).ok(),
+        Some(_) => None,
+        None => Some(text.as_bytes().to_vec()),
+    }
+}
+
+fn session_response_token(entry: &HarEntry) -> Option<String> {
+    let body = response_body(entry.response.as_ref()?)?;
+    serde_json::from_slice::<SessionResponse>(&body)
+        .ok()
+        .map(|response| response.status_token)
+}
+
+fn recorded_session_token(har: &Har, origin: &Origin) -> Option<String> {
+    har.log
+        .entries
+        .iter()
+        .filter(|entry| classify(&entry.request, origin) == RequestClass::Session)
+        .find_map(session_response_token)
+}
+
+fn audit_session_response(entry: &HarEntry, findings: &mut Findings) {
+    let Some(response) = entry.response.as_ref() else {
+        findings.fail("the recorded sign-in has no response carrying a status_token");
+        return;
+    };
+    let Some(body) = response_body(response) else {
+        findings.fail("the recorded sign-in response body could not be read");
+        return;
+    };
+    let Ok(parsed) = serde_json::from_slice::<SessionResponse>(&body) else {
+        findings.fail("the recorded sign-in response is not a JSON object with a status_token");
+        return;
+    };
+    if StatusToken::from_base64url(&parsed.status_token).is_none() {
+        findings.fail("the recorded sign-in response's status_token is not 32 base64url bytes");
+        return;
+    }
+    findings.note("  session: a 32-byte token was issued by the recorded sign-in");
+    findings.session_token = true;
 }
 
 fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
@@ -373,7 +613,11 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
         manuals: manuals.as_ref(),
     };
 
-    let mut credentials: Vec<(String, Vec<u8>)> = Vec::new();
+    let pinned = state
+        .as_ref()
+        .and_then(|state| state.record(&origin, &args.rp_id))
+        .cloned();
+    let mut run_session = RunSession::default();
     let mut covered = vec![0usize; reproduced.len()];
     let mut parsed: Vec<ParsedUpload> = Vec::new();
     let mut parsed_confirmations: Vec<ParsedConfirmation> = Vec::new();
@@ -384,6 +628,27 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
             path.display(),
             har.log.entries.len()
         ));
+        let sign_in = har_sign_in(har, &origin);
+        if let Some(sign_in) = &sign_in {
+            run_session.observe_sign_in(sign_in, &mut findings);
+        }
+        let expected_token = recorded_session_token(har, &origin);
+        let key = sign_in
+            .as_ref()
+            .map(|sign_in| sign_in.public_key)
+            .or_else(|| pinned.as_ref().and_then(CredentialRecord::session_key));
+        if sign_in.is_none() && key.is_some() {
+            findings.note(format!(
+                "  no recorded sign-in: using the session public key pinned in {}",
+                state_path.display()
+            ));
+        }
+        let mut auth = AuthExpectation::new(
+            expected_token,
+            pinned
+                .as_ref()
+                .and_then(|record| record.session_token_sha256.clone()),
+        );
         let mut uploads = Vec::new();
         let mut confirmations = Vec::new();
         let mut withdrawals = 0usize;
@@ -414,11 +679,12 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
                     &entry.request,
                     class,
                     &service,
+                    &mut auth,
+                    key,
                     &mut findings,
-                    &mut credentials,
                 );
-                if class == RequestClass::SessionStatus {
-                    audit_session_status(&entry.request, har, &origin, &mut findings);
+                if class == RequestClass::Session {
+                    audit_session_response(entry, &mut findings);
                 }
             }
         }
@@ -431,12 +697,15 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
         for (index, entry) in uploads.iter().enumerate() {
             findings.note("");
             findings.note(format!("upload {} of {}", index + 1, file_name(path)));
-            if let Some(upload) = parse_upload(&entry.request, &mut findings) {
+            if let Some(upload) = parse_upload(&entry.request, key, &mut findings) {
+                if let Some(credential_id) = &upload.credential_id {
+                    run_session.observe_v4_credential(credential_id, &mut findings);
+                }
                 parsed.push(upload);
             }
         }
         for entry in confirmations {
-            if let Some(confirmation) = parse_confirmation(&entry.request, &mut findings) {
+            if let Some(confirmation) = parse_confirmation(&entry.request, key, &mut findings) {
                 parsed_confirmations.push(confirmation);
             }
         }
@@ -445,7 +714,7 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
     let mut sends: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
     for (index, upload) in parsed.iter().enumerate() {
         sends
-            .entry(*upload.envelope.nonce.as_bytes())
+            .entry(*upload.envelope.nonce().as_bytes())
             .or_default()
             .push(index);
     }
@@ -460,22 +729,14 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
             &label,
             &mut findings,
             &mut covered,
-            &mut credentials,
         );
     }
-    verify_confirmations(
-        &parsed,
-        &sends,
-        &parsed_confirmations,
-        &service,
-        &mut findings,
-        &mut credentials,
-    );
+    verify_confirmations(&parsed, &sends, &parsed_confirmations, &mut findings);
 
     if service.monochrome_authorization.is_some()
         && !parsed
             .iter()
-            .any(|upload| upload.envelope.manifest.render_class == RenderClass::Monochrome)
+            .any(|upload| upload.envelope.manifest().render_class == RenderClass::Monochrome)
     {
         findings.fail(
             "--monochrome-authorization was declared, but no upload names a monochrome batch",
@@ -505,9 +766,9 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
         }
     }
 
-    record_credential(
+    record_session(
         &mut state,
-        &credentials,
+        &run_session,
         &state_path,
         &origin,
         &args.rp_id,
@@ -624,10 +885,10 @@ fn manifest_snapshot_version(
             let Ok(body) = entry.request.body() else {
                 continue;
             };
-            let Ok(envelope) = parse_envelope_strict(&body, &Limits::default()) else {
+            let Ok(envelope) = parse_any_envelope(&body) else {
                 continue;
             };
-            let version = envelope.manifest.community_snapshot_version;
+            let version = envelope.manifest().community_snapshot_version;
             match named {
                 None => named = Some(version),
                 Some(existing) if existing != version => findings.fail(format!(
@@ -1175,12 +1436,122 @@ struct ReproducedImage {
     blob_sha256: [u8; 32],
 }
 
-struct ParsedUpload {
-    envelope: Envelope,
-    body: Vec<u8>,
+enum UploadEnvelope {
+    V5(Envelope),
+    V4(EnvelopeV4),
 }
 
-fn parse_upload(request: &HarRequest, findings: &mut Findings) -> Option<ParsedUpload> {
+impl UploadEnvelope {
+    fn version(&self) -> u16 {
+        match self {
+            Self::V5(_) => VERSION,
+            Self::V4(_) => VERSION_V4,
+        }
+    }
+
+    fn nonce(&self) -> Nonce {
+        match self {
+            Self::V5(envelope) => envelope.nonce,
+            Self::V4(envelope) => envelope.nonce,
+        }
+    }
+
+    fn send_manifest(&self) -> &SendManifest {
+        match self {
+            Self::V5(envelope) => &envelope.send_manifest,
+            Self::V4(envelope) => &envelope.send_manifest,
+        }
+    }
+
+    fn send_manifest_bytes(&self) -> &[u8] {
+        match self {
+            Self::V5(envelope) => &envelope.send_manifest_bytes,
+            Self::V4(envelope) => &envelope.send_manifest_bytes,
+        }
+    }
+
+    fn manifest(&self) -> &BatchManifest {
+        match self {
+            Self::V5(envelope) => &envelope.manifest,
+            Self::V4(envelope) => &envelope.manifest,
+        }
+    }
+
+    fn manifest_bytes(&self) -> &[u8] {
+        match self {
+            Self::V5(envelope) => &envelope.manifest_bytes,
+            Self::V4(envelope) => &envelope.manifest_bytes,
+        }
+    }
+
+    fn manifest_hash(&self) -> ManifestHash {
+        match self {
+            Self::V5(envelope) => envelope.manifest_hash(),
+            Self::V4(envelope) => envelope.manifest_hash(),
+        }
+    }
+
+    fn challenge(&self) -> Challenge {
+        match self {
+            Self::V5(envelope) => envelope.challenge(),
+            Self::V4(envelope) => envelope.challenge(),
+        }
+    }
+
+    fn pow_challenge(&self) -> Challenge {
+        match self {
+            Self::V5(envelope) => envelope.pow_challenge(),
+            Self::V4(envelope) => envelope.pow_challenge(),
+        }
+    }
+
+    fn blobs(&self) -> &[Vec<u8>] {
+        match self {
+            Self::V5(envelope) => &envelope.blobs,
+            Self::V4(envelope) => &envelope.blobs,
+        }
+    }
+
+    fn session_signature(&self) -> Option<&SessionSignature> {
+        match self {
+            Self::V5(envelope) => Some(&envelope.session_signature),
+            Self::V4(_) => None,
+        }
+    }
+}
+
+fn peek_version(body: &[u8]) -> Option<u16> {
+    if body.len() >= 8 && body[..6] == looklab_upload::MAGIC {
+        Some(u16::from_le_bytes([body[6], body[7]]))
+    } else {
+        None
+    }
+}
+
+fn parse_any_envelope(
+    body: &[u8],
+) -> std::result::Result<UploadEnvelope, looklab_upload::EnvelopeError> {
+    if peek_version(body) == Some(VERSION_V4) {
+        parse_envelope_v4(body, &Limits::default()).map(UploadEnvelope::V4)
+    } else {
+        parse_envelope_strict(body, &Limits::default()).map(UploadEnvelope::V5)
+    }
+}
+
+struct ParsedUpload {
+    envelope: UploadEnvelope,
+    body: Vec<u8>,
+    /// The session key the recorded sign-in certified, when the HAR has one.
+    session: Option<SessionPublicKey>,
+    /// The passkey credential id a version-4 assertion names.
+    credential_id: Option<Vec<u8>>,
+}
+
+fn parse_upload(
+    request: &HarRequest,
+    session: Option<SessionPublicKey>,
+    findings: &mut Findings,
+) -> Option<ParsedUpload> {
     if let Some(mime_type) = request
         .post_data
         .as_ref()
@@ -1198,7 +1569,7 @@ fn parse_upload(request: &HarRequest, findings: &mut Findings) -> Option<ParsedU
             return None;
         }
     };
-    let envelope = match parse_envelope_strict(&body, &Limits::default()) {
+    let envelope = match parse_any_envelope(&body) {
         Ok(envelope) => envelope,
         Err(error) => {
             findings.fail(format!(
@@ -1209,19 +1580,32 @@ fn parse_upload(request: &HarRequest, findings: &mut Findings) -> Option<ParsedU
     };
     findings.note(format!(
         "  envelope: canonical LLUPLD version {}, {} bytes, no trailing bytes",
-        looklab_upload::VERSION,
+        envelope.version(),
         body.len()
     ));
+    if envelope.version() == VERSION_V4 {
+        findings
+            .note("  recorded under the superseded passkey-per-send protocol (envelope version 4)");
+    }
     findings.note(format!(
         "  nonce: {} bytes",
-        envelope.nonce.as_bytes().len()
+        envelope.nonce().as_bytes().len()
     ));
     findings.note(format!(
         "  send manifest: {} batch(es), {} attestation(s)",
-        envelope.send_manifest.batches.len(),
-        envelope.send_manifest.attestations.len()
+        envelope.send_manifest().batches.len(),
+        envelope.send_manifest().attestations.len()
     ));
-    Some(ParsedUpload { envelope, body })
+    let credential_id = match &envelope {
+        UploadEnvelope::V4(envelope) => Some(envelope.assertion.credential_id.clone()),
+        UploadEnvelope::V5(_) => None,
+    };
+    Some(ParsedUpload {
+        envelope,
+        body,
+        session,
+        credential_id,
+    })
 }
 
 fn verify_send(
@@ -1231,19 +1615,13 @@ fn verify_send(
     label: &str,
     findings: &mut Findings,
     covered: &mut [usize],
-    credentials: &mut Vec<(String, Vec<u8>)>,
 ) {
     let first = &parsed[indices[0]].envelope;
     for &index in &indices[1..] {
         let other = &parsed[index].envelope;
-        if other.send_manifest_bytes != first.send_manifest_bytes {
+        if other.send_manifest_bytes() != first.send_manifest_bytes() {
             findings.fail(format!(
                 "{label}: the send's batches carry different send manifests"
-            ));
-        }
-        if other.assertion != first.assertion {
-            findings.fail(format!(
-                "{label}: the send's batches carry different assertions; the browser approved more than once"
             ));
         }
     }
@@ -1253,8 +1631,9 @@ fn verify_send(
         .map(|&index| parsed[index].envelope.manifest_hash())
         .collect();
     present.sort_unstable();
-    if present != first.send_manifest.batches {
-        let listed: BTreeSet<ManifestHash> = first.send_manifest.batches.iter().copied().collect();
+    if present != first.send_manifest().batches {
+        let listed: BTreeSet<ManifestHash> =
+            first.send_manifest().batches.iter().copied().collect();
         let found: BTreeSet<ManifestHash> = present.iter().copied().collect();
         for hash in listed.difference(&found) {
             findings.fail(format!(
@@ -1281,26 +1660,100 @@ fn verify_send(
         }
     }
 
-    findings.note(format!("  one assertion over {} batch(es)", indices.len()));
-    check_assertion(
-        &first.assertion,
-        service,
-        first.challenge(),
-        "H(nonce ‖ send manifest hash)",
-        findings,
-    );
+    let v4: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&index| parsed[index].envelope.version() == VERSION_V4)
+        .collect();
+    let v5: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&index| parsed[index].envelope.version() == VERSION)
+        .collect();
+    if v4.is_empty() {
+        findings.note(format!(
+            "  {} version-5 batch(es), one send challenge",
+            v5.len()
+        ));
+    } else if v5.is_empty() {
+        findings.note(format!(
+            "  {} version-4 batch(es) (superseded), one shared assertion",
+            v4.len()
+        ));
+    } else {
+        findings.note(format!(
+            "  {} version-5 batch(es) and {} version-4 batch(es) (superseded), reported separately",
+            v5.len(),
+            v4.len()
+        ));
+    }
+
+    if !v4.is_empty() {
+        let UploadEnvelope::V4(first_v4) = &parsed[v4[0]].envelope else {
+            unreachable!("the v4 partition holds only v4 envelopes");
+        };
+        for &index in &v4[1..] {
+            let UploadEnvelope::V4(other) = &parsed[index].envelope else {
+                unreachable!("the v4 partition holds only v4 envelopes");
+            };
+            if other.assertion != first_v4.assertion {
+                findings.fail(format!(
+                    "{label}: the send's version-4 batches carry different assertions; the browser approved more than once"
+                ));
+            }
+        }
+        check_assertion(
+            &first_v4.assertion,
+            service,
+            first_v4.challenge(),
+            "H(nonce ‖ send manifest hash)",
+            findings,
+        );
+    }
+
+    if !v5.is_empty() {
+        let send_key = v5.iter().find_map(|&index| parsed[index].session);
+        if let Some(key) = send_key {
+            for &index in &v5 {
+                if let Some(session) = parsed[index].session
+                    && session != key
+                {
+                    findings.fail(format!(
+                        "{label}: the send's batches carry different session keys"
+                    ));
+                }
+                let signature = parsed[index]
+                    .envelope
+                    .session_signature()
+                    .expect("a version-5 envelope carries a session signature");
+                verify_session_signature(
+                    parsed[index].envelope.challenge(),
+                    key,
+                    signature,
+                    label,
+                    findings,
+                );
+            }
+        } else {
+            findings.review(format!(
+                "{label}: the session signatures cannot be verified; the HAR has no recorded sign-in and the state pins no session public key"
+            ));
+        }
+    }
+
     for &index in indices {
         verify_upload(&parsed[index], service, findings, covered);
     }
-    credentials.push((label.to_owned(), first.assertion.credential_id.clone()));
 }
 
 struct ParsedConfirmation {
     nonce: Nonce,
     send_manifest: SendManifest,
     send_manifest_bytes: Vec<u8>,
-    assertion: WebAuthnAssertion,
+    session_signature: SessionSignature,
     digest: Sha256Hex,
+    /// The session key the recorded sign-in certified, when the HAR has one.
+    session: Option<SessionPublicKey>,
 }
 
 fn decode_confirmation_field(value: &str, max: usize) -> Option<Vec<u8>> {
@@ -1382,7 +1835,11 @@ fn print_manual_confirmation(
     ));
 }
 
-fn parse_confirmation(request: &HarRequest, findings: &mut Findings) -> Option<ParsedConfirmation> {
+fn parse_confirmation(
+    request: &HarRequest,
+    session: Option<SessionPublicKey>,
+    findings: &mut Findings,
+) -> Option<ParsedConfirmation> {
     if let Some(mime_type) = request
         .post_data
         .as_ref()
@@ -1438,23 +1895,6 @@ fn parse_confirmation(request: &HarRequest, findings: &mut Findings) -> Option<P
         findings.fail("the manual confirmation's nonce is not 32 bytes");
         return None;
     };
-    let Some(credential_id) = decode_confirmation_field(&body.credential_id, 255) else {
-        findings.fail("the manual confirmation's credential id is not base64url within 255 bytes");
-        return None;
-    };
-    let Some(authenticator_data) = decode_confirmation_field(&body.authenticator_data, 512) else {
-        findings
-            .fail("the manual confirmation's authenticator data is not base64url within 512 bytes");
-        return None;
-    };
-    let Some(client_data_json) = decode_confirmation_field(&body.client_data_json, 1024) else {
-        findings.fail("the manual confirmation's client data is not base64url within 1024 bytes");
-        return None;
-    };
-    let Some(signature) = decode_confirmation_field(&body.signature, 512) else {
-        findings.fail("the manual confirmation's signature is not base64url within 512 bytes");
-        return None;
-    };
     let Some(manifest_bytes) = decode_confirmation_field(&body.send_manifest, 1024 * 1024) else {
         findings.fail("the manual confirmation's send manifest is not base64url within 1 MiB");
         return None;
@@ -1489,21 +1929,17 @@ fn parse_confirmation(request: &HarRequest, findings: &mut Findings) -> Option<P
         nonce,
         send_manifest,
         send_manifest_bytes: manifest_bytes,
-        assertion: WebAuthnAssertion {
-            credential_id,
-            authenticator_data,
-            client_data_json,
-            signature,
-        },
+        session_signature: body.session_signature,
         digest,
+        session,
     })
 }
 
 fn audit_withdrawal(
     request: &HarRequest,
     service: &Service<'_>,
+    session: Option<SessionPublicKey>,
     findings: &mut Findings,
-    credentials: &mut Vec<(String, Vec<u8>)>,
 ) {
     let raw = match request.body() {
         Ok(body) => body,
@@ -1554,60 +1990,31 @@ fn audit_withdrawal(
         findings.fail("the manual confirmation withdrawal's nonce is not 32 base64url bytes");
         return;
     };
-    let Some(credential_id) = decode_confirmation_field(&body.credential_id, 255) else {
-        findings.fail(
-            "the manual confirmation withdrawal's credential id is not base64url within 255 bytes",
-        );
-        return;
-    };
-    let Some(authenticator_data) = decode_confirmation_field(&body.authenticator_data, 512) else {
-        findings.fail(
-            "the manual confirmation withdrawal's authenticator data is not base64url within 512 bytes",
-        );
-        return;
-    };
-    let Some(client_data_json) = decode_confirmation_field(&body.client_data_json, 1024) else {
-        findings.fail(
-            "the manual confirmation withdrawal's client data is not base64url within 1024 bytes",
-        );
-        return;
-    };
-    let Some(signature) = decode_confirmation_field(&body.signature, 512) else {
-        findings.fail(
-            "the manual confirmation withdrawal's signature is not base64url within 512 bytes",
-        );
-        return;
-    };
-    let assertion = WebAuthnAssertion {
-        credential_id,
-        authenticator_data,
-        client_data_json,
-        signature,
-    };
     let digest = request_digest(
         RequestDomain::WithdrawManualConfirmation,
         body.camera.as_str().as_bytes(),
     );
-    check_assertion(
-        &assertion,
-        service,
-        Challenge::new(&nonce, &digest),
-        "H(nonce ‖ H(\"withdraw-manual-confirmation\" ‖ camera))",
-        findings,
-    );
-    credentials.push((
-        "manual confirmation withdrawal".to_owned(),
-        assertion.credential_id.clone(),
-    ));
+    match session {
+        Some(key) => {
+            verify_session_signature(
+                Challenge::new(&nonce, &digest),
+                key,
+                &body.session_signature,
+                "manual confirmation withdrawal",
+                findings,
+            );
+        }
+        None => findings.review(
+            "the manual confirmation withdrawal's session signature cannot be verified; the HAR has no recorded sign-in and the state pins no session public key",
+        ),
+    }
 }
 
 fn verify_confirmations(
     parsed: &[ParsedUpload],
     sends: &BTreeMap<[u8; 32], Vec<usize>>,
     confirmations: &[ParsedConfirmation],
-    service: &Service<'_>,
     findings: &mut Findings,
-    credentials: &mut Vec<(String, Vec<u8>)>,
 ) {
     let mut by_send: BTreeMap<[u8; 32], Vec<&ParsedConfirmation>> = BTreeMap::new();
     for confirmation in confirmations {
@@ -1636,18 +2043,13 @@ fn verify_confirmations(
             Some(indices) => {
                 let upload = &parsed[indices[0]].envelope;
                 for confirmation in list {
-                    if confirmation.send_manifest_bytes != upload.send_manifest_bytes {
+                    if confirmation.send_manifest_bytes != upload.send_manifest_bytes() {
                         findings.fail(format!(
                             "{label}: a manual confirmation carries a different send manifest than the uploads"
                         ));
                     }
-                    if confirmation.assertion != upload.assertion {
-                        findings.fail(format!(
-                            "{label}: a manual confirmation carries a different assertion than the uploads"
-                        ));
-                    }
                 }
-                &upload.send_manifest
+                upload.send_manifest()
             }
             None => {
                 let Some(first) = list.first() else {
@@ -1665,23 +2067,30 @@ fn verify_confirmations(
                             "{label}: the send's manual confirmations carry different send manifests"
                         ));
                     }
-                    if confirmation.assertion != first.assertion {
-                        findings.fail(format!(
-                            "{label}: the send's manual confirmations carry different assertions; the browser approved more than once"
-                        ));
-                    }
                 }
-                check_assertion(
-                    &first.assertion,
-                    service,
-                    Challenge::for_send(&nonce, &send_manifest_hash(&first.send_manifest)),
-                    "H(nonce ‖ send manifest hash)",
-                    findings,
-                );
-                credentials.push((label.clone(), first.assertion.credential_id.clone()));
                 &first.send_manifest
             }
         };
+        let send_key = sends
+            .get(nonce.as_bytes())
+            .and_then(|indices| indices.iter().find_map(|&index| parsed[index].session))
+            .or_else(|| list.iter().find_map(|confirmation| confirmation.session));
+        if let Some(key) = send_key {
+            let challenge = Challenge::for_send(&nonce, &send_manifest_hash(manifest));
+            for confirmation in list {
+                verify_session_signature(
+                    challenge,
+                    key,
+                    &confirmation.session_signature,
+                    &label,
+                    findings,
+                );
+            }
+        } else if !list.is_empty() {
+            findings.review(format!(
+                "{label}: the manual confirmations' session signatures cannot be verified; the HAR has no recorded sign-in and the state pins no session public key"
+            ));
+        }
         let declared: BTreeSet<[u8; 32]> = manifest
             .attestations
             .iter()
@@ -1718,7 +2127,7 @@ fn verify_upload(
     covered: &mut [usize],
 ) {
     let envelope = &upload.envelope;
-    let selected = select_images(envelope, service.reproduced, findings);
+    let selected = select_images(envelope.manifest(), service.reproduced, findings);
     let images = selected.as_ref().map(|indices| {
         indices
             .iter()
@@ -1755,7 +2164,7 @@ fn verify_upload(
                     card: matches!(declared.intent, Intent::Card(_)),
                     card_family: card_family.as_ref(),
                     card_render_class: matches!(declared.intent, Intent::Card(_))
-                        .then_some(envelope.manifest.render_class),
+                        .then_some(envelope.manifest().render_class),
                 };
                 let derived = derive_batch(
                     images,
@@ -1795,23 +2204,23 @@ fn verify_upload(
     }
 
     check_pow(envelope, service, findings);
-    check_serial(envelope, service, &upload.body, findings);
+    check_serial(upload, service, findings);
 }
 
 /// The reproduced images one upload names, in its manifest's order.
 fn select_images(
-    envelope: &Envelope,
+    manifest: &BatchManifest,
     reproduced: &[ReproducedImage],
     findings: &mut Findings,
 ) -> Option<Vec<usize>> {
-    if envelope.manifest.images.is_empty() {
+    if manifest.images.is_empty() {
         findings.fail("the upload names no image");
         return None;
     }
     let mut used = vec![false; reproduced.len()];
-    let mut selected = Vec::with_capacity(envelope.manifest.images.len());
+    let mut selected = Vec::with_capacity(manifest.images.len());
     let mut last: Option<usize> = None;
-    for (position, recorded) in envelope.manifest.images.iter().enumerate() {
+    for (position, recorded) in manifest.images.iter().enumerate() {
         let matching: Vec<usize> = reproduced
             .iter()
             .enumerate()
@@ -1859,19 +2268,19 @@ impl ReproducedImage {
 }
 
 fn check_images(
-    envelope: &Envelope,
+    envelope: &UploadEnvelope,
     expected: &BatchManifest,
     images: &[&ReproducedImage],
     service: &Service<'_>,
     findings: &mut Findings,
 ) {
-    if let Err(error) = service
-        .bodies
-        .at(envelope.manifest.community_snapshot_version)
-    {
+    let manifest = envelope.manifest();
+    let manifest_bytes = envelope.manifest_bytes();
+    let blobs = envelope.blobs();
+    if let Err(error) = service.bodies.at(manifest.community_snapshot_version) {
         findings.fail(format!(
             "the manifest names community snapshot {}: {error}; --data has up to {}",
-            envelope.manifest.community_snapshot_version,
+            manifest.community_snapshot_version,
             service.bodies.current_version()
         ));
     }
@@ -1895,20 +2304,19 @@ fn check_images(
                 kind: BlobKind::Samples,
             })
             .collect(),
-        nonce: envelope.nonce,
+        nonce: envelope.nonce(),
     };
     match service.module.build_manifest(&request) {
         Ok(response) => {
-            if response.manifest_bytes == envelope.manifest_bytes && envelope.manifest == *expected
-            {
+            if response.manifest_bytes == manifest_bytes && manifest == expected {
                 findings.note("  manifest: reproduced and declared fields match, byte for byte");
             } else {
                 findings.fail(format!(
                     "the manifest does not match the reproduced and declared manifest ({} bytes, {} expected)",
-                    envelope.manifest_bytes.len(),
+                    manifest_bytes.len(),
                     response.manifest_bytes.len()
                 ));
-                let differences = manifest_differences(&envelope.manifest, expected);
+                let differences = manifest_differences(manifest, expected);
                 for difference in differences {
                     findings.fail(format!("manifest: {difference}"));
                 }
@@ -1921,8 +2329,8 @@ fn check_images(
         }
     }
 
-    let mut blobs_match = envelope.blobs.len() == images.len();
-    for (index, (site_blob, ours)) in envelope.blobs.iter().zip(images).enumerate() {
+    let mut blobs_match = blobs.len() == images.len();
+    for (index, (site_blob, ours)) in blobs.iter().zip(images).enumerate() {
         if site_blob != &ours.blob {
             blobs_match = false;
             findings.fail(format!(
@@ -1933,7 +2341,7 @@ fn check_images(
     if blobs_match {
         findings.note(format!(
             "  blobs: {} of {} reproduced byte for byte",
-            envelope.blobs.len(),
+            blobs.len(),
             images.len()
         ));
     }
@@ -2165,19 +2573,18 @@ fn webauthn_line(service: &Service<'_>, algorithm: SignatureAlgorithm) -> String
     )
 }
 
-fn check_pow(envelope: &Envelope, service: &Service<'_>, findings: &mut Findings) {
-    let n_images = u32::try_from(envelope.manifest.images.len()).unwrap_or(u32::MAX);
-    match verify_pow(
-        &envelope.pow_challenge(),
-        n_images,
-        &service.pow,
-        &envelope.pow,
-    ) {
+fn check_pow(envelope: &UploadEnvelope, service: &Service<'_>, findings: &mut Findings) {
+    let n_images = u32::try_from(envelope.manifest().images.len()).unwrap_or(u32::MAX);
+    let pow = match envelope {
+        UploadEnvelope::V5(envelope) => &envelope.pow,
+        UploadEnvelope::V4(envelope) => &envelope.pow,
+    };
+    match verify_pow(&envelope.pow_challenge(), n_images, &service.pow, pow) {
         Ok(()) => {
             let bits = service.pow.difficulty_bits(n_images).unwrap_or(0);
             findings.note(format!(
                 "  proof of work: {} of {} sub-puzzles verified at {bits} leading zero bits",
-                envelope.pow.iter().count(),
+                pow.iter().count(),
                 looklab_upload::POW_K
             ));
         }
@@ -2185,23 +2592,29 @@ fn check_pow(envelope: &Envelope, service: &Service<'_>, findings: &mut Findings
     }
 }
 
-fn check_serial(envelope: &Envelope, service: &Service<'_>, body: &[u8], findings: &mut Findings) {
+fn check_serial(upload: &ParsedUpload, service: &Service<'_>, findings: &mut Findings) {
     let mut candidates = vec![(None, None)];
     for &(name, serial) in service.serials {
         candidates.push((Some(name), Some(serial)));
     }
     let mut matched = None;
     for (name, serial) in &candidates {
-        let parts = EnvelopeParts {
-            nonce: envelope.nonce,
-            send_manifest: &envelope.send_manifest,
-            manifest: &envelope.manifest,
-            assertion: &envelope.assertion,
-            pow: &envelope.pow,
-            serial: *serial,
-            blobs: &envelope.blobs,
+        let bytes = match &upload.envelope {
+            UploadEnvelope::V5(envelope) => {
+                let parts = EnvelopeParts {
+                    nonce: envelope.nonce,
+                    send_manifest: &envelope.send_manifest,
+                    manifest: &envelope.manifest,
+                    session_signature: &envelope.session_signature,
+                    pow: &envelope.pow,
+                    serial: *serial,
+                    blobs: &envelope.blobs,
+                };
+                encode_envelope(&parts)
+            }
+            UploadEnvelope::V4(envelope) => encode_envelope_v4(envelope, *serial),
         };
-        if encode_envelope(&parts).as_slice() == body {
+        if bytes.as_slice() == upload.body {
             matched = Some(*name);
             break;
         }
@@ -2212,6 +2625,86 @@ fn check_serial(envelope: &Envelope, service: &Service<'_>, body: &[u8], finding
             findings.note(format!("  serial: matches the EXIF serial of {name}"));
         }
         None => findings.fail("the serial matches no input file's EXIF serial"),
+    }
+}
+
+/// Re-encodes a version-4 envelope, which only `verify-payload` still reads.
+fn encode_envelope_v4(envelope: &EnvelopeV4, serial: Option<&UploadSerial>) -> Vec<u8> {
+    let send_manifest_bytes = canonical_send_manifest_bytes(&envelope.send_manifest);
+    let manifest_bytes = canonical_manifest_bytes(&envelope.manifest);
+    let mut out = Vec::new();
+    out.extend_from_slice(&looklab_upload::MAGIC);
+    out.extend_from_slice(&VERSION_V4.to_le_bytes());
+    out.extend_from_slice(envelope.nonce.as_bytes());
+    out.extend_from_slice(&(send_manifest_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&send_manifest_bytes);
+    out.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&manifest_bytes);
+    let assertion = &envelope.assertion;
+    out.push(assertion.credential_id.len() as u8);
+    out.extend_from_slice(&assertion.credential_id);
+    for part in [
+        &assertion.authenticator_data,
+        &assertion.client_data_json,
+        &assertion.signature,
+    ] {
+        out.extend_from_slice(&(part.len() as u16).to_le_bytes());
+        out.extend_from_slice(part);
+    }
+    out.push(looklab_upload::POW_K as u8);
+    for solution in envelope.pow.iter() {
+        out.extend_from_slice(&solution.to_le_bytes());
+    }
+    match serial {
+        Some(serial) => serial.write_envelope_field(&mut out),
+        None => out.push(0),
+    }
+    out.extend_from_slice(&(envelope.blobs.len() as u16).to_le_bytes());
+    for blob in &envelope.blobs {
+        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        out.extend_from_slice(blob);
+    }
+    out
+}
+
+fn verify_session_signature(
+    challenge: Challenge,
+    key: SessionPublicKey,
+    signature: &SessionSignature,
+    what: &str,
+    findings: &mut Findings,
+) -> bool {
+    let verifying_key = match VerifyingKey::from_sec1_bytes(key.as_bytes()) {
+        Ok(key) => key,
+        Err(error) => {
+            findings.fail(format!(
+                "{what}: the session public key is not a P-256 point: {error}"
+            ));
+            return false;
+        }
+    };
+    let signature = match Signature::from_slice(signature.as_bytes()) {
+        Ok(signature) => signature,
+        Err(error) => {
+            findings.fail(format!(
+                "{what}: the session signature is not a 64-byte ECDSA P-256 signature: {error}"
+            ));
+            return false;
+        }
+    };
+    match verifying_key.verify(challenge.as_bytes(), &signature) {
+        Ok(()) => {
+            findings.note(format!(
+                "  session signature: {what} verifies against the certified key"
+            ));
+            true
+        }
+        Err(_) => {
+            findings.fail(format!(
+                "{what}: the session signature is not by the certified session key"
+            ));
+            false
+        }
     }
 }
 
@@ -2271,34 +2764,20 @@ fn undecodable(name: &str, failure: &ModuleFailure) -> String {
     }
 }
 
-fn record_credential(
+fn record_session(
     state: &mut Option<VerifyState>,
-    credentials: &[(String, Vec<u8>)],
+    session: &RunSession,
     state_path: &Path,
     origin: &Origin,
     rp_id: &str,
     findings: &mut Findings,
 ) -> Result<()> {
-    let Some((_, first)) = credentials.first() else {
+    let Some(credential_id) = &session.credential_id else {
         return Ok(());
     };
-    let id = hex(first);
-    for (label, credential) in &credentials[1..] {
-        if credential != first {
-            findings.fail(format!(
-                "the credential id differs between uploads: {label} carries {}",
-                hex(credential)
-            ));
-            return Ok(());
-        }
-    }
-    let existing = state.as_ref().and_then(|state| {
-        state
-            .credentials
-            .iter()
-            .find(|record| record.origin == origin.0 && record.rp_id == rp_id)
-    });
-    let record = existing.is_none();
+    let id = hex(credential_id);
+    let existing = state.as_ref().and_then(|state| state.record(origin, rp_id));
+    let is_new = existing.is_none();
     findings.note("");
     match existing {
         None => findings.note(format!(
@@ -2318,19 +2797,52 @@ fn record_credential(
             return Ok(());
         }
     }
-    if record && findings.status() != Status::Fail {
-        let state = state.get_or_insert_with(VerifyState::default);
+    let public_key = session.public_key.map(SessionPublicKey::to_base64url);
+    let token_hash = session
+        .token
+        .as_ref()
+        .map(|token| hex(&sha256(token.as_bytes())));
+    if let Some(public_key) = &public_key {
+        findings.note(format!(
+            "session public key: {public_key} recorded in {} for this sign-in",
+            state_path.display()
+        ));
+    }
+    if let Some(token_hash) = &token_hash {
+        findings.note(format!(
+            "session token: SHA-256 {token_hash} recorded in {} for this sign-in",
+            state_path.display()
+        ));
+    }
+    if findings.status() == Status::Fail {
+        return Ok(());
+    }
+    let state = state.get_or_insert_with(VerifyState::default);
+    if is_new {
         state.credentials.push(CredentialRecord {
             rp_id: rp_id.to_owned(),
             origin: origin.0.clone(),
             credential_id: id,
+            public_key: public_key.clone(),
+            session_token_sha256: token_hash.clone(),
         });
-        state
-            .credentials
-            .sort_by(|a, b| (&a.rp_id, &a.origin).cmp(&(&b.rp_id, &b.origin)));
-        let json = serde_json::to_string_pretty(state).context("serialising the state file")?;
-        crate::write(state_path, json.as_bytes())?;
+    } else if let Some(record) = state
+        .credentials
+        .iter_mut()
+        .find(|record| record.origin == origin.0 && record.rp_id == rp_id)
+    {
+        if public_key.is_some() {
+            record.public_key = public_key;
+        }
+        if token_hash.is_some() {
+            record.session_token_sha256 = token_hash;
+        }
     }
+    state
+        .credentials
+        .sort_by(|a, b| (&a.rp_id, &a.origin).cmp(&(&b.rp_id, &b.origin)));
+    let json = serde_json::to_string_pretty(state).context("serialising the state file")?;
+    crate::write(state_path, json.as_bytes())?;
     Ok(())
 }
 
@@ -2388,13 +2900,33 @@ impl VerifyState {
         }
         Ok(Some(state))
     }
+
+    fn record(&self, origin: &Origin, rp_id: &str) -> Option<&CredentialRecord> {
+        self.credentials
+            .iter()
+            .find(|record| record.origin == origin.0 && record.rp_id == rp_id)
+    }
 }
 
-#[derive(Debug, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 struct CredentialRecord {
     rp_id: String,
     origin: String,
     credential_id: String,
+    /// The 65-byte session public key the last recorded sign-in certified.
+    #[serde(default)]
+    public_key: Option<String>,
+    /// SHA-256 of the session token the last recorded sign-in issued.
+    #[serde(default)]
+    session_token_sha256: Option<String>,
+}
+
+impl CredentialRecord {
+    fn session_key(&self) -> Option<SessionPublicKey> {
+        self.public_key
+            .as_deref()
+            .and_then(SessionPublicKey::from_base64url)
+    }
 }
 
 struct ModuleHost {
@@ -2626,11 +3158,6 @@ struct HarResponseContent {
     encoding: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct UploadStatus {
-    status_token: String,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HarRequest {
@@ -2728,47 +3255,311 @@ fn audit_request(
     request: &HarRequest,
     class: RequestClass,
     service: &Service<'_>,
+    auth: &mut AuthExpectation,
+    session: Option<SessionPublicKey>,
     findings: &mut Findings,
-    credentials: &mut Vec<(String, Vec<u8>)>,
 ) {
     for header in &request.headers {
-        if class == RequestClass::SessionStatus && header.name.eq_ignore_ascii_case("authorization")
-        {
-            continue;
-        }
-        if !is_browser_header(&header.name) {
+        let name = header.name.to_ascii_lowercase();
+        let pinned = (name == "authorization" && class.carries_session_token())
+            || (name == "x-looklab-signature" && class.signs_header());
+        if !pinned && !is_browser_header(&header.name) {
             findings.review(format!(
                 "request {} {} carries header {:?}: {:?}",
                 request.method, request.url, header.name, header.value
             ));
         }
     }
+    if class.carries_session_token() {
+        audit_authorization(request, class, auth, findings);
+    }
     match class {
-        RequestClass::Nonce | RequestClass::Status | RequestClass::SessionStatus => {
-            match request.body() {
-                Ok(body) if body.is_empty() => {}
-                Ok(body) => findings.fail(format!(
-                    "request {} {} carries a body, but this endpoint takes none: {:?}",
-                    request.method,
-                    request.url,
-                    String::from_utf8_lossy(&body)
-                )),
-                Err(error) => findings.fail(format!(
-                    "request {} {} body: {error}",
-                    request.method, request.url
-                )),
-            }
-        }
-        RequestClass::Session => audit_session(request, service, findings),
+        RequestClass::Nonce
+        | RequestClass::SessionRead
+        | RequestClass::SessionStatus
+        | RequestClass::SessionRevoke
+        | RequestClass::ModQueue
+        | RequestClass::ModProposal => audit_bodyless(request, findings),
+        RequestClass::Session => audit_sign_in(request, service, findings),
+        RequestClass::Withdraw => audit_withdraw(request, findings),
+        RequestClass::ModDecision
+        | RequestClass::ModLook
+        | RequestClass::ModBlock
+        | RequestClass::ModMessage => audit_json_action(request, findings),
         RequestClass::RegisterStart => {
             audit_registration(request, &["display_handle"], findings);
         }
         RequestClass::RegisterFinish => {
             audit_registration(request, &["handle", "credential"], findings);
         }
-        RequestClass::ManualWithdrawal => audit_withdrawal(request, service, findings, credentials),
+        RequestClass::ManualWithdrawal => audit_withdrawal(request, service, session, findings),
         RequestClass::ManualSummary => audit_manual_summary(request, service, findings),
         RequestClass::Upload | RequestClass::ManualConfirmation | RequestClass::Unexpected => {}
+    }
+}
+
+fn audit_authorization(
+    request: &HarRequest,
+    class: RequestClass,
+    auth: &mut AuthExpectation,
+    findings: &mut Findings,
+) {
+    let mut headers = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("authorization"));
+    let Some(header) = headers.next() else {
+        if class == RequestClass::Upload
+            && let Ok(body) = request.body()
+            && peek_version(&body) == Some(VERSION_V4)
+        {
+            findings.note("  v4 upload: superseded protocol, no session token");
+            return;
+        }
+        findings.fail(format!(
+            "request {} {} carries no Authorization: Bearer token",
+            request.method, request.url
+        ));
+        return;
+    };
+    if headers.next().is_some() {
+        findings.fail(format!(
+            "request {} {} carries more than one Authorization header",
+            request.method, request.url
+        ));
+        return;
+    }
+    let Some(value) = header.value.strip_prefix("Bearer ") else {
+        findings.fail(format!(
+            "request {} {} Authorization is not a Bearer token",
+            request.method, request.url
+        ));
+        return;
+    };
+    let Some(token) = StatusToken::from_base64url(value) else {
+        findings.fail(format!(
+            "request {} {} carries a Bearer token that is not 43 base64url characters decoding to 32 bytes",
+            request.method, request.url
+        ));
+        return;
+    };
+    findings.session_token = true;
+    let token = token.as_str();
+    if let Some(expected) = &auth.expected {
+        if token != expected {
+            findings.fail(format!(
+                "request {} {} carries a session token other than the one recorded at sign-in",
+                request.method, request.url
+            ));
+        }
+    } else if let Some(pinned) = &auth.pinned_hash {
+        if &hex(&sha256(token.as_bytes())) != pinned {
+            findings.fail(format!(
+                "request {} {} carries a session token whose SHA-256 differs from the value pinned in the state file",
+                request.method, request.url
+            ));
+        }
+    } else {
+        match &auth.seen {
+            None => {
+                if !auth.pinned_reviewed {
+                    findings.review(format!(
+                        "the session token first seen at {} {} has no recorded issue and no pinned hash; review it and pin it by running again",
+                        request.method, request.url
+                    ));
+                    auth.pinned_reviewed = true;
+                }
+                auth.seen = Some(token.to_owned());
+            }
+            Some(seen) if seen == token => {}
+            Some(_) => findings.fail(format!(
+                "request {} {} carries a session token other than the first token in the HAR",
+                request.method, request.url
+            )),
+        }
+    }
+    if class.signs_header() {
+        audit_header_signature(request, findings);
+    }
+}
+
+fn audit_header_signature(request: &HarRequest, findings: &mut Findings) {
+    let mut headers = request
+        .headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("x-looklab-signature"));
+    let Some(header) = headers.next() else {
+        findings.fail(format!(
+            "request {} {} carries no X-Looklab-Signature header",
+            request.method, request.url
+        ));
+        return;
+    };
+    if headers.next().is_some() {
+        findings.fail(format!(
+            "request {} {} carries more than one X-Looklab-Signature header",
+            request.method, request.url
+        ));
+        return;
+    }
+    if SessionSignature::from_base64url(&header.value).is_none() {
+        findings.fail(format!(
+            "request {} {} X-Looklab-Signature is not 64 base64url bytes",
+            request.method, request.url
+        ));
+    }
+}
+
+fn audit_bodyless(request: &HarRequest, findings: &mut Findings) {
+    match request.body() {
+        Ok(body) if body.is_empty() => {}
+        Ok(body) => findings.fail(format!(
+            "request {} {} carries a body, but this endpoint takes none: {:?}",
+            request.method,
+            request.url,
+            String::from_utf8_lossy(&body)
+        )),
+        Err(error) => findings.fail(format!(
+            "request {} {} body: {error}",
+            request.method, request.url
+        )),
+    }
+}
+
+fn audit_nonce_and_signature(
+    object: &serde_json::Map<String, serde_json::Value>,
+    request: &HarRequest,
+    findings: &mut Findings,
+) {
+    let Some(nonce) = object.get("nonce").and_then(serde_json::Value::as_str) else {
+        findings.fail(format!(
+            "request {} {} body has no nonce",
+            request.method, request.url
+        ));
+        return;
+    };
+    match decode_url_field(nonce)
+        .ok()
+        .and_then(|bytes| Nonce::from_slice(&bytes))
+    {
+        Some(_) => {}
+        None => findings.fail(format!(
+            "request {} {} body's nonce is not a 32-byte base64url value",
+            request.method, request.url
+        )),
+    }
+    let Some(signature) = object
+        .get("session_signature")
+        .and_then(serde_json::Value::as_str)
+    else {
+        findings.fail(format!(
+            "request {} {} body has no session_signature",
+            request.method, request.url
+        ));
+        return;
+    };
+    if SessionSignature::from_base64url(signature).is_none() {
+        findings.fail(format!(
+            "request {} {} body's session_signature is not 64 base64url bytes",
+            request.method, request.url
+        ));
+    }
+}
+
+fn audit_json_action(request: &HarRequest, findings: &mut Findings) {
+    let body = match request.body() {
+        Ok(body) => body,
+        Err(error) => {
+            findings.fail(format!(
+                "request {} {} body: {error}",
+                request.method, request.url
+            ));
+            return;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            findings.fail(format!(
+                "request {} {} body is not JSON: {error}",
+                request.method, request.url
+            ));
+            return;
+        }
+    };
+    let Some(object) = value.as_object() else {
+        findings.fail(format!(
+            "request {} {} body is not a JSON object",
+            request.method, request.url
+        ));
+        return;
+    };
+    audit_nonce_and_signature(object, request, findings);
+}
+
+fn audit_withdraw(request: &HarRequest, findings: &mut Findings) {
+    let body = match request.body() {
+        Ok(body) => body,
+        Err(error) => {
+            findings.fail(format!(
+                "request {} {} body: {error}",
+                request.method, request.url
+            ));
+            return;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            findings.fail(format!(
+                "request {} {} body is not JSON: {error}",
+                request.method, request.url
+            ));
+            return;
+        }
+    };
+    let Some(object) = value.as_object() else {
+        findings.fail(format!(
+            "request {} {} body is not a JSON object",
+            request.method, request.url
+        ));
+        return;
+    };
+    for key in object.keys() {
+        if !["nonce", "session_signature", "contribution_ids"].contains(&key.as_str()) {
+            findings.fail(format!(
+                "request {} {} body carries an unaccounted key {key:?}",
+                request.method, request.url
+            ));
+        }
+    }
+    audit_nonce_and_signature(object, request, findings);
+    let Some(ids) = object
+        .get("contribution_ids")
+        .and_then(serde_json::Value::as_array)
+    else {
+        findings.fail(format!(
+            "request {} {} body has no contribution_ids array",
+            request.method, request.url
+        ));
+        return;
+    };
+    if ids.is_empty() {
+        findings.fail(format!(
+            "request {} {} body's contribution_ids is empty",
+            request.method, request.url
+        ));
+    }
+    for id in ids {
+        if !id
+            .as_str()
+            .is_some_and(|text| !text.is_empty() && text.len() <= 128)
+        {
+            findings.fail(format!(
+                "request {} {} body's contribution_ids has a non-string or overlong id",
+                request.method, request.url
+            ));
+        }
     }
 }
 
@@ -2814,58 +3605,7 @@ fn audit_manual_summary(request: &HarRequest, service: &Service<'_>, findings: &
     ));
 }
 
-fn audit_session_status(request: &HarRequest, har: &Har, origin: &Origin, findings: &mut Findings) {
-    let mut headers = request
-        .headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("authorization"));
-    let token = headers
-        .next()
-        .and_then(|header| header.value.strip_prefix("Bearer "))
-        .and_then(StatusToken::from_base64url);
-    let Some(token) = token else {
-        findings.fail("session restoration requires Authorization: Bearer with a 32-byte base64url status token");
-        return;
-    };
-    if headers.next().is_some() {
-        findings.fail("session restoration carries multiple Authorization headers");
-    }
-    for entry in &har.log.entries {
-        if classify(&entry.request, origin) != RequestClass::Upload {
-            continue;
-        }
-        let Some(content) = entry.response.as_ref().map(|response| &response.content) else {
-            continue;
-        };
-        let Some(text) = &content.text else {
-            continue;
-        };
-        let bytes = if content.encoding.as_deref() == Some("base64") {
-            decode_base64(text)
-        } else {
-            Ok(text.as_bytes().to_vec())
-        };
-        let uploaded = bytes
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<UploadStatus>(&bytes).ok());
-        if let Some(uploaded) = uploaded
-            && StatusToken::from_base64url(&uploaded.status_token).as_ref() != Some(&token)
-        {
-            findings.fail("session restoration status token differs from the upload response");
-        }
-    }
-}
-
-const SESSION_FIELDS: &[&str] = &[
-    "nonce",
-    "credential_id",
-    "authenticator_data",
-    "client_data_json",
-    "signature",
-    "pow",
-];
-
-fn audit_session(request: &HarRequest, service: &Service<'_>, findings: &mut Findings) {
+fn audit_sign_in(request: &HarRequest, service: &Service<'_>, findings: &mut Findings) {
     let body = match request.body() {
         Ok(body) => body,
         Err(error) => {
@@ -2876,107 +3616,37 @@ fn audit_session(request: &HarRequest, service: &Service<'_>, findings: &mut Fin
             return;
         }
     };
-    let value: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(value) => value,
+    let fields = match decode_sign_in(&body) {
+        Ok(fields) => fields,
         Err(error) => {
             findings.fail(format!(
-                "request {} {} body is not JSON: {error}",
+                "request {} {}: {error}",
                 request.method, request.url
             ));
             return;
         }
     };
-    let Some(object) = value.as_object() else {
-        findings.fail(format!(
-            "request {} {} body is not a JSON object",
-            request.method, request.url
-        ));
-        return;
-    };
-    for key in object.keys() {
-        if !SESSION_FIELDS.contains(&key.as_str()) {
-            findings.fail(format!(
-                "request {} {} body carries an unaccounted key {key:?}",
-                request.method, request.url
-            ));
-        }
-    }
-    let field = |name: &str| object.get(name).and_then(serde_json::Value::as_str);
-    let mut decoded = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for (slot, name) in decoded.iter_mut().zip([
-        "credential_id",
-        "authenticator_data",
-        "client_data_json",
-        "signature",
-    ]) {
-        let Some(text) = field(name) else {
-            findings.fail(format!(
-                "request {} {} body has no {name}",
-                request.method, request.url
-            ));
-            return;
-        };
-        match decode_url_field(text) {
-            Ok(bytes) => *slot = bytes,
-            Err(error) => {
-                findings.fail(format!(
-                    "request {} {} body's {name} is not base64url: {error}",
-                    request.method, request.url
-                ));
-                return;
-            }
-        }
-    }
-    if let Some(pow) = object.get("pow")
-        && !pow.as_array().is_some_and(|values| {
-            values.len() == looklab_upload::POW_K && values.iter().all(serde_json::Value::is_u64)
-        })
+    if request
+        .headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case("authorization"))
     {
         findings.fail(format!(
-            "request {} {} body's pow is not {POW_K} unsigned integers",
-            request.method,
-            request.url,
-            POW_K = looklab_upload::POW_K
-        ));
-    }
-    let Some(nonce_text) = field("nonce") else {
-        findings.fail(format!(
-            "request {} {} body has no nonce",
+            "request {} {} mints a session token and must not carry an Authorization header",
             request.method, request.url
         ));
-        return;
-    };
-    let nonce = match decode_url_field(nonce_text)
-        .ok()
-        .and_then(|bytes| Nonce::from_slice(&bytes))
-    {
-        Some(nonce) => nonce,
-        None => {
-            findings.fail(format!(
-                "request {} {} body's nonce is not a 32-byte base64url value",
-                request.method, request.url
-            ));
-            return;
-        }
-    };
-    let [
-        credential_id,
-        authenticator_data,
-        client_data_json,
-        signature,
-    ] = decoded;
-    let assertion = WebAuthnAssertion {
-        credential_id,
-        authenticator_data,
-        client_data_json,
-        signature,
-    };
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, b""));
+    }
+    let sign_in = sign_in_from_fields(fields);
+    findings.note(format!(
+        "  sign-in: credential {}, session public key {}",
+        hex(&sign_in.credential_id),
+        sign_in.public_key.to_base64url()
+    ));
     check_assertion(
-        &assertion,
+        &sign_in.assertion,
         service,
-        challenge,
-        "H(nonce ‖ H(looklab-request-v1:session:))",
+        sign_in.challenge,
+        "H(nonce ‖ H(looklab-request-v1:session:) ‖ session public key)",
         findings,
     );
 }
@@ -3185,12 +3855,54 @@ enum RequestClass {
     ManualConfirmation,
     ManualWithdrawal,
     ManualSummary,
-    Status,
     Session,
+    SessionRead,
     SessionStatus,
+    SessionRevoke,
+    Withdraw,
+    ModQueue,
+    ModProposal,
+    ModDecision,
+    ModLook,
+    ModBlock,
+    ModMessage,
     RegisterStart,
     RegisterFinish,
     Unexpected,
+}
+
+impl RequestClass {
+    /// Routes that present the session token in `Authorization`.
+    fn carries_session_token(self) -> bool {
+        matches!(
+            self,
+            Self::Upload
+                | Self::ManualConfirmation
+                | Self::ManualWithdrawal
+                | Self::SessionRead
+                | Self::SessionStatus
+                | Self::SessionRevoke
+                | Self::Withdraw
+                | Self::ModQueue
+                | Self::ModProposal
+                | Self::ModDecision
+                | Self::ModLook
+                | Self::ModBlock
+                | Self::ModMessage
+        )
+    }
+
+    /// Bodyless routes that carry their signature in `X-Looklab-Signature`.
+    fn signs_header(self) -> bool {
+        matches!(
+            self,
+            Self::SessionRead
+                | Self::SessionStatus
+                | Self::SessionRevoke
+                | Self::ModQueue
+                | Self::ModProposal
+        )
+    }
 }
 
 fn classify(request: &HarRequest, origin: &Origin) -> RequestClass {
@@ -3209,11 +3921,20 @@ fn classify(request: &HarRequest, origin: &Origin) -> RequestClass {
         ("POST", MANUAL_CONFIRMATION_PATH) => RequestClass::ManualConfirmation,
         ("POST", MANUAL_WITHDRAWAL_PATH) => RequestClass::ManualWithdrawal,
         ("POST", SESSION_PATH) => RequestClass::Session,
-        ("GET", SESSION_PATH) => RequestClass::SessionStatus,
+        ("GET", SESSION_PATH) => RequestClass::SessionRead,
+        ("GET", SESSION_STATUS_PATH) => RequestClass::SessionStatus,
+        ("POST", SESSION_REVOKE_PATH) => RequestClass::SessionRevoke,
+        ("DELETE", SESSION_PATH) => RequestClass::SessionRevoke,
+        ("POST", WITHDRAW_PATH) => RequestClass::Withdraw,
+        ("GET", MOD_QUEUE_PATH) => RequestClass::ModQueue,
+        ("GET", path) if mod_proposal_id(path).is_some() => RequestClass::ModProposal,
+        ("POST", MOD_DECISION_PATH) => RequestClass::ModDecision,
+        ("POST", path) if mod_look_action(path).is_some() => RequestClass::ModLook,
+        ("POST", MOD_BLOCK_PATH) => RequestClass::ModBlock,
+        ("POST", MOD_MESSAGE_PATH) => RequestClass::ModMessage,
         ("POST", REGISTER_START_PATH) => RequestClass::RegisterStart,
         ("POST", REGISTER_FINISH_PATH) => RequestClass::RegisterFinish,
         ("GET", path) if manual_summary_camera(path).is_some() => RequestClass::ManualSummary,
-        ("GET", path) if status_token(path).is_some() => RequestClass::Status,
         _ => RequestClass::Unexpected,
     }
 }
@@ -3224,9 +3945,14 @@ fn manual_summary_camera(path: &str) -> Option<&str> {
     (!make.is_empty() && !model.is_empty() && !model.contains('/')).then_some(camera)
 }
 
-fn status_token(path: &str) -> Option<&str> {
-    let token = path.strip_prefix(STATUS_PREFIX)?;
-    (!token.is_empty() && !token.contains('/')).then_some(token)
+fn mod_proposal_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix(MOD_PROPOSAL_PREFIX)?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+fn mod_look_action(path: &str) -> Option<&str> {
+    let action = path.strip_prefix(MOD_LOOK_PREFIX)?;
+    (!action.is_empty() && !action.contains('/')).then_some(action)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
