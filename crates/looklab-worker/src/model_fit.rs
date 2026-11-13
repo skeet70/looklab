@@ -3253,7 +3253,7 @@ fn diagnostic_digest(
     input: &str,
     options: &str,
     snapshot_version: u64,
-    transform: &[u8],
+    transform: Option<&[u8]>,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(base.as_bytes());
@@ -3263,7 +3263,13 @@ fn diagnostic_digest(
     hasher.update([0]);
     hasher.update(options.as_bytes());
     hasher.update([0]);
-    hasher.update(Sha256::digest(transform));
+    match transform {
+        Some(bytes) => {
+            hasher.update([1]);
+            hasher.update(Sha256::digest(bytes));
+        }
+        None => hasher.update([0]),
+    }
     db::hex(&hasher.finalize())
 }
 
@@ -3278,7 +3284,7 @@ fn diagnostic_fingerprint(
     input: &HierInput,
     options: &HierOptions,
     member: &ScopeMember,
-    transform: &[u8],
+    transform: Option<&[u8]>,
     snapshot_version: u64,
 ) -> Result<String> {
     let mut partitions = BTreeMap::new();
@@ -3459,7 +3465,11 @@ async fn fit_diagnostic(
         Vec::new(),
         BodyPin::Free,
     );
-    let transform = TransformDir::new(&config.transforms).snapshot(&member.body)?;
+    // A body without a transform file is reported elsewhere; the diagnostic
+    // fingerprint must not turn it into a job failure.
+    let transform = TransformDir::new(&config.transforms)
+        .snapshot(&member.body)
+        .ok();
     let fingerprint = diagnostic_fingerprint(
         &subject,
         &pool,
@@ -3467,7 +3477,7 @@ async fn fit_diagnostic(
         &input,
         &options,
         member,
-        &transform,
+        transform.as_deref(),
         snapshot_version,
     )?;
     if diagnostic_unchanged(
@@ -9345,30 +9355,34 @@ mod tests {
 
     #[test]
     fn diagnostic_digest_changes_with_every_input() {
-        let reference = diagnostic_digest("base", "input", "options", 7, b"transform");
+        let reference = diagnostic_digest("base", "input", "options", 7, Some(b"transform"));
         assert_eq!(
             reference,
-            diagnostic_digest("base", "input", "options", 7, b"transform")
+            diagnostic_digest("base", "input", "options", 7, Some(b"transform"))
         );
         assert_ne!(
             reference,
-            diagnostic_digest("other", "input", "options", 7, b"transform")
+            diagnostic_digest("other", "input", "options", 7, Some(b"transform"))
         );
         assert_ne!(
             reference,
-            diagnostic_digest("base", "other", "options", 7, b"transform")
+            diagnostic_digest("base", "other", "options", 7, Some(b"transform"))
         );
         assert_ne!(
             reference,
-            diagnostic_digest("base", "input", "other", 7, b"transform")
+            diagnostic_digest("base", "input", "other", 7, Some(b"transform"))
         );
         assert_ne!(
             reference,
-            diagnostic_digest("base", "input", "options", 8, b"transform")
+            diagnostic_digest("base", "input", "options", 8, Some(b"transform"))
         );
         assert_ne!(
             reference,
-            diagnostic_digest("base", "input", "options", 7, b"other")
+            diagnostic_digest("base", "input", "options", 7, Some(b"other"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "options", 7, None)
         );
     }
 
