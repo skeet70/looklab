@@ -2517,6 +2517,45 @@ async fn editor_exports_change_no_fit_input_or_reputation() {
 }
 
 #[tokio::test]
+async fn an_editor_export_never_represents_a_camera_image_in_duplicate_merging() {
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 1,
+        samples_per_image: 200,
+        ..SynthConfig::default()
+    });
+    let credential = add_credential(worker, "new", 0.5).await;
+    let mut editor = metadata(0);
+    editor.software = Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    let (_, editor_rows) =
+        insert_intake_contribution(worker, &credential, &dataset, &[(0, editor)], 100).await;
+    let (_, camera_rows) =
+        insert_intake_contribution(worker, &credential, &dataset, &[(0, metadata(0))], 200).await;
+    // A row that bypassed intake is still excluded by the merge's own evidence.
+    sqlx::query(
+        "UPDATE contribution_images SET status = 'pending', status_reason = NULL WHERE id = ?",
+    )
+    .bind(editor_rows[0].0.as_str())
+    .execute(worker.pool())
+    .await
+    .expect("bypass intake status");
+
+    looklab_worker::duplicates::run(worker.pool())
+        .await
+        .expect("duplicates");
+    assert_eq!(
+        image_field(worker, &camera_rows[0].0, "duplicate_of").await,
+        None
+    );
+    assert_eq!(
+        image_field(worker, &editor_rows[0].0, "duplicate_of").await,
+        None
+    );
+}
+
+#[tokio::test]
 async fn deferred_serial_links_still_merge_colour_identity() {
     let fixture = fixture().await;
     let worker = &fixture.worker;
