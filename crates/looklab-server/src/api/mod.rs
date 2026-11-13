@@ -21,7 +21,8 @@ use looklab_upload::{
     Challenge, ManifestHash, Nonce, RequestDomain, SessionSignature, bind, request_digest,
 };
 
-use crate::api::auth::{ActingCredential, SessionAuth};
+use crate::api::auth::{ActingCredential, MAX_SIGNATURE_SKEW_SECONDS, SessionAuth};
+use crate::db::now_unix;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::rate_limit::{Action, RateKey};
 use crate::state::AppState;
@@ -54,12 +55,12 @@ pub(crate) async fn authorize_digest(
     digest: &ManifestHash,
 ) -> ApiResult<ActingCredential> {
     let nonce = decode_nonce(nonce)?;
+    let challenge = Challenge::new(&nonce, digest);
+    let actor = session.authorize(challenge.as_bytes(), signature).await?;
     consume_nonce(state, &nonce).await?;
     if !state.rate_limiter.check(&RateKey::GlobalSigned) {
         return Err(ApiError::new(ErrorCode::RateLimited));
     }
-    let challenge = Challenge::new(&nonce, digest);
-    let actor = session.authorize(challenge.as_bytes(), signature).await?;
     if !state.rate_limiter.check(&RateKey::Action {
         action,
         credential: actor.credential().clone(),
@@ -67,6 +68,34 @@ pub(crate) async fn authorize_digest(
         return Err(ApiError::new(ErrorCode::RateLimited));
     }
     Ok(actor)
+}
+
+/// A bodyless request: its signature covers the method, the path and a Unix
+/// time within [`MAX_SIGNATURE_SKEW_SECONDS`], and it does not extend the idle
+/// expiry.
+pub(crate) async fn authorize_bodyless(
+    session: &SessionAuth,
+    method: &str,
+    path: &str,
+    domain: RequestDomain,
+) -> ApiResult<ActingCredential> {
+    let time = session
+        .header_time()
+        .ok_or_else(|| ApiError::new(ErrorCode::SignatureInvalid))?;
+    if (now_unix() - time).abs() > MAX_SIGNATURE_SKEW_SECONDS {
+        return Err(ApiError::new(ErrorCode::SignatureInvalid));
+    }
+    let time = time.to_string();
+    let digest = request_digest(
+        domain,
+        &bind(&[method.as_bytes(), path.as_bytes(), time.as_bytes()]),
+    );
+    let signature = session
+        .header_signature()
+        .ok_or_else(|| ApiError::new(ErrorCode::SignatureInvalid))?;
+    session
+        .authorize_without_touch(digest.as_bytes(), &signature)
+        .await
 }
 
 /// The same over `bind(parts)` in `domain`.

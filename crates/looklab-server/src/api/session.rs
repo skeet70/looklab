@@ -6,12 +6,13 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use looklab_upload::{RequestDomain, request_digest};
+use looklab_upload::RequestDomain;
 use serde::Serialize;
 
 use crate::api::auth::{self, SessionAuth};
+use crate::api::authorize_bodyless;
 use crate::db::now_unix;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{CredentialId, StatusToken};
@@ -44,10 +45,9 @@ pub async fn session(
 pub async fn restore_session(
     State(state): State<Arc<AppState>>,
     session: SessionAuth,
+    uri: Uri,
 ) -> ApiResult<Response> {
-    let actor = session
-        .authorize_header(request_digest(RequestDomain::SessionRead, &[]).as_bytes())
-        .await?;
+    let actor = authorize_bodyless(&session, "GET", uri.path(), RequestDomain::SessionRead).await?;
     let expires_at: i64 =
         sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token_hash = ?")
             .bind(session.token_hash().as_bytes().as_slice())
@@ -88,10 +88,10 @@ pub struct OwnStatusResponse {
 pub async fn own_status(
     State(state): State<Arc<AppState>>,
     session: SessionAuth,
+    uri: Uri,
 ) -> ApiResult<Response> {
-    let actor = session
-        .authorize_header(request_digest(RequestDomain::ContributionFeed, &[]).as_bytes())
-        .await?;
+    let actor =
+        authorize_bodyless(&session, "GET", uri.path(), RequestDomain::ContributionFeed).await?;
     let activities = store::status_feed(&state.db, actor.credential()).await?;
     Ok(Json(OwnStatusResponse {
         credential: actor.credential().clone(),
@@ -104,10 +104,15 @@ pub async fn own_status(
 pub async fn revoke_session(
     State(state): State<Arc<AppState>>,
     session: SessionAuth,
+    uri: Uri,
 ) -> ApiResult<Response> {
-    session
-        .authorize_header(request_digest(RequestDomain::SessionRevokeOne, &[]).as_bytes())
-        .await?;
+    authorize_bodyless(
+        &session,
+        "DELETE",
+        uri.path(),
+        RequestDomain::SessionRevokeOne,
+    )
+    .await?;
     let mut tx = state.db.begin().await?;
     store::revoke_session(&mut tx, session.token_hash()).await?;
     tx.commit().await?;
@@ -118,10 +123,10 @@ pub async fn revoke_session(
 pub async fn revoke_all_sessions(
     State(state): State<Arc<AppState>>,
     session: SessionAuth,
+    uri: Uri,
 ) -> ApiResult<Response> {
-    let actor = session
-        .authorize_header(request_digest(RequestDomain::SessionRevoke, &[]).as_bytes())
-        .await?;
+    let actor =
+        authorize_bodyless(&session, "POST", uri.path(), RequestDomain::SessionRevoke).await?;
     let mut tx = state.db.begin().await?;
     store::revoke_sessions(&mut tx, actor.credential()).await?;
     tx.commit().await?;

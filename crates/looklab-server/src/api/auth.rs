@@ -27,6 +27,12 @@ use crate::verify::{SignInRequest, verify_assertion};
 /// The header a bodyless request carries its session-key signature in.
 pub(crate) const SIGNATURE_HEADER: &str = "x-looklab-signature";
 
+/// The header a bodyless request carries the signed Unix time in.
+pub(crate) const SIGNATURE_TIME_HEADER: &str = "x-looklab-time";
+
+/// How far a bodyless request's signed time may be from the server clock.
+pub(crate) const MAX_SIGNATURE_SKEW_SECONDS: i64 = 120;
+
 /// How often an authorized request rewrites `last_used_at`.
 const TOUCH_INTERVAL_SECONDS: i64 = 3600;
 
@@ -38,6 +44,7 @@ pub(crate) struct SessionAuth {
     credential: CredentialId,
     key: VerifyingKey,
     header_signature: Option<SessionSignature>,
+    header_time: Option<i64>,
     issued_at: i64,
     expires_at: i64,
     last_used_at: Option<i64>,
@@ -77,22 +84,44 @@ impl SessionAuth {
         digest: &[u8; 32],
         signature: &SessionSignature,
     ) -> ApiResult<ActingCredential> {
+        let actor = self.verify(digest, signature)?;
+        self.touch().await;
+        Ok(actor)
+    }
+
+    /// Verifies without extending the idle expiry, for a request whose
+    /// signature a replay could reuse within the skew window.
+    pub async fn authorize_without_touch(
+        &self,
+        digest: &[u8; 32],
+        signature: &SessionSignature,
+    ) -> ApiResult<ActingCredential> {
+        self.verify(digest, signature)
+    }
+
+    fn verify(
+        &self,
+        digest: &[u8; 32],
+        signature: &SessionSignature,
+    ) -> ApiResult<ActingCredential> {
         let signature = Signature::from_slice(signature.as_bytes())
             .map_err(|_| ApiError::new(ErrorCode::SignatureInvalid))?;
         self.key
             .verify(digest, &signature)
             .map_err(|_| ApiError::new(ErrorCode::SignatureInvalid))?;
-        self.touch().await;
         Ok(ActingCredential {
             credential: self.credential.clone(),
         })
     }
 
-    pub async fn authorize_header(&self, digest: &[u8; 32]) -> ApiResult<ActingCredential> {
-        let signature = self
-            .header_signature
-            .ok_or_else(|| ApiError::new(ErrorCode::SignatureInvalid))?;
-        self.authorize(digest, &signature).await
+    /// The signed Unix time a bodyless request carried, if any.
+    pub fn header_time(&self) -> Option<i64> {
+        self.header_time
+    }
+
+    /// The signature a bodyless request carried in its header.
+    pub fn header_signature(&self) -> Option<SessionSignature> {
+        self.header_signature
     }
 
     async fn touch(&self) {
@@ -140,6 +169,11 @@ impl FromRequestParts<Arc<AppState>> for SessionAuth {
             .get(SIGNATURE_HEADER)
             .and_then(|value| value.to_str().ok())
             .and_then(SessionSignature::from_base64url);
+        let header_time = parts
+            .headers
+            .get(SIGNATURE_TIME_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok());
         Ok(Self {
             state: state.clone(),
             token_hash: token.hash(),
@@ -147,6 +181,7 @@ impl FromRequestParts<Arc<AppState>> for SessionAuth {
             credential: row.credential.clone(),
             key,
             header_signature,
+            header_time,
             issued_at: row.issued_at,
             expires_at: row.expires_at,
             last_used_at: row.last_used_at,
@@ -255,6 +290,8 @@ pub(crate) async fn verify_sign_in(
 ) -> ApiResult<CredentialId> {
     let (assertion, nonce) = request.decode()?;
     let public_key = request.public_key()?;
+    VerifyingKey::from_sec1_bytes(public_key.as_bytes())
+        .map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
     let raw_id = RawCredentialId::new(assertion.credential_id.clone());
     crate::api::consume_nonce(state, &nonce).await?;
     if !state.rate_limiter.check(&RateKey::GlobalSigned) {

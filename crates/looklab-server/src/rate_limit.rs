@@ -20,6 +20,7 @@ pub enum Action {
     Admin,
     Endorse,
     Root,
+    Moderation,
     Proposal,
     Confirmation,
     ProposalThread,
@@ -86,6 +87,10 @@ impl RateKey {
                     capacity: 20.0,
                     refill_per_second: 0.1,
                 },
+                Action::Moderation => Quota {
+                    capacity: 120.0,
+                    refill_per_second: 1.0,
+                },
                 Action::Proposal => Quota {
                     capacity: 10.0,
                     refill_per_second: 0.02,
@@ -117,6 +122,7 @@ impl core::fmt::Display for RateKey {
             Action::Admin => "admin",
             Action::Endorse => "endorse",
             Action::Root => "root",
+            Action::Moderation => "moderation",
             Action::Proposal => "proposal",
             Action::Confirmation => "confirmation",
             Action::ProposalThread => "proposal-thread",

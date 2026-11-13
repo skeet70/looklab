@@ -275,29 +275,6 @@ impl TestServer {
         .expect("session row");
     }
 
-    /// Signs a header request with the current session key.
-    async fn signed_get(
-        &self,
-        path: &str,
-        domain: RequestDomain,
-        payload: &[u8],
-    ) -> (StatusCode, Value) {
-        let digest = request_digest(domain, payload);
-        let signature: Signature = self.session_key.sign(digest.as_bytes());
-        let request = Request::builder()
-            .method("GET")
-            .uri(path)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
-            .header(
-                "x-looklab-signature",
-                SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
-            )
-            .body(Body::empty())
-            .expect("request");
-        let (status, _, body) = send(&self.app, request).await;
-        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
-    }
-
     /// Signs a bodyless request with the current session key.
     async fn signed_empty(
         &self,
@@ -305,7 +282,23 @@ impl TestServer {
         path: &str,
         domain: RequestDomain,
     ) -> (StatusCode, Value) {
-        let digest = request_digest(domain, &[]);
+        self.signed_empty_at(method, path, domain, now_seconds())
+            .await
+    }
+
+    /// Signs a bodyless request at `time`, for the skew checks.
+    async fn signed_empty_at(
+        &self,
+        method: &str,
+        path: &str,
+        domain: RequestDomain,
+        time: i64,
+    ) -> (StatusCode, Value) {
+        let time = time.to_string();
+        let digest = request_digest(
+            domain,
+            &bind(&[method.as_bytes(), path.as_bytes(), time.as_bytes()]),
+        );
         let signature: Signature = self.session_key.sign(digest.as_bytes());
         let request = Request::builder()
             .method(method)
@@ -315,16 +308,21 @@ impl TestServer {
                 "x-looklab-signature",
                 SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
             )
+            .header("x-looklab-time", &time)
             .body(Body::empty())
             .expect("request");
         let (status, _, body) = send(&self.app, request).await;
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
+    async fn signed_get(&self, path: &str, domain: RequestDomain) -> (StatusCode, Value) {
+        self.signed_empty("GET", path, domain).await
+    }
+
     /// The signed-in browser's own contribution feed.
     async fn feed(&self) -> Value {
         let (status, body) = self
-            .signed_get("/api/session/status", RequestDomain::ContributionFeed, &[])
+            .signed_get("/api/session/status", RequestDomain::ContributionFeed)
             .await;
         assert_eq!(status, StatusCode::OK, "feed: {body}");
         body
@@ -332,7 +330,11 @@ impl TestServer {
 
     /// Restores a session with an explicit token and key.
     async fn restore_for(&self, token: &str, key: &SigningKey) -> (StatusCode, Value) {
-        let digest = request_digest(RequestDomain::SessionRead, &[]);
+        let time = now_seconds().to_string();
+        let digest = request_digest(
+            RequestDomain::SessionRead,
+            &bind(&[b"GET", b"/api/session", time.as_bytes()]),
+        );
         let signature: Signature = key.sign(digest.as_bytes());
         let request = Request::builder()
             .uri("/api/session")
@@ -341,6 +343,7 @@ impl TestServer {
                 "x-looklab-signature",
                 SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
             )
+            .header("x-looklab-time", &time)
             .body(Body::empty())
             .expect("request");
         let (status, _, body) = send(&self.app, request).await;
@@ -349,7 +352,11 @@ impl TestServer {
 
     /// The same feed for another session token and key.
     async fn feed_for(&self, token: &str, key: &SigningKey) -> (StatusCode, Value) {
-        let digest = request_digest(RequestDomain::ContributionFeed, &[]);
+        let time = now_seconds().to_string();
+        let digest = request_digest(
+            RequestDomain::ContributionFeed,
+            &bind(&[b"GET", b"/api/session/status", time.as_bytes()]),
+        );
         let signature: Signature = key.sign(digest.as_bytes());
         let request = Request::builder()
             .uri("/api/session/status")
@@ -358,6 +365,7 @@ impl TestServer {
                 "x-looklab-signature",
                 SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
             )
+            .header("x-looklab-time", &time)
             .body(Body::empty())
             .expect("request");
         let (status, _, body) = send(&self.app, request).await;
@@ -2622,6 +2630,71 @@ async fn session_returns_only_the_signing_credentials_roles_and_handle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stale_bodyless_signature_is_rejected() {
+    let server = TestServer::start().await;
+    let (status, body) = server
+        .signed_empty_at(
+            "GET",
+            "/api/session",
+            RequestDomain::SessionRead,
+            now_seconds() - 121,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SIGNATURE_INVALID");
+    let (status, body) = server
+        .signed_empty_at(
+            "GET",
+            "/api/session",
+            RequestDomain::SessionRead,
+            now_seconds() + 121,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let (status, body) = server
+        .signed_empty_at(
+            "GET",
+            "/api/session",
+            RequestDomain::SessionRead,
+            now_seconds() - 60,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bodyless_request_does_not_extend_the_idle_expiry() {
+    let server = TestServer::start().await;
+    let credential = server.credential_uuid().await;
+    let token = looklab_server::StatusToken::generate().expect("token");
+    let key = session_key(41);
+    let expires_at = now_seconds() + 3_600;
+    server
+        .insert_session(&credential, &token, &key, expires_at, None)
+        .await;
+    let (status, body) = server
+        .signed_empty_at(
+            "GET",
+            "/api/session",
+            RequestDomain::SessionRead,
+            now_seconds(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row: (i64, Option<i64>) =
+        sqlx::query_as("SELECT expires_at, last_used_at FROM sessions WHERE token_hash = ?")
+            .bind(token.hash().as_bytes().as_slice())
+            .fetch_one(&server.db)
+            .await
+            .expect("session row");
+    assert_eq!(
+        row.0, expires_at,
+        "a bodyless request leaves the expiry alone"
+    );
+    assert_eq!(row.1, None, "a bodyless request does not record a use");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn revoking_one_session_leaves_the_others() {
     let mut server = TestServer::start().await;
     let first_token = server.token.clone();
@@ -2787,7 +2860,11 @@ async fn a_revoke_request_carries_no_body() {
     let (status, _, response) = send(&server.app, request).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{response:?}");
 
-    let digest = request_digest(RequestDomain::SessionRevoke, &[]);
+    let time = now_seconds().to_string();
+    let digest = request_digest(
+        RequestDomain::SessionRevoke,
+        &bind(&[b"POST", b"/api/session/revoke", time.as_bytes()]),
+    );
     let signature: Signature = server.session_key.sign(digest.as_bytes());
     let request = Request::builder()
         .method("POST")
@@ -2798,6 +2875,7 @@ async fn a_revoke_request_carries_no_body() {
             "x-looklab-signature",
             SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
         )
+        .header("x-looklab-time", &time)
         .body(Body::from(body))
         .expect("request");
     let (status, _, response) = send(&server.app, request).await;
@@ -2981,6 +3059,64 @@ async fn two_concurrent_first_batches_establish_one_send() {
     }
 }
 
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Every path `router()` registers, read from its source so a new route cannot
+/// slip past the extractor test.
+fn router_paths() -> Vec<String> {
+    let source = include_str!("../src/lib.rs");
+    let mut paths = Vec::new();
+    for (index, _) in source.match_indices(".route(") {
+        let rest = &source[index..];
+        let Some(start) = rest.find('"') else {
+            continue;
+        };
+        let Some(end) = rest[start + 1..].find('"') else {
+            continue;
+        };
+        paths.push(rest[start + 1..start + 1 + end].to_owned());
+    }
+    paths
+}
+
+fn public_routes() -> &'static [&'static str] {
+    &[
+        "/api/nonce",
+        "/api/passkey/register/start",
+        "/api/passkey/register/finish",
+        "/api/client-errors",
+        "/api/body-context",
+        "/api/manuals/{make}/{model}",
+        "/api/manual-confirmations/{make}/{model}",
+        "/api/proposals/{id}",
+        "/api/proposals/{id}/detail",
+        "/api/fixtures/manifest.toml",
+        "/api/recipes",
+        "/api/cards/verification",
+        "/bounties.json",
+        "/log.json",
+        "/lists/grants.json",
+        "/lists/endorsements.json",
+        "/manifests/{look}/{version}",
+    ]
+}
+
+/// Whether a router pattern with `{param}` segments matches a concrete path.
+fn route_matches(pattern: &str, path: &str) -> bool {
+    let pattern: Vec<&str> = pattern.split('/').collect();
+    let path: Vec<&str> = path.split('/').collect();
+    pattern.len() == path.len()
+        && pattern
+            .iter()
+            .zip(&path)
+            .all(|(segment, concrete)| segment.starts_with('{') || segment == concrete)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_mutating_route_goes_through_the_session_extractor() {
     let server = TestServer::start().await;
@@ -3097,6 +3233,17 @@ async fn every_mutating_route_goes_through_the_session_extractor() {
         ("GET", "/api/mod/queue", None, 26),
         ("GET", proposal_path.as_str(), None, 27),
     ];
+
+    let tested: Vec<&str> = routes.iter().map(|(_, path, _, _)| *path).collect();
+    for route in router_paths() {
+        if public_routes().contains(&route.as_str()) {
+            continue;
+        }
+        assert!(
+            tested.iter().any(|path| route_matches(&route, path)),
+            "route {route} is not covered by the session-extractor test; add it there or to the public list"
+        );
+    }
 
     for (method, path, content_type, kind) in routes {
         let nonce = server.nonce().await;
@@ -3393,7 +3540,11 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
     let value: Value = serde_json::from_slice(&body).expect("upload json");
     assert!(value.get("status_token").is_none(), "{value}");
 
-    let feed_digest = request_digest(RequestDomain::ContributionFeed, &[]);
+    let feed_time = now_seconds().to_string();
+    let feed_digest = request_digest(
+        RequestDomain::ContributionFeed,
+        &bind(&[b"GET", b"/api/session/status", feed_time.as_bytes()]),
+    );
     let feed_signature: Signature = server.session_key.sign(feed_digest.as_bytes());
     let feed_signature =
         SessionSignature::from_bytes(feed_signature.to_bytes().into()).to_base64url();
@@ -3405,6 +3556,7 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
         &[
             ("Authorization", authorization.as_str()),
             ("X-Looklab-Signature", feed_signature.as_str()),
+            ("X-Looklab-Time", feed_time.as_str()),
         ],
         &[],
     )
@@ -4376,7 +4528,7 @@ async fn admin_and_public_endpoints_publish_no_secrets() {
 
     server.moderator_token().await;
     let (status, queue) = server
-        .signed_get("/api/mod/queue", RequestDomain::ModQueue, &[])
+        .signed_get("/api/mod/queue", RequestDomain::ModQueue)
         .await;
     assert_eq!(status, StatusCode::OK, "queue: {queue}");
     responses.push(serde_json::to_vec(&queue).expect("queue json"));
@@ -4741,7 +4893,6 @@ async fn proposal_decision_writes_a_validated_snapshot() {
         .signed_get(
             &format!("/api/mod/proposal/{proposal}"),
             RequestDomain::ModProposal,
-            proposal.as_bytes(),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "mod view: {record}");
@@ -5950,7 +6101,11 @@ async fn a_synced_zero_counter_profile_completes_registration_and_session() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["display_handle"], "Jake!");
 
-    let digest = request_digest(RequestDomain::SessionRead, &[]);
+    let time = now_seconds().to_string();
+    let digest = request_digest(
+        RequestDomain::SessionRead,
+        &bind(&[b"GET", b"/api/session", time.as_bytes()]),
+    );
     let signature: Signature = passkey.session_key.sign(digest.as_bytes());
     let restore = Request::builder()
         .uri("/api/session")
@@ -5959,6 +6114,7 @@ async fn a_synced_zero_counter_profile_completes_registration_and_session() {
             "x-looklab-signature",
             SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
         )
+        .header("x-looklab-time", &time)
         .body(Body::empty())
         .expect("restore request");
     let (status, _, body) = send(&server.app, restore).await;
@@ -6349,7 +6505,7 @@ async fn manual_summary(server: &TestServer, make: &str, model: &str) -> Value {
 
 async fn moderation_queue(server: &TestServer, _token: &str) -> Value {
     let (status, queue) = server
-        .signed_get("/api/mod/queue", RequestDomain::ModQueue, &[])
+        .signed_get("/api/mod/queue", RequestDomain::ModQueue)
         .await;
     assert_eq!(status, StatusCode::OK, "queue: {queue}");
     queue

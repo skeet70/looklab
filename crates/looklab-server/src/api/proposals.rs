@@ -8,9 +8,9 @@ use axum::body::Bytes;
 use axum::extract::Path;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::http::header;
+use axum::http::{HeaderMap, Uri};
 use axum::response::{IntoResponse, Response};
 use looklab_schema::{
     FixtureDonation, FixtureUpload, LabeledTag, ProposalKind, ProposalSigningBody, Sha256Hex,
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::auth::{self, SessionAuth};
-use crate::api::{authorize_bound, authorize_digest, decode_nonce};
+use crate::api::{authorize_bodyless, authorize_bound, authorize_digest, decode_nonce};
 use crate::blob::BlobHash;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{BlobAttemptId, ProposalId};
@@ -245,6 +245,7 @@ pub async fn thread(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModeratorMessageRequest {
     nonce: String,
     session_signature: SessionSignature,
@@ -273,14 +274,11 @@ pub async fn detail(
 pub async fn mod_proposal(
     State(state): State<Arc<AppState>>,
     session: SessionAuth,
+    uri: Uri,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let proposal = ProposalId::try_from(id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
-    let actor = session
-        .authorize_header(
-            request_digest(RequestDomain::ModProposal, proposal.as_str().as_bytes()).as_bytes(),
-        )
-        .await?;
+    let actor = authorize_bodyless(&session, "GET", uri.path(), RequestDomain::ModProposal).await?;
     auth::require_moderator(&state, &actor).await?;
     let record: ModProposal = crate::proposals::moderator_view(&state.db, &proposal).await?;
     Ok(Json(record).into_response())
@@ -299,7 +297,7 @@ pub async fn mod_message(
         &session,
         &payload.nonce,
         &payload.session_signature,
-        Action::Admin,
+        Action::Moderation,
         RequestDomain::ModMessage,
         &[payload.proposal_id.as_bytes(), payload.body.as_bytes()],
     )

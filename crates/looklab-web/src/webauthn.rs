@@ -81,6 +81,9 @@ pub struct PasskeyAssertion {
 /// The header a bodyless request carries its session-key signature in.
 pub const SIGNATURE_HEADER: &str = "X-Looklab-Signature";
 
+/// The header a bodyless request carries the signed Unix time in.
+pub const SIGNATURE_TIME_HEADER: &str = "X-Looklab-Time";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PowParameters {
     pub memory_kib: u32,
@@ -286,22 +289,40 @@ impl ActionSignature {
     }
 }
 
-/// A bodyless request carrying the session token and a signature over `payload`.
+/// A bodyless request whose signature covers the method, the path and the
+/// current Unix time, so a recorded signature cannot be replayed later.
 ///
 /// # Errors
 /// Reports a missing session or an unavailable session key.
-pub async fn signed_get(
+pub async fn signed_bodyless(
+    method: &str,
     path: &str,
     domain: RequestDomain,
-    payload: &[u8],
 ) -> Result<Request, String> {
     let token = stored_token().await?;
-    let signature = crate::session_key::sign(request_digest(domain, payload).as_bytes()).await?;
-    Request::get(path)
+    let time = format!("{}", (js_sys::Date::now() / 1000.0) as i64);
+    let digest = request_digest(
+        domain,
+        &looklab_upload::bind(&[method.as_bytes(), path.as_bytes(), time.as_bytes()]),
+    );
+    let signature = crate::session_key::sign(digest.as_bytes()).await?;
+    let builder = match method {
+        "GET" => Request::get(path),
+        "DELETE" => Request::delete(path),
+        _ => Request::post(path),
+    };
+    builder
         .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header(SIGNATURE_HEADER, &signature.to_base64url())
+        .header(SIGNATURE_TIME_HEADER, &time)
         .build()
         .map_err(|error| error.to_string())
+}
+
+/// # Errors
+/// Reports a missing session or an unavailable session key.
+pub async fn signed_get(path: &str, domain: RequestDomain) -> Result<Request, String> {
+    signed_bodyless("GET", path, domain).await
 }
 
 /// The token of the stored session.
@@ -556,6 +577,9 @@ pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInE
         .json()
         .await
         .map_err(|_| SignInError::InvalidResponse)?;
+    crate::session_key::store(&pair)
+        .await
+        .map_err(|_| SignInError::Storage)?;
     crate::idb::put(crate::idb::StorageKey::CREDENTIAL, &credential_id)
         .await
         .map_err(|_| SignInError::Storage)?;
@@ -571,7 +595,7 @@ pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInE
 /// Reports a missing or expired session, or a server failure.
 pub async fn restore_session() -> Result<Session, SignInError> {
     let path = api_url("/api/session");
-    let request = signed_get(&path, RequestDomain::SessionRead, &[])
+    let request = signed_get(&path, RequestDomain::SessionRead)
         .await
         .map_err(|_| SignInError::Storage)?;
     let response = request.send().await.map_err(|_| SignInError::Network)?;
@@ -593,21 +617,14 @@ pub async fn restore_session() -> Result<Session, SignInError> {
 /// # Errors
 /// Reports a server rejection or an unavailable session key.
 pub async fn revoke_session() -> Result<(), SignInError> {
-    let token = stored_token()
-        .await
-        .map_err(|_| SignInError::MissingCredential)?;
-    let signature =
-        crate::session_key::sign(request_digest(RequestDomain::SessionRevokeOne, &[]).as_bytes())
-            .await
-            .map_err(|_| SignInError::Storage)?;
-    let response = Request::delete(&api_url("/api/session"))
-        .header("Authorization", &format!("Bearer {}", token.as_str()))
-        .header(SIGNATURE_HEADER, &signature.to_base64url())
-        .build()
-        .map_err(|_| SignInError::InvalidResponse)?
-        .send()
-        .await
-        .map_err(|_| SignInError::Network)?;
+    let request = signed_bodyless(
+        "DELETE",
+        &api_url("/api/session"),
+        RequestDomain::SessionRevokeOne,
+    )
+    .await
+    .map_err(|_| SignInError::Storage)?;
+    let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
         return Err(SignInError::Rejected);
     }
@@ -619,21 +636,14 @@ pub async fn revoke_session() -> Result<(), SignInError> {
 /// # Errors
 /// Reports a server rejection or an unavailable session key.
 pub async fn sign_out_everywhere() -> Result<(), SignInError> {
-    let token = stored_token()
-        .await
-        .map_err(|_| SignInError::MissingCredential)?;
-    let signature =
-        crate::session_key::sign(request_digest(RequestDomain::SessionRevoke, &[]).as_bytes())
-            .await
-            .map_err(|_| SignInError::Storage)?;
-    let response = Request::post(&api_url("/api/session/revoke"))
-        .header("Authorization", &format!("Bearer {}", token.as_str()))
-        .header(SIGNATURE_HEADER, &signature.to_base64url())
-        .body(Some(JsValue::from_str("")))
-        .map_err(|_| SignInError::InvalidResponse)?
-        .send()
-        .await
-        .map_err(|_| SignInError::Network)?;
+    let request = signed_bodyless(
+        "POST",
+        &api_url("/api/session/revoke"),
+        RequestDomain::SessionRevoke,
+    )
+    .await
+    .map_err(|_| SignInError::Storage)?;
+    let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
         return Err(SignInError::Rejected);
     }

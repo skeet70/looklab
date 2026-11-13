@@ -40,6 +40,8 @@ const SESSION_SEED: [u8; 32] = [9; 32];
 const OTHER_SESSION_SEED: [u8; 32] = [10; 32];
 const SESSION_NONCE: [u8; 32] = [0x24; 32];
 const SESSION_TOKEN: [u8; 32] = [0x31; 32];
+/// The signed Unix time a recorded bodyless request carries.
+const HEADER_TIME: i64 = 1_760_000_000;
 const OTHER_SESSION_TOKEN: [u8; 32] = [0x32; 32];
 const BODY: &str = "fujifilm/x-s10";
 const FIRMWARE: &str = "1.00";
@@ -1274,6 +1276,17 @@ impl HarBuilder {
     }
 }
 
+fn header_domain(method: &str, path: &str) -> RequestDomain {
+    match (method, path) {
+        ("GET", "/api/session") => RequestDomain::SessionRead,
+        ("GET", "/api/session/status") => RequestDomain::ContributionFeed,
+        ("DELETE", "/api/session") => RequestDomain::SessionRevokeOne,
+        ("POST", "/api/session/revoke") => RequestDomain::SessionRevoke,
+        ("GET", "/api/mod/queue") => RequestDomain::ModQueue,
+        _ => RequestDomain::ModProposal,
+    }
+}
+
 fn entry(
     method: &str,
     url: &str,
@@ -1290,8 +1303,22 @@ fn entry(
         headers.push(json!({"name": "Authorization", "value": format!("Bearer {token}")}));
     }
     if signature {
-        let value = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 64]);
+        let path = url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|index| &rest[index..]))
+            .unwrap_or(url);
+        let time = HEADER_TIME.to_string();
+        let digest = request_digest(
+            header_domain(method, path),
+            &looklab_upload::bind(&[method.as_bytes(), path.as_bytes(), time.as_bytes()]),
+        );
+        let key = SigningKey::from_slice(&SESSION_SEED).expect("valid P-256 scalar");
+        let signature: Signature = key.sign(digest.as_bytes());
+        let value = SessionSignature::from_slice(&signature.to_bytes())
+            .expect("64-byte ECDSA signature")
+            .to_base64url();
         headers.push(json!({"name": "X-Looklab-Signature", "value": value}));
+        headers.push(json!({"name": "X-Looklab-Time", "value": time}));
     }
     let mut request = json!({
         "method": method,
@@ -2574,9 +2601,14 @@ fn accepts_a_revoke_request_with_the_same_token() {
 fn accepts_a_withdraw_request_with_a_session_signature() {
     let fixture = fixture();
     let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::Withdraw, b"contribution-1"),
+    );
     let body = serde_json::to_vec(&json!({
         "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
-        "session_signature": SessionSignature::from_bytes([0u8; 64]).to_base64url(),
+        "session_signature": site.sign(&challenge).to_base64url(),
         "contribution_ids": ["contribution-1"],
     }))
     .expect("withdraw body");
@@ -2589,6 +2621,99 @@ fn accepts_a_withdraw_request_with_a_session_signature() {
     assert!(success, "{output}");
     assert!(
         output.contains("[expected] POST https://looklab.test/api/withdraw"),
+        "{output}"
+    );
+}
+
+/// A signature over `value` by a key the recorded sign-in did not certify.
+fn wrong_key_signature(value: &[u8; 32]) -> String {
+    let key = SigningKey::from_slice(&OTHER_SESSION_SEED).expect("valid P-256 scalar");
+    let signature: Signature = key.sign(value);
+    SessionSignature::from_slice(&signature.to_bytes())
+        .expect("64-byte ECDSA signature")
+        .to_base64url()
+}
+
+#[test]
+fn fails_when_a_withdraw_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::Withdraw, b"contribution-1"),
+    );
+    let body = serde_json::to_vec(&json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "session_signature": wrong_key_signature(challenge.as_bytes()),
+        "contribution_ids": ["contribution-1"],
+    }))
+    .expect("withdraw body");
+    let har = default_har(&site)
+        .post_auth("https://looklab.test/api/withdraw", &body)
+        .json();
+    let har = har_path("withdraw-wrong-key", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("withdraw-wrong-key"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_a_moderation_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let payload = looklab_upload::bind(&[b"proposal-1", b"approve", b"reviewed"]);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::ModDecision, &payload),
+    );
+    let body = serde_json::to_vec(&json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "session_signature": wrong_key_signature(challenge.as_bytes()),
+        "proposal_id": "proposal-1",
+        "decision": "approve",
+        "reason": "reviewed",
+    }))
+    .expect("moderation body");
+    let har = default_har(&site)
+        .post_auth("https://looklab.test/api/mod/decision", &body)
+        .json();
+    let har = har_path("mod-wrong-key", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("mod-wrong-key"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_a_header_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::new();
+    let path = "/api/session";
+    let time = HEADER_TIME.to_string();
+    let digest = request_digest(
+        RequestDomain::SessionRead,
+        &looklab_upload::bind(&[b"GET", path.as_bytes(), time.as_bytes()]),
+    );
+    let har = default_har(&site)
+        .get_signed("https://looklab.test/api/session")
+        .without_header("X-Looklab-Signature")
+        .header(
+            "X-Looklab-Signature",
+            &wrong_key_signature(digest.as_bytes()),
+        )
+        .json();
+    let har = har_path("restore-wrong-key", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("restore-wrong-key"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
         "{output}"
     );
 }
@@ -2616,9 +2741,17 @@ fn fails_on_a_withdraw_body_without_a_session_signature() {
 fn accepts_a_moderation_action_with_nonce_and_signature() {
     let fixture = fixture();
     let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let payload = looklab_upload::bind(&[b"proposal-1", b"approve", b"reviewed"]);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::ModDecision, &payload),
+    );
     let body = serde_json::to_vec(&json!({
         "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
-        "session_signature": SessionSignature::from_bytes([0u8; 64]).to_base64url(),
+        "session_signature": site.sign(&challenge).to_base64url(),
+        "proposal_id": "proposal-1",
+        "decision": "approve",
         "reason": "reviewed",
     }))
     .expect("moderation body");

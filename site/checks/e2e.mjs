@@ -321,9 +321,16 @@ async function open(viewport, harPath) {
   const problems = [];
   page.on('pageerror', (error) => problems.push(String(error)));
   page.on('console', (message) => {
-    if (message.type() === 'error') {
-      problems.push(`${message.text()} (${message.location().url})`);
+    if (message.type() !== 'error') {
+      return;
     }
+    // A revoked or expired session restores as 404, which the page treats as
+    // signed out; the browser still logs the failed resource.
+    const resource = message.location().url;
+    if (message.text().startsWith('Failed to load resource') && /\/api\/session(\?|$)/.test(resource)) {
+      return;
+    }
+    problems.push(`${message.text()} (${message.location().url})`);
   });
   const authenticator = await addVirtualAuthenticator(page);
   return { browser, context, page, problems, bodies, authenticator };
@@ -979,35 +986,31 @@ async function contribute(size) {
       await capture('contribute-5-camera-confirmation');
 
       // Grant the role on the credential this flow already read, reload so the
-      // client sees it, then decide a proposal already waiting in the queue.
+      // client sees it, then record a camera-control decision on the page the
+      // second send already opened. No proposal needs to be queued for this.
       check(Boolean(credentialId), `${size}: the sign-in credential id is available for the moderator grant`);
       const grant = await page.request.post(`${options.origin}/api/__stub/moderator/${credentialId}`);
       check(grant.ok(), `${size}: the stub grants moderator to the contributor profile`);
       await page.reload();
       await page.locator('.account-menu summary').waitFor({ timeout: 60_000 });
-      await page.goto(`${options.origin}/review`);
-      await page
-        .locator('#mod-queue')
-        .or(page.getByText('Nothing is waiting for moderation.', { exact: true }))
-        .first()
-        .waitFor({ timeout: 60_000 });
-      const queued = page.locator('#mod-queue button[data-proposal]');
-      const queuedCount = await queued.count();
-      check(
-        queuedCount > 0,
-        `${size}: a proposal is queued for the moderation decision (seed the stub state with a pending or needs_info proposal)`,
+      const editor = page.locator('.manual-moderation-editor').first();
+      await editor.waitFor({ timeout: 120_000 });
+      const decisionRequest = page.waitForRequest(
+        (request) => request.method() === 'POST' && /\/moderate$/.test(new URL(request.url()).pathname),
+        { timeout: 60_000 },
       );
-      await queued.first().click();
-      await page.waitForSelector('#mod-proposal', { timeout: 60_000 });
-      await page.focus('#mod-approve');
-      await page.keyboard.press('Enter');
-      await page.fill('#mod-reason', 'The queued proposal is approved by the session-key browser check.');
-      check((await page.locator('#mod-log-preview').textContent()).includes('approved'), `${size}: decision preview describes the approval`);
-      await page.focus('#mod-confirm-decision');
-      await page.keyboard.press('Enter');
-      await page.waitForSelector('#mod-decision', { timeout: 300_000 });
-      const version = await page.getAttribute('#mod-decision', 'data-snapshot-version');
-      check(Boolean(version), `${size}: moderation approval wrote snapshot v${version}`);
+      await editor.locator('select[id^="moderation-decision-"]').selectOption('confirm');
+      await editor.locator('select[id^="moderation-kind-"]').selectOption('physical');
+      await editor
+        .locator('textarea[id^="moderation-description-"]')
+        .fill('The documented control is confirmed by the session-key browser check.');
+      await editor.locator('.manual-moderation-actions button').click();
+      const decision = (await decisionRequest).postDataJSON();
+      check(
+        typeof decision.nonce === 'string' && typeof decision.session_signature === 'string',
+        `${size}: the moderation decision carries a nonce and a session signature`,
+      );
+      await page.getByText(/Moderator confirm recorded/).waitFor({ timeout: 60_000 });
       check(await page.evaluate(() => window.__looklabWebauthnGets) === 0, `${size}: the moderation decision asks for no passkey prompt`);
       if (signCountAfterSignIn !== null) {
         const finalCredential = (await session.authenticator.cdp.send('WebAuthn.getCredentials', {

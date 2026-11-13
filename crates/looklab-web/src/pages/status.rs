@@ -257,7 +257,6 @@ pub fn MyContributions() -> impl IntoView {
                 let request = crate::webauthn::signed_get(
                     &crate::base::api_url("/api/session/status"),
                     looklab_upload::RequestDomain::ContributionFeed,
-                    &[],
                 )
                 .await?;
                 let response = request.send().await.map_err(|error| error.to_string())?;

@@ -354,7 +354,7 @@ pub async fn moderate(
         &session,
         &request.nonce,
         &request.session_signature,
-        Action::Admin,
+        Action::Moderation,
         &digest,
     )
     .await?;

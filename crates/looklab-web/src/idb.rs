@@ -122,6 +122,23 @@ pub async fn remove(key: StorageKey) -> Result<(), String> {
         .map_err(|error| format!("{error:?}"))
 }
 
+/// Deletes the pre-cutover `status-token` value, which nothing reads now.
+pub async fn remove_legacy_status_token() {
+    let Ok(db) = open().await else {
+        return;
+    };
+    let Ok(transaction) = db.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite)
+    else {
+        return;
+    };
+    let Ok(store) = transaction.object_store(STORE) else {
+        return;
+    };
+    if let Ok(request) = store.delete(&JsValue::from_str("status-token")) {
+        let _ = JsFuture::from(request_success(&request)).await;
+    }
+}
+
 /// # Errors
 /// Reports an unavailable or failing IndexedDB.
 pub async fn put_session_key(value: &JsValue) -> Result<(), String> {

@@ -1712,6 +1712,17 @@ fn verify_send(
     }
 
     if !v5.is_empty() {
+        let mut signatures = std::collections::BTreeSet::new();
+        for &index in &v5 {
+            if let Some(signature) = parsed[index].envelope.session_signature() {
+                signatures.insert(*signature.as_bytes());
+            }
+        }
+        if signatures.len() > 1 {
+            findings.fail(format!(
+                "{label}: the send's batches carry different session signatures; the browser signed more than once"
+            ));
+        }
         let send_key = v5.iter().find_map(|&index| parsed[index].session);
         if let Some(key) = send_key {
             for &index in &v5 {
@@ -2077,7 +2088,9 @@ fn verify_confirmations(
             .or_else(|| list.iter().find_map(|confirmation| confirmation.session));
         if let Some(key) = send_key {
             let challenge = Challenge::for_send(&nonce, &send_manifest_hash(manifest));
+            let mut signatures = std::collections::BTreeSet::new();
             for confirmation in list {
+                signatures.insert(*confirmation.session_signature.as_bytes());
                 verify_session_signature(
                     challenge,
                     key,
@@ -2085,6 +2098,16 @@ fn verify_confirmations(
                     &label,
                     findings,
                 );
+            }
+            for &index in sends.get(nonce.as_bytes()).into_iter().flatten() {
+                if let Some(signature) = parsed[index].envelope.session_signature() {
+                    signatures.insert(*signature.as_bytes());
+                }
+            }
+            if signatures.len() > 1 {
+                findings.fail(format!(
+                    "{label}: the send's uploads and confirmations carry different session signatures; the browser signed more than once"
+                ));
             }
         } else if !list.is_empty() {
             findings.review(format!(
@@ -2667,8 +2690,8 @@ fn encode_envelope_v4(envelope: &EnvelopeV4, serial: Option<&UploadSerial>) -> V
     out
 }
 
-fn verify_session_signature(
-    challenge: Challenge,
+fn verify_session_value(
+    value: &[u8; 32],
     key: SessionPublicKey,
     signature: &SessionSignature,
     what: &str,
@@ -2692,7 +2715,7 @@ fn verify_session_signature(
             return false;
         }
     };
-    match verifying_key.verify(challenge.as_bytes(), &signature) {
+    match verifying_key.verify(value, &signature) {
         Ok(()) => {
             findings.note(format!(
                 "  session signature: {what} verifies against the certified key"
@@ -2706,6 +2729,16 @@ fn verify_session_signature(
             false
         }
     }
+}
+
+fn verify_session_signature(
+    challenge: Challenge,
+    key: SessionPublicKey,
+    signature: &SessionSignature,
+    what: &str,
+    findings: &mut Findings,
+) -> bool {
+    verify_session_value(challenge.as_bytes(), key, signature, what, findings)
 }
 
 fn reproduce(
@@ -3262,7 +3295,8 @@ fn audit_request(
     for header in &request.headers {
         let name = header.name.to_ascii_lowercase();
         let pinned = (name == "authorization" && class.carries_session_token())
-            || (name == "x-looklab-signature" && class.signs_header());
+            || ((name == "x-looklab-signature" || name == "x-looklab-time")
+                && class.signs_header());
         if !pinned && !is_browser_header(&header.name) {
             findings.review(format!(
                 "request {} {} carries header {:?}: {:?}",
@@ -3273,6 +3307,9 @@ fn audit_request(
     if class.carries_session_token() {
         audit_authorization(request, class, auth, findings);
     }
+    if class.signs_header() {
+        audit_header_signature(request, class, session, findings);
+    }
     match class {
         RequestClass::Nonce
         | RequestClass::SessionRead
@@ -3281,11 +3318,11 @@ fn audit_request(
         | RequestClass::ModQueue
         | RequestClass::ModProposal => audit_bodyless(request, findings),
         RequestClass::Session => audit_sign_in(request, service, findings),
-        RequestClass::Withdraw => audit_withdraw(request, findings),
+        RequestClass::Withdraw => audit_withdraw(request, session, findings),
         RequestClass::ModDecision
         | RequestClass::ModLook
         | RequestClass::ModBlock
-        | RequestClass::ModMessage => audit_json_action(request, findings),
+        | RequestClass::ModMessage => audit_json_action(request, class, session, findings),
         RequestClass::RegisterStart => {
             audit_registration(request, &["display_handle"], findings);
         }
@@ -3378,12 +3415,14 @@ fn audit_authorization(
             )),
         }
     }
-    if class.signs_header() {
-        audit_header_signature(request, findings);
-    }
 }
 
-fn audit_header_signature(request: &HarRequest, findings: &mut Findings) {
+fn audit_header_signature(
+    request: &HarRequest,
+    class: RequestClass,
+    session: Option<SessionPublicKey>,
+    findings: &mut Findings,
+) {
     let mut headers = request
         .headers
         .iter()
@@ -3402,11 +3441,54 @@ fn audit_header_signature(request: &HarRequest, findings: &mut Findings) {
         ));
         return;
     }
-    if SessionSignature::from_base64url(&header.value).is_none() {
+    let Some(signature) = SessionSignature::from_base64url(&header.value) else {
         findings.fail(format!(
             "request {} {} X-Looklab-Signature is not 64 base64url bytes",
             request.method, request.url
         ));
+        return;
+    };
+    let Some(time) = request
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("x-looklab-time"))
+        .map(|header| header.value.clone())
+    else {
+        findings.fail(format!(
+            "request {} {} carries no X-Looklab-Time header",
+            request.method, request.url
+        ));
+        return;
+    };
+    if time.parse::<i64>().is_err() {
+        findings.fail(format!(
+            "request {} {} X-Looklab-Time is not a Unix time",
+            request.method, request.url
+        ));
+        return;
+    }
+    let Some(path) = UrlParts::parse(&request.url).map(|parts| parts.path().to_owned()) else {
+        findings.fail(format!("request {} is not a URL", request.url));
+        return;
+    };
+    let Some(domain) = class.header_domain(&path) else {
+        return;
+    };
+    let digest = request_digest(
+        domain,
+        &looklab_upload::bind(&[request.method.as_bytes(), path.as_bytes(), time.as_bytes()]),
+    );
+    let what = format!(
+        "request {} {} header signature",
+        request.method, request.url
+    );
+    match session {
+        Some(key) => {
+            verify_session_value(digest.as_bytes(), key, &signature, &what, findings);
+        }
+        None => findings.review(format!(
+            "{what}: no certified session key is recorded, so the signature is only shape-checked"
+        )),
     }
 }
 
@@ -3466,7 +3548,12 @@ fn audit_nonce_and_signature(
     }
 }
 
-fn audit_json_action(request: &HarRequest, findings: &mut Findings) {
+fn audit_json_action(
+    request: &HarRequest,
+    class: RequestClass,
+    session: Option<SessionPublicKey>,
+    findings: &mut Findings,
+) {
     let body = match request.body() {
         Ok(body) => body,
         Err(error) => {
@@ -3495,9 +3582,146 @@ fn audit_json_action(request: &HarRequest, findings: &mut Findings) {
         return;
     };
     audit_nonce_and_signature(object, request, findings);
+    let Some(domain) = class.action_domain() else {
+        return;
+    };
+    let payload = match moderation_payload(request, class, object, findings) {
+        Some(payload) => payload,
+        None => return,
+    };
+    let Some(nonce) = object
+        .get("nonce")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|nonce| decode_url_field(nonce).ok())
+        .and_then(|bytes| Nonce::from_slice(&bytes))
+    else {
+        return;
+    };
+    let Some(signature) = object
+        .get("session_signature")
+        .and_then(serde_json::Value::as_str)
+        .and_then(SessionSignature::from_base64url)
+    else {
+        return;
+    };
+    let challenge = Challenge::new(&nonce, &request_digest(domain, &payload));
+    let what = format!(
+        "request {} {} session signature",
+        request.method, request.url
+    );
+    match session {
+        Some(key) => {
+            verify_session_signature(challenge, key, &signature, &what, findings);
+        }
+        None => findings.review(format!(
+            "{what}: no certified session key is recorded, so the signature is only shape-checked"
+        )),
+    }
 }
 
-fn audit_withdraw(request: &HarRequest, findings: &mut Findings) {
+/// The `bind([...])` payload each moderation route signs, with the same fields
+/// and order the server uses.
+fn moderation_payload(
+    request: &HarRequest,
+    class: RequestClass,
+    object: &serde_json::Map<String, serde_json::Value>,
+    findings: &mut Findings,
+) -> Option<Vec<u8>> {
+    let text = |key: &str| object.get(key).and_then(serde_json::Value::as_str);
+    let mut required = |key: &str| match text(key) {
+        Some(value) => Some(value.to_owned()),
+        None => {
+            findings.fail(format!(
+                "request {} {} body has no {key}",
+                request.method, request.url
+            ));
+            None
+        }
+    };
+    let parts: Vec<Vec<u8>> = match class {
+        RequestClass::ModDecision => {
+            let decision = required("decision")?;
+            if !matches!(decision.as_str(), "approve" | "reject" | "request_info") {
+                findings.fail(format!(
+                    "request {} {} decision is not a known value: {decision:?}",
+                    request.method, request.url
+                ));
+                return None;
+            }
+            vec![
+                required("proposal_id")?.into_bytes(),
+                decision.into_bytes(),
+                required("reason")?.into_bytes(),
+            ]
+        }
+        RequestClass::ModBlock => vec![
+            required("credential")?.into_bytes(),
+            required("reason")?.into_bytes(),
+        ],
+        RequestClass::ModMessage => vec![
+            required("proposal_id")?.into_bytes(),
+            required("body")?.into_bytes(),
+        ],
+        RequestClass::ModLook => {
+            let action = UrlParts::parse(&request.url)?
+                .path()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            match action.as_str() {
+                "hide" | "remove" | "relist" => vec![
+                    action.into_bytes(),
+                    required("look")?.into_bytes(),
+                    required("reason")?.into_bytes(),
+                ],
+                "revert" => {
+                    let version = object
+                        .get("target_version")
+                        .and_then(serde_json::Value::as_u64)?;
+                    let mut parts = vec![
+                        action.into_bytes(),
+                        required("look")?.into_bytes(),
+                        version.to_string().into_bytes(),
+                    ];
+                    let rejected = object
+                        .get("rejected_contributions")
+                        .and_then(serde_json::Value::as_array)?;
+                    for id in rejected {
+                        parts.push(id.as_str()?.as_bytes().to_vec());
+                    }
+                    parts.push(required("reason")?.into_bytes());
+                    parts
+                }
+                "reanchor" => {
+                    let version = object.get("version").and_then(serde_json::Value::as_u64)?;
+                    vec![
+                        action.into_bytes(),
+                        required("look")?.into_bytes(),
+                        version.to_string().into_bytes(),
+                        required("reason")?.into_bytes(),
+                    ]
+                }
+                other => {
+                    findings.fail(format!(
+                        "request {} {} moderation action {other:?} is not known",
+                        request.method, request.url
+                    ));
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    };
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    Some(looklab_upload::bind(&refs))
+}
+
+fn audit_withdraw(
+    request: &HarRequest,
+    session: Option<SessionPublicKey>,
+    findings: &mut Findings,
+) {
     let body = match request.body() {
         Ok(body) => body,
         Err(error) => {
@@ -3560,6 +3784,44 @@ fn audit_withdraw(request: &HarRequest, findings: &mut Findings) {
                 request.method, request.url
             ));
         }
+    }
+    let Some(nonce) = object
+        .get("nonce")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|nonce| decode_url_field(nonce).ok())
+        .and_then(|bytes| Nonce::from_slice(&bytes))
+    else {
+        return;
+    };
+    let Some(signature) = object
+        .get("session_signature")
+        .and_then(serde_json::Value::as_str)
+        .and_then(SessionSignature::from_base64url)
+    else {
+        return;
+    };
+    let mut canonical: Vec<String> = ids
+        .iter()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    canonical.sort_unstable();
+    canonical.dedup();
+    let payload = canonical.join("\n");
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::Withdraw, payload.as_bytes()),
+    );
+    let what = format!(
+        "request {} {} session signature",
+        request.method, request.url
+    );
+    match session {
+        Some(key) => {
+            verify_session_signature(challenge, key, &signature, &what, findings);
+        }
+        None => findings.review(format!(
+            "{what}: no certified session key is recorded, so the signature is only shape-checked"
+        )),
     }
 }
 
@@ -3890,6 +4152,30 @@ impl RequestClass {
                 | Self::ModBlock
                 | Self::ModMessage
         )
+    }
+
+    /// The domain a bodyless request signs over.
+    fn header_domain(self, path: &str) -> Option<RequestDomain> {
+        match self {
+            Self::SessionRead => Some(RequestDomain::SessionRead),
+            Self::SessionStatus => Some(RequestDomain::ContributionFeed),
+            Self::SessionRevoke if path.ends_with("/revoke") => Some(RequestDomain::SessionRevoke),
+            Self::SessionRevoke => Some(RequestDomain::SessionRevokeOne),
+            Self::ModQueue => Some(RequestDomain::ModQueue),
+            Self::ModProposal => Some(RequestDomain::ModProposal),
+            _ => None,
+        }
+    }
+
+    /// The domain a JSON moderation action signs over.
+    fn action_domain(self) -> Option<RequestDomain> {
+        match self {
+            Self::ModDecision => Some(RequestDomain::ModDecision),
+            Self::ModLook => Some(RequestDomain::ModLook),
+            Self::ModBlock => Some(RequestDomain::ModBlock),
+            Self::ModMessage => Some(RequestDomain::ModMessage),
+            _ => None,
+        }
     }
 
     /// Bodyless routes that carry their signature in `X-Looklab-Signature`.

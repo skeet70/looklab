@@ -97,12 +97,7 @@ pub fn production_router(state: Arc<AppState>) -> Result<Router, ServeError> {
     if assets.dist.is_some() {
         app = app.merge(spa_router(assets.clone()));
     }
-    Ok(app
-        .layer(middleware::from_fn_with_state(
-            assets.clone(),
-            spa_navigation,
-        ))
-        .layer(middleware::from_fn_with_state(assets, cors)))
+    Ok(app.layer(middleware::from_fn_with_state(assets, cors)))
 }
 
 impl Assets {
@@ -325,23 +320,6 @@ async fn serve_spa(
         return assets.serve_dist(requested).await;
     }
     not_found()
-}
-
-async fn spa_navigation(
-    State(assets): State<Arc<Assets>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let path = request.uri().path();
-    if request.method() == Method::GET
-        && path.starts_with("/status/")
-        && !path.ends_with(".rss")
-        && accepts_html(request.headers())
-        && let Some(dist) = assets.dist.as_ref()
-    {
-        return index_html(dist).await;
-    }
-    next.run(request).await
 }
 
 async fn cors(State(assets): State<Arc<Assets>>, request: Request, next: Next) -> Response {

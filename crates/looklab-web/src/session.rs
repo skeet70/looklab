@@ -45,6 +45,7 @@ pub fn provide_session() -> SessionContext {
             });
         }
     });
+    leptos::task::spawn_local(idb::remove_legacy_status_token());
     let generation = context.generation.get_untracked();
     leptos::task::spawn_local(async move {
         let stored = idb::get(idb::StorageKey::SESSION)

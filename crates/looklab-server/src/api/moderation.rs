@@ -5,14 +5,15 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
+use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
 use looklab_trust::Actor;
-use looklab_upload::{RequestDomain, SessionSignature, request_digest};
+use looklab_upload::{RequestDomain, SessionSignature};
 use serde::Deserialize;
 
 use crate::admin::{self, ModDecision, ModQueue};
 use crate::api::auth::{self, SessionAuth};
-use crate::api::authorize_bound;
+use crate::api::{authorize_bodyless, authorize_bound};
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{ContributionId, CredentialId, ProposalId};
 use crate::rate_limit::Action;
@@ -21,10 +22,9 @@ use crate::state::AppState;
 pub async fn queue(
     State(state): State<Arc<AppState>>,
     session: SessionAuth,
+    uri: Uri,
 ) -> ApiResult<Response> {
-    let actor = session
-        .authorize_header(request_digest(RequestDomain::ModQueue, &[]).as_bytes())
-        .await?;
+    let actor = authorize_bodyless(&session, "GET", uri.path(), RequestDomain::ModQueue).await?;
     auth::require_moderator(&state, &actor).await?;
     let tier = auth::roles(&state, actor.credential()).await?.tier;
     let queue: ModQueue = admin::mod_queue(&state.db, tier, state.manuals.catalog()).await?;
@@ -73,6 +73,7 @@ impl std::str::FromStr for LookAction {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ListingRequest {
     nonce: String,
     session_signature: SessionSignature,
@@ -81,6 +82,7 @@ pub struct ListingRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RevertRequest {
     nonce: String,
     session_signature: SessionSignature,
@@ -92,6 +94,7 @@ pub struct RevertRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IntakeBlockRequest {
     nonce: String,
     session_signature: SessionSignature,
@@ -100,6 +103,7 @@ pub struct IntakeBlockRequest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReAnchorRequest {
     nonce: String,
     session_signature: SessionSignature,
@@ -142,7 +146,7 @@ pub async fn look_listing(
                 &session,
                 &request.nonce,
                 &request.session_signature,
-                Action::Admin,
+                Action::Moderation,
                 RequestDomain::ModLook,
                 &parts,
             )
@@ -170,7 +174,7 @@ pub async fn look_listing(
                 &session,
                 &request.nonce,
                 &request.session_signature,
-                Action::Admin,
+                Action::Moderation,
                 RequestDomain::ModLook,
                 &[
                     action.as_str().as_bytes(),
@@ -200,7 +204,7 @@ pub async fn look_listing(
                 &session,
                 &request.nonce,
                 &request.session_signature,
-                Action::Admin,
+                Action::Moderation,
                 RequestDomain::ModLook,
                 &[
                     action.as_str().as_bytes(),
@@ -229,6 +233,7 @@ pub async fn look_listing(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecisionRequest {
     nonce: String,
     session_signature: SessionSignature,
@@ -250,7 +255,7 @@ pub async fn decision(
         &session,
         &payload.nonce,
         &payload.session_signature,
-        Action::Admin,
+        Action::Moderation,
         RequestDomain::ModDecision,
         &[
             proposal.as_str().as_bytes(),
@@ -283,7 +288,7 @@ pub async fn block_intake(
         &session,
         &payload.nonce,
         &payload.session_signature,
-        Action::Admin,
+        Action::Moderation,
         RequestDomain::ModBlock,
         &[credential.as_str().as_bytes(), payload.reason.as_bytes()],
     )

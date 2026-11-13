@@ -65,12 +65,7 @@ async fn create() -> Result<JsValue, String> {
 /// Reports a browser that cannot create or keep the key. That failure is logged
 /// once and has no fallback: without the key the session cannot act.
 pub async fn generate() -> Result<JsValue, String> {
-    let outcome = async {
-        let pair = create().await?;
-        idb::put_session_key(&pair).await?;
-        Ok::<JsValue, String>(pair)
-    }
-    .await;
+    let outcome = create().await;
     outcome.map_err(|error| {
         LOGGED.with(|logged| {
             if !logged.replace(true) {
@@ -81,6 +76,14 @@ pub async fn generate() -> Result<JsValue, String> {
         });
         error
     })
+}
+
+/// Stores the key a sign-in just certified, replacing any earlier one.
+///
+/// # Errors
+/// Reports a browser that cannot keep the key.
+pub async fn store(pair: &JsValue) -> Result<(), String> {
+    idb::put_session_key(pair).await
 }
 
 /// The key a session was signed in with, if this browser still has it.
