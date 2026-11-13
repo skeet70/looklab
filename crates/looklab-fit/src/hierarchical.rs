@@ -6718,9 +6718,9 @@ mod feasibility_trial_tests {
         let (input, shifted) = fixture(0, 24);
         set_firmware_estimate_override(vec![
             (shifted.clone(), [-0.05, 0.0]),
-            (shifted.clone(), [-0.5, 0.0]),
-            (shifted.clone(), [-0.5, 0.0]),
-            (shifted.clone(), [-0.5, 0.0]),
+            (shifted.clone(), [-1.0, 0.0]),
+            (shifted.clone(), [-1.0, 0.0]),
+            (shifted.clone(), [-1.0, 0.0]),
         ]);
         let fit = fit_hierarchical(&input, &options()).expect("the component fit completes");
         assert!(
@@ -6786,6 +6786,47 @@ mod feasibility_trial_tests {
             )
             .expect("feasibility check"),
             "an offset below the lightness wall must be rejected"
+        );
+    }
+
+    fn firmware_feasible(
+        fixture: &Fixture,
+        pool: &FamilyPool<'_>,
+        offset: [f64; FIRMWARE_PARAMETERS],
+    ) -> bool {
+        let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let scales = sigma_pairs(&fixture.contributors, &fixture.sigma);
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        firmware_offset_feasible(
+            &base,
+            &pool.images,
+            &pool.rows,
+            &pool.firmware,
+            &fixture.shifted,
+            offset,
+            CLIP_K,
+            &options().fit,
+            &scales,
+            &mut remaining,
+            &mut evaluations,
+        )
+        .expect("feasibility check")
+    }
+
+    #[test]
+    fn recipe_black_rows_reject_a_firmware_offset_that_native_rows_accept() {
+        let recipe = fixture_parts(0, 24);
+        let native = fixture_parts(0, 0);
+        let recipe_pool = family_pool_of(&recipe, true);
+        let native_pool = family_pool_of(&native, true);
+        assert!(
+            firmware_feasible(&native, &native_pool, [-1.0, 0.0]),
+            "the native rows must stay inside the domain"
+        );
+        assert!(
+            !firmware_feasible(&recipe, &recipe_pool, [-1.0, 0.0]),
+            "the recipe black rows must leave the domain"
         );
     }
 
