@@ -164,6 +164,12 @@ pub fn evaluate(
     let neutral_at_resolution = output_space.white() == white
         && strict.responses[0] == strict.responses[1]
         && strict.responses[1] == strict.responses[2];
+    // A chromatic input deep in the upper clip shoulder clips to the neutral output
+    // channel. The post-clip XYZ equals the reference white only to matrix roundoff, so
+    // the predicate is on the clipped output channels, which are exactly the neutral.
+    let upper_shoulder_neutral = output_space.white() == white
+        && channels.iter().all(|value| *value > 1.0 - k)
+        && clipped.iter().all(|value| *value == 1.0);
     let derivative = if (pre.a == 0.0 && pre.b == 0.0) || neutral_at_resolution {
         checked(neutral_derivative(
             &Stages {
@@ -177,6 +183,20 @@ pub fn evaluate(
             output_space,
             k,
         ))
+    } else if upper_shoulder_neutral {
+        // Deep in the shoulder the post-clip output is the neutral and the post maps
+        // are undefined; keep the ordinary first-order chain through the soft clip.
+        let clip_slope = soft_clip_derivative(xyz_pre.y, k);
+        let chroma = chroma_slope(xyz_pre, xyz_post, clip_slope);
+        finite_derivative(
+            Mat3(rows).mul(&clip).mul(&Mat3(preclip)).0,
+            Mat3(rows).mul_vec(clip_k),
+            CompositeRegularity::NeutralCrossing {
+                clip_active: true,
+                clip_slope,
+                chroma_slope: chroma,
+            },
+        )
     } else if value.a == 0.0 && value.b == 0.0 {
         CompositeDerivative::Singular(CompositeSingularity::ForwardNeutral)
     } else {
@@ -342,6 +362,64 @@ mod tests {
     use super::*;
 
     const K: f64 = 0.03;
+
+    #[test]
+    fn deep_saturated_white_is_a_finite_crossing() {
+        let pre = Ucs::new(
+            156.23438795679252,
+            0.0013351977762181627,
+            0.0028669182239574893,
+        );
+        let point = evaluate(pre, RgbSpace::Srgb, K).expect("strict inverse");
+        assert!(
+            point.channels.iter().all(|value| *value > 1.0 - K),
+            "the fixture is not in the upper shoulder: {:?}",
+            point.channels
+        );
+        let (jacobian, regularity) = match point.derivative {
+            CompositeDerivative::Finite {
+                jacobian,
+                regularity,
+                ..
+            } => (jacobian, regularity),
+            other => panic!("expected a finite derivative, got {other:?}"),
+        };
+        assert!(
+            matches!(
+                regularity,
+                CompositeRegularity::NeutralCrossing {
+                    clip_active: true,
+                    ..
+                }
+            ),
+            "the deep shoulder is not the output-neutral crossing: {regularity:?}"
+        );
+        assert!(
+            jacobian.iter().flatten().all(|value| value.is_finite()),
+            "the first-order chain is not finite: {jacobian:?}"
+        );
+        let step = 1e-6;
+        for axis in 0..3 {
+            let mut plus = pre.to_array();
+            let mut minus = pre.to_array();
+            plus[axis] += step;
+            minus[axis] -= step;
+            let plus = evaluate(Ucs::from_array(plus), RgbSpace::Srgb, K).expect("plus");
+            let minus = evaluate(Ucs::from_array(minus), RgbSpace::Srgb, K).expect("minus");
+            for (channel, row) in jacobian.iter().enumerate() {
+                let value = match channel {
+                    0 => plus.value.j - minus.value.j,
+                    1 => plus.value.a - minus.value.a,
+                    _ => plus.value.b - minus.value.b,
+                } / (2.0 * step);
+                assert!(
+                    (row[axis] - value).abs() <= 1e-9,
+                    "channel {channel} axis {axis}: analytic {:.9e} vs finite {value:.9e}",
+                    row[axis]
+                );
+            }
+        }
+    }
 
     fn point(pre: Ucs, space: RgbSpace, k: f64) -> CompositePoint {
         evaluate(pre, space, k).expect("strict inverse")
