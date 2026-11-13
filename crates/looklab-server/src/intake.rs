@@ -2,9 +2,9 @@
 //! Renderer evidence read from the uploaded sanitized metadata ([docs/07 §2]).
 //!
 //! The sanitizer keeps the JPEG's EXIF `Software` tag and the whitelisted
-//! Fujifilm look fields, and drops the raw maker-note block. A non-empty
-//! `look` is therefore the envelope's maker-note evidence; the paired RAW's
-//! maker notes are not uploaded.
+//! Fujifilm look fields, and drops the raw maker-note block. For a make whose
+//! maker notes yield look fields, a non-empty `look` is the envelope's
+//! maker-note evidence; the paired RAW's maker notes are not uploaded.
 
 use looklab_meta::{EditorApp, Renderer, RendererEvidence, classify_renderer};
 use looklab_upload::ManifestMetadata;
@@ -25,7 +25,8 @@ impl Disposition {
     pub fn of(metadata: &ManifestMetadata) -> Self {
         match classify_renderer(RendererEvidence {
             software: metadata.software.as_deref(),
-            makernotes: metadata.look.is_some(),
+            makernotes: metadata.look.is_some()
+                || !looklab_meta::make_has_look_fields(metadata.make.as_deref()),
             raw_makernotes: false,
             raw_firmware: None,
         }) {
@@ -61,9 +62,9 @@ mod tests {
     use super::*;
     use looklab_upload::LookSettings;
 
-    fn metadata(software: Option<&str>, look: bool) -> ManifestMetadata {
+    fn metadata(make: Option<&str>, software: Option<&str>, look: bool) -> ManifestMetadata {
         ManifestMetadata {
-            make: Some("Fujifilm".to_owned()),
+            make: make.map(str::to_owned),
             model: Some("X-T5".to_owned()),
             firmware: Some("2.10".to_owned()),
             lens_model: None,
@@ -84,6 +85,7 @@ mod tests {
     #[test]
     fn editor_software_wins_over_maker_notes() {
         let metadata = metadata(
+            Some("Fujifilm"),
             Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)"),
             true,
         );
@@ -105,15 +107,19 @@ mod tests {
 
     #[test]
     fn camera_firmware_with_look_evidence_is_a_camera_render() {
-        let disposition = Disposition::of(&metadata(Some("Digital Camera X-T5 Ver2.10"), true));
+        let disposition = Disposition::of(&metadata(
+            Some("Fujifilm"),
+            Some("Digital Camera X-T5 Ver2.10"),
+            true,
+        ));
         assert_eq!(disposition, Disposition::Camera);
         assert!(!disposition.excluded());
         assert!(disposition.reason().is_none());
     }
 
     #[test]
-    fn missing_look_evidence_is_re_saved() {
-        let disposition = Disposition::of(&metadata(Some("iOS 17.5.1"), false));
+    fn fujifilm_without_look_evidence_is_re_saved() {
+        let disposition = Disposition::of(&metadata(Some("Fujifilm"), Some("iOS 17.5.1"), false));
         assert_eq!(disposition, Disposition::Resaved);
         assert!(disposition.excluded());
         assert_eq!(
@@ -123,12 +129,47 @@ mod tests {
     }
 
     #[test]
+    fn another_make_without_look_evidence_is_a_camera_render() {
+        for make in ["Hasselblad", "OM System", "Sony", "Nikon"] {
+            let disposition = Disposition::of(&metadata(
+                Some(make),
+                Some("Digital Camera X-T5 Ver2.10"),
+                false,
+            ));
+            assert_eq!(disposition, Disposition::Camera, "{make}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_make_without_look_evidence_is_a_camera_render() {
+        let disposition =
+            Disposition::of(&metadata(None, Some("Digital Camera X-T5 Ver2.10"), false));
+        assert_eq!(disposition, Disposition::Camera);
+    }
+
+    #[test]
     fn an_editor_export_without_look_evidence_is_still_an_editor_export() {
-        let disposition = Disposition::of(&metadata(Some("darktable 4.6.1"), false));
+        let disposition =
+            Disposition::of(&metadata(Some("Fujifilm"), Some("darktable 4.6.1"), false));
         assert_eq!(
             disposition,
             Disposition::Editor {
                 app: EditorApp::Darktable
+            }
+        );
+    }
+
+    #[test]
+    fn an_editor_export_of_another_make_is_an_editor_export() {
+        let disposition = Disposition::of(&metadata(
+            Some("Hasselblad"),
+            Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)"),
+            false,
+        ));
+        assert_eq!(
+            disposition,
+            Disposition::Editor {
+                app: EditorApp::Lightroom
             }
         );
     }

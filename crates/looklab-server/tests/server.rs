@@ -1435,6 +1435,104 @@ async fn an_all_editor_batch_is_quarantined_without_queueing_work() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn startup_quarantines_stored_excluded_images() {
+    let server = TestServer::start().await;
+    let credential = server.add_credential().await;
+    let contribution = looklab_server::ContributionId::new();
+    sqlx::query(
+        "INSERT INTO contributions
+         (id, credential_id, batch_manifest_hash, signature, pow, kind, intent, body_id,
+          firmware_version, sim_key, settings, normalized_settings, status, created_at)
+         VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5', '2.10',
+                 'classic_chrome', '[]', '[]', 'pending', 0)",
+    )
+    .bind(contribution.as_str())
+    .bind(&credential)
+    .execute(&server.db)
+    .await
+    .expect("contribution");
+
+    let mut resaved = metadata();
+    resaved.make = Some("Fujifilm".to_owned());
+    resaved.software = Some("Digital Camera X-T5 Ver2.10".to_owned());
+    resaved.look = None;
+    let mut other_make = metadata();
+    other_make.make = Some("Hasselblad".to_owned());
+    other_make.software = Some("Hasselblad X2D 100C".to_owned());
+    other_make.look = None;
+    let camera = metadata();
+    let mut editor = metadata();
+    editor.make = Some("Fujifilm".to_owned());
+    editor.software = Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    editor.look = None;
+
+    let images = [
+        ("00000000-0000-4000-8000-000000000001", resaved, "pending"),
+        (
+            "00000000-0000-4000-8000-000000000002",
+            other_make,
+            "pending",
+        ),
+        ("00000000-0000-4000-8000-000000000003", camera, "accepted"),
+        ("00000000-0000-4000-8000-000000000004", editor, "pending"),
+    ];
+    for (index, (id, metadata, status)) in images.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO contribution_images
+             (id, contribution_id, samples_hash, n_samples, meta, status)
+             VALUES (?, ?, ?, 10, ?, ?)",
+        )
+        .bind(*id)
+        .bind(contribution.as_str())
+        .bind([index as u8; 32].as_slice())
+        .bind(serde_json::to_string(metadata).expect("metadata"))
+        .bind(*status)
+        .execute(&server.db)
+        .await
+        .expect("image");
+    }
+
+    looklab_server::quarantine_excluded_images(&server.db)
+        .await
+        .expect("intake repair");
+    looklab_server::quarantine_excluded_images(&server.db)
+        .await
+        .expect("idempotent intake repair");
+
+    let reason = |id: &str| {
+        let db = server.db.clone();
+        let id = id.to_owned();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, status_reason FROM contribution_images WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .expect("image status")
+        }
+    };
+    let (status, why) = reason(images[0].0).await;
+    assert_eq!(status, "quarantined");
+    assert_eq!(
+        why.as_deref(),
+        Some("This JPEG has no camera settings. Use the original from the memory card.")
+    );
+    let (status, why) = reason(images[1].0).await;
+    assert_eq!(status, "pending");
+    assert!(why.is_none());
+    let (status, why) = reason(images[2].0).await;
+    assert_eq!(status, "accepted");
+    assert!(why.is_none());
+    let (status, why) = reason(images[3].0).await;
+    assert_eq!(status, "quarantined");
+    assert!(
+        why.as_deref()
+            .is_some_and(|reason| reason.starts_with("Exported from Adobe Lightroom."))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn invalid_signature_is_rejected() {
     let mut server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());

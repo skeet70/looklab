@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::{BTreeSet, HashMap};
 
-use looklab_upload::{BodyId, LookSlug, MonochromeAuthorization, Nonce, RenderClass, SimKey};
+use looklab_upload::{
+    BodyId, LookSlug, ManifestMetadata, MonochromeAuthorization, Nonce, RenderClass, SimKey,
+};
 use serde::Serialize;
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use webauthn_rs::prelude::Passkey;
@@ -901,6 +903,37 @@ pub async fn insert_contribution(
     crate::model_events::finish_identity_link(tx, identity_before, now_unix()).await?;
     if let Some(due_at) = contribution.deferred_until {
         schedule_deferred_expiry(tx, &contribution.id, due_at).await?;
+    }
+    Ok(())
+}
+
+/// Quarantines stored images whose metadata now classifies as excluded.
+///
+/// Idempotent. Withdrawn contributions and already-quarantined images are left
+/// untouched.
+pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT i.id, i.meta FROM contribution_images i
+         JOIN contributions c ON c.id = i.contribution_id
+         WHERE i.status != 'quarantined' AND c.status != 'withdrawn'",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, meta) in rows {
+        let Ok(metadata) = serde_json::from_str::<ManifestMetadata>(&meta) else {
+            continue;
+        };
+        let Some(reason) = crate::intake::Disposition::of(&metadata).reason() else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE contribution_images SET status = 'quarantined', status_reason = ?
+             WHERE id = ? AND status != 'quarantined'",
+        )
+        .bind(reason)
+        .bind(id)
+        .execute(db)
+        .await?;
     }
     Ok(())
 }

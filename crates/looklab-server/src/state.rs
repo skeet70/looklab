@@ -348,6 +348,9 @@ impl AppState {
             let mut conn = db.acquire().await?;
             crate::store::request_publication(&mut conn).await?;
         }
+        crate::store::quarantine_excluded_images(&db)
+            .await
+            .map_err(crate::db::DbError::from)?;
         let secret = ServerSecret::load_or_create(&config.server_secret_path)?;
         let origin =
             Url::parse(&config.origin).map_err(|error| StateError::Webauthn(error.to_string()))?;

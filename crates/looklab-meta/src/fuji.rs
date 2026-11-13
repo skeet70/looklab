@@ -5,6 +5,15 @@ use serde::{Serialize, Serializer};
 use crate::serial::RawSerial;
 use crate::types::ImageNumber;
 
+/// Whether the sanitizer decodes this make's maker notes into look fields.
+///
+/// Only Fujifilm's maker notes feed `SanitizedMetadata::look` today. For any
+/// other make a missing `look` says nothing about whether maker notes are
+/// present.
+pub fn make_has_look_fields(make: Option<&str>) -> bool {
+    make.is_some_and(|make| make.trim().eq_ignore_ascii_case("fujifilm"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FujiTag {
@@ -891,4 +900,19 @@ fn decode_image_generation(raw: u16) -> Option<ImageGeneration> {
         1 => ImageGeneration::ReDevelopedFromRaw,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_has_look_fields;
+
+    #[test]
+    fn only_fujifilm_maker_notes_yield_look_fields() {
+        for make in ["Fujifilm", "FUJIFILM", " fujifilm "] {
+            assert!(make_has_look_fields(Some(make)), "{make}");
+        }
+        for make in [None, Some("Hasselblad"), Some("OM System"), Some("Sony")] {
+            assert!(!make_has_look_fields(make), "{make:?}");
+        }
+    }
 }

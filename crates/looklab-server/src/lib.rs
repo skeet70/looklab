@@ -57,6 +57,7 @@ pub async fn manual_summary(
 ) -> Result<looklab_schema::ManualConfirmationSummary, sqlx::Error> {
     manual_confirm::summary(db, camera).await
 }
+pub use store::quarantine_excluded_images;
 pub use looklab_upload::{RequestDomain, request_digest};
 
 mod manual_confirm;

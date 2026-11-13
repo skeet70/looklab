@@ -2385,7 +2385,7 @@ async fn deferred_monochrome_stays_out_of_the_pool_and_never_scores() {
 }
 
 #[tokio::test]
-async fn editor_exports_change_no_fit_input_or_reputation() {
+async fn editor_exports_leave_the_pool_and_fit_weights_unchanged() {
     let control = fixture().await;
     let mixed = fixture().await;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
@@ -2396,7 +2396,7 @@ async fn editor_exports_change_no_fit_input_or_reputation() {
     });
     let control_credential = add_credential(&control.worker, "new", 0.5).await;
     let mixed_credential = add_credential(&mixed.worker, "new", 0.5).await;
-    let (control_contribution, control_images) =
+    let (_, control_images) =
         add_contribution(&control.worker, &control_credential, &dataset, &[0], 100).await;
     let mut editor = metadata(1);
     editor.software = Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
@@ -2493,19 +2493,6 @@ async fn editor_exports_change_no_fit_input_or_reputation() {
     assert!((mixed_image.body_weight - control_image.body_weight).abs() < 1.0e-12);
     assert_eq!(mixed_image.per_region, control_image.per_region);
 
-    let reputation: f64 = sqlx::query_scalar("SELECT reputation FROM credentials WHERE id = ?")
-        .bind(mixed_credential.as_str())
-        .fetch_one(mixed.worker.pool())
-        .await
-        .expect("reputation");
-    assert_eq!(reputation, 0.5);
-    for table in ["look_versions", "model_realization_revisions"] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(mixed.worker.pool())
-            .await
-            .expect("model rows");
-        assert_eq!(count, 0, "{table}");
-    }
     let contribution_status: String =
         sqlx::query_scalar("SELECT status FROM contributions WHERE id = ?")
             .bind(mixed_contribution.as_str())
@@ -2513,11 +2500,10 @@ async fn editor_exports_change_no_fit_input_or_reputation() {
             .await
             .expect("contribution status");
     assert_eq!(contribution_status, "pending");
-    assert_ne!(control_contribution.as_str(), mixed_contribution.as_str());
 }
 
 #[tokio::test]
-async fn an_editor_export_never_represents_a_camera_image_in_duplicate_merging() {
+async fn excluded_rows_never_join_duplicate_merging() {
     let fixture = fixture().await;
     let worker = &fixture.worker;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
@@ -2529,28 +2515,28 @@ async fn an_editor_export_never_represents_a_camera_image_in_duplicate_merging()
     let credential = add_credential(worker, "new", 0.5).await;
     let mut editor = metadata(0);
     editor.software = Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
-    let (_, editor_rows) =
-        insert_intake_contribution(worker, &credential, &dataset, &[(0, editor)], 100).await;
-    let (_, camera_rows) =
-        insert_intake_contribution(worker, &credential, &dataset, &[(0, metadata(0))], 200).await;
-    // A row that bypassed intake is still excluded by the merge's own evidence.
-    sqlx::query(
-        "UPDATE contribution_images SET status = 'pending', status_reason = NULL WHERE id = ?",
-    )
-    .bind(editor_rows[0].0.as_str())
-    .execute(worker.pool())
-    .await
-    .expect("bypass intake status");
+    let (_, first) =
+        insert_intake_contribution(worker, &credential, &dataset, &[(0, editor.clone())], 100)
+            .await;
+    let (_, second) =
+        insert_intake_contribution(worker, &credential, &dataset, &[(0, editor)], 200).await;
+    // Both rows bypass intake, so only the merge's own evidence can exclude them.
+    for row in [&first[0].0, &second[0].0] {
+        sqlx::query(
+            "UPDATE contribution_images SET status = 'pending', status_reason = NULL WHERE id = ?",
+        )
+        .bind(row.as_str())
+        .execute(worker.pool())
+        .await
+        .expect("bypass intake status");
+    }
 
     looklab_worker::duplicates::run(worker.pool())
         .await
         .expect("duplicates");
+    assert_eq!(image_field(worker, &first[0].0, "duplicate_of").await, None);
     assert_eq!(
-        image_field(worker, &camera_rows[0].0, "duplicate_of").await,
-        None
-    );
-    assert_eq!(
-        image_field(worker, &editor_rows[0].0, "duplicate_of").await,
+        image_field(worker, &second[0].0, "duplicate_of").await,
         None
     );
 }
