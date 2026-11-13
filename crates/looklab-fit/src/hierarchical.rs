@@ -30,7 +30,6 @@ use crate::types::{
     StationarityBounds, StationarityCertificate, StationarityReport,
 };
 
-#[path = "hierarchical_component.rs"]
 mod component;
 
 /// Two firmware offset coordinates: a constant `T` shift and a constant `log G` shift.
