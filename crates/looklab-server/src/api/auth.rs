@@ -56,7 +56,10 @@ impl ActingCredential {
 
 impl core::fmt::Debug for ActingCredential {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter.debug_tuple("ActingCredential").field(&self.credential).finish()
+        formatter
+            .debug_tuple("ActingCredential")
+            .field(&self.credential)
+            .finish()
     }
 }
 
@@ -95,7 +98,9 @@ impl SessionAuth {
     async fn touch(&self) {
         let now = now_unix();
         let idle = self.state.config.session_idle;
-        let absolute = self.issued_at.saturating_add(self.state.config.session_absolute);
+        let absolute = self
+            .issued_at
+            .saturating_add(self.state.config.session_absolute);
         let extended = (now + idle).min(absolute);
         let expiry_short = self.expires_at < now + idle - 86_400;
         let usage_stale = self
@@ -222,7 +227,10 @@ pub(crate) async fn require_seeder(state: &AppState, actor: &ActingCredential) -
     Ok(())
 }
 
-pub(crate) async fn require_seeder_or_admin(state: &AppState, actor: &ActingCredential) -> ApiResult<()> {
+pub(crate) async fn require_seeder_or_admin(
+    state: &AppState,
+    actor: &ActingCredential,
+) -> ApiResult<()> {
     let roles = roles(state, actor.credential()).await?;
     if !roles.is_seeder() && !roles.is_admin() {
         return Err(ApiError::new(ErrorCode::Forbidden));
@@ -303,13 +311,12 @@ pub(crate) async fn verify_sign_in(
         }
         None => {
             let credential = CredentialId::new();
-            if !state.rate_limiter.check(&RateKey::Action {
-                action: Action::Session,
-                credential: credential.clone(),
-            }) {
+            if !state.rate_limiter.check(&RateKey::SignIn(raw_id.clone())) {
                 return Err(ApiError::new(ErrorCode::RateLimited));
             }
-            let solutions = request.pow_solutions().ok_or_else(|| ApiError::new(ErrorCode::PowInvalid))?;
+            let solutions = request
+                .pow_solutions()
+                .ok_or_else(|| ApiError::new(ErrorCode::PowInvalid))?;
             let promotion = state
                 .begin_promotion(&original, &passkey)
                 .map_err(crate::api::upload::promotion_error)?;

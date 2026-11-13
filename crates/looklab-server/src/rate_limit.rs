@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use sha2::Digest as _;
 
-use crate::ids::CredentialId;
+use crate::ids::{CredentialId, RawCredentialId};
 
 const MAX_BUCKETS: usize = 16_384;
 
@@ -34,7 +34,11 @@ pub enum RateKey {
     GlobalUpload,
     GlobalSigned,
     ClientError,
-    Action { action: Action, credential: CredentialId },
+    Action {
+        action: Action,
+        credential: CredentialId,
+    },
+    SignIn(RawCredentialId),
 }
 
 impl RateKey {
@@ -63,6 +67,10 @@ impl RateKey {
             Self::ClientError => Quota {
                 capacity: 60.0,
                 refill_per_second: 1.0,
+            },
+            Self::SignIn(_) => Quota {
+                capacity: 20.0,
+                refill_per_second: 0.1,
             },
             Self::Action { action, .. } => match action {
                 Action::Upload => Quota {
@@ -121,6 +129,10 @@ impl core::fmt::Display for RateKey {
             Self::GlobalUpload => f.write_str("upload"),
             Self::GlobalSigned => f.write_str("signed"),
             Self::ClientError => f.write_str("client-errors"),
+            Self::SignIn(id) => {
+                let digest = sha2::Sha256::digest(id.as_slice());
+                write!(f, "session:sign-in:{}", hex(&digest[..8]))
+            }
             Self::Action {
                 action: a,
                 credential,

@@ -16,7 +16,9 @@ use looklab_schema::{
     FixtureDonation, FixtureUpload, LabeledTag, ProposalKind, ProposalSigningBody, Sha256Hex,
     split_fixture_upload,
 };
-use looklab_upload::{Challenge, POW_K, PowSolutions, RequestDomain, SessionSignature, request_digest};
+use looklab_upload::{
+    Challenge, POW_K, PowSolutions, RequestDomain, SessionSignature, request_digest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -28,6 +30,7 @@ use crate::ids::{BlobAttemptId, ProposalId};
 use crate::proposals::{
     MessageAuthor, ModProposal, ProposalError, ProposalMessage, SnapshotRecord, Submission,
 };
+use crate::rate_limit::Action;
 use crate::state::AppState;
 use crate::trust::CredentialStanding;
 
@@ -85,6 +88,7 @@ pub async fn submit(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Proposal,
         &digest,
     )
     .await?;
@@ -137,6 +141,7 @@ pub async fn submit_lut(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Proposal,
         &digest,
     )
     .await?;
@@ -188,6 +193,7 @@ pub async fn confirm(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Confirmation,
         &request_digest(RequestDomain::ProposalConfirmation, &bytes),
     )
     .await?;
@@ -229,6 +235,7 @@ pub async fn thread(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::ProposalThread,
         &request_digest(RequestDomain::ProposalThread, &bytes),
     )
     .await?;
@@ -292,11 +299,9 @@ pub async fn mod_message(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Admin,
         RequestDomain::ModMessage,
-        &[
-            payload.proposal_id.as_bytes(),
-            payload.body.as_bytes(),
-        ],
+        &[payload.proposal_id.as_bytes(), payload.body.as_bytes()],
     )
     .await?;
     auth::require_moderator(&state, &actor).await?;
@@ -342,6 +347,7 @@ pub async fn proposer_message(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::ProposalThread,
         &request_digest(RequestDomain::ProposalThread, &bytes),
     )
     .await?;
@@ -407,6 +413,7 @@ pub async fn donate_fixture(
         &session,
         &header.nonce,
         &header.session_signature,
+        Action::FixtureUpload,
         &digest,
     )
     .await?;

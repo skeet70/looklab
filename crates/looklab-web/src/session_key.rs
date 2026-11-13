@@ -59,43 +59,51 @@ async fn create() -> Result<JsValue, String> {
     Ok(stored.into())
 }
 
-async fn load_or_create() -> Result<JsValue, String> {
-    if let Some(pair) = idb::session_key().await? {
-        return Ok(pair);
-    }
-    let pair = create().await?;
-    idb::put_session_key(&pair).await?;
-    Ok(pair)
-}
-
-/// The stored session key, created on first use.
+/// A new session key for the sign-in that certifies it.
 ///
 /// # Errors
 /// Reports a browser that cannot create or keep the key. That failure is logged
 /// once and has no fallback: without the key the session cannot act.
-pub async fn pair() -> Result<JsValue, String> {
-    match load_or_create().await {
-        Ok(pair) => Ok(pair),
-        Err(error) => {
-            LOGGED.with(|logged| {
-                if !logged.replace(true) {
-                    web_sys::console::error_1(&JsValue::from_str(&format!(
-                        "looklab: this browser cannot keep a session key: {error}"
-                    )));
-                }
-            });
-            Err(error)
-        }
+pub async fn generate() -> Result<JsValue, String> {
+    let outcome = async {
+        let pair = create().await?;
+        idb::put_session_key(&pair).await?;
+        Ok::<JsValue, String>(pair)
     }
+    .await;
+    outcome.map_err(|error| {
+        LOGGED.with(|logged| {
+            if !logged.replace(true) {
+                web_sys::console::error_1(&JsValue::from_str(&format!(
+                    "looklab: this browser cannot keep a session key: {error}"
+                )));
+            }
+        });
+        error
+    })
+}
+
+/// The key a session was signed in with, if this browser still has it.
+///
+/// # Errors
+/// Reports a missing key, which reads as a signed-out browser.
+pub async fn pair() -> Result<JsValue, String> {
+    idb::session_key()
+        .await?
+        .ok_or_else(|| "no session key is stored".to_owned())
+}
+
+/// Forgets the key. The next sign-in creates a new one.
+pub async fn clear() {
+    let _ = idb::remove_session_key().await;
 }
 
 /// The 65-byte uncompressed public point certified at sign-in.
 ///
 /// # Errors
 /// Reports a missing or unexportable key.
-pub async fn public_key() -> Result<SessionPublicKey, String> {
-    let pair = pair().await?;
-    let key = field(&pair, "publicKey")?;
+pub async fn public_key_of(pair: &JsValue) -> Result<SessionPublicKey, String> {
+    let key = field(pair, "publicKey")?;
     let promise = subtle()?
         .export_key("raw", &key)
         .map_err(|error| format!("{error:?}"))?;
@@ -116,8 +124,7 @@ pub async fn sign(value: &[u8; 32]) -> Result<SessionSignature, String> {
     let algorithm = Object::new();
     Reflect::set(&algorithm, &"name".into(), &ALGORITHM.into())
         .map_err(|error| format!("{error:?}"))?;
-    Reflect::set(&algorithm, &"hash".into(), &HASH.into())
-        .map_err(|error| format!("{error:?}"))?;
+    Reflect::set(&algorithm, &"hash".into(), &HASH.into()).map_err(|error| format!("{error:?}"))?;
     let data = Uint8Array::from(&value[..]);
     let promise = subtle()?
         .sign_with_object_and_buffer_source(&algorithm, &key, &data)

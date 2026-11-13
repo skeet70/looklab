@@ -51,8 +51,7 @@ pub use moderation::ManualModeration;
 pub use nonce::{AttestationHash, Challenge, ManifestHash, Nonce, SendManifestHash};
 pub use pow::{POW_K, PowError, PowParams, PowSolutions, solve, verify};
 pub use request::{
-    RequestDomain, SESSION_SIGNATURE_LEN, SessionPublicKey, SessionSignature, bind,
-    request_digest,
+    RequestDomain, SESSION_SIGNATURE_LEN, SessionPublicKey, SessionSignature, bind, request_digest,
 };
 pub use send::{
     DEFAULT_MAX_ATTESTATIONS, DEFAULT_MAX_BATCHES, SEND_MANIFEST_VERSION, SendManifest,

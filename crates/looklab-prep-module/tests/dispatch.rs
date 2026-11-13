@@ -2,8 +2,8 @@
 
 use looklab_prep::PREP_VERSION;
 use looklab_prep_module::{
-    AssertionFields, BuildManifestRequest, BuildSendManifestRequest, EncodeEnvelopeRequest,
-    Function, ManifestImageInput, ModuleError, ParseEnvelopeRequest, PowParamsSpec, Response,
+    BuildManifestRequest, BuildSendManifestRequest, EncodeEnvelopeRequest, Function,
+    ManifestImageInput, ModuleError, ParseEnvelopeRequest, PowParamsSpec, Response,
     SolvePowRequest, VersionRequest, dispatch,
 };
 use looklab_samples::{
@@ -13,7 +13,7 @@ use looklab_samples::{
 use looklab_upload::{
     BlobKind, BodyId, Challenge, CommunitySnapshotVersion, ContributionKind, ControlSettings,
     FirmwareVersionString, Intent, Limits, ManifestMetadata, MonochromeAuthorization, Nonce, POW_K,
-    RenderClass, SimKey, manifest_hash, verify,
+    RenderClass, SessionSignature, SimKey, manifest_hash, verify,
 };
 
 fn call<T: serde::Serialize, U: serde::de::DeserializeOwned>(
@@ -161,12 +161,7 @@ fn envelope_round_trips_through_build_encode_and_parse() {
         nonce,
         send_manifest_bytes: send.send_manifest_bytes.clone(),
         manifest_bytes: built.manifest_bytes.clone(),
-        assertion: AssertionFields {
-            credential_id: vec![1],
-            authenticator_data: vec![0; 37],
-            client_data_json: b"{}".to_vec(),
-            signature: vec![2; 64],
-        },
+        session_signature: SessionSignature::from_bytes([2; 64]),
         pow: [0; POW_K],
         serial: None,
         blobs: request
@@ -203,7 +198,7 @@ fn envelope_round_trips_through_build_encode_and_parse() {
     assert_eq!(parsed.send_manifest_hash, send.send_manifest_hash);
     assert_eq!(parsed.manifest, manifest);
     assert_eq!(parsed.manifest_bytes, built.manifest_bytes);
-    assert_eq!(parsed.assertion, encode.assertion);
+    assert_eq!(parsed.session_signature, encode.session_signature);
     assert!(!parsed.serial_present);
     assert_eq!(parsed.blobs.len(), 1);
     assert_eq!(parsed.blobs[0].kind, BlobKind::Samples);

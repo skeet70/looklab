@@ -9,7 +9,7 @@ use looklab_upload::{
     BatchManifest, BlobKind, BodyId, CommunitySnapshotVersion, ContributionKind, ControlEntry,
     ControlKey, ControlSettings, EnvelopeParts, FirmwareVersionString, Intent, Limits,
     ManifestImage, ManifestMetadata, Nonce, PowSolutions, RawSerial, RenderClass, SendManifest,
-    SimKey, StepIndex, WebAuthnAssertion, encode_envelope, manifest_hash,
+    SessionSignature, SimKey, StepIndex, encode_envelope, manifest_hash,
 };
 use sha2::{Digest, Sha256};
 
@@ -112,19 +112,14 @@ pub fn manifest(images: Vec<ManifestImage>) -> BatchManifest {
     }
 }
 
-pub fn assertion() -> WebAuthnAssertion {
-    WebAuthnAssertion {
-        credential_id: vec![0xaa; 16],
-        authenticator_data: vec![0xbb; 37],
-        client_data_json: br#"{"type":"webauthn.get"}"#.to_vec(),
-        signature: vec![0xcc; 64],
-    }
+pub fn session_signature() -> SessionSignature {
+    SessionSignature::from_bytes([0xcc; 64])
 }
 
 pub struct Fixture {
     pub nonce: Nonce,
     pub manifest: BatchManifest,
-    pub assertion: WebAuthnAssertion,
+    pub session_signature: SessionSignature,
     pub pow: PowSolutions,
     pub serial: Option<RawSerial>,
     pub blobs: Vec<Vec<u8>>,
@@ -140,7 +135,7 @@ impl Fixture {
         Self {
             nonce: Nonce::from_bytes([3; 32]),
             manifest: manifest(images),
-            assertion: assertion(),
+            session_signature: session_signature(),
             pow: PowSolutions::new([9; 16]),
             serial: None,
             blobs,
@@ -157,7 +152,7 @@ impl Fixture {
             nonce: self.nonce,
             send_manifest: &send_manifest,
             manifest: &self.manifest,
-            assertion: &self.assertion,
+            session_signature: &self.session_signature,
             pow: &self.pow,
             serial: self.serial.as_ref(),
             blobs: &self.blobs,
@@ -169,19 +164,8 @@ impl Fixture {
         let manifest_len = looklab_upload::canonical_manifest_bytes(&self.manifest).len();
         let manifest_len_offset = 44 + send_len;
         let mut cursor = manifest_len_offset + 4 + manifest_len;
-        let credential_len = cursor;
-        cursor += 1;
-        let credential = cursor;
-        cursor += self.assertion.credential_id.len();
-        let authenticator_len = cursor;
-        cursor += 2;
-        cursor += self.assertion.authenticator_data.len();
-        let client_len = cursor;
-        cursor += 2;
-        cursor += self.assertion.client_data_json.len();
-        let signature_len = cursor;
-        cursor += 2;
-        cursor += self.assertion.signature.len();
+        let signature = cursor;
+        cursor += 64;
         let pow_k = cursor;
         cursor += 1 + 16 * 8;
         let serial_tag = cursor;
@@ -196,11 +180,7 @@ impl Fixture {
             send_manifest: 44,
             manifest_len: manifest_len_offset,
             manifest: manifest_len_offset + 4,
-            credential_len,
-            credential,
-            authenticator_len,
-            client_len,
-            signature_len,
+            signature,
             pow_k,
             serial_tag,
             blob_count: cursor,
@@ -227,11 +207,7 @@ pub struct Offsets {
     pub send_manifest: usize,
     pub manifest_len: usize,
     pub manifest: usize,
-    pub credential_len: usize,
-    pub credential: usize,
-    pub authenticator_len: usize,
-    pub client_len: usize,
-    pub signature_len: usize,
+    pub signature: usize,
     pub pow_k: usize,
     pub serial_tag: usize,
     pub blob_count: usize,

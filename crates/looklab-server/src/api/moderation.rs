@@ -15,9 +15,13 @@ use crate::api::auth::{self, SessionAuth};
 use crate::api::authorize_bound;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{ContributionId, CredentialId, ProposalId};
+use crate::rate_limit::Action;
 use crate::state::AppState;
 
-pub async fn queue(State(state): State<Arc<AppState>>, session: SessionAuth) -> ApiResult<Response> {
+pub async fn queue(
+    State(state): State<Arc<AppState>>,
+    session: SessionAuth,
+) -> ApiResult<Response> {
     let actor = session
         .authorize_header(request_digest(RequestDomain::ModQueue, &[]).as_bytes())
         .await?;
@@ -138,6 +142,7 @@ pub async fn look_listing(
                 &session,
                 &request.nonce,
                 &request.session_signature,
+                Action::Admin,
                 RequestDomain::ModLook,
                 &parts,
             )
@@ -165,6 +170,7 @@ pub async fn look_listing(
                 &session,
                 &request.nonce,
                 &request.session_signature,
+                Action::Admin,
                 RequestDomain::ModLook,
                 &[
                     action.as_str().as_bytes(),
@@ -194,6 +200,7 @@ pub async fn look_listing(
                 &session,
                 &request.nonce,
                 &request.session_signature,
+                Action::Admin,
                 RequestDomain::ModLook,
                 &[
                     action.as_str().as_bytes(),
@@ -243,6 +250,7 @@ pub async fn decision(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Admin,
         RequestDomain::ModDecision,
         &[
             proposal.as_str().as_bytes(),
@@ -275,6 +283,7 @@ pub async fn block_intake(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Admin,
         RequestDomain::ModBlock,
         &[credential.as_str().as_bytes(), payload.reason.as_bytes()],
     )

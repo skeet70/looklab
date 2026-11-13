@@ -13,6 +13,7 @@ use looklab_upload::{Challenge, Envelope, parse_envelope_strict, peek_nonce};
 use serde::Serialize;
 use tokio::task;
 
+use crate::api::auth::SessionAuth;
 use crate::blob::{BlobHash, BlobStore};
 use crate::body_schema::{
     RenderClassProblem, RenderDeclaration, SettingsProblem, SnapshotVersionError, classify_renders,
@@ -23,7 +24,6 @@ use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{BlobAttemptId, ContributionId, CredentialId};
 use crate::preparse::{EnvelopeHeader, parse_header};
 use crate::rate_limit::{Action, RateKey};
-use crate::api::auth::SessionAuth;
 use crate::state::{AppState, BatchAdmissionError, PromotionError};
 use crate::store::{
     self, ContributionKind, EstablishSend, IntentKind, NewContribution, NewImage, NewSend,
@@ -41,7 +41,7 @@ pub struct UploadResponse {
 
 pub async fn upload(
     State(state): State<Arc<AppState>>,
-    session: SessionAuth,
+    session: Result<SessionAuth, ApiError>,
     request: Request,
 ) -> ApiResult<Response> {
     let _slot = state
@@ -80,12 +80,15 @@ pub async fn upload(
         }
         _ => ApiError::new(ErrorCode::MalformedEnvelope),
     })?;
+    let session = session?;
     if !state.rate_limiter.check(&RateKey::GlobalUpload) {
         return Err(ApiError::new(ErrorCode::RateLimited));
     }
 
     let challenge = Challenge::for_send(&header.nonce, &header.send_manifest_hash);
-    let actor = session.authorize(challenge.as_bytes(), &header.session_signature).await?;
+    let actor = session
+        .authorize(challenge.as_bytes(), &header.session_signature)
+        .await?;
     let credential = actor.credential().clone();
     if store::intake_blocked(&state.db, &credential)
         .await
@@ -723,6 +726,8 @@ mod tests {
             registration_ttl: Duration::from_secs(300),
             body_timeout: Duration::from_secs(30),
             blob_retention_days: 30,
+            session_idle: 30 * 86_400,
+            session_absolute: 365 * 86_400,
             cors_origins: Vec::new(),
             site: SiteConfig::default(),
             pow: PowConfig::default(),
@@ -745,7 +750,7 @@ mod tests {
             credential_id: credential.clone(),
             manifest_hash: [0; 32],
             send_nonce: Nonce::from_bytes([1; 32]),
-            signature: vec![0],
+            session_token_hash: [0; 32],
             pow: "[]".to_owned(),
             kind: crate::store::ContributionKind::Library,
             serial_hmac: None,
@@ -802,7 +807,7 @@ mod tests {
         };
         let contribution = contribution(&credential);
         let id = contribution.id.clone();
-        let error = complete(&state, None, contribution, None, &staged, None)
+        let error = complete(&state, contribution, &staged, None)
             .await
             .expect_err("blocked completion");
         let response = error.into_response();

@@ -3,7 +3,6 @@ use std::collections::{BTreeSet, HashMap};
 
 use looklab_upload::{BodyId, LookSlug, MonochromeAuthorization, Nonce, RenderClass, SimKey};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use webauthn_rs::prelude::Passkey;
 
@@ -192,7 +191,6 @@ pub struct StoredCredential {
     pub id: CredentialId,
     pub passkey: Passkey,
     pub revision: CredentialRevision,
-    pub standing: CredentialStanding,
 }
 
 pub async fn issue_nonce(
@@ -258,17 +256,15 @@ pub async fn consume_nonce(db: &SqlitePool, nonce: &Nonce) -> Result<ConsumeNonc
 pub struct StoredSend {
     pub manifest_hash: [u8; 32],
     pub credential_id: Vec<u8>,
-    pub token_hash: [u8; 32],
     pub expires_at: i64,
     pub completed_at: Option<i64>,
     pub withdrawn_at: Option<i64>,
 }
 
 pub async fn find_send(db: &SqlitePool, nonce: &Nonce) -> Result<Option<StoredSend>, sqlx::Error> {
-    type SendRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64, Option<i64>, Option<i64>);
+    type SendRow = (Vec<u8>, Vec<u8>, i64, Option<i64>, Option<i64>);
     let row: Option<SendRow> = sqlx::query_as(
-        "SELECT manifest_hash, credential_id, token_hash, expires_at, completed_at,
-                withdrawn_at
+        "SELECT manifest_hash, credential_id, expires_at, completed_at, withdrawn_at
          FROM send_manifests WHERE nonce = ?",
     )
     .bind(hex(nonce.as_bytes()))
@@ -277,15 +273,12 @@ pub async fn find_send(db: &SqlitePool, nonce: &Nonce) -> Result<Option<StoredSe
     row.map(|row| {
         let manifest_hash = <[u8; 32]>::try_from(row.0)
             .map_err(|_| sqlx::Error::Protocol("send manifest hash is not 32 bytes".to_owned()))?;
-        let token_hash = <[u8; 32]>::try_from(row.2)
-            .map_err(|_| sqlx::Error::Protocol("session token hash is not 32 bytes".to_owned()))?;
         Ok(StoredSend {
             manifest_hash,
             credential_id: row.1,
-            token_hash,
-            expires_at: row.3,
-            completed_at: row.4,
-            withdrawn_at: row.5,
+            expires_at: row.2,
+            completed_at: row.3,
+            withdrawn_at: row.4,
         })
     })
     .transpose()
@@ -520,28 +513,23 @@ pub async fn find_credential(
     db: &SqlitePool,
     raw_id: &[u8],
 ) -> Result<Option<StoredCredential>, CredentialLoadError> {
-    let row: Option<(String, String, String, f64)> = sqlx::query_as(
-        "SELECT id, webauthn_credential, tier, reputation FROM credentials
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, webauthn_credential FROM credentials
          WHERE credential_id = ? AND status = 'active'",
     )
     .bind(raw_id)
     .fetch_optional(db)
     .await
     .map_err(CredentialLoadError::Database)?;
-    let Some((id, passkey_json, tier, reputation)) = row else {
+    let Some((id, passkey_json)) = row else {
         return Ok(None);
     };
     let passkey: Passkey =
         serde_json::from_str(&passkey_json).map_err(|_| CredentialLoadError::Corrupt)?;
-    let standing = CredentialStanding {
-        tier: Tier::from_db(&tier).ok_or(CredentialLoadError::Corrupt)?,
-        reputation,
-    };
     Ok(Some(StoredCredential {
         id: CredentialId::try_from(id).map_err(|_| CredentialLoadError::Corrupt)?,
         passkey,
         revision: CredentialRevision(passkey_json),
-        standing,
     }))
 }
 
@@ -549,11 +537,12 @@ pub async fn credential_standing(
     db: &SqlitePool,
     credential: &CredentialId,
 ) -> Result<Option<CredentialStanding>, sqlx::Error> {
-    let row: Option<(String, f64)> =
-        sqlx::query_as("SELECT tier, reputation FROM credentials WHERE id = ? AND status = 'active'")
-            .bind(credential.as_str())
-            .fetch_optional(db)
-            .await?;
+    let row: Option<(String, f64)> = sqlx::query_as(
+        "SELECT tier, reputation FROM credentials WHERE id = ? AND status = 'active'",
+    )
+    .bind(credential.as_str())
+    .fetch_optional(db)
+    .await?;
     row.map(|(tier, reputation)| {
         Ok(CredentialStanding {
             tier: Tier::from_db(&tier)
@@ -1148,17 +1137,6 @@ pub struct ActivityFeed {
     pub source: ActivitySource,
     pub created_at: i64,
     pub contributions: Vec<ContributionFeed>,
-    #[serde(skip)]
-    pub(crate) identity: ActivityIdentity,
-}
-
-#[derive(Debug)]
-pub(crate) struct ActivityIdentity(sha2::digest::Output<Sha256>);
-
-impl std::fmt::Display for ActivityIdentity {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::LowerHex::fmt(&self.0, formatter)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1299,11 +1277,10 @@ pub async fn status_feed(
             ActivityKey::Activity { .. } => ActivitySource::Activity,
         };
         let created_at = contribution.created_at;
-        let activity = groups.entry(key).or_insert_with_key(|key| ActivityFeed {
+        let activity = groups.entry(key).or_insert(ActivityFeed {
             source,
             created_at,
             contributions: Vec::new(),
-            identity: activity_identity(credential_id, key),
         });
         activity.created_at = activity.created_at.min(created_at);
         activity.contributions.push(contribution);
@@ -1456,26 +1433,6 @@ async fn scoped_uses(
         });
     }
     Ok(uses)
-}
-
-fn activity_identity(credential_id: &CredentialId, key: &ActivityKey) -> ActivityIdentity {
-    let mut hasher = Sha256::new();
-    hasher.update(b"looklab-activity-v1:");
-    hasher.update(credential_id.as_str().as_bytes());
-    hasher.update(b":");
-    match key {
-        ActivityKey::Send(nonce) => {
-            hasher.update(b"send:");
-            hasher.update(nonce.as_bytes());
-        }
-        ActivityKey::Activity { day, body } => {
-            hasher.update(b"activity:");
-            hasher.update(day.to_be_bytes());
-            hasher.update(b":");
-            hasher.update(body.as_str().as_bytes());
-        }
-    }
-    ActivityIdentity(hasher.finalize())
 }
 
 pub async fn withdraw(

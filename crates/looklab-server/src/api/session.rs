@@ -48,10 +48,11 @@ pub async fn restore_session(
     let actor = session
         .authorize_header(request_digest(RequestDomain::SessionRead, &[]).as_bytes())
         .await?;
-    let expires_at: i64 = sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token_hash = ?")
-        .bind(session.token_hash().as_bytes().as_slice())
-        .fetch_one(&state.db)
-        .await?;
+    let expires_at: i64 =
+        sqlx::query_scalar("SELECT expires_at FROM sessions WHERE token_hash = ?")
+            .bind(session.token_hash().as_bytes().as_slice())
+            .fetch_one(&state.db)
+            .await?;
     session_response(&state, actor.credential(), session.token(), expires_at).await
 }
 

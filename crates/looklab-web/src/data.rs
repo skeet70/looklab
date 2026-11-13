@@ -27,9 +27,9 @@ use wasm_bindgen::JsValue;
 
 use crate::base::{api_url, publication_url};
 use crate::proposal_form::FixtureFile;
-use looklab_upload::{RequestDomain, SessionSignature, bind};
 use crate::webauthn::{self, ActionSignature, PowParameters};
 use crate::worker;
+use looklab_upload::{RequestDomain, SessionSignature, bind};
 
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
 export function looklabNow() { return performance.now(); }
@@ -1596,10 +1596,7 @@ pub async fn decide(
         reason,
     };
     let path = api_url("/api/mod/decision");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&body)?))
-        .map_err(|error| error.to_string())?;
+    let request = signed.post(&path, &body).await?;
     api_send(&path, request).await
 }
 
@@ -1626,10 +1623,7 @@ pub async fn set_look_listing(
         reason,
     };
     let path = api_url(&action.path());
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&body)?))
-        .map_err(|error| error.to_string())?;
+    let request = signed.post(&path, &body).await?;
     let _: EmptyReply = api_send(&path, request).await?;
     Ok(())
 }
@@ -1660,10 +1654,7 @@ pub async fn revert_look(
         reason,
     };
     let path = api_url("/api/mod/look/revert");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&body)?))
-        .map_err(|error| error.to_string())?;
+    let request = signed.post(&path, &body).await?;
     api_send(&path, request).await
 }
 
@@ -1682,10 +1673,7 @@ pub async fn block_intake(credential: &str, reason: &str) -> Result<IntakeBlockR
         reason,
     };
     let path = api_url("/api/mod/credential/block");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&body)?))
-        .map_err(|error| error.to_string())?;
+    let request = signed.post(&path, &body).await?;
     api_send(&path, request).await
 }
 
@@ -1715,10 +1703,7 @@ pub async fn reanchor_look(
         reason,
     };
     let path = api_url("/api/mod/look/reanchor");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&body)?))
-        .map_err(|error| error.to_string())?;
+    let request = signed.post(&path, &body).await?;
     api_send(&path, request).await
 }
 
@@ -1737,10 +1722,7 @@ pub async fn moderator_message(id: &ProposalRef, body: &str) -> Result<(), Strin
         body,
     };
     let path = api_url("/api/mod/proposal-message");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&request_body)?))
-        .map_err(|error| error.to_string())?;
+    let request = signed.post(&path, &request_body).await?;
     let _: EmptyReply = api_send(&path, request).await?;
     Ok(())
 }
@@ -1753,7 +1735,9 @@ pub async fn submit_manual_confirmation(
     body: &[u8],
 ) -> Result<looklab_schema::ManualConfirmationSubmission, String> {
     let path = api_url("/api/manual-confirmations");
+    let token = webauthn::stored_token().await?;
     let request = Request::post(&path)
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/json")
         .body(Some(JsValue::from(js_sys::Uint8Array::from(body))))
         .map_err(|error| error.to_string())?;
@@ -1768,15 +1752,11 @@ pub async fn withdraw_manual_confirmation(
     camera: &looklab_schema::BodyId,
     signed: &ActionSignature,
 ) -> Result<(), String> {
-    let body = looklab_wasm::manual_withdraw_request(camera, &signed.nonce, signed.session_signature)
-        .map_err(|error| error.to_string())?;
+    let body =
+        looklab_wasm::manual_withdraw_request(camera, &signed.nonce, signed.session_signature)
+            .map_err(|error| error.to_string())?;
     let path = api_url("/api/manual-confirmations/withdraw");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(JsValue::from(js_sys::Uint8Array::from(
-            body.as_slice(),
-        ))))
-        .map_err(|error| error.to_string())?;
+    let request = signed.post_bytes(&path, &body).await?;
     api_send_empty(&path, request).await
 }
 
@@ -1962,15 +1942,17 @@ pub async fn confirm_proposal(
     .map_err(|error| error.to_string())?;
     let signed = webauthn::authorized_json(RequestDomain::ProposalConfirmation, &bytes).await?;
     let path = api_url("/api/proposals/confirm");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&ConfirmRequest {
-            nonce: &signed.nonce,
-            session_signature: signed.session_signature,
-            proposal_id: id.as_str(),
-            tags,
-        })?))
-        .map_err(|error| error.to_string())?;
+    let request = signed
+        .post(
+            &path,
+            &ConfirmRequest {
+                nonce: &signed.nonce,
+                session_signature: signed.session_signature,
+                proposal_id: id.as_str(),
+                tags,
+            },
+        )
+        .await?;
     let proposal: ProposalView = api_send(&path, request).await?;
     Ok(looklab_schema::ProposalDetailView {
         proposal,
@@ -1991,14 +1973,16 @@ pub async fn proposer_thread(
     .map_err(|error| error.to_string())?;
     let signed = webauthn::authorized_json(RequestDomain::ProposalThread, &bytes).await?;
     let path = api_url("/api/proposals/thread");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&ThreadRequest {
-            nonce: &signed.nonce,
-            session_signature: signed.session_signature,
-            proposal_id: id.as_str(),
-        })?))
-        .map_err(|error| error.to_string())?;
+    let request = signed
+        .post(
+            &path,
+            &ThreadRequest {
+                nonce: &signed.nonce,
+                session_signature: signed.session_signature,
+                proposal_id: id.as_str(),
+            },
+        )
+        .await?;
     let reply: ThreadReply = api_send(&path, request).await?;
     Ok(reply.messages)
 }
@@ -2018,15 +2002,17 @@ pub async fn proposer_message(
     .map_err(|error| error.to_string())?;
     let signed = webauthn::authorized_json(RequestDomain::ProposalThread, &bytes).await?;
     let path = api_url("/api/proposals/message");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&ProposerMessageRequest {
-            nonce: &signed.nonce,
-            session_signature: signed.session_signature,
-            proposal_id: id.as_str(),
-            body,
-        })?))
-        .map_err(|error| error.to_string())?;
+    let request = signed
+        .post(
+            &path,
+            &ProposerMessageRequest {
+                nonce: &signed.nonce,
+                session_signature: signed.session_signature,
+                proposal_id: id.as_str(),
+                body,
+            },
+        )
+        .await?;
     let _: serde_json::Value = api_send(&path, request).await?;
     Ok(())
 }
@@ -2070,7 +2056,11 @@ pub async fn upload_fixture(
     })?;
     let signing_bytes = serde_json::to_vec(&upload).map_err(|error| error.to_string())?;
     let signed = webauthn::authorized_json(RequestDomain::FixtureUpload, &signing_bytes).await?;
-    let pow = solve_pow(signed.challenge, signed.pow.unwrap_or_else(default_parameters)).await?;
+    let pow = solve_pow(
+        signed.challenge,
+        signed.pow.unwrap_or_else(default_parameters),
+    )
+    .await?;
     let header = serde_json::to_vec(&FixtureUploadHeader {
         file: &upload.file,
         sha256: upload.sha256,
@@ -2083,7 +2073,9 @@ pub async fn upload_fixture(
     let framed = looklab_schema::frame_fixture_upload(&header, &file.bytes)
         .map_err(|error| error.to_string())?;
     let path = api_url("/api/fixtures/donate");
+    let token = webauthn::stored_token().await?;
     let request = Request::post(&path)
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/octet-stream")
         .body(Some(JsValue::from(js_sys::Uint8Array::from(
             framed.as_slice(),
@@ -2111,7 +2103,11 @@ pub async fn submit_lut_proposal(
     let bytes =
         looklab_wasm::proposal_signing_bytes(&submission).map_err(|error| error.to_string())?;
     let signed = webauthn::authorized_json(RequestDomain::Proposal, &bytes).await?;
-    let pow = solve_pow(signed.challenge, signed.pow.unwrap_or_else(default_parameters)).await?;
+    let pow = solve_pow(
+        signed.challenge,
+        signed.pow.unwrap_or_else(default_parameters),
+    )
+    .await?;
     let framed = looklab_wasm::lut_proposal_request_bytes(
         &submission,
         &pow,
@@ -2123,7 +2119,9 @@ pub async fn submit_lut_proposal(
     )
     .map_err(|error| error.to_string())?;
     let path = api_url("/api/proposals/lut");
+    let token = webauthn::stored_token().await?;
     let request = Request::post(&path)
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/octet-stream")
         .body(Some(JsValue::from(js_sys::Uint8Array::from(
             framed.as_slice(),
@@ -2149,15 +2147,25 @@ pub async fn submit_proposal(
     let bytes =
         looklab_wasm::proposal_signing_bytes(&submission).map_err(|error| error.to_string())?;
     let signed = webauthn::authorized_json(RequestDomain::Proposal, &bytes).await?;
-    let pow = solve_pow(signed.challenge, signed.pow.unwrap_or_else(default_parameters)).await?;
-    let body = looklab_wasm::proposal_request_bytes(&submission, &pow, &SessionFields {
-        nonce: &signed.nonce,
-        session_signature: signed.session_signature,
-    })
+    let pow = solve_pow(
+        signed.challenge,
+        signed.pow.unwrap_or_else(default_parameters),
+    )
+    .await?;
+    let body = looklab_wasm::proposal_request_bytes(
+        &submission,
+        &pow,
+        &SessionFields {
+            nonce: &signed.nonce,
+            session_signature: signed.session_signature,
+        },
+    )
     .map_err(|error| error.to_string())?;
     let text = std::str::from_utf8(&body).map_err(|error| error.to_string())?;
     let path = api_url("/api/proposals");
+    let token = webauthn::stored_token().await?;
     let request = Request::post(&path)
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/json")
         .body(Some(JsValue::from_str(text)))
         .map_err(|error| error.to_string())?;
@@ -2201,12 +2209,6 @@ pub(crate) async fn solve_pow(
         .map_err(|error| error.to_string())?
         .solutions
         .to_vec())
-}
-
-fn json_body<T: Serialize>(value: &T) -> Result<JsValue, String> {
-    serde_json::to_string(value)
-        .map(|text| JsValue::from_str(&text))
-        .map_err(|error| error.to_string())
 }
 
 async fn api_send<T: DeserializeOwned>(path: &str, request: Request) -> Result<T, String> {

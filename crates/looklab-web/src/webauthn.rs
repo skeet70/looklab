@@ -259,6 +259,33 @@ pub async fn sign_challenge(challenge: &[u8; 32]) -> Result<SessionSignature, St
     crate::session_key::sign(challenge).await
 }
 
+impl ActionSignature {
+    /// The JSON request this signature authorizes.
+    ///
+    /// # Errors
+    /// Reports a missing session or an unserializable body.
+    pub async fn post<T: serde::Serialize>(&self, path: &str, body: &T) -> Result<Request, String> {
+        let token = stored_token().await?;
+        Request::post(path)
+            .header("Authorization", &format!("Bearer {}", token.as_str()))
+            .json(body)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The request for a body the module already serialized.
+    ///
+    /// # Errors
+    /// Reports a missing session.
+    pub async fn post_bytes(&self, path: &str, body: &[u8]) -> Result<Request, String> {
+        let token = stored_token().await?;
+        Request::post(path)
+            .header("Authorization", &format!("Bearer {}", token.as_str()))
+            .header("Content-Type", "application/json")
+            .body(Some(JsValue::from(Uint8Array::from(body))))
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// A bodyless request carrying the session token and a signature over `payload`.
 ///
 /// # Errors
@@ -459,7 +486,10 @@ struct SessionErrorReply {
 /// # Errors
 /// Reports a server rejection, an unavailable session key or a WebAuthn failure.
 pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInError> {
-    let public_key = crate::session_key::public_key()
+    let pair = crate::session_key::generate()
+        .await
+        .map_err(|_| SignInError::Storage)?;
+    let public_key = crate::session_key::public_key_of(&pair)
         .await
         .map_err(|_| SignInError::Storage)?;
     let pending = crate::idb::get(crate::idb::StorageKey::PENDING_PROFILE)
@@ -526,12 +556,9 @@ pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInE
         .json()
         .await
         .map_err(|_| SignInError::InvalidResponse)?;
-    crate::idb::put(
-        crate::idb::StorageKey::CREDENTIAL,
-        &credential_id,
-    )
-    .await
-    .map_err(|_| SignInError::Storage)?;
+    crate::idb::put(crate::idb::StorageKey::CREDENTIAL, &credential_id)
+        .await
+        .map_err(|_| SignInError::Storage)?;
     if pending_profile {
         crate::idb::remove(crate::idb::StorageKey::PENDING_PROFILE)
             .await
@@ -542,7 +569,7 @@ pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInE
 
 /// # Errors
 /// Reports a missing or expired session, or a server failure.
-pub async fn restore_session(session: &Session) -> Result<Session, SignInError> {
+pub async fn restore_session() -> Result<Session, SignInError> {
     let path = api_url("/api/session");
     let request = signed_get(&path, RequestDomain::SessionRead, &[])
         .await
@@ -566,10 +593,13 @@ pub async fn restore_session(session: &Session) -> Result<Session, SignInError> 
 /// # Errors
 /// Reports a server rejection or an unavailable session key.
 pub async fn revoke_session() -> Result<(), SignInError> {
-    let token = stored_token().await.map_err(|_| SignInError::MissingCredential)?;
-    let signature = crate::session_key::sign(request_digest(RequestDomain::SessionRevokeOne, &[]).as_bytes())
+    let token = stored_token()
         .await
-        .map_err(|_| SignInError::Storage)?;
+        .map_err(|_| SignInError::MissingCredential)?;
+    let signature =
+        crate::session_key::sign(request_digest(RequestDomain::SessionRevokeOne, &[]).as_bytes())
+            .await
+            .map_err(|_| SignInError::Storage)?;
     let response = Request::delete(&api_url("/api/session"))
         .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header(SIGNATURE_HEADER, &signature.to_base64url())
@@ -589,10 +619,13 @@ pub async fn revoke_session() -> Result<(), SignInError> {
 /// # Errors
 /// Reports a server rejection or an unavailable session key.
 pub async fn sign_out_everywhere() -> Result<(), SignInError> {
-    let token = stored_token().await.map_err(|_| SignInError::MissingCredential)?;
-    let signature = crate::session_key::sign(request_digest(RequestDomain::SessionRevoke, &[]).as_bytes())
+    let token = stored_token()
         .await
-        .map_err(|_| SignInError::Storage)?;
+        .map_err(|_| SignInError::MissingCredential)?;
+    let signature =
+        crate::session_key::sign(request_digest(RequestDomain::SessionRevoke, &[]).as_bytes())
+            .await
+            .map_err(|_| SignInError::Storage)?;
     let response = Request::post(&api_url("/api/session/revoke"))
         .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header(SIGNATURE_HEADER, &signature.to_base64url())
@@ -653,7 +686,9 @@ fn upload_error(status: u16, body: &str) -> UploadError {
 /// # Errors
 /// Reports a server rejection of the envelope.
 pub async fn upload_envelope(envelope: Vec<u8>) -> Result<UploadReply, UploadError> {
+    let token = stored_token().await.map_err(UploadError::Rejected)?;
     let response = Request::post(&api_url("/api/upload"))
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/octet-stream")
         .body(Some(JsValue::from(Uint8Array::from(envelope.as_slice()))))
         .map_err(|error| UploadError::Rejected(error.to_string()))?

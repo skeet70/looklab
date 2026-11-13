@@ -29,7 +29,6 @@ pub struct ManualWithdrawalRequest {
     pub camera: BodyId,
 }
 
-
 impl ManualWithdrawalRequest {
     pub fn canonical_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("a withdrawal request has no unserializable value")

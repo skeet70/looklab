@@ -29,10 +29,7 @@ fn splice(manifest: &BatchManifest, fixture: &Fixture) -> Vec<u8> {
     let manifest_bytes = canonical_manifest_bytes(manifest);
     let send = SendManifest::canonical(vec![manifest_hash(manifest)]).expect("send manifest");
     let send_bytes = canonical_send_manifest_bytes(&send);
-    assert_eq!(
-        manifest_bytes.len(),
-        offsets.credential_len - offsets.manifest
-    );
+    assert_eq!(manifest_bytes.len(), offsets.signature - offsets.manifest);
     assert_eq!(
         send_bytes.len(),
         offsets.manifest_len - offsets.send_manifest

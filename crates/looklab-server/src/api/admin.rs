@@ -15,6 +15,7 @@ use crate::api::auth::{self, SessionAuth};
 use crate::api::authorize_bound;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{ContributionId, CredentialId, RootAdmissionId};
+use crate::rate_limit::Action;
 use crate::state::AppState;
 
 fn scope_bytes(scope: &Option<Scope>) -> Result<Vec<u8>, ApiError> {
@@ -53,6 +54,7 @@ pub async fn grant(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Admin,
         RequestDomain::Grant,
         &[
             subject.as_str().as_bytes(),
@@ -96,6 +98,7 @@ pub async fn revoke_grant(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Admin,
         RequestDomain::RevokeGrant,
         &[
             subject.as_str().as_bytes(),
@@ -143,6 +146,7 @@ pub async fn endorse(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Endorse,
         RequestDomain::Endorse,
         &[
             subject.as_str().as_bytes(),
@@ -185,6 +189,7 @@ pub async fn revoke_endorsement(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Endorse,
         RequestDomain::RevokeEndorsement,
         &[subject.as_str().as_bytes(), payload.reason.as_bytes()],
     )
@@ -224,6 +229,7 @@ pub async fn admit_root(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Root,
         RequestDomain::AdmitRoot,
         &[
             contribution.as_str().as_bytes(),
@@ -265,6 +271,7 @@ pub async fn revoke_root(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Root,
         RequestDomain::RevokeRoot,
         &[root.as_str().as_bytes(), payload.reason.as_bytes()],
     )

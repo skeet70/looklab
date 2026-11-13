@@ -54,7 +54,7 @@ pub fn provide_session() -> SessionContext {
             .and_then(|text| serde_json::from_str::<Session>(&text).ok());
         if let Some(stored) = stored
             && !stored.expired()
-            && let Ok(session) = crate::webauthn::restore_session(&stored).await
+            && let Ok(session) = crate::webauthn::restore_session().await
             && context.generation.get_untracked() == generation
         {
             let _ = idb::put(
@@ -100,8 +100,10 @@ impl SessionContext {
 
     pub async fn sign_out(self) -> Result<(), String> {
         self.supersede_restore();
+        let _ = crate::webauthn::revoke_session().await;
         idb::remove(idb::StorageKey::SESSION).await?;
         idb::remove(idb::StorageKey::CREDENTIAL).await?;
+        crate::session_key::clear().await;
         self.state.set(SessionState::SignedOut);
         Ok(())
     }

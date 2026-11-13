@@ -88,6 +88,8 @@ async fn main() -> anyhow::Result<()> {
         registration_ttl: Duration::from_secs(3600),
         body_timeout: Duration::from_secs(30),
         blob_retention_days: 30,
+        session_idle: 30 * 86_400,
+        session_absolute: 365 * 86_400,
         cors_origins: Vec::new(),
         site: Default::default(),
         pow: PowConfig {
@@ -109,7 +111,6 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/api/__stub/moderator/{credential}", post(grant_moderator))
         .route("/api/__stub/access/{credential}", post(grant_access))
-        .route("/status/{token}", get(status))
         .route("/data/site-root.json", get(site_root))
         .route("/api/{*rest}", any(forward_request))
         .route("/log.json", get(forward_request))
@@ -124,17 +125,6 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-async fn status(
-    State(stub): State<Arc<Stub>>,
-    AxumPath(token): AxumPath<String>,
-    request: Request,
-) -> Response {
-    if token.ends_with(".rss") || !accepts_html(request.headers()) {
-        return forward(&stub, request).await;
-    }
-    serve_asset(&stub, request.uri()).await
 }
 
 async fn site_root(State(stub): State<Arc<Stub>>) -> Response {

@@ -612,7 +612,7 @@ fn ManualSection(
                 </thead>
                 <tbody>{rows}</tbody>
             </table>
-            {move || (crate::data::moderation_session_open() && counts_signal.get()).then(|| view! {
+            {move || (session.can_review() && counts_signal.get()).then(|| view! {
                 <ManualModerationPanel manual=moderation_manual.clone() summary=summary/>
             })}
             {contribution_supported.then(|| view! {

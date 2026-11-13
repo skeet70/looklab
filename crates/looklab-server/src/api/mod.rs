@@ -23,7 +23,7 @@ use looklab_upload::{
 
 use crate::api::auth::{ActingCredential, SessionAuth};
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::rate_limit::RateKey;
+use crate::rate_limit::{Action, RateKey};
 use crate::state::AppState;
 use crate::store::{self, ConsumeNonce};
 
@@ -50,6 +50,7 @@ pub(crate) async fn authorize_digest(
     session: &SessionAuth,
     nonce: &str,
     signature: &SessionSignature,
+    action: Action,
     digest: &ManifestHash,
 ) -> ApiResult<ActingCredential> {
     let nonce = decode_nonce(nonce)?;
@@ -58,7 +59,14 @@ pub(crate) async fn authorize_digest(
         return Err(ApiError::new(ErrorCode::RateLimited));
     }
     let challenge = Challenge::new(&nonce, digest);
-    session.authorize(challenge.as_bytes(), signature).await
+    let actor = session.authorize(challenge.as_bytes(), signature).await?;
+    if !state.rate_limiter.check(&RateKey::Action {
+        action,
+        credential: actor.credential().clone(),
+    }) {
+        return Err(ApiError::new(ErrorCode::RateLimited));
+    }
+    Ok(actor)
 }
 
 /// The same over `bind(parts)` in `domain`.
@@ -67,6 +75,7 @@ pub(crate) async fn authorize_bound(
     session: &SessionAuth,
     nonce: &str,
     signature: &SessionSignature,
+    action: Action,
     domain: RequestDomain,
     parts: &[&[u8]],
 ) -> ApiResult<ActingCredential> {
@@ -75,6 +84,7 @@ pub(crate) async fn authorize_bound(
         session,
         nonce,
         signature,
+        action,
         &request_digest(domain, &bind(parts)),
     )
     .await

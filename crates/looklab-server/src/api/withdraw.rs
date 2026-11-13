@@ -14,7 +14,7 @@ use crate::api::authorize_digest;
 use crate::db::now_unix;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::ContributionId;
-use crate::rate_limit::{Action, RateKey};
+use crate::rate_limit::Action;
 use crate::state::AppState;
 use crate::store;
 
@@ -73,15 +73,10 @@ pub async fn withdraw(
         &session,
         &payload.nonce,
         &payload.session_signature,
+        Action::Withdraw,
         &digest,
     )
     .await?;
-    if !state.rate_limiter.check(&RateKey::Action {
-        action: Action::Withdraw,
-        credential: actor.credential().clone(),
-    }) {
-        return Err(ApiError::new(ErrorCode::RateLimited));
-    }
 
     let delete_after = now_unix() + i64::from(state.config.blob_retention_days) * 86_400;
     let delete_after = store::withdraw(

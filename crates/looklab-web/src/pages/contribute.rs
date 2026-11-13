@@ -5222,7 +5222,7 @@ mod tests {
             },
             removed: Vec::new(),
             rerender_group: None,
-            alignment: looklab_prep_module::AlignmentSummary {
+            alignment: looklab_wasm::AlignmentSummary {
                 correlation: 0.0,
                 residual_px: 0.0,
             },

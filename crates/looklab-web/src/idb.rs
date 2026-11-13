@@ -160,6 +160,25 @@ pub async fn session_key() -> Result<Option<JsValue>, String> {
     Ok((!value.is_undefined() && !value.is_null()).then_some(value))
 }
 
+/// # Errors
+/// Reports an unavailable or failing IndexedDB.
+pub async fn remove_session_key() -> Result<(), String> {
+    let db = open().await?;
+    let transaction = db
+        .transaction_with_str_and_mode(KEY_STORE, IdbTransactionMode::Readwrite)
+        .map_err(|error| format!("{error:?}"))?;
+    let store = transaction
+        .object_store(KEY_STORE)
+        .map_err(|error| format!("{error:?}"))?;
+    let request = store
+        .delete(&JsValue::from_str(SESSION_KEY_NAME))
+        .map_err(|error| format!("{error:?}"))?;
+    JsFuture::from(request_success(&request))
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+}
+
 async fn open() -> Result<IdbDatabase, String> {
     let window = web_sys::window().ok_or_else(|| "no window".to_owned())?;
     let factory = window
@@ -207,7 +226,10 @@ async fn open() -> Result<IdbDatabase, String> {
         });
         request.set_onblocked(Some(blocked.unchecked_ref()));
         let error = Closure::once_into_js(move |_event: Event| {
-            let _ = reject.call1(&JsValue::NULL, &JsValue::from_str("IndexedDB failed to open"));
+            let _ = reject.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("IndexedDB failed to open"),
+            );
         });
         request.set_onerror(Some(error.unchecked_ref()));
     });

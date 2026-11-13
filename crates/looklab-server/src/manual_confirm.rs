@@ -964,11 +964,11 @@ pub async fn withdraw(
         "INSERT OR IGNORE INTO manual_confirmation_blocked_sends
          (credential_id, camera_id, send_nonce)
          SELECT ?, ?, nonce FROM send_manifests
-         WHERE credential_id = (SELECT credential_id FROM credentials WHERE id = ?)",
+         WHERE credential_id = ?",
     )
     .bind(credential.as_str())
     .bind(camera.id.as_str())
-    .bind(credential.as_str())
+    .bind(credential.as_str().as_bytes())
     .execute(&mut *tx)
     .await?;
     sqlx::query(

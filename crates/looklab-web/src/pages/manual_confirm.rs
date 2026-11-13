@@ -1143,7 +1143,6 @@ pub fn ManualWithdrawControl(
     summary: RwSignal<ManualConfirmationSummary>,
     #[prop(default = Callback::new(|_: ()| ()))] on_withdraw: Callback<()>,
 ) -> impl IntoView {
-    let session = crate::session::use_session();
     let available = crate::base::server_available();
     let busy = RwSignal::new(false);
     let message = RwSignal::new(None::<String>);
@@ -1367,7 +1366,6 @@ fn ModerationEditor(
     pending: RwSignal<Option<CapabilityKey>>,
     result: RwSignal<Option<String>>,
 ) -> impl IntoView {
-    let session = crate::session::use_session();
     let key = capability.documented.key;
     let definition_digest = capability.definition_digest;
     let current_digest = capability.definition_digest.to_string();

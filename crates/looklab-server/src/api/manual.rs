@@ -260,15 +260,10 @@ pub async fn withdraw_confirmation(
         &session,
         &request.nonce,
         &request.session_signature,
+        Action::Withdraw,
         &digest,
     )
     .await?;
-    if !state.rate_limiter.check(&RateKey::Action {
-        action: Action::Withdraw,
-        credential: actor.credential().clone(),
-    }) {
-        return Err(ApiError::new(ErrorCode::RateLimited));
-    }
     manual_confirm::withdraw(&state.db, actor.credential(), camera)
         .await
         .map_err(|_| ApiError::new(ErrorCode::Internal))?;
@@ -359,16 +354,11 @@ pub async fn moderate(
         &session,
         &request.nonce,
         &request.session_signature,
+        Action::Admin,
         &digest,
     )
     .await?;
     auth::require_moderator(&state, &actor).await?;
-    if !state.rate_limiter.check(&RateKey::Action {
-        action: Action::Confirmation,
-        credential: actor.credential().clone(),
-    }) {
-        return Err(ApiError::new(ErrorCode::RateLimited));
-    }
     let record = ModeratorRecord {
         confirmed: request.confirmed,
         evidence,

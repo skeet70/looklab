@@ -46,7 +46,6 @@ fn Shell() -> impl IntoView {
     let contribute = Lazy::<ContributeRoute>::new();
     let bounties = Lazy::<BountiesRoute>::new();
     let me = Lazy::<MeRoute>::new();
-    let status = Lazy::<StatusRoute>::new();
     let passkeys = Lazy::<PasskeysRoute>::new();
     let pattern = Lazy::<PatternRoute>::new();
     let community = Lazy::<CommunityRoute>::new();
@@ -116,7 +115,6 @@ fn Shell() -> impl IntoView {
                 <Route path=path!("/contribute") view=contribute/>
                 <Route path=path!("/contribute/wanted") view=bounties/>
                 <Route path=path!("/me") view=me/>
-                <Route path=path!("/status/:token") view=status/>
                 <Route path=path!("/help/passkeys") view=passkeys/>
                 <Route path=path!("/pattern/:seed") view=pattern/>
                 <Route path=path!("/community") view=community/>
@@ -324,8 +322,8 @@ pub(crate) fn MePage() -> impl IntoView {
     let session = crate::session::use_session();
     view! {
         {move || match session.state.get() {
-            crate::session::SessionState::SignedIn(profile) => view! {
-                <StatusPage token_override=profile.status_token.as_str().to_owned()/>
+            crate::session::SessionState::SignedIn(_) => view! {
+                <MyContributions/>
                 <crate::pages::match_page::SavedRecipes/>
             }.into_any(),
             crate::session::SessionState::SignedOut if !session.ready.get() => ui::loading().into_any(),

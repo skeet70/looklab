@@ -5,10 +5,10 @@
 //!
 //! One definition serves the server, the browser and `verify-payload`.
 
+use crate::nonce::ManifestHash;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::de::Error as _;
-use crate::nonce::ManifestHash;
 use sha2::{Digest, Sha256};
 
 /// The canonical action a request signs for.

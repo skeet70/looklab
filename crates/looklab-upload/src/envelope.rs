@@ -17,11 +17,11 @@ use crate::manifest::{
 use crate::metadata::MetadataError;
 use crate::nonce::{Challenge, ManifestHash, Nonce, SendManifestHash};
 use crate::pow::{POW_K, PowSolutions};
+use crate::request::{SESSION_SIGNATURE_LEN, SessionSignature};
 use crate::send::{
     DEFAULT_MAX_ATTESTATIONS, DEFAULT_MAX_BATCHES, SendManifest, SendManifestError,
     canonical_send_manifest_bytes, send_manifest_hash,
 };
-use crate::request::{SESSION_SIGNATURE_LEN, SessionSignature};
 use crate::webauthn::{
     MAX_AUTHENTICATOR_DATA, MAX_CLIENT_DATA_JSON, MAX_SIGNATURE, WebAuthnAssertion,
 };
@@ -138,7 +138,6 @@ enum ParsedSignature {
     Session(SessionSignature),
     Assertion(WebAuthnAssertion),
 }
-
 
 impl Envelope {
     pub fn manifest_hash(&self) -> ManifestHash {

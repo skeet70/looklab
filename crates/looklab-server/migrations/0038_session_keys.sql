@@ -23,7 +23,7 @@ ALTER TABLE send_manifests RENAME COLUMN assertion_hash TO token_hash;
 ALTER TABLE contributions RENAME COLUMN signature TO session_token_hash;
 ALTER TABLE manual_confirmations RENAME COLUMN assertion_hash TO session_token_hash;
 
--- Sends in flight belong to a page that this cutover forces to reload.
+-- Every send row belongs to a page that this cutover forces to reload.
 DELETE FROM send_manifest_attestations;
 DELETE FROM send_manifest_batches;
 DELETE FROM send_manifests;
