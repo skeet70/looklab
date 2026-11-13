@@ -416,21 +416,20 @@ impl ComponentProblem {
             }
             let mut xi = Vec::new();
             let mut omega = Vec::new();
-            if !designated.get(body_index).copied().unwrap_or(false) {
-                for mode in unique_modes(&realization_blocks, local_body) {
-                    if mode == gauge.exposure_mode {
-                        continue;
-                    }
-                    xi.push((mode, next));
-                    next += 1;
+            let is_designated = designated.get(body_index).copied().unwrap_or(false);
+            for mode in unique_modes(&realization_blocks, local_body) {
+                if is_designated && mode == gauge.exposure_mode {
+                    continue;
                 }
-                for class in unique_wb_modes(&realization_blocks, local_body) {
-                    if class == gauge.wb_mode {
-                        continue;
-                    }
-                    omega.push((class, [next, next + 1]));
-                    next += 2;
+                xi.push((mode, next));
+                next += 1;
+            }
+            for class in unique_wb_modes(&realization_blocks, local_body) {
+                if is_designated && class == gauge.wb_mode {
+                    continue;
                 }
+                omega.push((class, [next, next + 1]));
+                next += 2;
             }
             bodies.push(BodyBlock {
                 delta,
@@ -470,7 +469,8 @@ impl ComponentProblem {
         let image_start = next - image_slot * 3;
         let dim = next;
 
-        let anchored = members.iter().any(|index| input.bodies[*index].anchored());
+        let anchored =
+            gauge.anchored_delta || members.iter().any(|index| input.bodies[*index].anchored());
         let gauge = if anchored {
             None
         } else {
@@ -997,7 +997,6 @@ impl ComponentProblem {
                         motion: [0.0; 3],
                         tint: [0.0; 4],
                         second: Box::new([0.0; 81]),
-                        curvature: None,
                     });
                     if let Some(curvature) = curvature {
                         row_curvatures.push(RowCurvature {
@@ -1620,7 +1619,6 @@ mod tests {
             .map(|(gradient, direction)| gradient * direction)
             .sum();
         let scale = numeric.abs().max(analytic.abs()).max(1.0);
-        let scale = numeric.abs().max(analytic.abs()).max(1.0);
         assert!(
             (numeric - analytic).abs() / scale < 1e-5,
             "directional derivative {numeric:.12e} vs {analytic:.12e}"
@@ -1635,7 +1633,6 @@ mod tests {
                 .objective(&shifted(&theta, -step, &unit))
                 .expect("minus objective");
             let numeric = (plus - minus) / (2.0 * step);
-            let scale = numeric.abs().max(gradient[index].abs()).max(1.0);
             let scale = numeric.abs().max(gradient[index].abs()).max(1.0);
             assert!(
                 (numeric - gradient[index]).abs() / scale < 1e-4,
@@ -1747,5 +1744,238 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "synth"))]
+mod cross_tests {
+    use super::*;
+    use crate::synth::{MultiBodyConfig, multi_body};
+
+    fn one_body() -> (
+        HierInput,
+        ComponentProblem,
+        Vec<f64>,
+        Vec<BodyState>,
+        Vec<RealizationState>,
+    ) {
+        let data = multi_body(&MultiBodyConfig {
+            seed: 0x51e2_0031,
+            bodies: 1,
+            images_per_body: 2,
+            samples_per_image: 16,
+            noise_ucs: 0.35,
+            exposure_modes: 2,
+            wb_modes: 2,
+            firmware: 1,
+            ..MultiBodyConfig::default()
+        });
+        let input = data.body_data();
+        let state_indices = super::super::state_indices(&input.bodies);
+        let body_states: Vec<BodyState> = input.bodies.iter().map(BodyState::initial).collect();
+        let realization_states: Vec<RealizationState> = input
+            .bodies
+            .iter()
+            .flat_map(|body| {
+                body.realizations
+                    .iter()
+                    .map(|realization| RealizationState::initial(realization, 0.03))
+            })
+            .collect();
+        let contributors = super::super::contributors_of(&input.bodies);
+        let sigma = super::super::initial_sigma(&contributors, &[]);
+        let layout = Layout::with_response(0, 0, contributors.len(), 0);
+        let family_theta = input
+            .families
+            .iter()
+            .map(|family| {
+                let look = data
+                    .truth(&family.target.family)
+                    .expect("synthetic truth look");
+                (family.target.family.clone(), fit::look_theta(&layout, look))
+            })
+            .collect();
+        let family_lambdas = input
+            .families
+            .iter()
+            .map(|family| {
+                (
+                    family.target.family.clone(),
+                    StageLambdas {
+                        tone: 0.5,
+                        tint: 0.5,
+                        grl: 0.1,
+                        residual: 0.1,
+                        response_tone: 0.5,
+                        response_tint: 0.5,
+                        response_chroma: 0.5,
+                        response_hue: 0.5,
+                        response_lightness: 0.5,
+                        response_wb: 0.5,
+                    },
+                )
+            })
+            .collect();
+        let gauge = ComponentGauge {
+            designated: looklab_body::BodyId::new(input.bodies[0].id.as_str()).expect("body id"),
+            exposure_mode: ExposureModeId(0),
+            wb_mode: WbModeClass(0),
+            anchored_delta: true,
+        };
+        let component = ComponentProblem::build(
+            &input,
+            &[0],
+            &state_indices,
+            &body_states,
+            &realization_states,
+            &family_theta,
+            &family_lambdas,
+            &std::collections::BTreeMap::new(),
+            &gauge,
+            &[true],
+            &sigma,
+            &contributors,
+            &HierOptions::default(),
+        )
+        .expect("component problem");
+        let theta = component.theta().to_vec();
+        (input, component, theta, body_states, realization_states)
+    }
+
+    #[test]
+    fn look_penalty_entries_match_the_single_body_penalty() {
+        let (_input, component, theta, _bodies, _realizations) = one_body();
+        let family = &component.families[0];
+        let layout = &family.layout;
+        let mut local = vec![0.0_f64; layout.total];
+        for (position, &coord) in family.look_coords.iter().enumerate() {
+            local[coord] = theta[family.start + position];
+        }
+        let (identity, smoothness) = look_prior(family);
+        let problem = &component.realizations[0].problem;
+        let kinds: [(crate::layout::BlockKind, Vec<usize>); 5] = [
+            (crate::layout::BlockKind::Tone, {
+                let mut params = vec![layout.tone_c0];
+                params.extend(layout.tone_beta.clone());
+                params
+            }),
+            (crate::layout::BlockKind::Tint, {
+                let mut params: Vec<usize> = layout.tint_a.clone().collect();
+                params.extend(layout.tint_b.clone());
+                params
+            }),
+            (crate::layout::BlockKind::G, layout.g.clone().collect()),
+            (crate::layout::BlockKind::R, layout.r.clone().collect()),
+            (
+                crate::layout::BlockKind::Lambda,
+                layout.lambda.clone().collect(),
+            ),
+        ];
+        for (kind, params) in kinds {
+            let lambda = match kind {
+                crate::layout::BlockKind::Tone => family.lambdas.tone,
+                crate::layout::BlockKind::Tint => family.lambdas.tint,
+                _ => family.lambdas.grl,
+            };
+            let block = crate::problem::BlockAcc::new(kind, params.clone(), layout.total);
+            let penalty = fit::block_penalty(problem, &block);
+            let expected = lambda * fit::penalty_value(&local, &params, &penalty)
+                + fit::identity_cost(layout, &block, &local);
+            let mut actual = 0.0;
+            for (position, &coord) in family.look_coords.iter().enumerate() {
+                if params.contains(&coord) {
+                    let (weight, mean) = identity[position];
+                    actual += 0.5 * weight * (theta[family.start + position] - mean).powi(2);
+                }
+            }
+            for &(row, column, value) in &smoothness {
+                if params.contains(&row) && params.contains(&column) {
+                    actual += 0.5
+                        * value
+                        * theta[family.look_joint[row] as usize]
+                        * theta[family.look_joint[column] as usize];
+                }
+            }
+            let _scale = expected.abs().max(actual.abs()).max(1.0);
+            assert!(
+                (expected - actual).abs() / _scale < 1e-12,
+                "{kind:?}: {expected:.12e} vs {actual:.12e}"
+            );
+        }
+    }
+
+    #[test]
+    fn component_cost_matches_body_pass_and_look_prior() {
+        let (input, component, theta, body_states, realization_states) = one_body();
+        let family = &component.families[0];
+        let mut local = vec![0.0_f64; family.layout.total];
+        for (position, &coord) in family.look_coords.iter().enumerate() {
+            local[coord] = theta[family.start + position];
+        }
+        let look = family.layout.look(&local);
+        let mut look_map = std::collections::BTreeMap::new();
+        look_map.insert(family.id.clone(), look);
+        let state_indices = super::super::state_indices(&input.bodies);
+        let contributors = super::super::contributors_of(&input.bodies);
+        let sigma = super::super::initial_sigma(&contributors, &[]);
+        let gauge = ComponentGauge {
+            designated: looklab_body::BodyId::new(input.bodies[0].id.as_str()).expect("body id"),
+            exposure_mode: ExposureModeId(0),
+            wb_mode: WbModeClass(0),
+            anchored_delta: true,
+        };
+        let precision = input.bodies[0]
+            .transform
+            .covariance()
+            .precision()
+            .expect("precision");
+        let mut body_state = body_states[0].clone();
+        let mut states = realization_states.clone();
+        let objective = super::super::build_body_objective(
+            &input.bodies[0],
+            &state_indices[0],
+            &mut states,
+            &mut body_state,
+            &gauge,
+            true,
+            true,
+            &HierOptions::default(),
+            false,
+            false,
+        )
+        .expect("body objective");
+        let passes = super::super::body_pass_objective(
+            &objective,
+            &input.bodies[0],
+            &body_state,
+            |index| &states[index],
+            &look_map,
+            &std::collections::BTreeMap::new(),
+            &sigma,
+            &contributors,
+            &HierOptions::default(),
+            &precision,
+            false,
+        )
+        .expect("body pass");
+        let body_cost: f64 = passes.iter().map(|pass| pass.cost).sum();
+        let (identity, smoothness) = look_prior(family);
+        let mut look_cost = 0.0;
+        for (position, _) in family.look_coords.iter().enumerate() {
+            let (weight, mean) = identity[position];
+            look_cost += 0.5 * weight * (theta[family.start + position] - mean).powi(2);
+        }
+        for &(row, column, value) in &smoothness {
+            look_cost += 0.5
+                * value
+                * theta[family.look_joint[row] as usize]
+                * theta[family.look_joint[column] as usize];
+        }
+        let component_cost = component.linearize().expect("linearization").cost;
+        let scale = component_cost.abs().max(body_cost.abs()).max(1.0);
+        assert!(
+            (component_cost - look_cost - body_cost).abs() / scale < 1e-9,
+            "component {component_cost:.12e} look {look_cost:.12e} body {body_cost:.12e}"
+        );
     }
 }

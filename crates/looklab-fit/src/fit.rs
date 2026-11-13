@@ -6298,10 +6298,9 @@ pub(crate) fn params_from_look(problem: &Problem, look: &looklab_model::Look) ->
     params
 }
 
-pub(crate) fn look_theta(layout: &Layout, look: &looklab_model::Look) -> Vec<f64> {
+fn write_look_theta(layout: &Layout, look: &looklab_model::Look, theta: &mut [f64]) {
     let look_layout = look.layout();
     let coef = look.coef_vector();
-    let mut theta = vec![0.0_f64; layout.total];
     if let looklab_model::Tone::Spline { c0, beta } = look.tone {
         theta[layout.tone_c0] = c0;
         for (k, value) in beta.iter().enumerate() {
@@ -6315,12 +6314,16 @@ pub(crate) fn look_theta(layout: &Layout, look: &looklab_model::Look) -> Vec<f64
     theta[layout.lambda.clone()].copy_from_slice(&coef[look_layout.lambda.clone()]);
     theta[layout.residual.clone()].copy_from_slice(&coef[look_layout.residual.clone()]);
     theta[layout.clip] = crate::layout::zeta_from_clip(look.clip.k);
+}
+
+pub(crate) fn look_theta(layout: &Layout, look: &looklab_model::Look) -> Vec<f64> {
+    let mut theta = vec![0.0_f64; layout.total];
+    write_look_theta(layout, look, &mut theta);
     theta
 }
 
 fn apply_look(problem: &Problem, params: &mut Params, look: &looklab_model::Look) {
-    let theta = look_theta(&problem.layout, look);
-    params.theta.copy_from_slice(&theta);
+    write_look_theta(&problem.layout, look, &mut params.theta);
 }
 
 pub(crate) fn seed_mode_params(
@@ -7058,7 +7061,7 @@ fn offset_from_default(problem: &Problem, id: &ResponseParamId) -> Option<i64> {
     Some(step - default)
 }
 
-fn block_penalty(problem: &Problem, block: &BlockAcc) -> Vec<f64> {
+pub(crate) fn block_penalty(problem: &Problem, block: &BlockAcc) -> Vec<f64> {
     match block.kind {
         BlockKind::Nuisance => vec![0.0; block.len() * block.len()],
         BlockKind::ResponseTone
@@ -7267,7 +7270,7 @@ fn set_lam(lambdas: &mut StageLambdas, kind: BlockKind, value: f64) {
 }
 
 /// Energy of the fixed identity prior over a block.
-fn identity_cost(layout: &Layout, block: &BlockAcc, theta: &[f64]) -> f64 {
+pub(crate) fn identity_cost(layout: &Layout, block: &BlockAcc, theta: &[f64]) -> f64 {
     let mut value = 0.0;
     for global in &block.params {
         let delta = theta[*global] - layout.identity_mean(*global);
@@ -7278,7 +7281,7 @@ fn identity_cost(layout: &Layout, block: &BlockAcc, theta: &[f64]) -> f64 {
     value
 }
 
-fn penalty_value(theta: &[f64], params: &[usize], penalty: &[f64]) -> f64 {
+pub(crate) fn penalty_value(theta: &[f64], params: &[usize], penalty: &[f64]) -> f64 {
     let n = params.len();
     let mut value = 0.0;
     // `penalty` holds 2P.
@@ -7989,8 +7992,6 @@ pub(crate) struct JointRow {
     pub(crate) tint: [f64; 4],
     /// `α w Σ_c r_c ∂²p_c/∂l_k∂l_l`, scaled by `data_scale`.
     pub(crate) second: Box<[f64; 81]>,
-    /// Contracted prediction and penalty curvature for the analytic operator.
-    pub(crate) curvature: Option<crate::predict::SampleCurvature>,
 }
 
 pub(crate) struct JointGroup {
@@ -8531,7 +8532,6 @@ impl<'a> JointModel<'a> {
                 motion,
                 tint: row.tint,
                 second: scaled,
-                curvature: None,
             });
         }
 
@@ -10725,7 +10725,7 @@ fn sigma_bracket(pairs: &[(f64, f64)], prior: (f64, f64), nu: f64) -> Option<(f6
     Some((low, high))
 }
 
-/// `λ·P` entries over the Look coefficients for one family, in local layout indices.
+/// `2λ·P` entries over the Look coefficients for one family, in local layout indices.
 pub(crate) fn look_penalty_entries(
     layout: &Layout,
     lambdas: &StageLambdas,
@@ -10763,7 +10763,7 @@ pub(crate) fn look_penalty_entries(
         let n = params.len();
         for row in 0..n {
             for column in 0..n {
-                let value = lambda * penalty[row * n + column];
+                let value = 2.0 * lambda * penalty[row * n + column];
                 if value != 0.0 {
                     entries.push((params[row], params[column], value));
                 }
@@ -10773,7 +10773,7 @@ pub(crate) fn look_penalty_entries(
     entries
 }
 
-/// `λ·P` entries over one realization's response coefficients, in local response indices.
+/// `2λ·P` entries over one realization's response coefficients, in local response indices.
 pub(crate) fn response_penalty_entries(
     problem: &Problem,
     lambdas: &StageLambdas,
@@ -10786,7 +10786,7 @@ pub(crate) fn response_penalty_entries(
     let mut entries = Vec::new();
     for row in 0..n {
         for column in 0..n {
-            let value = dense[row * n + column];
+            let value = 2.0 * dense[row * n + column];
             if value != 0.0 {
                 entries.push((row, column, value));
             }
