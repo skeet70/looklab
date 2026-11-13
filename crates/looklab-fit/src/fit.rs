@@ -8587,6 +8587,28 @@ impl JointModelParts {
             second,
         } = self;
         let dim = globals.len();
+        let image_total: usize = images.iter().map(Vec::len).sum();
+        if outer_count + border_count + image_total != dim {
+            {
+                eprintln!("into_model check failed");
+                return Err(SolveFailure::Nonfinite);
+            }
+        }
+        let mut seen = vec![false; dim];
+        for index in 0..outer_count + border_count {
+            seen[index] = true;
+        }
+        for globals_of_image in &images {
+            for &joint in globals_of_image {
+                if joint < outer_count + border_count || joint >= dim || seen[joint] {
+                    return Err(SolveFailure::Nonfinite);
+                }
+                seen[joint] = true;
+            }
+        }
+        if seen.iter().any(|value| !*value) {
+            return Err(SolveFailure::Nonfinite);
+        }
         if fixed.len() != dim
             || floor.len() != dim
             || rhs.len() != dim

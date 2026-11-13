@@ -155,6 +155,16 @@ impl ComponentLinearization {
         scratch: &mut crate::predict::CurvatureScratch,
     ) -> bool {
         self.model.apply_undamped(direction, out);
+        for row in &self.model.rows {
+            let mut projection = 0.0_f64;
+            for ((column, _), term) in row.columns.iter().zip(&row.robust_terms) {
+                projection += term * direction[*column as usize];
+            }
+            let radial = row.robust * projection;
+            for ((column, _), term) in row.columns.iter().zip(&row.robust_terms) {
+                out[*column as usize] += radial * term;
+            }
+        }
         for row in &self.row_curvatures {
             raw_direction[..self.raw_len].fill(0.0);
             raw_out[..self.raw_len].fill(0.0);
@@ -438,7 +448,6 @@ impl ComponentProblem {
                 active_images: body.realizations.iter().map(|r| r.images.len()).sum(),
             });
         }
-        let mut image_slot = 0usize;
         for block in realization_blocks.iter_mut() {
             block.clip = next;
             next += 1;
@@ -449,6 +458,10 @@ impl ComponentProblem {
                     index
                 })
                 .collect();
+        }
+        let image_start = next;
+        let mut image_slot = 0usize;
+        for block in realization_blocks.iter_mut() {
             block.image = block
                 .tags
                 .iter()
@@ -466,7 +479,6 @@ impl ComponentProblem {
                 })
                 .collect();
         }
-        let image_start = next - image_slot * 3;
         let dim = next;
 
         let anchored =
@@ -1099,7 +1111,7 @@ impl ComponentProblem {
             outer_count: self.outer_count,
             border_count: self.image_start - self.outer_count,
             image_width: 3,
-            robust: true,
+            robust: false,
             second: false,
         }
         .into_model()
@@ -1139,45 +1151,39 @@ impl ComponentProblem {
                 let start = family.start + positions[0];
                 let width = positions.len();
                 let mut matrix = vec![0.0_f64; width * width];
-                for (row, &row_position) in positions.iter().enumerate() {
-                    let joint_row = (family.start + row_position) as u32;
-                    for (column, &column_position) in positions.iter().enumerate() {
-                        let joint_column = (family.start + column_position) as u32;
-                        let mut value = 0.0;
-                        for data in rows {
-                            let Some(left) = data
-                                .columns
-                                .iter()
-                                .position(|(joint, _)| *joint == joint_row)
-                            else {
-                                continue;
-                            };
-                            let Some(right) = data
-                                .columns
-                                .iter()
-                                .position(|(joint, _)| *joint == joint_column)
-                            else {
-                                continue;
-                            };
+                for data in rows {
+                    let mut in_group: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+                    for (index, (joint, derivative)) in data.columns.iter().enumerate() {
+                        let joint = *joint as usize;
+                        if joint >= start && joint < start + width {
+                            in_group.push((
+                                joint - start,
+                                *derivative,
+                                data.robust_terms[index],
+                                data.axis_terms[index],
+                            ));
+                        }
+                    }
+                    for left in &in_group {
+                        for right in &in_group {
                             let mut curvature = 0.0;
-                            for (a, left_axis) in data.axis_terms[left].iter().enumerate() {
+                            for (axis, left_axis) in left.3.iter().enumerate() {
                                 if *left_axis == 0.0 {
                                     continue;
                                 }
-                                for (b, right_axis) in data.axis_terms[right].iter().enumerate() {
-                                    curvature += data.penalty_gn[a][b] * left_axis * right_axis;
+                                for (other, right_axis) in right.3.iter().enumerate() {
+                                    curvature +=
+                                        data.penalty_gn[axis][other] * left_axis * right_axis;
                                 }
                             }
-                            value += data.weight
-                                * dot3(data.columns[left].1, data.columns[right].1)
+                            matrix[left.0 * width + right.0] += data.weight * dot3(left.1, right.1)
                                 + if data.robust != 0.0 {
-                                    data.robust * data.robust_terms[left] * data.robust_terms[right]
+                                    data.robust * left.2 * right.2
                                 } else {
                                     0.0
                                 }
                                 + curvature;
                         }
-                        matrix[row * width + column] += value;
                     }
                 }
                 for &(row, column, value) in &look_penalty_entries(&family.layout, &family.lambdas)
@@ -1187,44 +1193,43 @@ impl ComponentProblem {
                     if row_joint == u32::MAX || column_joint == u32::MAX {
                         continue;
                     }
-                    if let (Some(a), Some(b)) = (
-                        positions
-                            .iter()
-                            .position(|position| family.start + position == row_joint as usize),
-                        positions
-                            .iter()
-                            .position(|position| family.start + position == column_joint as usize),
-                    ) {
-                        matrix[a * width + b] += value;
+                    let row_joint = row_joint as usize;
+                    let column_joint = column_joint as usize;
+                    if row_joint >= start
+                        && row_joint < start + width
+                        && column_joint >= start
+                        && column_joint < start + width
+                    {
+                        matrix[(row_joint - start) * width + (column_joint - start)] += value;
                     }
                 }
                 groups.push(JointGroup { start, matrix });
             }
-            for &local in &family.look_coords {
-                if local < family.layout.residual.start {
+            let mut residual = vec![0.0_f64; family.look_coords.len()];
+            for data in rows {
+                for (index, (joint, derivative)) in data.columns.iter().enumerate() {
+                    let joint = *joint as usize;
+                    if joint < family.start || joint >= family.start + family.look_coords.len() {
+                        continue;
+                    }
+                    let position = joint - family.start;
+                    if family.look_coords[position] < family.layout.residual.start {
+                        continue;
+                    }
+                    residual[position] += data.weight * dot3(*derivative, *derivative)
+                        + if data.robust != 0.0 {
+                            data.robust * data.robust_terms[index] * data.robust_terms[index]
+                        } else {
+                            0.0
+                        };
+                }
+            }
+            for (position, value) in residual.into_iter().enumerate() {
+                if family.look_coords[position] < family.layout.residual.start {
                     continue;
                 }
-                let joint = family.look_joint[local] as usize;
-                let mut value = 0.0;
-                for data in rows {
-                    if let Some(position) = data
-                        .columns
-                        .iter()
-                        .position(|(column, _)| *column as usize == joint)
-                    {
-                        let derivative = data.columns[position].1;
-                        value += data.weight * dot3(derivative, derivative)
-                            + if data.robust != 0.0 {
-                                data.robust
-                                    * data.robust_terms[position]
-                                    * data.robust_terms[position]
-                            } else {
-                                0.0
-                            };
-                    }
-                }
                 groups.push(JointGroup {
-                    start: joint,
+                    start: family.start + position,
                     matrix: vec![value.max(1e-12)],
                 });
             }
@@ -1504,26 +1509,50 @@ mod tests {
         let data = multi_body(&MultiBodyConfig {
             seed: 0x51e2_0021,
             bodies: 3,
-            images_per_body: 1,
-            samples_per_image: 8,
+            images_per_body: 2,
+            samples_per_image: 4,
             noise_ucs: 0.35,
-            exposure_modes: 1,
-            wb_modes: 1,
+            exposure_modes: 2,
+            wb_modes: 2,
             firmware: 1,
             ..MultiBodyConfig::default()
         });
         let input = data.body_data();
         let state_indices = super::super::state_indices(&input.bodies);
-        let body_states: Vec<BodyState> = input.bodies.iter().map(BodyState::initial).collect();
-        let realization_states: Vec<RealizationState> = input
+        let mut body_states: Vec<BodyState> = input.bodies.iter().map(BodyState::initial).collect();
+        for (index, synth) in data.bodies.iter().enumerate() {
+            body_states[index].delta = synth.truth_delta;
+            body_states[index].xi = synth.truth_exposure.clone();
+            body_states[index].omega = synth.truth_wb.clone();
+        }
+        let mut realization_states: Vec<RealizationState> = input
             .bodies
             .iter()
             .flat_map(|body| {
                 body.realizations
                     .iter()
-                    .map(|realization| RealizationState::initial(realization, 0.03))
+                    .map(|realization| RealizationState::initial(realization, data.clip_k))
             })
             .collect();
+        for (index, synth) in data.bodies.iter().enumerate() {
+            for (position, realization) in input.bodies[index].realizations.iter().enumerate() {
+                let state_index = state_indices[index][position];
+                let mut nuisances = Vec::with_capacity(realization.images.len());
+                for tag in &realization.images {
+                    let found = synth
+                        .images
+                        .iter()
+                        .position(|image| {
+                            image.image.exposure_mode == tag.image.exposure_mode
+                                && image.wb_mode == tag.wb_mode
+                                && image.image.samples.n() == tag.image.samples.n()
+                        })
+                        .unwrap_or(0);
+                    nuisances.push(synth.image_nuisances[found]);
+                }
+                realization_states[state_index].nuisances = nuisances;
+            }
+        }
         let groups = super::super::components(&input.bodies);
         let bindings = super::super::gauge_bindings(&input.bodies, &groups, &[], &[])
             .expect("component gauges");
