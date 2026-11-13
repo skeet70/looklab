@@ -583,6 +583,13 @@ impl ComponentProblem {
         &self.theta
     }
 
+    pub(super) fn samples(&self) -> usize {
+        self.realizations
+            .iter()
+            .map(|block| block.problem.samples.len())
+            .sum()
+    }
+
     pub(super) fn objective(&self, theta: &[f64]) -> Option<f64> {
         self.linearize_into(theta, false).map(|value| value.cost)
     }
@@ -1673,6 +1680,66 @@ mod tests {
             worst = worst.max((numeric - analytic).abs() / scale);
         }
         assert!(worst < 1e-4, "curvature mismatch {worst:.3e}");
+    }
+
+    #[test]
+    fn a_component_step_decreases_the_objective_and_the_certificate_reports_nonstationary() {
+        let (component, theta) = fixture();
+        let linear = component.linearize().expect("linearization");
+        let initial_cost = linear.cost;
+        let mut radius = None;
+        let mut positive_radius = None;
+        let mut gradient_scale = None;
+        let mut cert_warm = None;
+        let mut evaluations = 0usize;
+        let mut remaining = 1.0e9;
+        let mut raw_direction = vec![0.0; linear.raw_len];
+        let mut raw_out = vec![0.0; linear.raw_len];
+        let mut scratch = crate::predict::CurvatureScratch::default();
+        let mut evaluate =
+            |candidate: &[f64]| component.objective(candidate).map(|cost| (cost, true));
+        let mut full = |direction: &[f64], out: &mut [f64]| {
+            linear.apply(
+                direction,
+                out,
+                &mut raw_direction,
+                &mut raw_out,
+                &mut scratch,
+            )
+        };
+        let outcome = crate::fit::component_attempts(
+            &linear.model,
+            &theta,
+            initial_cost,
+            &mut radius,
+            &mut positive_radius,
+            &mut gradient_scale,
+            &mut cert_warm,
+            &mut evaluations,
+            &mut remaining,
+            component.samples(),
+            1.0e9,
+            &mut evaluate,
+            &mut full,
+        );
+        match outcome {
+            crate::fit::ComponentStepOutcome::Accepted { theta, cost } => {
+                assert!(cost < initial_cost, "{cost} vs {initial_cost}");
+                let next = component.linearize_at(&theta).expect("next linearization");
+                let solve = crate::fit::JointSolve::new(&next.model, 0.0).expect("factor");
+                let report = crate::fit::certified_bound(
+                    &next.model,
+                    &solve,
+                    &mut None,
+                    crate::types::CertificateOrigin::FinalStage,
+                );
+                assert!(
+                    !report.certificate.is_certified_stationary(),
+                    "one step certified from a non-stationary state"
+                );
+            }
+            other => panic!("no accepted component step: {other:?}"),
+        }
     }
 
     #[test]

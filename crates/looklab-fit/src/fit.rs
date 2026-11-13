@@ -4749,6 +4749,542 @@ fn analytic_attempts(
     FinalOutcome::Stalled
 }
 
+/// One component joint trust-region attempt.
+#[derive(Debug)]
+pub(crate) enum ComponentStepOutcome {
+    Accepted { theta: Vec<f64>, cost: f64 },
+    Stationary(StationarityReport),
+    Stalled,
+    Budget,
+}
+
+struct StepCandidate {
+    step: AppliedStep,
+    cost: f64,
+    feasible: bool,
+    prediction: f64,
+    metric_norm: f64,
+}
+
+/// One joint step on a component linearization. The analytic and positive models,
+/// the Cauchy/box candidates and their ranking are the same ones the single-body
+/// final stage uses. `full` applies the exact analytic curvature and `evaluate`
+/// returns the penalized component cost and feasibility at a candidate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn component_attempts(
+    model: &JointModel<'_>,
+    theta: &[f64],
+    cost: f64,
+    radius: &mut Option<crate::TrustRadius>,
+    positive_radius: &mut Option<crate::TrustRadius>,
+    gradient_scale: &mut Option<f64>,
+    cert_warm: &mut Option<Vec<f64>>,
+    evaluations: &mut usize,
+    remaining: &mut f64,
+    samples_per_pass: usize,
+    sweep_budget: f64,
+    evaluate: &mut dyn FnMut(&[f64]) -> Option<(f64, bool)>,
+    full: &mut dyn FnMut(&[f64], &mut [f64]) -> bool,
+) -> ComponentStepOutcome {
+    use crate::trust_region::{TrustRegionError, TrustRegionTermination};
+
+    let dim = model.dim;
+    if theta.len() != dim {
+        return ComponentStepOutcome::Stalled;
+    }
+    let gradient: Vec<f64> = model.rhs.iter().map(|value| -*value).collect();
+    let mut diagonal = vec![0.0_f64; dim];
+    for index in 0..dim {
+        let value = model.fixed[index] + model.penalty_diagonal[index] + model.data_diagonal[index];
+        if !(value.is_finite() && value > 0.0) {
+            return ComponentStepOutcome::Stalled;
+        }
+        diagonal[index] = value;
+    }
+    let norm = model
+        .rhs
+        .iter()
+        .fold(0.0, |norm, value| libm::hypot(norm, *value));
+    let certificate = |warm: &mut Option<Vec<f64>>| {
+        let solve = JointSolve::new(model, 0.0).ok()?;
+        Some(certified_bound(
+            model,
+            &solve,
+            warm,
+            CertificateOrigin::FinalStage,
+        ))
+    };
+    let stationary = |warm: &mut Option<Vec<f64>>| {
+        certificate(warm)
+            .filter(|report| report.certificate.is_certified_stationary())
+            .map_or(
+                ComponentStepOutcome::Stalled,
+                ComponentStepOutcome::Stationary,
+            )
+    };
+    if norm == 0.0 {
+        return stationary(cert_warm);
+    }
+    let reference = *gradient_scale.get_or_insert(norm.max(1e-300));
+    let tolerance = (0.02 * norm / reference).clamp(1e-3, 0.02);
+    let initial = gradient
+        .iter()
+        .zip(&diagonal)
+        .fold(0.0, |norm, (gradient, diagonal)| {
+            libm::hypot(norm, gradient / diagonal.sqrt())
+        });
+    if radius.is_none() {
+        *radius = crate::TrustRadius::checked(initial.max(1.0));
+    }
+    if positive_radius.is_none() {
+        *positive_radius = crate::TrustRadius::checked(initial.max(1.0));
+    }
+    let preconditioner = match JointSolve::new(model, 0.0) {
+        Ok(preconditioner) => preconditioner,
+        Err(_) => return ComponentStepOutcome::Stalled,
+    };
+    let mut solver = crate::trust_region::TrustRegionScratch::default();
+    let mut positive_solver = crate::trust_region::TrustRegionScratch::default();
+    let mut effective = vec![0.0_f64; dim];
+    let mut product = vec![0.0_f64; dim];
+    let mut cauchy_effective = vec![0.0_f64; dim];
+    let mut cauchy_product = vec![0.0_f64; dim];
+    let mut box_effective = vec![0.0_f64; dim];
+    let mut box_product = vec![0.0_f64; dim];
+    let mut positive_effective = vec![0.0_f64; dim];
+    let mut positive_product = vec![0.0_f64; dim];
+    let mut reduced = vec![0.0_f64; model.outer_count + model.residual_count];
+    let mut reduced_out = vec![0.0_f64; model.outer_count + model.residual_count];
+    let mut analytic_exhausted = false;
+    for _attempt in 1..=12 {
+        if *remaining < samples_per_pass as f64
+            || *evaluations as f64 + samples_per_pass as f64 > sweep_budget
+        {
+            return ComponentStepOutcome::Budget;
+        }
+        let Some(current_radius) = *radius else {
+            return ComponentStepOutcome::Stalled;
+        };
+        let positive_current_radius = *positive_radius;
+        let mut analytic_retryable = false;
+        let mut analytic: Option<StepCandidate> = None;
+        if !analytic_exhausted {
+            let solution = match crate::trust_region::solve(
+                &gradient,
+                &diagonal,
+                current_radius,
+                ANALYTIC_WORK_LIMIT,
+                tolerance,
+                |direction, out| {
+                    if full(direction, out) {
+                        Ok::<(), ()>(())
+                    } else {
+                        Err(())
+                    }
+                },
+                |residual, out| {
+                    preconditioner.precondition_full(
+                        model,
+                        residual,
+                        out,
+                        &mut reduced,
+                        &mut reduced_out,
+                    )
+                },
+                &mut solver,
+            ) {
+                Ok(solution) => Some(solution),
+                Err(failure) => {
+                    analytic_retryable = matches!(
+                        failure,
+                        TrustRegionError::WorkLimit { .. } | TrustRegionError::Breakdown
+                    );
+                    None
+                }
+            };
+            if let Some(solution) = solution {
+                if solution.termination == TrustRegionTermination::ZeroGradient {
+                    return stationary(cert_warm);
+                }
+                let largest = solution
+                    .step
+                    .iter()
+                    .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                let scale = if largest > STEP_RADIUS {
+                    STEP_RADIUS / largest
+                } else {
+                    1.0
+                };
+                for index in 0..dim {
+                    effective[index] = scale * solution.step[index];
+                }
+                let tr_zero = effective.iter().all(|value| *value == 0.0);
+                let tr_eligible = solution.termination != TrustRegionTermination::Stationary
+                    || solution.relative_residual <= tolerance;
+                let tr_prediction = if tr_zero || !tr_eligible {
+                    None
+                } else if full(&effective, &mut product) {
+                    crate::trust_region::predicted_decrease(&gradient, &effective, &product)
+                        .filter(|value| *value > 0.0)
+                } else {
+                    None
+                };
+                let cauchy = if full(&gradient, &mut cauchy_product) {
+                    crate::trust_region::CauchyRay::new(
+                        &gradient,
+                        &diagonal,
+                        STEP_RADIUS,
+                        &cauchy_product,
+                    )
+                } else {
+                    None
+                };
+                let mut cauchy_metric_norm = None;
+                let cauchy_prediction = cauchy
+                    .and_then(|ray| ray.step_length(current_radius))
+                    .and_then(|alpha| {
+                        for index in 0..dim {
+                            cauchy_effective[index] = -alpha * gradient[index];
+                        }
+                        let metric_norm = cauchy_effective
+                            .iter()
+                            .zip(&diagonal)
+                            .fold(0.0, |norm, (step, diagonal)| {
+                                libm::hypot(norm, step * diagonal.sqrt())
+                            });
+                        let largest = cauchy_effective
+                            .iter()
+                            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                        let slack = 1.0 + 8.0 * f64::EPSILON;
+                        if metric_norm.is_finite()
+                            && metric_norm <= current_radius.get() * slack
+                            && largest.is_finite()
+                            && largest <= STEP_RADIUS * slack
+                            && full(&cauchy_effective, &mut cauchy_product)
+                        {
+                            cauchy_metric_norm = Some(metric_norm);
+                            crate::trust_region::predicted_decrease(
+                                &gradient,
+                                &cauchy_effective,
+                                &cauchy_product,
+                            )
+                            .filter(|value| *value > 0.0)
+                        } else {
+                            None
+                        }
+                    });
+                let cauchy_wins = match (tr_prediction, cauchy_prediction) {
+                    (Some(tr), Some(cauchy)) => cauchy > tr,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                let ordinary = if cauchy_wins {
+                    Some(OrdinaryStep::Cauchy)
+                } else if tr_prediction.is_some() {
+                    Some(OrdinaryStep::TrustRegion)
+                } else {
+                    None
+                };
+                if let Some(ordinary) = ordinary {
+                    let mut box_prediction = None;
+                    let mut box_metric_norm = None;
+                    for index in 0..dim {
+                        box_effective[index] =
+                            solution.step[index].clamp(-STEP_RADIUS, STEP_RADIUS);
+                    }
+                    if box_effective != effective {
+                        let metric_norm = box_effective
+                            .iter()
+                            .zip(&diagonal)
+                            .fold(0.0, |norm, (step, diagonal)| {
+                                libm::hypot(norm, step * diagonal.sqrt())
+                            });
+                        let largest = box_effective
+                            .iter()
+                            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                        let slack = 1.0 + 8.0 * f64::EPSILON;
+                        if metric_norm.is_finite()
+                            && metric_norm <= current_radius.get() * slack
+                            && largest.is_finite()
+                            && largest <= STEP_RADIUS * slack
+                            && full(&box_effective, &mut box_product)
+                        {
+                            if let Some(value) = crate::trust_region::predicted_decrease(
+                                &gradient,
+                                &box_effective,
+                                &box_product,
+                            )
+                            .filter(|value| *value > 0.0)
+                            {
+                                box_prediction = Some(value);
+                                box_metric_norm = Some(metric_norm);
+                            }
+                        }
+                    }
+                    let ordinary_prediction = match ordinary {
+                        OrdinaryStep::TrustRegion => tr_prediction,
+                        OrdinaryStep::Cauchy => cauchy_prediction,
+                    };
+                    let box_ranked_first = box_prediction
+                        .zip(ordinary_prediction)
+                        .is_some_and(|(boxed, ordinary)| boxed > ordinary);
+                    let ordinary_effective = match ordinary {
+                        OrdinaryStep::TrustRegion => &effective,
+                        OrdinaryStep::Cauchy => &cauchy_effective,
+                    };
+                    let ordinary_params = shifted(theta, ordinary_effective);
+                    *evaluations += 1;
+                    *remaining -= samples_per_pass as f64;
+                    let Some((mut trial_cost, mut feasible)) = evaluate(&ordinary_params) else {
+                        return ComponentStepOutcome::Budget;
+                    };
+                    let mut selected = ordinary.into();
+                    let mut trial_theta = ordinary_params;
+                    if box_ranked_first {
+                        *evaluations += 1;
+                        *remaining -= samples_per_pass as f64;
+                        let box_params = shifted(theta, &box_effective);
+                        let Some((box_cost, box_feasible)) = evaluate(&box_params) else {
+                            return ComponentStepOutcome::Budget;
+                        };
+                        if guarded_selection(
+                            ordinary,
+                            box_ranked_first,
+                            cost - trial_cost,
+                            cost - box_cost,
+                        ) == AppliedStep::Box
+                        {
+                            selected = AppliedStep::Box;
+                            trial_theta = box_params;
+                            trial_cost = box_cost;
+                            feasible = box_feasible;
+                        }
+                    }
+                    let (prediction, metric_norm) = match selected {
+                        AppliedStep::TrustRegion => (tr_prediction.unwrap_or(f64::NAN), {
+                            effective
+                                .iter()
+                                .zip(&diagonal)
+                                .fold(0.0, |norm, (step, diagonal)| {
+                                    libm::hypot(norm, step * diagonal.sqrt())
+                                })
+                        }),
+                        AppliedStep::Cauchy => (
+                            cauchy_prediction.unwrap_or(f64::NAN),
+                            cauchy_metric_norm.unwrap_or(f64::NAN),
+                        ),
+                        AppliedStep::Box => (
+                            box_prediction.unwrap_or(f64::NAN),
+                            box_metric_norm.unwrap_or(f64::NAN),
+                        ),
+                        AppliedStep::Positive => unreachable!(),
+                    };
+                    analytic = Some(StepCandidate {
+                        step: selected,
+                        cost: trial_cost,
+                        feasible,
+                        prediction,
+                        metric_norm,
+                    });
+                    let _ = trial_theta;
+                } else {
+                    analytic_exhausted = true;
+                }
+            }
+        }
+        let mut positive_retryable = false;
+        let mut positive: Option<StepCandidate> = None;
+        if let Some(current_radius) = positive_current_radius {
+            match crate::trust_region::solve(
+                &gradient,
+                &diagonal,
+                current_radius,
+                positive_work_limit(),
+                tolerance,
+                |direction, out| {
+                    model.apply_positive(direction, out);
+                    Ok::<(), ()>(())
+                },
+                |residual, out| {
+                    preconditioner.precondition_full(
+                        model,
+                        residual,
+                        out,
+                        &mut reduced,
+                        &mut reduced_out,
+                    )
+                },
+                &mut positive_solver,
+            ) {
+                Ok(solution) if solution.termination != TrustRegionTermination::ZeroGradient => {
+                    let largest = solution
+                        .step
+                        .iter()
+                        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                    let scale = if largest > STEP_RADIUS {
+                        STEP_RADIUS / largest
+                    } else {
+                        1.0
+                    };
+                    for index in 0..dim {
+                        positive_effective[index] = scale * solution.step[index];
+                    }
+                    if positive_effective.iter().any(|value| *value != 0.0) {
+                        model.apply_positive(&positive_effective, &mut positive_product);
+                        if let Some(prediction) = crate::trust_region::predicted_decrease(
+                            &gradient,
+                            &positive_effective,
+                            &positive_product,
+                        )
+                        .filter(|value| *value > 0.0)
+                        {
+                            let metric_norm = positive_effective
+                                .iter()
+                                .zip(&diagonal)
+                                .fold(0.0, |norm, (step, diagonal)| {
+                                    libm::hypot(norm, step * diagonal.sqrt())
+                                });
+                            *evaluations += 1;
+                            *remaining -= samples_per_pass as f64;
+                            let params = shifted(theta, &positive_effective);
+                            if let Some((trial_cost, feasible)) = evaluate(&params) {
+                                positive = Some(StepCandidate {
+                                    step: AppliedStep::Positive,
+                                    cost: trial_cost,
+                                    feasible,
+                                    prediction,
+                                    metric_norm,
+                                });
+                            } else {
+                                return ComponentStepOutcome::Budget;
+                            }
+                        }
+                    }
+                }
+                Err(failure) => {
+                    positive_retryable = matches!(
+                        failure,
+                        TrustRegionError::WorkLimit { .. } | TrustRegionError::Breakdown
+                    );
+                }
+                _ => {}
+            }
+        }
+        if analytic.is_none() && positive.is_none() {
+            if !analytic_retryable && !positive_retryable {
+                return stationary(cert_warm);
+            }
+            let next_analytic = (*radius).and_then(|current| current.shrink(0.25));
+            let next_positive = (*positive_radius).and_then(|current| current.shrink(0.25));
+            if next_analytic.is_none() && next_positive.is_none() {
+                return ComponentStepOutcome::Stalled;
+            }
+            if next_analytic.is_some() {
+                *radius = next_analytic;
+            }
+            if next_positive.is_some() {
+                *positive_radius = next_positive;
+            }
+            continue;
+        }
+        let analytic_acceptable = analytic.as_ref().is_some_and(|candidate| {
+            candidate_passes(
+                cost,
+                candidate.cost,
+                candidate.prediction,
+                candidate.feasible,
+            )
+        });
+        let positive_acceptable = positive.as_ref().is_some_and(|candidate| {
+            candidate_passes(
+                cost,
+                candidate.cost,
+                candidate.prediction,
+                candidate.feasible,
+            )
+        });
+        let analytic_gain = analytic
+            .as_ref()
+            .map(|candidate| realized_ratio(cost, candidate.cost, candidate.prediction));
+        let positive_gain = positive
+            .as_ref()
+            .map(|candidate| realized_ratio(cost, candidate.cost, candidate.prediction));
+        let next_radius = match (*radius, analytic.as_ref()) {
+            (Some(current), Some(candidate)) => Some(adapt_trust_radius(
+                current,
+                analytic_gain.unwrap_or(f64::NAN),
+                candidate.metric_norm,
+                analytic_acceptable,
+            )),
+            (Some(current), None) => Some(adapt_trust_radius(current, f64::NAN, f64::NAN, false)),
+            (None, _) => None,
+        };
+        let next_positive_radius = match (*positive_radius, positive.as_ref()) {
+            (Some(current), Some(candidate)) => Some(adapt_trust_radius(
+                current,
+                positive_gain.unwrap_or(f64::NAN),
+                candidate.metric_norm,
+                positive_acceptable,
+            )),
+            (Some(current), None) => Some(adapt_trust_radius(current, f64::NAN, f64::NAN, false)),
+            (None, _) => None,
+        };
+        let analytic_realized = analytic.as_ref().map(|candidate| RealizedCandidate {
+            step: candidate.step,
+            cost: candidate.cost,
+            feasible: candidate.feasible,
+        });
+        let positive_realized = positive.as_ref().map(|candidate| RealizedCandidate {
+            step: candidate.step,
+            cost: candidate.cost,
+            feasible: candidate.feasible,
+        });
+        let applied = objective_pick(cost, analytic_realized, positive_realized)
+            .expect("one model produced a candidate");
+        *radius = next_radius;
+        *positive_radius = next_positive_radius;
+        let applied_candidate = match applied {
+            AppliedStep::Positive => positive.take().expect("positive candidate"),
+            _ => analytic.take().expect("analytic candidate"),
+        };
+        if candidate_passes(
+            cost,
+            applied_candidate.cost,
+            applied_candidate.prediction,
+            applied_candidate.feasible,
+        ) {
+            let step = match applied {
+                AppliedStep::Positive => &positive_effective,
+                AppliedStep::TrustRegion => &effective,
+                AppliedStep::Cauchy => &cauchy_effective,
+                AppliedStep::Box => &box_effective,
+            };
+            return ComponentStepOutcome::Accepted {
+                theta: shifted(theta, step),
+                cost: applied_candidate.cost,
+            };
+        }
+        if applied_candidate.feasible
+            && applied_candidate.cost.is_finite()
+            && accepted(cost, applied_candidate.cost)
+        {
+            let outcome = stationary(cert_warm);
+            if matches!(outcome, ComponentStepOutcome::Stationary(_)) {
+                return outcome;
+            }
+        }
+    }
+    ComponentStepOutcome::Stalled
+}
+
+fn shifted(theta: &[f64], step: &[f64]) -> Vec<f64> {
+    theta
+        .iter()
+        .zip(step.iter())
+        .map(|(value, step)| value + step)
+        .collect()
+}
+
 /// Absolute coordinates and weights copied from a captured state, for diagnostic use only.
 /// The recorded generation is never resumed.
 #[cfg(feature = "synth")]
@@ -8156,6 +8692,17 @@ impl JointModelParts {
                 for right in &row_border {
                     border_data[left.0 * border_count + right.0] += pair(left, right);
                 }
+            }
+        }
+        for &(row, column, value) in &penalty {
+            let row = row as usize;
+            let column = column as usize;
+            let row_border = row >= outer_count && row < outer_count + border_count;
+            let column_border = column >= outer_count && column < outer_count + border_count;
+            if row_border && column_border {
+                border_data[(row - outer_count) * border_count + (column - outer_count)] += value;
+            } else if row < outer_count && column_border {
+                outer_border[row * border_count + (column - outer_count)] += value;
             }
         }
         let image_range: Vec<(usize, usize)> = images
@@ -17210,6 +17757,198 @@ mod nuisance_curvature_tests {
             pass.image_cost.iter().any(|value| value.is_infinite()),
             "an unusable image must set its own cost to infinity: {:?}",
             pass.image_cost
+        );
+    }
+}
+
+#[cfg(all(test, feature = "synth"))]
+mod component_solve_tests {
+    use super::*;
+
+    fn row(
+        columns: Vec<(u32, [f64; 3])>,
+        image: Option<u32>,
+        weight: f64,
+        robust: f64,
+        penalty: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
+    ) -> JointRow {
+        let n = columns.len();
+        JointRow {
+            columns,
+            image,
+            residual_columns: Vec::new(),
+            weight,
+            robust_terms: (0..n).map(|index| 0.1 * (index as f64) - 0.05).collect(),
+            robust,
+            axis_terms: (0..n)
+                .map(|index| {
+                    let mut axis = [0.0; DOMAIN_AXES];
+                    axis[0] = 0.1 * (index as f64 + 1.0);
+                    axis
+                })
+                .collect(),
+            penalty,
+            penalty_gn: penalty,
+            layers: Vec::new(),
+            layer_weights: Vec::new(),
+            layer_slopes: Vec::new(),
+            motion: [0.0; 3],
+            tint: [0.0; 4],
+            second: Box::new([0.0; 81]),
+        }
+    }
+
+    fn small_model() -> JointModel<'static> {
+        let rows = vec![
+            row(
+                vec![
+                    (0, [1.0, 0.2, 0.0]),
+                    (4, [0.5, 0.0, 0.0]),
+                    (7, [0.3, 0.0, 0.0]),
+                    (8, [0.0, 0.4, 0.0]),
+                ],
+                Some(0),
+                1.5,
+                0.2,
+                {
+                    let mut penalty = [[0.0; DOMAIN_AXES]; DOMAIN_AXES];
+                    penalty[0][0] = 0.1;
+                    penalty
+                },
+            ),
+            row(
+                vec![
+                    (1, [0.0, 1.0, 0.0]),
+                    (5, [0.0, 0.6, 0.0]),
+                    (9, [0.2, 0.0, 0.0]),
+                    (10, [0.0, 0.0, 0.5]),
+                ],
+                Some(1),
+                1.2,
+                -0.1,
+                {
+                    let mut penalty = [[0.0; DOMAIN_AXES]; DOMAIN_AXES];
+                    penalty[1][1] = 0.2;
+                    penalty
+                },
+            ),
+            row(
+                vec![
+                    (2, [0.4, 0.0, 0.0]),
+                    (6, [0.1, 0.2, 0.0]),
+                    (4, [0.2, 0.0, 0.0]),
+                ],
+                None,
+                0.8,
+                0.05,
+                {
+                    let mut penalty = [[0.0; DOMAIN_AXES]; DOMAIN_AXES];
+                    penalty[2][2] = 0.15;
+                    penalty
+                },
+            ),
+            row(
+                vec![
+                    (3, [0.0, 0.0, 0.7]),
+                    (0, [0.1, 0.0, 0.0]),
+                    (5, [0.0, 0.3, 0.0]),
+                ],
+                None,
+                1.0,
+                0.0,
+                [[0.0; DOMAIN_AXES]; DOMAIN_AXES],
+            ),
+        ];
+        let dim = 11;
+        let fixed = vec![1.0_f64; dim];
+        let rhs = vec![1.0, -0.5, 0.2, 0.7, -0.3, 0.4, -0.6, 0.1, -0.2, 0.3, -0.4];
+        JointModelParts {
+            images: vec![vec![7, 8], vec![9, 10]],
+            globals: (0..dim).collect(),
+            rows,
+            rhs,
+            fixed: fixed.clone(),
+            floor: fixed,
+            penalty: vec![
+                (0, 1, 0.3),
+                (1, 0, 0.3),
+                (4, 5, 0.2),
+                (5, 4, 0.2),
+                (0, 4, 0.15),
+                (4, 0, 0.15),
+            ],
+            penalty_diagonal: {
+                let mut diagonal = vec![0.0; dim];
+                diagonal[0] = 1.3;
+                diagonal[1] = 1.3;
+                diagonal[4] = 1.2;
+                diagonal[5] = 1.2;
+                diagonal
+            },
+            data_diagonal: vec![1.0; dim],
+            groups: vec![
+                JointGroup {
+                    start: 0,
+                    matrix: vec![2.0, 0.1, 0.1, 2.0],
+                },
+                JointGroup {
+                    start: 2,
+                    matrix: vec![1.5, 0.0, 0.0, 1.5],
+                },
+            ],
+            outer_count: 4,
+            border_count: 3,
+            image_width: 2,
+            robust: false,
+            second: false,
+        }
+        .into_model()
+        .expect("small joint model")
+    }
+
+    #[test]
+    fn joint_solve_matches_a_dense_reference() {
+        let model = small_model();
+        let dim = model.dim;
+        let mut dense = vec![0.0_f64; dim * dim];
+        let mut column = vec![0.0_f64; dim];
+        for index in 0..dim {
+            let mut unit = vec![0.0_f64; dim];
+            unit[index] = 1.0;
+            model.apply_positive(&unit, &mut column);
+            for row in 0..dim {
+                dense[row * dim + index] = column[row];
+            }
+        }
+        let mut reference = dense.clone();
+        assert!(factor_in_place(&mut reference, dim));
+        let mut expected = model.rhs.clone();
+        solve_in_place(&reference, dim, &mut expected);
+        let solve = JointSolve::new(&model, 0.0).expect("factorization");
+        let solution = solve.solve(&model, 1e-12, None, None).expect("joint solve");
+        let scale = expected
+            .iter()
+            .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+        let error = solution
+            .delta
+            .iter()
+            .zip(&expected)
+            .fold(0.0_f64, |error, (actual, expected)| {
+                error.max((actual - expected).abs())
+            });
+        let mut residual = vec![0.0_f64; dim];
+        for row in 0..dim {
+            for column in 0..dim {
+                residual[row] += dense[row * dim + column] * solution.delta[column];
+            }
+            residual[row] -= model.rhs[row];
+        }
+        let residual_error = residual
+            .iter()
+            .fold(0.0_f64, |error, value| error.max(value.abs()));
+        assert!(
+            error <= 1e-8 * scale.max(1.0),
+            "joint solve error {error:.3e} residual {residual_error:.3e} scale {scale:.3e}"
         );
     }
 }
