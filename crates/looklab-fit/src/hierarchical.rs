@@ -5303,17 +5303,19 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             }
             let plateau = recent.len() >= 5
                 && (recent[0] - recent[recent.len() - 1]).abs() <= 1e-3 * recent[0].abs().max(1.0);
-            if let Ok(solve) = fit::JointSolve::new(&linear.model, 0.0) {
-                let report = fit::certified_bound(
-                    &linear.model,
-                    &solve,
-                    &mut cert_warm,
-                    CertificateOrigin::FinalStage,
-                );
-                if report.certificate.is_certified_stationary() && plateau {
-                    joint_reports.push(report);
-                    certified = true;
-                    break;
+            if plateau {
+                if let Ok(solve) = fit::JointSolve::new(&linear.model, 0.0) {
+                    let report = fit::certified_bound(
+                        &linear.model,
+                        &solve,
+                        &mut cert_warm,
+                        CertificateOrigin::FinalStage,
+                    );
+                    if report.certificate.is_certified_stationary() {
+                        joint_reports.push(report);
+                        certified = true;
+                        break;
+                    }
                 }
             }
             let theta = problem.theta().to_vec();
