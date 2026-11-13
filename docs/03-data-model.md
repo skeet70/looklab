@@ -1,4 +1,4 @@
-# 03 — Data model
+# 03: Data model
 
 ## 1. Entities
 
@@ -292,7 +292,7 @@ Public eligibility snapshots name only public artifact, report and proof referen
 - The rendered metric identity is a scoring and report identity. It does not serialize Look coefficients, change card bytes or add upload fields; a historical artifact or link keeps the metric meaning it recorded.
 
 ### Credential
-`id` (random internal id), `webauthn_credential` (credential id + public key, as `webauthn-rs` stores it), `display_handle?` (optional, user-chosen), `tier` (`new` | `endorsed` | `seeder`), `roles` (`moderator`, `admin`), `reputation`, `created_at`, `status` (`active` | `revoked`). Status tokens are hashed rows in `status_tokens`, one per signed-in browser (capability-token status feed; [06 §4](06-privacy-and-payload.md)). Public keys and serial HMACs are never published.
+`id` (random internal id), `webauthn_credential` (credential id + public key, as `webauthn-rs` stores it), `display_handle?` (optional, user-chosen), `tier` (`new` | `endorsed` | `seeder`), `roles` (`moderator`, `admin`), `reputation`, `created_at`, `status` (`active` | `revoked`). Session rows live in `sessions`, one per signed-in browser: the token hash, `issued_at`, `expires_at`, `last_used_at` and the session public key certified at sign-in. The token is hashed at rest. There is no status-kind token. The credential row is created by the first work-bearing sign-in, not by the first upload. Credential public keys, session public keys and serial HMACs are never published.
 
 ### Grant, Endorsement, RootAdmission
 - `Grant`: `id`, `subject_credential`, `role_or_tier` (`seeder` | `moderator` | `admin`), `scope?: { rules: [{ body, look }] }` where either side may be `*`, `granted_by` (an admin credential or `cli`), `reason`, `granted_at`, `revoked_at?`.
@@ -301,9 +301,9 @@ Public eligibility snapshots name only public artifact, report and proof referen
 - Every create/revoke writes an audit-log entry. The lists are public by internal id or display handle.
 
 ### Contribution and ContributionImage
-- `Contribution`: `id`, `credential_id`, `batch_manifest_hash`, `signature`, `pow`, `kind` (client-claimed: `library` | `rerender` | `pattern` | `gradient` | `chart`), `serial_hmac?` (server-computed; absent if the contributor opted out), (the effective contributor is **resolved at fit time** from current serial links, like epochs, and never stored on the contribution; [05 §2](05-trust-and-integrity.md)), `intent` (`native` | `recipe` | `card`), `target_look_id?`, `card?` (for intent `card`: firmware id and version, look version, content-id prefix, and whether the tag was present or user-declared; [04 §8.4](04-matching-and-export.md)), `body_id`, `firmware_version`, `sim_key`, `settings`, `status` (`pending` | `accepted` | `quarantined` | `withdrawn`), `created_at`. A row in `contribution_rejections` (`contribution_id`, `moderator_credential`, `reason`, `rejected_at`, append-only) makes `quarantined` permanent for that contribution; automated worker updates cannot leave quarantine, while withdrawal remains terminal.
+- `Contribution`: `id`, `credential_id`, `batch_manifest_hash`, `session_token_hash`, `pow`, `kind` (client-claimed: `library` | `rerender` | `pattern` | `gradient` | `chart`), `serial_hmac?` (server-computed; absent if the contributor opted out), (the effective contributor is **resolved at fit time** from current serial links, like epochs, and never stored on the contribution; [05 §2](05-trust-and-integrity.md)), `intent` (`native` | `recipe` | `card`), `target_look_id?`, `card?` (for intent `card`: firmware id and version, look version, content-id prefix, and whether the tag was present or user-declared; [04 §8.4](04-matching-and-export.md)), `body_id`, `firmware_version`, `sim_key`, `settings`, `status` (`pending` | `accepted` | `quarantined` | `withdrawn`), `created_at`. A row in `contribution_rejections` (`contribution_id`, `moderator_credential`, `reason`, `rejected_at`, append-only) makes `quarantined` permanent for that contribution; automated worker updates cannot leave quarantine, while withdrawal remains terminal. `session_token_hash` holds the establishing session's token hash on rows created after the cutover; `signature` remains only on older rows and holds the superseded per-send passkey signature.
 - `ContributionImage`: `id`, `contribution_id`, `samples_hash`, `n_samples`, `meta` (sanitized), `rerender_group?` (client-assigned id, see §2.1), `setting_source` (per control: `reproduced` from the makernote through the named snapshot's schema, or `declared` by the contributor; [06 §1](06-privacy-and-payload.md), [07 §4](07-contribution.md)), `duplicate_of?`, `fit_stats` (`rms_de`, `z`, `reason?`), `weight_components`.
-- Contributions made through signed sends store the send nonce. Status groups these records as one submission; records without a send nonce are grouped by UTC day and camera as earlier activity. Status responses contain `activities[]` with nested `contributions[]`. RSS identities are stable when a submission's members change and are scoped to the credential.
+- Contributions made through signed sends store the send nonce. The signed-in `/me` page groups these records as one submission; records without a send nonce are grouped by UTC day and camera as earlier activity. Its `activities[]` entries contain nested `contributions[]`.
 - Every contribution signs `render_class` (`colour` | `monochrome`) independently of `kind` and `intent`. Deferred monochrome also signs its explicit model-development authorization. A monochrome card render has intent `card`.
 - Deferred pool records retain rendering firmware, schema snapshot, original native sim, normalized family and settings with their sources, authorization time and a fixed 180-day expiry. Their scientific weight is zero until monochrome analysis exists; they never enter colour fit, calibration, gauge, support, release scores or reputation.
 
@@ -319,7 +319,7 @@ Public eligibility snapshots name only public artifact, report and proof referen
 - `EvidenceRequestWire`: public response containing `origin` (`report` with its immutable report id, or `pre_candidate`), typed model `subject`, `capability`, `kind`, `detail`, and optional `observed_groups`. Subject identity supplies the camera, epoch and native simulation. Private evidence membership and dependency rows are not included.
 
 ### AuditLogEntry, Job, CommunityDataSnapshot
-- `AuditLogEntry`: `seq` (autoincrement), `type`, `payload` (JSON text), `ts`. Append-only (no UPDATE/DELETE in application code). Published as a page and JSON ([05 §11](05-trust-and-integrity.md)).
+- `AuditLogEntry`: `seq` (autoincrement), `type`, `payload` (JSON text), `ts`. Append-only (no UPDATE/DELETE in application code). Published as a page and JSON ([05 §11](05-trust-and-integrity.md)). An entry names the acting credential (internal id or display handle), never the session token.
 - `Job`: `id`, `kind`, `payload`, `status`, `attempts`, `run_after`, `locked_until`. The worker polls this table. Qualification assessment, report and current-projection updates, publication requests and evidence requests reuse this job table.
 - `CommunityDataSnapshot`: `version`, `content_hash`, export of approved bodies/schemas/interfaces plus the fixture consent list.
   A snapshot lives in `data/community/v<version>/` with `bodies/`, `interfaces/`, `fixtures/manifest.toml`, published fixture bytes under `fixtures/` or `fixtures/donated/` and `snapshot.json` (`{version, content_hash}`);
@@ -392,37 +392,36 @@ An upload is **one `application/octet-stream` body** in a single canonical encod
 
 ```
 magic            "LLUPLD"   6 bytes
-version          u16 = 4
+version          u16 = 5
 nonce            [u8; 32]                    // server-issued, one per send
 send_manifest    len:u32 + postcard(SendManifest)
 manifest         len:u32 + postcard(BatchManifest)
                  // fixed-schema structs only (no free-form maps): per image, its
                  // sanitized metadata, rerender_group, and blob sha256
-webauthn         credential_id      len:u8  + bytes (≤ 255)
-                 authenticator_data len:u16 + bytes (≤ 512)
-                 client_data_json   len:u16 + bytes (≤ 1024)
-                 signature          len:u16 + bytes (≤ 512)   // Ed25519, ECDSA (DER), or RSA
+signature        64 bytes                    // ECDSA P-256 over the send challenge
 pow              k:u8 = 16, then k × u64 solutions
 serial           tag:u8 (0 = absent, 1 = present) [+ len:u8 + ASCII bytes (≤ 64)]
 blobs            count:u16, then count × (len:u32 + sample blob)   // order = manifest order
 (end)            no trailing bytes
 ```
 
-`SendManifest { version: 1, batches: Vec<ManifestHash>, attestations: Vec<AttestationHash> }` is the manifest one passkey approval covers. Each collection is independently sorted in strictly increasing lexicographic order; duplicates, reordered hashes and undeclared content are rejected. Defaults allow at most 64 batches and 8 attestations, with at least one item across both collections. An attestation-only send needs no photo batch.
+The WebAuthn block is gone. The 64-byte session signature is ECDSA P-256 over `H(nonce ‖ send manifest hash)`.
 
-Envelope version 4 carries this send-manifest layout. Version 3 bytes are rejected before nonce consumption with `426 Upgrade Required` and `{"error":"ENVELOPE_VERSION_UNSUPPORTED","action":"reload_and_prepare"}`; clients reload and prepare a fresh send rather than reusing the old assertion. The previous live client ignores response bodies and can only show `upload: HTTP 426`; it cannot display the reload guidance. Deployment must tell owners to reload the tab and prepare the send again. No compatibility shim or automatic retry exists.
+`SendManifest { version: 1, batches: Vec<ManifestHash>, attestations: Vec<AttestationHash> }` is the manifest one send covers. Each collection is independently sorted in strictly increasing lexicographic order; duplicates, reordered hashes and undeclared content are rejected. Defaults allow at most 64 batches and 8 attestations, with at least one item across both collections. An attestation-only send needs no photo batch.
 
-One nonce identifies one send instance. The WebAuthn challenge is `H(nonce ‖ send manifest hash)`, signed once for the whole send; every batch and confirmation request carries the same send manifest and assertion. Proof of work stays per photo batch, bound to `H(nonce ‖ batch manifest hash)` ([05 §9](05-trust-and-integrity.md)). A confirmation may reserve the send before its photo batches arrive. The server binds the first accepted request's credential, manifest and assertion, tracks both collections, and rejects mismatched, duplicate, completed, expired or withdrawn sends. Accepted photo batches are retained if a later optional confirmation fails. The same content approved under a fresh nonce is a new send.
+Envelope version 5 carries this layout. Version 4 bytes are rejected before nonce consumption with `426 Upgrade Required` and `{"error":"ENVELOPE_VERSION_UNSUPPORTED","action":"reload_and_prepare"}`; the page maps that response to its reload message, so the owner reloads and prepares a fresh send rather than reusing the old signature. No compatibility shim or automatic retry exists. `verify-payload` still reads version 4 for one release, so historical HARs keep verifying.
 
-The server parses this strictly and rejects anything non-canonical. All of it is produced by the `looklab-wasm` module; the JavaScript layer only moves bytes ([AGENTS.md](../AGENTS.md)).
+One nonce identifies one send instance. Every batch and confirmation request carries the same send manifest and a session token for the send's credential; each upload carries a 64-byte session-key signature over `H(nonce ‖ send manifest hash)`. The server binds the send instance to the token's credential and the send manifest hash. Proof of work stays per photo batch, bound to `H(nonce ‖ batch manifest hash)` ([05 §9](05-trust-and-integrity.md)). A confirmation may reserve the send before its photo batches arrive. The server tracks both collections and rejects mismatched, duplicate, completed, expired or withdrawn sends. Accepted photo batches are retained if a later optional confirmation fails. The same content approved under a fresh nonce is a new send.
 
-The prep module advertises postcard ABI 2 and a build identity derived from that ABI, the preparation version, and the envelope and send-manifest versions. The page checks the module's version reply before its first operation and does not send that operation when the identities differ, asking the owner to reload and prepare again. The `ll_alloc`, `ll_free` and `ll_call` exports are unchanged.
+The server parses this strictly and rejects anything non-canonical. All of it is produced by the `looklab-wasm` module; JavaScript only moves those bytes between the module, the session key and `fetch` ([AGENTS.md](../AGENTS.md)).
+
+The prep module advertises postcard ABI 3 and a build identity derived from that ABI, the preparation version, and the envelope and send-manifest versions. The page checks the module's version reply before its first operation and does not send that operation when the identities differ, asking the owner to reload and prepare again. The `ll_alloc`, `ll_free` and `ll_call` exports are unchanged.
 
 `BatchManifest` carries `community_snapshot_version`, the snapshot whose control schema its settings were read against. The server keeps every snapshot it has published and resolves the batch body and settings against that version, not the current one; an unknown version fails with `SNAPSHOT_UNKNOWN` and one older than the retained snapshots with `SNAPSHOT_TOO_OLD`. Each settings entry also carries its source, `reproduced` or `declared` ([07 §4](07-contribution.md)).
 
 `BatchManifest` also carries the signed `render_class` and optional monochrome model-development authorization. The server checks classification against the named schema and every image's sanitized rendering metadata before accepting a batch; changing the batch's label cannot route known monochrome measurements into colour analysis. The sample-blob format remains version 1.
 
-Manual confirmations use canonical JSON request bytes from `looklab-wasm`; whitespace, alternate escapes, field-order changes and unknown fields are rejected. Their attestation hashes bind the canonical confirmation payloads. A standalone send follows the same credential and anti-abuse rules; it grants no photo contribution or scientific credit.
+Manual confirmations use canonical JSON request bytes from `looklab-wasm` carrying `{ nonce, session_signature, send_manifest, confirmation }`; whitespace, alternate escapes, field-order changes and unknown fields are rejected. Their attestation hashes bind the canonical confirmation payloads. A standalone send follows the same credential and anti-abuse rules; it grants no photo contribution or scientific credit.
 
 ## 3. Look file format
 
