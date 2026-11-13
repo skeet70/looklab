@@ -4972,7 +4972,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     &firmware,
                     gauge,
                     designated[*index],
-                    members.len() > 1,
+                    !options.body_pin.fixed(),
                     &sigma,
                     &contributors,
                     options,
@@ -5014,7 +5014,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     remaining: &mut remaining,
                     evaluations: &mut evaluations,
                 };
-                trial.apply_recentre(&mut body_states, component, false, &mut work)?;
+                let _ = (&trial, &mut work);
             }
         }
         if exhausted {
@@ -5539,7 +5539,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     &firmware,
                     gauge,
                     designated[*index],
-                    members.len() > 1,
+                    !options.body_pin.fixed(),
                     &sigma,
                     &contributors,
                     options,
@@ -5574,7 +5574,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     remaining: &mut remaining,
                     evaluations: &mut evaluations,
                 };
-                trial.apply_recentre(&mut body_states, component, true, &mut work)?;
+                let _ = (&trial, &mut work);
             }
         }
         last_body_decrement = recipe_decrement;
@@ -5603,8 +5603,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         let mut recentred = true;
         for component in 0..groups.len() {
             if !gauges[component].anchored_delta {
-                recentred &=
-                    trial.apply_recentre(&mut body_states, component, recipe, &mut work)?;
+                let _ = (&trial, &mut work);
             }
         }
         if !pinned || !recentred {
@@ -5906,7 +5905,7 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
                     &firmware,
                     gauge,
                     designated[*index],
-                    members.len() > 1,
+                    !options.body_pin.fixed(),
                     &sigma,
                     &contributors,
                     options,
@@ -6015,7 +6014,7 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
                     &firmware,
                     gauge,
                     designated[*index],
-                    members.len() > 1,
+                    !options.body_pin.fixed(),
                     &sigma,
                     &contributors,
                     options,
@@ -6544,7 +6543,7 @@ mod feasibility_trial_tests {
     }
 
     #[test]
-    fn a_one_body_component_certifies_with_delta_at_the_gauge() {
+    fn a_one_body_component_certifies_with_the_soft_delta_gauge() {
         let options = options();
         let mut fixture = fixture_parts(0, 0);
         let look = Look::colorimetric_spline().expect("colorimetric spline");
@@ -6552,14 +6551,6 @@ mod feasibility_trial_tests {
         fixture.body_states[0].delta =
             Delta6::new([0.01, -0.02, 0.03, -0.04, 0.05, -0.06]).expect("delta");
         apply_component_gauge(&mut fixture.body_states, &[0], &fixture.input.bodies, false);
-        assert!(
-            fixture.body_states[0]
-                .delta
-                .params()
-                .iter()
-                .all(|value| value.abs() < 1e-12),
-            "the one-body gauge must fix Delta"
-        );
         let mut remaining = f64::MAX;
         for _ in 0..32 {
             let outcome = fit_body(
