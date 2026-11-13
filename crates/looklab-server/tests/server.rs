@@ -827,7 +827,7 @@ fn metadata() -> ManifestMetadata {
         software: Some("X-T5 Ver.2.10".to_owned()),
         render_tag: None,
         render_tag_malformed: false,
-        look: None,
+        look: Some(looklab_upload::LookSettings::default()),
     }
 }
 
@@ -1275,6 +1275,168 @@ async fn happy_path_and_status_feed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_without_a_session_is_rejected() {
     let server = TestServer::start().await;
+    let (manifest, blobs) = manifest(valid_settings());
+    let nonce = server.nonce().await;
+    let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
+    let challenge = send_challenge(&nonce, &manifest);
+    let signature = server.session_signature(&challenge);
+    let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
+    let bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
+
+    let (status, body) = server.upload_with(bytes.clone(), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let unknown = looklab_server::StatusToken::generate().expect("token");
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(unknown.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let credential = server.credential_uuid().await;
+    let expired = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&credential, &expired, &session_key(3), 1, None)
+        .await;
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(expired.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SESSION_EXPIRED");
+
+    let revoked = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&credential, &revoked, &session_key(4), i64::MAX, Some(1))
+        .await;
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(revoked.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let other_credential = server.add_credential().await;
+    let other_token = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(
+            &other_credential,
+            &other_token,
+            &session_key(5),
+            i64::MAX,
+            None,
+        )
+        .await;
+    let (status, body) = server.upload_with(bytes, Some(other_token.as_str())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SIGNATURE_INVALID");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn editor_exports_are_quarantined_at_intake_and_the_reason_reaches_the_feed() {
+    let mut server = TestServer::start().await;
+    let (mut manifest, blobs) = manifest(valid_settings());
+    manifest.images[0].meta.software =
+        Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    let (status, body) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "upload: {body}");
+    let contribution = body["contribution_id"].as_str().expect("contribution id");
+
+    let contribution_status: String =
+        sqlx::query_scalar("SELECT status FROM contributions WHERE id = ?")
+            .bind(contribution)
+            .fetch_one(&server.db)
+            .await
+            .expect("contribution status");
+    assert_eq!(contribution_status, "pending");
+
+    let rows: Vec<(Vec<u8>, String, Option<String>)> = sqlx::query_as(
+        "SELECT samples_hash, status, status_reason FROM contribution_images
+         WHERE contribution_id = ?",
+    )
+    .bind(contribution)
+    .fetch_all(&server.db)
+    .await
+    .expect("images");
+    let editor_reason = "Exported from Adobe Lightroom. Edited exports measure your edit, not the camera's look. Use the original from the memory card.";
+    let editor = rows
+        .iter()
+        .find(|(hash, _, _)| hash.as_slice() == manifest.images[0].blob_sha256.as_slice())
+        .expect("editor image");
+    assert_eq!(editor.1, "quarantined");
+    assert_eq!(editor.2.as_deref(), Some(editor_reason));
+    let camera = rows
+        .iter()
+        .find(|(hash, _, _)| hash.as_slice() == manifest.images[1].blob_sha256.as_slice())
+        .expect("camera image");
+    assert_eq!(camera.1, "pending");
+    assert!(camera.2.is_none());
+
+    let feed = server.feed().await;
+    let images = feed["activities"][0]["contributions"][0]["images"]
+        .as_array()
+        .expect("feed images");
+    assert!(
+        images
+            .iter()
+            .any(|image| { image["status"] == "quarantined" && image["reason"] == editor_reason })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_all_editor_batch_is_quarantined_without_queueing_work() {
+    let mut server = TestServer::start().await;
+    let (mut manifest, blobs) = manifest(valid_settings());
+    for image in &mut manifest.images {
+        image.meta.software = Some("Capture One 22".to_owned());
+    }
+    let (status, body) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "upload: {body}");
+    let contribution = body["contribution_id"].as_str().expect("contribution id");
+
+    let contribution_status: String =
+        sqlx::query_scalar("SELECT status FROM contributions WHERE id = ?")
+            .bind(contribution)
+            .fetch_one(&server.db)
+            .await
+            .expect("contribution status");
+    assert_eq!(contribution_status, "quarantined");
+    let image_statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM contribution_images WHERE contribution_id = ?")
+            .bind(contribution)
+            .fetch_all(&server.db)
+            .await
+            .expect("image statuses");
+    assert_eq!(image_statuses, vec!["quarantined"; 2]);
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'consistency_score'")
+            .fetch_one(&server.db)
+            .await
+            .expect("jobs");
+    assert_eq!(jobs, 0);
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pending_work")
+        .fetch_one(&server.db)
+        .await
+        .expect("pending work");
+    assert_eq!(pending, 0);
+
+    let feed = server.feed().await;
+    let contribution_feed = &feed["activities"][0]["contributions"][0];
+    assert_eq!(contribution_feed["status"], "quarantined");
+    assert!(
+        contribution_feed["images"]
+            .as_array()
+            .expect("images")
+            .iter()
+            .all(|image| image["status"] == "quarantined"
+                && image["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("Exported from Capture One.")))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_signature_is_rejected() {
+    let mut server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());
     let nonce = server.nonce().await;
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));

@@ -12,6 +12,7 @@ mod config;
 mod db;
 mod error;
 mod ids;
+pub mod intake;
 pub mod operator;
 mod preparse;
 mod proposals;
