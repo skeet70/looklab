@@ -2148,6 +2148,78 @@ fn fails_when_a_batch_is_signed_by_another_credential() {
 }
 
 #[test]
+fn fails_when_a_sends_batches_carry_different_session_signatures() {
+    let fixture = simulation_fixture();
+    let (provia, chrome) = simulation_batches(fixture);
+    let nonce = Nonce::from_bytes([0x42; 32]);
+    let send = SendManifest::canonical(vec![
+        manifest_hash(&provia.manifest),
+        manifest_hash(&chrome.manifest),
+    ])
+    .expect("send");
+    let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
+    let first = provia.sign(&challenge);
+    let second = chrome
+        .clone()
+        .with_session_seed(OTHER_SESSION_SEED)
+        .sign(&challenge);
+    assert_ne!(first, second, "the two batches carry different bytes");
+    let har = har_path(
+        "different-signatures",
+        &HarBuilder::new()
+            .post("https://looklab.test/api/nonce")
+            .sign_in(&provia)
+            .upload(provia.body_with(&nonce, &send, &first))
+            .upload(chrome.body_with(&nonce, &send, &second))
+            .json(),
+    );
+    let (success, output) = run(
+        fixture,
+        &[har.as_path()],
+        &state_path("different-signatures"),
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("carry different session signatures"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_a_confirmation_carries_a_different_session_signature() {
+    let fixture = fixture();
+    let site = Site::from_fixture(fixture);
+    let confirmation = manual_confirmation(fixture);
+    let (send, signature) = confirmation_send(&site, &confirmation);
+    let challenge = Challenge::for_send(&site.nonce, &send_manifest_hash(&send));
+    let other = site
+        .clone()
+        .with_session_seed(OTHER_SESSION_SEED)
+        .sign(&challenge);
+    assert_ne!(signature, other, "the confirmation carries different bytes");
+    let body = confirmation_body(&site.nonce, &send, &other, &confirmation);
+    let har = har_path(
+        "confirmation-different-signature",
+        &HarBuilder::new()
+            .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
+            .upload(site.body_with(&site.nonce, &send, &signature))
+            .confirmation(&body)
+            .json(),
+    );
+    let (success, output) = run(
+        fixture,
+        &[har.as_path()],
+        &state_path("confirmation-different-signature"),
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("uploads and confirmations carry different session signatures"),
+        "{output}"
+    );
+}
+
+#[test]
 fn fails_when_a_send_mixes_nonces() {
     let fixture = simulation_fixture();
     let (provia, chrome) = simulation_batches(fixture);
