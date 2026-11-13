@@ -8739,7 +8739,12 @@ impl JointModelParts {
             }
             let weight = row.weight;
             let robust = if robust { row.robust } else { 0.0 };
-            let penalty = &row.penalty_gn;
+            // These blocks are eliminated against `apply_rows`, so they must carry the row's
+            // own penalty curvature. `penalty_gn` is the SPD stand-in the positive model and the
+            // group preconditioner use; folding it in here would make the reduced operator
+            // something other than the Schur complement of the joint metric and can leave it
+            // indefinite.
+            let penalty = &row.penalty;
             let pair = |left: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES]),
                         right: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES])|
              -> f64 {
@@ -9205,7 +9210,12 @@ impl<'a> JointModel<'a> {
             }
             let weight = row.weight;
             let robust = if robust { row.robust } else { 0.0 };
-            let penalty = &row.penalty_gn;
+            // These blocks are eliminated against `apply_rows`, so they must carry the row's
+            // own penalty curvature. `penalty_gn` is the SPD stand-in the positive model and the
+            // group preconditioner use; folding it in here would make the reduced operator
+            // something other than the Schur complement of the joint metric and can leave it
+            // indefinite.
+            let penalty = &row.penalty;
             let pair = |left: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES]),
                         right: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES])|
              -> f64 {
@@ -12753,6 +12763,85 @@ mod schur_tests {
                 "index {global}: {} vs {}",
                 dense[local],
                 step[*global]
+            );
+        }
+    }
+
+    /// One joint row with distinct exact and positive penalty curvature. The eliminated
+    /// image, border and outer blocks are reduced against `apply_rows`, so they must carry
+    /// the exact curvature; the positive stand-in would make the reduced operator something
+    /// other than the Schur complement of the joint metric.
+    #[test]
+    fn eliminated_blocks_carry_the_row_penalty_curvature() {
+        let mut exact = [[0.0_f64; DOMAIN_AXES]; DOMAIN_AXES];
+        let mut positive = [[0.0_f64; DOMAIN_AXES]; DOMAIN_AXES];
+        for axis in 0..DOMAIN_AXES {
+            exact[axis][axis] = 1.0 + axis as f64;
+            positive[axis][axis] = 3.0 * (1.0 + axis as f64);
+        }
+        let mut axes = [[0.0_f64; DOMAIN_AXES]; 3];
+        axes[0][0] = 0.5;
+        axes[1][1] = 0.4;
+        axes[2][3] = 0.6;
+        let derivatives = [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let row = JointRow {
+            columns: vec![(0, derivatives[0]), (1, derivatives[1]), (2, derivatives[2])],
+            image: Some(0),
+            residual_columns: Vec::new(),
+            weight: 2.0,
+            robust_terms: vec![0.0; 3],
+            robust: 0.0,
+            axis_terms: axes.to_vec(),
+            penalty: exact,
+            penalty_gn: positive,
+            layers: vec![None; 3],
+            layer_weights: vec![[0.0; 4]; 3],
+            layer_slopes: vec![0.0; 3],
+            motion: [0.0; 3],
+            tint: [0.0; 4],
+            second: Box::new([0.0; 81]),
+        };
+        let parts = JointModelParts {
+            images: vec![vec![2]],
+            globals: vec![0, 1, 2],
+            rows: vec![row],
+            rhs: vec![0.0; 3],
+            fixed: vec![1.0; 3],
+            floor: vec![1.0; 3],
+            penalty: Vec::new(),
+            penalty_diagonal: vec![0.0; 3],
+            data_diagonal: vec![0.0; 3],
+            groups: Vec::new(),
+            outer_count: 1,
+            border_count: 1,
+            image_width: 1,
+            robust: false,
+            second: false,
+        };
+        let model = parts.into_model().expect("joint model");
+        let expected = |left: usize, right: usize| -> f64 {
+            let mut curvature = 0.0;
+            for (a, left_axis) in axes[left].iter().enumerate() {
+                for (b, right_axis) in axes[right].iter().enumerate() {
+                    curvature += exact[a][b] * left_axis * right_axis;
+                }
+            }
+            2.0 * dot3(derivatives[left], derivatives[right]) + curvature
+        };
+        for (label, value, wanted) in [
+            ("image data", model.image_data[0][0], expected(2, 2)),
+            ("image outer", model.image_outer[0][0], expected(2, 0)),
+            ("image border", model.image_border[0][0], expected(2, 1)),
+            ("outer border", model.outer_border[0], expected(0, 1)),
+            ("border data", model.border_data[0], expected(1, 1)),
+        ] {
+            assert!(
+                (value - wanted).abs() < 1e-12,
+                "{label}: {value} vs {wanted}"
             );
         }
     }
