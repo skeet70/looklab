@@ -8556,10 +8556,12 @@ async fn an_old_envelope_version_requests_a_reload() {
     .expect("proof-of-work");
     let mut bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
     bytes[6..8].copy_from_slice(&3u16.to_le_bytes());
-    let (status, body) = server.upload_bytes(bytes).await;
+    let (status, body) = server.upload_with(bytes.clone(), None).await;
     assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "upload: {body}");
     assert_eq!(body["error"], "ENVELOPE_VERSION_UNSUPPORTED");
     assert_eq!(body["action"], "reload_and_prepare");
+    let (status, body) = server.upload_bytes(bytes).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "upload: {body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

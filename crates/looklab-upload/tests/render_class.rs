@@ -124,8 +124,8 @@ fn the_classification_and_authorization_are_signed() {
 }
 
 #[test]
-fn envelope_version_four_rejects_three() {
-    assert_eq!(looklab_upload::VERSION, 4);
+fn envelope_version_five_rejects_three() {
+    assert_eq!(looklab_upload::VERSION, 5);
     let fixture = Fixture::new();
     let mut bytes = fixture.bytes();
     let offsets = fixture.offsets();
