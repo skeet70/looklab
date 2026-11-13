@@ -733,7 +733,8 @@ impl ComponentProblem {
 
     pub(super) fn objective(&self, theta: &[f64]) -> Option<f64> {
         let skip_recipe = self.recipe_unmoved(theta);
-        self.sweep(theta, false, skip_recipe).map(|sweep| sweep.cost)
+        self.sweep(theta, false, skip_recipe)
+            .map(|sweep| sweep.cost)
     }
 
     /// Whether `theta` leaves every coordinate the recipe rows read at the last
@@ -2120,7 +2121,9 @@ mod tests {
             &mut remaining,
             component.samples(),
             1.0e9,
-            crate::fit::JointSolve::new(&linear.model, 0.0).ok().as_ref(),
+            crate::fit::JointSolve::new(&linear.model, 0.0)
+                .ok()
+                .as_ref(),
             &mut evaluate,
             &mut full,
         );

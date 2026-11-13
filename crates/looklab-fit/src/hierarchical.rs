@@ -2999,6 +2999,7 @@ fn diag_shift_state(
         false,
         &scales,
         &mut budget,
+        fit::ProbeRequest::Compute,
     )
     .ok()?;
     let mut shifted_looks = look_map.clone();
@@ -4819,6 +4820,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
     let mut family_lambdas: BTreeMap<LookId, StageLambdas> = BTreeMap::new();
     let mut family_final_state: BTreeMap<LookId, FinalStageState> = BTreeMap::new();
     let mut family_results: BTreeMap<LookId, fit::LookOnlyResult> = BTreeMap::new();
+    let mut deferred_probes: BTreeMap<LookId, fit::DeferredProbes> = BTreeMap::new();
     let mut look_map: BTreeMap<LookId, Look> = BTreeMap::new();
     let mut completed_outer = 0usize;
     let mut last_body_decrement = None;
@@ -4887,6 +4889,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             rows: &full.rows,
             clip_k: full.nominal_clip.unwrap_or(0.03),
         });
+        let mut deferred = None;
         let result = fit::run_look_only_rows(
             &pool.images,
             &options.fit,
@@ -4902,6 +4905,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             true,
             &scales,
             &mut remaining,
+            fit::ProbeRequest::Defer(&mut deferred),
         )?;
         evaluations += result.evaluations;
         let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?.layout;
@@ -4917,6 +4921,9 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         family_theta.insert(family_id.clone(), result.theta.clone());
         family_lambdas.insert(family_id.clone(), result.lambdas);
         family_results.insert(family_id.clone(), result);
+        if let Some(inputs) = deferred {
+            deferred_probes.insert(family_id.clone(), inputs);
+        }
     }
 
     let mut outer_iterations = completed_outer;
@@ -5170,6 +5177,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 clip_k: full.nominal_clip.unwrap_or(0.03),
             });
             let nuisances = pool_nuisances(&pool, &realization_states);
+            let mut deferred = None;
             let result = fit::run_look_only_rows(
                 &pool.images,
                 &options.fit,
@@ -5185,6 +5193,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 true,
                 &sigma_pairs(&contributors, &sigma),
                 &mut remaining,
+                fit::ProbeRequest::Defer(&mut deferred),
             )?;
             evaluations += result.evaluations;
             let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?.layout;
@@ -5203,6 +5212,9 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             family_lambdas.insert(family_id.clone(), result.lambdas);
             look_map.insert(family_id.clone(), result.look.clone());
             family_results.insert(family_id.clone(), result);
+            if let Some(inputs) = deferred {
+                deferred_probes.insert(family_id.clone(), inputs);
+            }
         }
         if remaining <= 0.0 {
             exhausted = true;
@@ -5713,7 +5725,12 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 ((*probes).clone(), (*density).clone(), *output_space)
             }
             None => {
-                let mut probes = result.probes.clone();
+                let mut probes = match deferred_probes.get(family_id) {
+                    Some(inputs) => {
+                        inputs.compute(family.previous_support.as_ref(), &options.fit)?
+                    }
+                    None => result.probes.clone(),
+                };
                 clear_published_support(&mut probes);
                 (probes, result.density.clone(), result.output_space)
             }

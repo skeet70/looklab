@@ -509,6 +509,38 @@ pub(crate) struct LookOnlyResult {
     pub final_state: Option<FinalStageState>,
 }
 
+/// Whether a Look-only solve computes its published probe uncertainty now or hands
+/// the inputs to the caller.
+pub(crate) enum ProbeRequest<'a> {
+    Compute,
+    Defer(&'a mut Option<DeferredProbes>),
+}
+
+/// Final state of a Look-only solve, retained to compute its probes once.
+pub(crate) struct DeferredProbes {
+    problem: Problem,
+    params: Params,
+    lambdas: StageLambdas,
+}
+
+impl DeferredProbes {
+    /// Probe uncertainty of the retained state, the same call the solve would have made.
+    pub(crate) fn compute(
+        &self,
+        previous: Option<&PreviousSupport>,
+        options: &FitOptions,
+    ) -> Result<ProbeUncertainty> {
+        look_only_probes(
+            &self.problem,
+            &self.params,
+            &self.lambdas,
+            previous,
+            options,
+        )
+        .map(|(probes, _, _)| probes)
+    }
+}
+
 /// Diagnostic: the conditional Look objective and its sample term at a supplied state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn diag_look_cost(
@@ -911,6 +943,7 @@ pub(crate) fn run_look_only_rows(
     free_nuisances: bool,
     sigma: &[(ContributorId, f64)],
     remaining: &mut f64,
+    probes: ProbeRequest<'_>,
 ) -> Result<LookOnlyResult> {
     let problem = Problem::new_with_rows(images, rows, options)?;
     let feasibility = match feasibility {
@@ -1238,17 +1271,41 @@ pub(crate) fn run_look_only_rows(
                 .map_or(f64::NAN, |radius| radius.get())
         );
     }
-    let (probes, density, output_space) =
-        look_only_probes(&problem, &params, &lambdas, previous, options)?;
+    let look = params.look();
+    let theta = params.theta.clone();
+    let (probes, density, output_space) = match probes {
+        ProbeRequest::Compute => look_only_probes(&problem, &params, &lambdas, previous, options)?,
+        ProbeRequest::Defer(slot) => {
+            let density = crate::density::build(&problem, &params, options.density_floor);
+            let output_space = problem
+                .images
+                .first()
+                .map_or(looklab_color::RgbSpace::Srgb, |image| image.space);
+            *slot = Some(DeferredProbes {
+                problem,
+                params,
+                lambdas,
+            });
+            (
+                ProbeUncertainty {
+                    probes: Vec::new(),
+                    ids: Vec::new(),
+                    supported_fraction: 0.0,
+                },
+                density,
+                output_space,
+            )
+        }
+    };
     evaluations += 1;
     Ok(LookOnlyResult {
-        look: params.look(),
+        look,
         probes,
         density,
         clip_k,
         output_space,
         evaluations,
-        theta: params.theta,
+        theta,
         lambdas,
         final_state,
     })
@@ -9685,7 +9742,9 @@ impl<'a, 'b> AnalyticModel<'a, 'b> {
                     .all(|(global, _, _, _)| product[*global as usize].is_finite())
                 && curvature.touched().all(|index| product[index].is_finite());
             if !finite {
-                return Err(AnalyticFailure::Prediction(crate::predict::CurvatureError::NonFinite));
+                return Err(AnalyticFailure::Prediction(
+                    crate::predict::CurvatureError::NonFinite,
+                ));
             }
         }
         for (local, global) in self.metric.globals.iter().enumerate() {
@@ -17337,9 +17396,61 @@ mod look_only_domain_tests {
             true,
             &[],
             &mut remaining,
+            ProbeRequest::Compute,
         )
         .expect("the look solve must reject the domain-exiting step instead of failing");
         assert_feasible(&images, &rows, &options, &result.theta);
+    }
+
+    #[test]
+    fn deferred_probes_match_the_computed_probes() {
+        let (images, rows, options) = fixture();
+        let mut remaining = f64::MAX;
+        let computed = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            &[],
+            &mut remaining,
+            ProbeRequest::Compute,
+        )
+        .expect("computed probes");
+        let mut remaining = f64::MAX;
+        let mut deferred = None;
+        let deferred_result = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            &[],
+            &mut remaining,
+            ProbeRequest::Defer(&mut deferred),
+        )
+        .expect("deferred probes");
+        let inputs = deferred.expect("deferred inputs");
+        let probes = inputs
+            .compute(None, &options)
+            .expect("deferred probe values");
+        assert_eq!(computed.probes, probes);
+        assert_eq!(computed.density, deferred_result.density);
+        assert_eq!(computed.output_space, deferred_result.output_space);
     }
 
     #[test]
@@ -17388,6 +17499,7 @@ mod look_only_domain_tests {
             true,
             &[],
             &mut remaining,
+            ProbeRequest::Compute,
         ) {
             Ok(_) => panic!("a state that is infeasible before any step must still fail"),
             Err(error) => error,
@@ -17417,6 +17529,7 @@ mod look_only_domain_tests {
             false,
             &[],
             &mut remaining,
+            ProbeRequest::Compute,
         )
         .expect("cold look solve");
         let mut remaining = f64::MAX;
@@ -17435,6 +17548,7 @@ mod look_only_domain_tests {
             false,
             &[],
             &mut remaining,
+            ProbeRequest::Compute,
         )
         .expect("warm look solve");
         assert!(
@@ -17465,6 +17579,7 @@ mod look_only_domain_tests {
             true,
             &[],
             &mut remaining,
+            ProbeRequest::Compute,
         )
         .expect("free-nuisance look solve");
         let layout = Problem::new_with_rows(&images, &rows, &options)
@@ -17591,6 +17706,7 @@ mod look_only_domain_tests {
             true,
             &[],
             &mut remaining,
+            ProbeRequest::Compute,
         )
         .expect("the neutral stage must reject the domain-exiting step");
         assert_feasible(&images, &rows, &options, &result.theta);
