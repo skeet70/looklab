@@ -5304,11 +5304,14 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             }
             let plateau = recent.len() >= 5
                 && (recent[0] - recent[recent.len() - 1]).abs() <= 1e-3 * recent[0].abs().max(1.0);
+            // One factorization per linearization serves the plateau certificate,
+            // the trust-region preconditioner and the convergence certificate.
+            let solve = fit::JointSolve::new(&linear.model, 0.0).ok();
             if plateau {
-                if let Ok(solve) = fit::JointSolve::new(&linear.model, 0.0) {
+                if let Some(solve) = &solve {
                     let report = fit::certified_bound(
                         &linear.model,
-                        &solve,
+                        solve,
                         &mut cert_warm,
                         CertificateOrigin::FinalStage,
                     );
@@ -5353,6 +5356,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 &mut remaining,
                 problem.samples(),
                 options.fit.sweep_budget,
+                solve.as_ref(),
                 &mut evaluate,
                 &mut full,
             );

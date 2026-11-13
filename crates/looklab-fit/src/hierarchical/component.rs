@@ -128,12 +128,32 @@ pub(super) struct ComponentProblem {
     column_offset: usize,
     raw_len: usize,
     theta: Vec<f64>,
+    /// Joint coordinates the recipe rows read; every other coordinate is an image nuisance.
+    recipe_slots: Vec<usize>,
+    /// Set when the last sweep found every recipe row feasible at its `theta`.
+    recipe_checked: std::cell::Cell<bool>,
 }
 
 struct RowCurvature {
     curvature: crate::predict::SampleCurvature,
     raw_to_joint: Vec<(u32, u32)>,
     firmware_raw: Vec<(u32, u32)>,
+}
+
+/// One evaluation of the component objective and its derivatives at `theta`.
+struct Sweep {
+    cost: f64,
+    /// `(weight, squared residual)` per contributor, for the sigma profile.
+    pairs: Vec<Vec<(f64, f64)>>,
+    evaluations: usize,
+    rows: Vec<JointRow>,
+    row_curvatures: Vec<RowCurvature>,
+    rhs: Vec<f64>,
+    fixed: Vec<f64>,
+    floor: Vec<f64>,
+    penalty: Vec<(u32, u32, f64)>,
+    penalty_diagonal: Vec<f64>,
+    data_diagonal: Vec<f64>,
 }
 
 /// A linearization of the component objective at one accepted state.
@@ -171,8 +191,16 @@ impl ComponentLinearization {
             }
         }
         for row in &self.row_curvatures {
-            raw_direction[..self.raw_len].fill(0.0);
-            raw_out[..self.raw_len].fill(0.0);
+            // `add_hvp` reads and writes only the indices `touched` reports, so
+            // clearing those beats clearing the whole raw buffer per sample.
+            for index in row.curvature.touched() {
+                raw_direction[index] = 0.0;
+                raw_out[index] = 0.0;
+            }
+            for (raw, _) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
+                raw_direction[*raw as usize] = 0.0;
+                raw_out[*raw as usize] = 0.0;
+            }
             for (raw, joint) in &row.raw_to_joint {
                 raw_direction[*raw as usize] += direction[*joint as usize];
             }
@@ -184,9 +212,21 @@ impl ComponentLinearization {
             }
             if row
                 .curvature
-                .add_hvp(raw_direction, raw_out, scratch)
+                .add_hvp_unchecked(raw_direction, raw_out, scratch)
                 .is_err()
             {
+                return false;
+            }
+            let finite = row
+                .curvature
+                .touched()
+                .all(|index| raw_out[index].is_finite())
+                && row
+                    .raw_to_joint
+                    .iter()
+                    .chain(&row.firmware_raw)
+                    .all(|(raw, _)| raw_out[*raw as usize].is_finite());
+            if !finite {
                 return false;
             }
             for (raw, joint) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
@@ -569,6 +609,22 @@ impl ComponentProblem {
 
         let column_offset = dim.max(max_problem_total);
         let raw_len = column_offset + dim;
+        let recipe_slots = if realization_blocks
+            .iter()
+            .any(|block| block.recipe.is_some())
+        {
+            let mut nuisance = vec![false; dim];
+            for block in &realization_blocks {
+                for range in &block.image {
+                    for slot in range {
+                        nuisance[*slot] = true;
+                    }
+                }
+            }
+            (0..dim).filter(|index| !nuisance[*index]).collect()
+        } else {
+            Vec::new()
+        };
         let mut problem = ComponentProblem {
             families,
             bodies,
@@ -585,6 +641,8 @@ impl ComponentProblem {
             column_offset,
             raw_len,
             theta: Vec::new(),
+            recipe_slots,
+            recipe_checked: std::cell::Cell::new(false),
         };
         problem.seed_theta(family_theta, body_states, realization_states, firmware);
         Some(problem)
@@ -674,7 +732,19 @@ impl ComponentProblem {
     }
 
     pub(super) fn objective(&self, theta: &[f64]) -> Option<f64> {
-        self.linearize_into(theta, false).map(|value| value.cost)
+        let skip_recipe = self.recipe_unmoved(theta);
+        self.sweep(theta, false, skip_recipe).map(|sweep| sweep.cost)
+    }
+
+    /// Whether `theta` leaves every coordinate the recipe rows read at the last
+    /// accepted linearization point, whose recipe rows were feasible.
+    fn recipe_unmoved(&self, theta: &[f64]) -> bool {
+        !self.recipe_slots.is_empty()
+            && self.recipe_checked.get()
+            && self
+                .recipe_slots
+                .iter()
+                .all(|slot| theta[*slot] == self.theta[*slot])
     }
 
     pub(super) fn linearize(&self) -> Result<ComponentLinearization, SolveFailure> {
@@ -685,11 +755,15 @@ impl ComponentProblem {
         &self,
         theta: &[f64],
     ) -> Result<ComponentLinearization, SolveFailure> {
-        self.linearize_into(theta, true)
+        self.sweep(theta, true, false)
+            .and_then(|sweep| self.assemble(theta, sweep))
             .ok_or(SolveFailure::Nonfinite)
     }
 
-    fn linearize_into(&self, theta: &[f64], rows_wanted: bool) -> Option<ComponentLinearization> {
+    /// Objective value, gradient and curvature pieces at `theta`. `rows_wanted`
+    /// also retains the joint rows and per-sample curvature used by the linear
+    /// model; the trial path only needs the cost and the feasibility verdict.
+    fn sweep(&self, theta: &[f64], rows_wanted: bool, skip_recipe: bool) -> Option<Sweep> {
         let mut rhs = vec![0.0_f64; self.dim];
         let mut fixed = vec![0.0_f64; self.dim];
         let mut floor = vec![0.0_f64; self.dim];
@@ -853,6 +927,7 @@ impl ComponentProblem {
             .ok()?;
             let body = &self.bodies[block.body];
             let mut jac = Jac::default();
+            let mut mapped: Vec<(u32, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
             for sample in &block.problem.samples {
                 let position = sample.image as usize;
                 let tag = &block.tags[position];
@@ -957,7 +1032,9 @@ impl ComponentProblem {
                     * (0.5 * (nu + 3.0) * libm::log1p(squared / (nu * variance))
                         + 1.5 * libm::log(variance)
                         + penalty_values.value);
-                pairs[contributor].push((weight, squared));
+                if rows_wanted {
+                    pairs[contributor].push((weight, squared));
+                }
                 let contribution = weight * alpha;
                 let curvature = match prediction_curvature {
                     Some(prediction) => Some(
@@ -985,9 +1062,8 @@ impl ComponentProblem {
                 let penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES] = penalty_values
                     .gn_hessian
                     .map(|row| row.map(|value| weight * value));
-                let mut mapped: Vec<(u32, [f64; 3], f64, [f64; DOMAIN_AXES])> =
-                    Vec::with_capacity(jac.cols.len() + 2);
-                let mut raw_to_joint: Vec<(u32, u32)> = Vec::with_capacity(jac.cols.len() + 2);
+                mapped.clear();
+                let mut raw_to_joint: Vec<(u32, u32)> = Vec::new();
                 let mut firmware_raw: Vec<(u32, u32)> = Vec::new();
                 let mut firmware_tone = [0.0_f64; 3];
                 let mut firmware_gain = [0.0_f64; 3];
@@ -1027,7 +1103,9 @@ impl ComponentProblem {
                     if joint == u32::MAX || joint as usize >= self.dim {
                         continue;
                     }
-                    raw_to_joint.push((column as u32, joint));
+                    if rows_wanted {
+                        raw_to_joint.push((column as u32, joint));
+                    }
                     let term = derivative[0] * residual[0]
                         + derivative[1] * residual[1]
                         + derivative[2] * residual[2];
@@ -1044,7 +1122,9 @@ impl ComponentProblem {
                         tone_term,
                         firmware_tone_axis,
                     ));
-                    firmware_raw.push((family.layout.tone_c0 as u32, range[0] as u32));
+                    if rows_wanted {
+                        firmware_raw.push((family.layout.tone_c0 as u32, range[0] as u32));
+                    }
                     let gain_term = firmware_gain[0] * residual[0]
                         + firmware_gain[1] * residual[1]
                         + firmware_gain[2] * residual[2];
@@ -1054,8 +1134,10 @@ impl ComponentProblem {
                         gain_term,
                         firmware_gain_axis,
                     ));
-                    for local in family.layout.g.start..gain_end {
-                        firmware_raw.push((local as u32, range[1] as u32));
+                    if rows_wanted {
+                        for local in family.layout.g.start..gain_end {
+                            firmware_raw.push((local as u32, range[1] as u32));
+                        }
                     }
                 }
                 for (joint, derivative, term, axis) in &mapped {
@@ -1106,7 +1188,10 @@ impl ComponentProblem {
                 }
                 evaluations += 1;
             }
-            if let Some(recipe) = &block.recipe {
+            if skip_recipe {
+                // The accepted point's recipe rows were feasible and no recipe
+                // input moved, so the trial keeps that verdict.
+            } else if let Some(recipe) = &block.recipe {
                 let recipe_coefficients: Vec<f64> = recipe
                     .parameter_ids
                     .iter()
@@ -1130,7 +1215,8 @@ impl ComponentProblem {
                 );
                 let body = &self.bodies[block.body];
                 let mut recipe_jac = Jac::default();
-                for (position, sample) in recipe.samples.iter().enumerate() {
+                for sample in &recipe.samples {
+                    let position = sample.image as usize;
                     let tag = &block.recipe_tags[position];
                     let nuisance = block.recipe_nuisances[position];
                     let xi = body
@@ -1248,6 +1334,51 @@ impl ComponentProblem {
         for (index, value) in gradient.iter().enumerate() {
             rhs[index] = -*value;
         }
+        if !rows_wanted
+            && fixed
+                .iter()
+                .chain(&floor)
+                .chain(&rhs)
+                .chain(&data_diagonal)
+                .any(|value| !value.is_finite())
+        {
+            // The trial path rejects non-finite curvature exactly where the
+            // linear model assembly would.
+            return None;
+        }
+        if rows_wanted && theta == self.theta.as_slice() {
+            self.recipe_checked.set(true);
+        }
+        Some(Sweep {
+            cost,
+            pairs,
+            evaluations,
+            rows,
+            row_curvatures,
+            rhs,
+            fixed,
+            floor,
+            penalty,
+            penalty_diagonal,
+            data_diagonal,
+        })
+    }
+
+    /// Assembles the joint linear model from one row-retaining sweep.
+    fn assemble(&self, theta: &[f64], sweep: Sweep) -> Option<ComponentLinearization> {
+        let Sweep {
+            cost,
+            pairs,
+            evaluations,
+            rows,
+            row_curvatures,
+            rhs,
+            fixed,
+            floor,
+            penalty,
+            penalty_diagonal,
+            data_diagonal,
+        } = sweep;
         let groups = self.groups(&rows);
         let model = JointModelParts {
             images: self
@@ -1373,6 +1504,8 @@ impl ComponentProblem {
                 (family.layout.r.start, family.layout.r.end),
                 (family.layout.lambda.start, family.layout.lambda.end),
             ];
+            let entries = look_penalty_entries(&family.layout, &family.lambdas);
+            let mut in_group: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
             for (local_start, local_end) in layers {
                 let positions: Vec<usize> = family
                     .look_coords
@@ -1388,7 +1521,7 @@ impl ComponentProblem {
                 let width = positions.len();
                 let mut matrix = vec![0.0_f64; width * width];
                 for data in rows {
-                    let mut in_group: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+                    in_group.clear();
                     for (index, (joint, derivative)) in data.columns.iter().enumerate() {
                         let joint = *joint as usize;
                         if joint >= start && joint < start + width {
@@ -1422,8 +1555,7 @@ impl ComponentProblem {
                         }
                     }
                 }
-                for &(row, column, value) in &look_penalty_entries(&family.layout, &family.lambdas)
-                {
+                for &(row, column, value) in &entries {
                     let row_joint = family.look_joint[row];
                     let column_joint = family.look_joint[column];
                     if row_joint == u32::MAX || column_joint == u32::MAX {
@@ -1988,6 +2120,7 @@ mod tests {
             &mut remaining,
             component.samples(),
             1.0e9,
+            crate::fit::JointSolve::new(&linear.model, 0.0).ok().as_ref(),
             &mut evaluate,
             &mut full,
         );

@@ -4789,6 +4789,8 @@ pub(crate) fn component_attempts(
     remaining: &mut f64,
     samples_per_pass: usize,
     sweep_budget: f64,
+    // Undamped factorization of `model`, shared with the caller's certificate.
+    preconditioner: Option<&JointSolve>,
     evaluate: &mut dyn FnMut(&[f64]) -> Option<(f64, bool)>,
     full: &mut dyn FnMut(&[f64], &mut [f64]) -> bool,
 ) -> ComponentStepOutcome {
@@ -4812,13 +4814,9 @@ pub(crate) fn component_attempts(
         .iter()
         .fold(0.0, |norm, value| libm::hypot(norm, *value));
     let certificate = |warm: &mut Option<Vec<f64>>| {
-        let solve = JointSolve::new(model, 0.0).ok()?;
-        Some(certified_bound(
-            model,
-            &solve,
-            warm,
-            CertificateOrigin::FinalStage,
-        ))
+        let solve = preconditioner?;
+        let report = certified_bound(model, solve, warm, CertificateOrigin::FinalStage);
+        Some(report)
     };
     let stationary = |warm: &mut Option<Vec<f64>>| {
         certificate(warm)
@@ -4845,9 +4843,8 @@ pub(crate) fn component_attempts(
     if positive_radius.is_none() {
         *positive_radius = crate::TrustRadius::checked(initial.max(1.0));
     }
-    let preconditioner = match JointSolve::new(model, 0.0) {
-        Ok(preconditioner) => preconditioner,
-        Err(_) => return ComponentStepOutcome::Stalled,
+    let Some(preconditioner) = preconditioner else {
+        return ComponentStepOutcome::Stalled;
     };
     let mut solver = crate::trust_region::TrustRegionScratch::default();
     let mut positive_solver = crate::trust_region::TrustRegionScratch::default();
@@ -9664,15 +9661,32 @@ impl<'a, 'b> AnalyticModel<'a, 'b> {
             for (global, _, term, _) in &row.residual_columns {
                 scratch.product[*global as usize] += radial * term;
             }
-            row.curvature
+            let curvature = row
+                .curvature
                 .as_ref()
-                .ok_or(AnalyticFailure::MissingPrediction)?
-                .add_hvp(
+                .ok_or(AnalyticFailure::MissingPrediction)?;
+            curvature
+                .add_hvp_unchecked(
                     &scratch.direction,
                     &mut scratch.product,
                     &mut scratch.prediction,
                 )
                 .map_err(AnalyticFailure::Prediction)?;
+            // Only this row's entries changed since the last check, so the whole
+            // product buffer does not need another scan.
+            let product = &scratch.product;
+            let finite = row
+                .columns
+                .iter()
+                .all(|(global, _)| product[*global as usize].is_finite())
+                && row
+                    .residual_columns
+                    .iter()
+                    .all(|(global, _, _, _)| product[*global as usize].is_finite())
+                && curvature.touched().all(|index| product[index].is_finite());
+            if !finite {
+                return Err(AnalyticFailure::Prediction(crate::predict::CurvatureError::NonFinite));
+            }
         }
         for (local, global) in self.metric.globals.iter().enumerate() {
             out[local] += self.scale * scratch.product[*global];
@@ -9716,16 +9730,16 @@ fn split_scratch<'a>(buffer: &'a mut [f64], model: &JointModel<'_>) -> JointScra
 }
 
 /// Symmetric Jacobi scaling `D⁻¹ᐟ² A D⁻¹ᐟ²` before Cholesky, with `D = diag(A)`.
-fn scaled_factor(matrix: &[f64], width: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+/// Takes the matrix by value so the scaling happens in the caller's buffer.
+fn scaled_factor(mut factor: Vec<f64>, width: usize) -> Option<(Vec<f64>, Vec<f64>)> {
     let mut scale = vec![1.0_f64; width];
     for row in 0..width {
-        let diagonal = matrix[row * width + row];
+        let diagonal = factor[row * width + row];
         if !(diagonal.is_finite() && diagonal > 0.0) {
             return None;
         }
         scale[row] = libm::sqrt(diagonal);
     }
-    let mut factor = matrix.to_vec();
     for row in 0..width {
         for column in 0..width {
             factor[row * width + column] /= scale[row] * scale[column];
@@ -10033,6 +10047,7 @@ impl JointSolve {
         }
 
         let mut groups = Vec::with_capacity(model.groups.len());
+        let mut correction = Vec::new();
         for group in &model.groups {
             let width = (group.matrix.len() as f64).sqrt() as usize;
             let start = group.start;
@@ -10044,8 +10059,8 @@ impl JointSolve {
                     model.fixed[joint] + damping * model.data_diagonal[joint].max(1e-12);
             }
             // Principal block of the reduced operator.
-            let unreduced = matrix.clone();
-            let mut correction = vec![0.0_f64; width * width];
+            correction.clear();
+            correction.resize(width * width, 0.0);
             for (index, globals_of_image) in model.images.iter().enumerate() {
                 let m = globals_of_image.len();
                 if m == 0 {
@@ -10090,12 +10105,18 @@ impl JointSolve {
                 *slot -= value;
             }
             let mut choice = PreconditionerChoice::Reduced;
-            let mut scaled = scaled_factor(&matrix, width);
+            let mut scaled = scaled_factor(matrix, width);
             if scaled.is_none() {
                 // A principal block of the Schur complement is positive definite only when
                 // the full reduced operator is.
                 choice = PreconditionerChoice::Block;
-                scaled = scaled_factor(&unreduced, width);
+                let mut unreduced = group.matrix.clone();
+                for row in 0..width {
+                    let joint = start + row;
+                    unreduced[row * width + row] +=
+                        model.fixed[joint] + damping * model.data_diagonal[joint].max(1e-12);
+                }
+                scaled = scaled_factor(unreduced, width);
             }
             if scaled.is_none() {
                 choice = PreconditionerChoice::Diagonal;
@@ -10110,7 +10131,7 @@ impl JointSolve {
                         + damping * model.data_diagonal[joint].max(1e-12);
                     diagonal[row * width + row] = total - schur_diagonal[joint].min(0.5 * total);
                 }
-                scaled = scaled_factor(&diagonal, width);
+                scaled = scaled_factor(diagonal, width);
             }
             if scaled.is_none() {
                 choice = PreconditionerChoice::Prior;
@@ -10120,7 +10141,7 @@ impl JointSolve {
                     prior[row * width + row] =
                         (model.fixed[joint] + model.penalty_diagonal[joint]).max(1e-12);
                 }
-                scaled = scaled_factor(&prior, width);
+                scaled = scaled_factor(prior, width);
             }
             let Some((factor, scale)) = scaled else {
                 return Err(SolveFailure::Factorization("preconditioner"));

@@ -216,7 +216,32 @@ impl SampleCurvature {
         Ok(())
     }
 
-    pub(crate) fn add_hvp(
+    /// Buffer indices [`Self::add_hvp`] reads and writes.
+    pub(crate) fn touched(&self) -> impl Iterator<Item = usize> + '_ {
+        let data = &self.prediction.data;
+        data.x_map
+            .exposure
+            .iter()
+            .map(|(index, _)| *index as usize)
+            .chain(data.x_map.wb_r.iter().map(|(index, _)| *index as usize))
+            .chain(data.x_map.wb_b.iter().map(|(index, _)| *index as usize))
+            .chain(
+                data.x_map
+                    .delta
+                    .iter()
+                    .flatten()
+                    .map(|index| *index as usize),
+            )
+            .chain(data.active.iter().flat_map(|active| {
+                core::iter::once(active.base_theta as usize)
+                    .chain(active.params.iter().map(|(index, _)| *index as usize))
+            }))
+            .chain(data.clip.iter().map(|(index, _, _)| *index as usize))
+    }
+
+    /// [`Self::add_hvp`] without the scan over the whole output buffer. Callers that
+    /// accumulate several rows must check the indices each row writes instead.
+    pub(crate) fn add_hvp_unchecked(
         &self,
         direction: &[f64],
         out: &mut [f64],
@@ -476,6 +501,16 @@ impl SampleCurvature {
             out[*theta as usize] += self.f_k * second * v_k;
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn add_hvp(
+        &self,
+        direction: &[f64],
+        out: &mut [f64],
+        scratch: &mut CurvatureScratch,
+    ) -> Result<(), CurvatureError> {
+        self.add_hvp_unchecked(direction, out, scratch)?;
         if out.iter().any(|value| !value.is_finite()) {
             return Err(CurvatureError::NonFinite);
         }
