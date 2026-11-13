@@ -960,6 +960,9 @@ pub async fn build(
             .collect();
         let exposure_mode = exposure_mode(&resources.schema, epoch, &settings)?;
         for row in rows {
+            if meta::renderer(&row.meta_json)?.excluded() {
+                continue;
+            }
             let path = db::blob_path(&config.blobs, &row.samples_hash);
             let bytes = std::fs::read(&path)
                 .map_err(|error| WorkerError::Data(format!("{}: {error}", path.display())))?;

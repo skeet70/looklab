@@ -412,6 +412,77 @@ async fn add_contribution_for_body(
     .await
 }
 
+/// Inserts a contribution whose image statuses follow the server's intake
+/// classification, as `POST /api/upload` writes them.
+async fn insert_intake_contribution(
+    worker: &Worker,
+    credential: &CredentialId,
+    dataset: &SyntheticDataset,
+    images: &[(usize, ManifestMetadata)],
+    created_at: i64,
+) -> (ContributionId, Vec<(String, String, Option<String>)>) {
+    let id = ContributionId::new();
+    sqlx::query(
+        "INSERT INTO contributions
+         (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent,
+          target_look_id, card, body_id, firmware_version, sim_key, settings, status, created_at)
+         VALUES (?, ?, x'00', x'00', 'pow', 'library', NULL, 'native', NULL, NULL, ?, ?, ?, '[]',
+                 'pending', ?)",
+    )
+    .bind(id.as_str())
+    .bind(credential.as_str())
+    .bind(BODY)
+    .bind(FIRMWARE)
+    .bind(SIM)
+    .bind(created_at)
+    .execute(worker.pool())
+    .await
+    .expect("contribution");
+
+    let mut rows = Vec::new();
+    for (index, meta) in images {
+        let disposition = looklab_server::intake::Disposition::of(meta);
+        let status = if disposition.excluded() {
+            "quarantined"
+        } else {
+            "pending"
+        };
+        let reason = disposition.reason();
+        let bytes = blob_for(dataset, *index);
+        let digest = Sha256::digest(&bytes);
+        let hash: [u8; 32] = digest.into();
+        std::fs::write(worker.config().blobs.join(hex(&hash)), &bytes).expect("blob file");
+        sqlx::query(
+            "INSERT INTO blobs (hash, ref_count) VALUES (?, 1)
+             ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1",
+        )
+        .bind(hash.as_slice())
+        .execute(worker.pool())
+        .await
+        .expect("blob row");
+        let image_id = uuid::Uuid::new_v4().to_string();
+        let meta = serde_json::to_string(meta).expect("metadata");
+        sqlx::query(
+            "INSERT INTO contribution_images
+             (id, contribution_id, samples_hash, n_samples, meta, rerender_group, status,
+              status_reason)
+             VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
+        )
+        .bind(&image_id)
+        .bind(id.as_str())
+        .bind(hash.as_slice())
+        .bind(i64::try_from(dataset.images[*index].samples.n()).expect("n"))
+        .bind(meta)
+        .bind(status)
+        .bind(reason.as_deref())
+        .execute(worker.pool())
+        .await
+        .expect("image");
+        rows.push((image_id, status.to_owned(), reason));
+    }
+    (id, rows)
+}
+
 async fn image_field(worker: &Worker, id: &str, column: &str) -> Option<String> {
     let sql = format!("SELECT {column} FROM contribution_images WHERE id = ?");
     sqlx::query_scalar::<_, Option<String>>(&sql)
@@ -2311,6 +2382,138 @@ async fn deferred_monochrome_stays_out_of_the_pool_and_never_scores() {
         .await
         .expect("reputation");
     assert_eq!(reputation, 0.5);
+}
+
+#[tokio::test]
+async fn editor_exports_change_no_fit_input_or_reputation() {
+    let control = fixture().await;
+    let mixed = fixture().await;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 2,
+        samples_per_image: 200,
+        ..SynthConfig::default()
+    });
+    let control_credential = add_credential(&control.worker, "new", 0.5).await;
+    let mixed_credential = add_credential(&mixed.worker, "new", 0.5).await;
+    let (control_contribution, control_images) =
+        add_contribution(&control.worker, &control_credential, &dataset, &[0], 100).await;
+    let mut editor = metadata(1);
+    editor.software = Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    let (mixed_contribution, rows) = insert_intake_contribution(
+        &mixed.worker,
+        &mixed_credential,
+        &dataset,
+        &[(0, metadata(0)), (1, editor)],
+        100,
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    let (camera_image, camera_status, camera_reason) = &rows[0];
+    let (editor_image, editor_status, editor_reason) = &rows[1];
+    assert_eq!(camera_status, "pending");
+    assert!(camera_reason.is_none());
+    assert_eq!(editor_status, "quarantined");
+    assert!(
+        editor_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("Exported from Adobe Lightroom."))
+    );
+    // A row that bypassed intake is still excluded by the pool's own evidence.
+    sqlx::query(
+        "UPDATE contribution_images SET status = 'pending', status_reason = NULL WHERE id = ?",
+    )
+    .bind(editor_image)
+    .execute(mixed.worker.pool())
+    .await
+    .expect("bypass intake status");
+
+    let body = BodyId::new(BODY).expect("body");
+    let look = LookSlug::try_from(LOOK).expect("look");
+    let control_pool = looklab_worker::pool::build_all(
+        control.worker.pool(),
+        control.worker.config(),
+        &body,
+        &look,
+        &looklab_worker::pool::EvidenceScope::Experimental,
+    )
+    .await
+    .expect("control pools")
+    .pop()
+    .expect("control pool");
+    let mixed_pool = looklab_worker::pool::build_all(
+        mixed.worker.pool(),
+        mixed.worker.config(),
+        &body,
+        &look,
+        &looklab_worker::pool::EvidenceScope::Experimental,
+    )
+    .await
+    .expect("mixed pools")
+    .pop()
+    .expect("mixed pool");
+    assert_eq!(control_pool.images.len(), 1);
+    assert_eq!(control_pool.images[0].image.id.as_str(), control_images[0]);
+    assert_eq!(mixed_pool.images.len(), 1);
+    assert_eq!(
+        mixed_pool.images[0].image.id.as_str(),
+        camera_image.as_str()
+    );
+    assert!(
+        mixed_pool
+            .images
+            .iter()
+            .all(|image| image.image.id.as_str() != editor_image.as_str())
+    );
+
+    let control_weights = looklab_worker::weights::inspect(
+        control.worker.pool(),
+        control.worker.config(),
+        &body,
+        &look,
+    )
+    .await
+    .expect("control weights");
+    let mixed_weights =
+        looklab_worker::weights::inspect(mixed.worker.pool(), mixed.worker.config(), &body, &look)
+            .await
+            .expect("mixed weights");
+    assert_eq!(control_weights.images.len(), 1);
+    assert_eq!(mixed_weights.images.len(), 1);
+    assert_eq!(
+        mixed_weights.images[0].image.as_str(),
+        camera_image.as_str()
+    );
+    let control_image = &control_weights.images[0];
+    let mixed_image = &mixed_weights.images[0];
+    assert!((mixed_image.look_weight - control_image.look_weight).abs() < 1.0e-12);
+    assert!(
+        (mixed_image.effective_look_weight - control_image.effective_look_weight).abs() < 1.0e-12
+    );
+    assert!((mixed_image.body_weight - control_image.body_weight).abs() < 1.0e-12);
+    assert_eq!(mixed_image.per_region, control_image.per_region);
+
+    let reputation: f64 = sqlx::query_scalar("SELECT reputation FROM credentials WHERE id = ?")
+        .bind(mixed_credential.as_str())
+        .fetch_one(mixed.worker.pool())
+        .await
+        .expect("reputation");
+    assert_eq!(reputation, 0.5);
+    for table in ["look_versions", "model_realization_revisions"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(mixed.worker.pool())
+            .await
+            .expect("model rows");
+        assert_eq!(count, 0, "{table}");
+    }
+    let contribution_status: String =
+        sqlx::query_scalar("SELECT status FROM contributions WHERE id = ?")
+            .bind(mixed_contribution.as_str())
+            .fetch_one(mixed.worker.pool())
+            .await
+            .expect("contribution status");
+    assert_eq!(contribution_status, "pending");
+    assert_ne!(control_contribution.as_str(), mixed_contribution.as_str());
 }
 
 #[tokio::test]
