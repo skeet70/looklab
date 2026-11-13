@@ -6975,15 +6975,29 @@ mod feasibility_trial_tests {
         }
     }
 
+    /// The colorimetric tone raised at its top coefficient: unchanged below the
+    /// top exposure knot and past the inverse lightness limit at the saturated
+    /// highlight end.
+    fn lifted_tone(base: &Look, lift: f64) -> Look {
+        let mut out = base.clone();
+        if let Tone::Spline { c0, beta } = base.tone {
+            let mut beta = beta;
+            beta[TONE_COEFS - 1] += lift;
+            out.tone = Tone::spline(c0, beta).expect("lifted tone");
+        }
+        out
+    }
+
     #[test]
     fn a_pin_that_leaves_the_domain_is_rejected() {
         let options = options();
         let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let lifted = lifted_tone(&base, 20.0);
         let mut found = false;
         for c in [-8.0, -6.0, -4.0, 8.0, 6.0, 4.0] {
             let mut fixture = fixture_parts(24, 0);
             exposure_compensated(&mut fixture, c);
-            let looks = look_map(&fixture, base.clone());
+            let looks = look_map(&fixture, lifted.clone());
             let mut remaining = f64::MAX;
             let mut evaluations = 0usize;
             {
@@ -7024,6 +7038,25 @@ mod feasibility_trial_tests {
             }
         }
         assert!(found, "no exposure pin on this fixture leaves the domain");
+        // The pin used to be rejected by the deep clip shoulder. That state is a
+        // feasible output-neutral crossing now, so the same pin is kept.
+        let mut fixture = fixture_parts(24, 0);
+        exposure_compensated(&mut fixture, -8.0);
+        let looks = look_map(&fixture, base);
+        let mut accepted = fixture.body_states.clone();
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        let pinned = {
+            let trial = trial(&fixture, &looks, &options);
+            let mut work = TrialWork {
+                remaining: &mut remaining,
+                evaluations: &mut evaluations,
+            };
+            trial
+                .apply_pins(&mut accepted, &mut work)
+                .expect("pin trial")
+        };
+        assert!(pinned, "the deep clip shoulder must stay feasible");
     }
 
     #[test]
@@ -7141,10 +7174,11 @@ mod feasibility_trial_tests {
     #[test]
     fn the_body_recipe_trial_rejects_a_state_that_leaves_the_recipe_rows() {
         let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let lifted = lifted_tone(&base, 20.0);
         let mut found = false;
         for c in [2.0, 3.0, 4.0, 5.0, 6.0, 8.0] {
             let mut fixture = seam_parts();
-            let looks = look_map(&fixture, base.clone());
+            let looks = look_map(&fixture, lifted.clone());
             let mut body_state = fixture.body_states[0].clone();
             body_state.xi.push((ExposureModeId(1), c));
             let states = fixture.realization_states.clone();
@@ -7181,6 +7215,39 @@ mod feasibility_trial_tests {
         assert!(
             found,
             "no injected body state leaves the bright recipe rows"
+        );
+        // The bright recipe rows the injected state used to push into the clip
+        // shoulder are feasible now: under the colorimetric tone the same state is
+        // not rejected by the recipe check.
+        let mut fixture = seam_parts();
+        let looks = look_map(&fixture, base);
+        let mut body_state = fixture.body_states[0].clone();
+        body_state.xi.push((ExposureModeId(1), 8.0));
+        let states = fixture.realization_states.clone();
+        set_body_final(Some((body_state, states)));
+        let mut remaining = f64::MAX;
+        let outcome = fit_body(
+            &fixture.input.bodies[0],
+            &fixture.state_indices[0],
+            &mut fixture.realization_states,
+            &mut fixture.body_states[0],
+            &looks,
+            &BTreeMap::new(),
+            &fixture.gauges[0],
+            true,
+            false,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options(),
+            false,
+            &mut remaining,
+            None,
+        )
+        .expect("body fit");
+        set_body_final(None);
+        assert!(
+            outcome.exhausted || outcome.decrement.is_some(),
+            "the deep clip shoulder must stay feasible"
         );
     }
 
