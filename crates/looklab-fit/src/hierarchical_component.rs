@@ -140,7 +140,7 @@ pub(super) struct ComponentLinearization {
     pub(super) pairs: Vec<Vec<(f64, f64)>>,
     pub(super) evaluations: usize,
     row_curvatures: Vec<RowCurvature>,
-    raw_len: usize,
+    pub(super) raw_len: usize,
 }
 
 impl ComponentLinearization {
@@ -593,6 +593,14 @@ impl ComponentProblem {
 
     pub(super) fn theta(&self) -> &[f64] {
         &self.theta
+    }
+
+    pub(super) fn set_theta(&mut self, theta: Vec<f64>) {
+        self.theta = theta;
+    }
+
+    pub(super) fn set_sigma(&mut self, sigma: &[f64]) {
+        self.sigma = sigma.to_vec();
     }
 
     pub(super) fn samples(&self) -> usize {
@@ -1125,6 +1133,86 @@ impl ComponentProblem {
             row_curvatures,
             raw_len: self.raw_len,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_back(
+        &self,
+        body_states: &mut [BodyState],
+        realization_states: &mut [RealizationState],
+        family_theta: &mut std::collections::BTreeMap<LookId, Vec<f64>>,
+        firmware: &mut std::collections::BTreeMap<
+            FamilyFirmwareId,
+            [f64; super::FIRMWARE_PARAMETERS],
+        >,
+        look_map: &mut std::collections::BTreeMap<LookId, Look>,
+    ) {
+        for family in &self.families {
+            let mut local = vec![0.0_f64; family.layout.total];
+            for (position, &coord) in family.look_coords.iter().enumerate() {
+                local[coord] = self.theta[family.start + position];
+            }
+            let look = family.layout.look(&local);
+            look_map.insert(family.id.clone(), look.clone());
+            family_theta.insert(family.id.clone(), fit::look_theta(&family.layout, &look));
+            for (firmware_id, range) in &family.firmware {
+                firmware.insert(
+                    FamilyFirmwareId {
+                        family: family.id.clone(),
+                        firmware: firmware_id.clone(),
+                    },
+                    [self.theta[range[0]], self.theta[range[1]]],
+                );
+            }
+        }
+        for (local_body, block) in self.bodies.iter().enumerate() {
+            let state = &mut body_states[self.body_index[local_body]];
+            if let Ok(delta) =
+                Delta6::new(core::array::from_fn(|slot| self.theta[block.delta[slot]]))
+            {
+                state.delta = delta;
+            }
+            for (mode, slot) in &block.xi {
+                if let Some(entry) = state.xi.iter_mut().find(|(candidate, _)| candidate == mode) {
+                    entry.1 = self.theta[*slot];
+                } else {
+                    state.xi.push((*mode, self.theta[*slot]));
+                }
+            }
+            for (class, slots) in &block.omega {
+                let values = [self.theta[slots[0]], self.theta[slots[1]]];
+                if let Some(entry) = state
+                    .omega
+                    .iter_mut()
+                    .find(|(candidate, _)| candidate == class)
+                {
+                    entry.1 = values;
+                } else {
+                    state.omega.push((*class, values));
+                }
+            }
+        }
+        for block in &self.realizations {
+            let state = &mut realization_states[block.state_index];
+            state.clip = self.theta[block.clip];
+            for (position, slot) in block.response.iter().enumerate() {
+                if position < state.coefficients.len() {
+                    state.coefficients[position] = self.theta[*slot];
+                } else {
+                    state.coefficients.push(self.theta[*slot]);
+                }
+            }
+            for (position, slot) in block.image.iter().enumerate() {
+                let original = block.active[position];
+                if original < state.nuisances.len() {
+                    state.nuisances[original] = [
+                        self.theta[slot[0]],
+                        self.theta[slot[1]],
+                        self.theta[slot[2]],
+                    ];
+                }
+            }
+        }
     }
 
     fn groups(&self, rows: &[JointRow]) -> Vec<JointGroup> {
@@ -2052,6 +2140,7 @@ mod cross_tests {
             &HierOptions::default(),
             &precision,
             false,
+            None,
         )
         .expect("body pass");
         let body_cost: f64 = passes.iter().map(|pass| pass.cost).sum();
