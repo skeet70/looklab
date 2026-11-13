@@ -57,6 +57,11 @@ struct RealizationBlock {
     family: usize,
     state_index: usize,
     problem: Problem,
+    /// Recipe-only rows, evaluated for feasibility and never for cost.
+    recipe: Option<Problem>,
+    recipe_tags: Vec<HierImage>,
+    recipe_active: Vec<usize>,
+    recipe_nuisances: Vec<[f64; 3]>,
     /// Active native images, parallel to `problem.images`.
     tags: Vec<HierImage>,
     active: Vec<usize>,
@@ -296,6 +301,54 @@ impl ComponentProblem {
                     .iter()
                     .map(|index| realization.images[*index].clone())
                     .collect();
+                let recipe_active: Vec<usize> = realization
+                    .images
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tag)| tag.image.intent == ImageIntent::Recipe)
+                    .map(|(index, _)| index)
+                    .collect();
+                let recipe = if recipe_active.is_empty() {
+                    None
+                } else {
+                    let recipe_images: Vec<crate::types::FitImage> = recipe_active
+                        .iter()
+                        .map(|index| {
+                            let mut image = realization.images[*index].image.clone();
+                            if let Some(weights) = image.stage_weights.body(FitStage::Published) {
+                                image.trust_weight = weights.trust_weight;
+                                image.sample_trust = weights.sample_trust.clone();
+                            }
+                            image.exposure_hint = body_state
+                                .xi(realization.images[*index].image.exposure_mode)
+                                + image.exposure_hint.clamp(-8.0, 8.0);
+                            image
+                        })
+                        .collect();
+                    let recipe_rows: Vec<crate::problem::RowModel<'_>> = recipe_active
+                        .iter()
+                        .map(|index| {
+                            let tag = &realization.images[*index];
+                            crate::problem::RowModel {
+                                group: 0,
+                                model: template.as_ref(),
+                                clip_k: 0.0,
+                                firmware: [0.0; 2],
+                                eligible_transform: tag.image.transform,
+                                eligible_hint: tag.image.exposure_hint.clamp(-8.0, 8.0),
+                            }
+                        })
+                        .collect();
+                    Problem::new_with_rows(&recipe_images, &recipe_rows, &options.fit).ok()
+                };
+                let recipe_tags: Vec<HierImage> = recipe_active
+                    .iter()
+                    .map(|index| realization.images[*index].clone())
+                    .collect();
+                let recipe_nuisances: Vec<[f64; 3]> = recipe_active
+                    .iter()
+                    .map(|index| state.nuisances.get(*index).copied().unwrap_or([0.0; 3]))
+                    .collect();
                 let lambdas = family_lambdas
                     .get(&realization.target.family)
                     .copied()
@@ -307,6 +360,10 @@ impl ComponentProblem {
                     family,
                     state_index,
                     problem,
+                    recipe,
+                    recipe_tags,
+                    recipe_active,
+                    recipe_nuisances,
                     tags,
                     active,
                     clip: 0,
@@ -606,7 +663,13 @@ impl ComponentProblem {
     pub(super) fn samples(&self) -> usize {
         self.realizations
             .iter()
-            .map(|block| block.problem.samples.len())
+            .map(|block| {
+                block.problem.samples.len()
+                    + block
+                        .recipe
+                        .as_ref()
+                        .map_or(0, |recipe| recipe.samples.len())
+            })
             .sum()
     }
 
@@ -774,7 +837,15 @@ impl ComponentProblem {
 
         for block in &self.realizations {
             let family = &self.families[block.family];
-            let active = active_looks(block, family, theta);
+            let native_coefficients = response_coefficients(block, theta);
+            let active = active_looks(
+                block,
+                family,
+                theta,
+                &block.problem,
+                &block.tags,
+                &native_coefficients,
+            );
             let coefficients = response_coefficients(block, theta);
             let delta = Delta6::new(core::array::from_fn(|index| {
                 theta[self.bodies[block.body].delta[index]]
@@ -1034,6 +1105,82 @@ impl ComponentProblem {
                     }
                 }
                 evaluations += 1;
+            }
+            if let Some(recipe) = &block.recipe {
+                let recipe_coefficients: Vec<f64> = recipe
+                    .parameter_ids
+                    .iter()
+                    .map(|id| {
+                        block
+                            .problem
+                            .parameter_ids
+                            .iter()
+                            .position(|candidate| candidate == id)
+                            .and_then(|position| block.response.get(position).copied())
+                            .map_or(0.0, |joint| theta[joint])
+                    })
+                    .collect();
+                let recipe_looks = active_looks(
+                    block,
+                    family,
+                    theta,
+                    recipe,
+                    &block.recipe_tags,
+                    &recipe_coefficients,
+                );
+                let body = &self.bodies[block.body];
+                let mut recipe_jac = Jac::default();
+                for (position, sample) in recipe.samples.iter().enumerate() {
+                    let tag = &block.recipe_tags[position];
+                    let nuisance = block.recipe_nuisances[position];
+                    let xi = body
+                        .xi
+                        .iter()
+                        .find(|(mode, _)| *mode == tag.image.exposure_mode)
+                        .map_or(0.0, |(_, slot)| theta[*slot]);
+                    let omega = body
+                        .omega
+                        .iter()
+                        .find(|(class, _)| *class == tag.wb_mode)
+                        .map_or([0.0; 2], |(_, slots)| [theta[slots[0]], theta[slots[1]]]);
+                    let mut log_r = omega[0] + nuisance[1];
+                    let mut log_b = omega[1] + nuisance[2];
+                    for term in &recipe.terms[position] {
+                        let value = coefficients.get(term.index).copied().unwrap_or(0.0) * term.phi;
+                        match term.component {
+                            looklab_model::realization::ResponseComponent::WbR => log_r += value,
+                            looklab_model::realization::ResponseComponent::WbB => log_b += value,
+                            _ => {}
+                        }
+                    }
+                    let active = &recipe_looks[position];
+                    let a0 = tag.image.transform;
+                    let context = ImageCtx {
+                        transform: a0.mul(&delta.transform()),
+                        a0,
+                        space: recipe.images[position].space,
+                        exposure_scale: libm::pow(2.0, xi + nuisance[0]),
+                        wb_r: libm::exp(log_r),
+                        wb_b: libm::exp(log_b),
+                        tone_clamp: active.tone_clamp,
+                    };
+                    let evaluated = evaluate_sample(
+                        &active.look,
+                        &recipe.layout,
+                        &context,
+                        &ColumnMap::default(),
+                        sample.rgb,
+                        theta[block.clip],
+                        1.0,
+                        &active.slopes,
+                        &recipe.terms[position],
+                        &sample.target,
+                        &mut recipe_jac,
+                    );
+                    if evaluated.penalty.is_none() || !feasible(&evaluated) {
+                        return None;
+                    }
+                }
             }
         }
 
@@ -1418,17 +1565,21 @@ struct ActiveLook {
     tone_clamp: [ToneClamp; TONE_COEFS],
 }
 
-fn active_looks(block: &RealizationBlock, family: &FamilyBlock, theta: &[f64]) -> Vec<ActiveLook> {
-    let coefficients = response_coefficients(block, theta);
+fn active_looks(
+    block: &RealizationBlock,
+    family: &FamilyBlock,
+    theta: &[f64],
+    problem: &Problem,
+    tags: &[HierImage],
+    coefficients: &[f64],
+) -> Vec<ActiveLook> {
     let mut local = vec![0.0_f64; family.layout.total];
     for (position, &coord) in family.look_coords.iter().enumerate() {
         local[coord] = theta[family.start + position];
     }
     let base = family.layout.look(&local);
     let firmware = firmware_offsets(block, family, theta);
-    block
-        .tags
-        .iter()
+    tags.iter()
         .enumerate()
         .map(|(position, tag)| {
             let offset = firmware
@@ -1437,7 +1588,7 @@ fn active_looks(block: &RealizationBlock, family: &FamilyBlock, theta: &[f64]) -
                 .map_or([0.0; 2], |(_, value)| *value);
             let mut look = firmware_look(&base, offset);
             let mut delta = Delta::default();
-            for term in &block.problem.terms[position] {
+            for term in &problem.terms[position] {
                 if let Some(layer) = term.component.layer() {
                     let value = coefficients.get(term.index).copied().unwrap_or(0.0);
                     delta.add(layer, term.feature, value * term.phi);
@@ -1445,14 +1596,14 @@ fn active_looks(block: &RealizationBlock, family: &FamilyBlock, theta: &[f64]) -
             }
             let tone_clamp = match look.tone.betas() {
                 Some(beta)
-                    if block.problem.terms[position].iter().any(|term| {
+                    if problem.terms[position].iter().any(|term| {
                         term.component == looklab_model::realization::ResponseComponent::Tone
                             && term.feature > 0
                     }) =>
                 {
                     crate::problem::response_tone_clamp(
                         core::array::from_fn(|k| beta[k]),
-                        &block.problem.terms[position],
+                        &problem.terms[position],
                         &coefficients,
                     )
                 }
