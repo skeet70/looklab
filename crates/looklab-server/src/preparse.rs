@@ -2,13 +2,10 @@
 //! Header pre-parse for the fixed docs/03 §2.3 layout, so the nonce, challenge
 //! and PoW can be checked before the strict parse; that parser stays authoritative.
 
-use looklab_upload::webauthn::{
-    MAX_AUTHENTICATOR_DATA, MAX_CLIENT_DATA_JSON, MAX_CREDENTIAL_ID, MAX_SIGNATURE,
-};
 use looklab_upload::{
     BatchManifest, Challenge, Limits, MAGIC, ManifestHash, Nonce, POW_K, PowSolutions,
-    SendManifest, SendManifestHash, VERSION, WebAuthnAssertion, canonical_send_manifest_bytes,
-    send_manifest_hash,
+    SESSION_SIGNATURE_LEN, SendManifest, SendManifestHash, SessionSignature, VERSION,
+    canonical_send_manifest_bytes, send_manifest_hash,
 };
 use sha2::{Digest, Sha256};
 
@@ -19,7 +16,7 @@ pub struct EnvelopeHeader {
     pub send_manifest_hash: SendManifestHash,
     pub manifest_hash: ManifestHash,
     pub manifest: BatchManifest,
-    pub assertion: WebAuthnAssertion,
+    pub session_signature: SessionSignature,
     pub pow: PowSolutions,
 }
 
@@ -47,8 +44,6 @@ pub enum HeaderError {
     ManifestInvalid,
     #[error("the batch image count is out of range")]
     ImageCountOutOfRange,
-    #[error("the WebAuthn assertion exceeds the envelope limits")]
-    AssertionTooLong,
     #[error("the proof-of-work block is not the expected size")]
     PowInvalid,
 }
@@ -110,14 +105,8 @@ pub fn parse_header(bytes: &[u8], limits: &Limits) -> Result<EnvelopeHeader, Hea
     }
 
     let mut reader = Reader::new(bytes, manifest_offset + 4 + manifest_len);
-    let credential_len = usize::from(reader.u8()?);
-    if credential_len == 0 || credential_len > MAX_CREDENTIAL_ID {
-        return Err(HeaderError::AssertionTooLong);
-    }
-    let credential_id = reader.take(credential_len)?.to_vec();
-    let authenticator_data = reader.u16_prefixed(MAX_AUTHENTICATOR_DATA)?;
-    let client_data_json = reader.u16_prefixed(MAX_CLIENT_DATA_JSON)?;
-    let signature = reader.u16_prefixed(MAX_SIGNATURE)?;
+    let session_signature = SessionSignature::from_slice(reader.take(SESSION_SIGNATURE_LEN)?)
+        .ok_or(HeaderError::Truncated)?;
 
     let k = reader.u8()?;
     if usize::from(k) != POW_K {
@@ -134,12 +123,7 @@ pub fn parse_header(bytes: &[u8], limits: &Limits) -> Result<EnvelopeHeader, Hea
         send_manifest,
         manifest_hash,
         manifest,
-        assertion: WebAuthnAssertion {
-            credential_id,
-            authenticator_data,
-            client_data_json,
-            signature,
-        },
+        session_signature,
         pow: PowSolutions::new(solutions),
     })
 }
@@ -167,16 +151,6 @@ impl<'a> Reader<'a> {
 
     fn u8(&mut self) -> Result<u8, HeaderError> {
         Ok(self.take(1)?[0])
-    }
-
-    fn u16_prefixed(&mut self, max: usize) -> Result<Vec<u8>, HeaderError> {
-        let len = usize::from(u16::from_le_bytes(
-            self.take(2)?.try_into().expect("2 bytes"),
-        ));
-        if len > max {
-            return Err(HeaderError::AssertionTooLong);
-        }
-        Ok(self.take(len)?.to_vec())
     }
 
     fn u64(&mut self) -> Result<u64, HeaderError> {

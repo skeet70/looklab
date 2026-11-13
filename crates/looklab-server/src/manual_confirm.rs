@@ -846,7 +846,7 @@ pub async fn record(
     camera: &ManualCamera,
     confirmation: &ManualConfirmation,
     payload_digest: Sha256Hex,
-    assertion_hash: &[u8; 32],
+    token_hash: &[u8; 32],
     send_nonce: &Nonce,
 ) -> Result<(), RecordError> {
     let scope_json = serde_json::to_string(&confirmation.scope)
@@ -871,7 +871,7 @@ pub async fn record(
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO manual_confirmations
          (credential_id, camera_id, camera_digest, firmware, scope_kind, scope_json,
-          payload_digest, assertion_hash, send_nonce, created_at)
+          payload_digest, session_token_hash, send_nonce, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(credential.as_str())
@@ -881,7 +881,7 @@ pub async fn record(
     .bind(scope_kind)
     .bind(scope_json)
     .bind(payload_digest.as_bytes().as_slice())
-    .bind(assertion_hash.as_slice())
+    .bind(token_hash.as_slice())
     .bind(hex(send_nonce.as_bytes()))
     .bind(crate::db::now_unix())
     .execute(&mut *tx)

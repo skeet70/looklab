@@ -1,6 +1,6 @@
 [package]
 name = "looklab-upload"
-description = "Canonical upload envelope, batch manifest, WebAuthn structure checks and Argon2id proof-of-work."
+description = "Canonical upload envelope, batch manifest, request digests, session signatures and Argon2id proof-of-work."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

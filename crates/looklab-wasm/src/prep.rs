@@ -4,7 +4,7 @@
 use looklab_meta::RawSerial;
 use looklab_prep::PrepParams;
 use looklab_prep_module::{
-    AssertionFields, BuildManifestRequest, BuildManifestResponse, BuildSendManifestRequest,
+    BuildManifestRequest, BuildManifestResponse, BuildSendManifestRequest,
     BuildSendManifestResponse, EncodeEnvelopeRequest, EncodeEnvelopeResponse, Function,
     ManifestImageInput, ModuleError, ParseEnvelopeRequest, ParseEnvelopeResponse, PowParamsSpec,
     PrepareRequest, PrepareResponse, PreparedImageView, PriorTransformSpec, Response,
@@ -235,7 +235,7 @@ pub fn encode_envelope_request(
     nonce: [u8; 32],
     send_manifest_bytes: Vec<u8>,
     manifest_bytes: Vec<u8>,
-    assertion: AssertionFields,
+    session_signature: looklab_upload::SessionSignature,
     pow: [u64; looklab_upload::POW_K],
     serial: Option<Vec<u8>>,
     blobs: Vec<Vec<u8>>,
@@ -245,7 +245,7 @@ pub fn encode_envelope_request(
             .ok_or_else(|| FacadeError::Input("nonce is not 32 bytes".to_owned()))?,
         send_manifest_bytes,
         manifest_bytes,
-        assertion,
+        session_signature,
         pow,
         serial,
         blobs,

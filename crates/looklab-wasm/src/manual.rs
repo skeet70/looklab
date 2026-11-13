@@ -10,8 +10,8 @@ use looklab_schema::{
 };
 use serde::Serialize;
 
-use crate::AssertionFields;
 use crate::error::FacadeError;
+use looklab_upload::SessionSignature;
 
 /// A confirmation together with the canonical bytes its attestation digest covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +35,7 @@ impl ManualConfirmationEnvelope {
     pub fn request_body(
         &self,
         nonce: &[u8],
-        assertion: &AssertionFields,
+        session_signature: SessionSignature,
         send_manifest: &[u8],
     ) -> Result<Vec<u8>, FacadeError> {
         let nonce: [u8; 32] = nonce
@@ -43,10 +43,7 @@ impl ManualConfirmationEnvelope {
             .map_err(|_| FacadeError::Input("nonce is not 32 bytes".to_owned()))?;
         Ok(looklab_upload::ManualConfirmationRequest {
             nonce: URL_SAFE_NO_PAD.encode(nonce),
-            credential_id: URL_SAFE_NO_PAD.encode(&assertion.credential_id),
-            authenticator_data: URL_SAFE_NO_PAD.encode(&assertion.authenticator_data),
-            client_data_json: URL_SAFE_NO_PAD.encode(&assertion.client_data_json),
-            signature: URL_SAFE_NO_PAD.encode(&assertion.signature),
+            session_signature,
             send_manifest: URL_SAFE_NO_PAD.encode(send_manifest),
             confirmation: self.confirmation.clone(),
         }
@@ -89,17 +86,11 @@ pub fn build_manual_confirmation(
 pub fn manual_withdraw_request(
     camera: &BodyId,
     nonce: &str,
-    credential_id: &str,
-    authenticator_data: &str,
-    client_data_json: &str,
-    signature: &str,
+    session_signature: SessionSignature,
 ) -> Result<Vec<u8>, FacadeError> {
     Ok(looklab_upload::ManualWithdrawalRequest {
         nonce: nonce.to_owned(),
-        credential_id: credential_id.to_owned(),
-        authenticator_data: authenticator_data.to_owned(),
-        client_data_json: client_data_json.to_owned(),
-        signature: signature.to_owned(),
+        session_signature,
         camera: camera.clone(),
     }
     .canonical_bytes())
@@ -135,17 +126,11 @@ impl ManualModerationEnvelope {
     pub fn request_body(
         &self,
         nonce: &str,
-        credential_id: &str,
-        authenticator_data: &str,
-        client_data_json: &str,
-        signature: &str,
+        session_signature: SessionSignature,
     ) -> Result<Vec<u8>, FacadeError> {
         Ok(serde_json::to_vec(&ModerationRequest {
             nonce,
-            credential_id,
-            authenticator_data,
-            client_data_json,
-            signature,
+            session_signature,
             definition_digest: &self.moderation.definition_digest,
             confirmed: self.moderation.confirmed,
             evidence: ModerationEvidenceRequest {
@@ -161,10 +146,7 @@ impl ManualModerationEnvelope {
 #[derive(Serialize)]
 struct ModerationRequest<'a> {
     nonce: &'a str,
-    credential_id: &'a str,
-    authenticator_data: &'a str,
-    client_data_json: &'a str,
-    signature: &'a str,
+    session_signature: SessionSignature,
     definition_digest: &'a Sha256Hex,
     confirmed: bool,
     evidence: ModerationEvidenceRequest<'a>,

@@ -29,7 +29,7 @@ use super::body::{
 };
 use crate::session::SessionContext;
 use crate::worker::PrepWorker;
-use crate::{data, idb, webauthn};
+use crate::{data, webauthn};
 
 /// The answer an owner gives for one documented control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1156,17 +1156,15 @@ pub fn ManualWithdrawControl(
         let make = camera.make().to_owned();
         let model = camera.model().to_owned();
         busy.set(true);
-        message.set(Some("Confirm once on your device.".to_owned()));
+        message.set(Some("Withdrawing your owner checks.".to_owned()));
         spawn_local(async move {
             let result = async move {
-                let credential = webauthn::profile_credential(session).await?;
-                let signed = webauthn::sign_request(
-                    crate::request_digest::RequestDomain::WithdrawManualConfirmation,
+                let signed = webauthn::authorized_json(
+                    looklab_upload::RequestDomain::WithdrawManualConfirmation,
                     camera.as_str().as_bytes(),
-                    Some(&credential),
                 )
                 .await?;
-                data::withdraw_manual_confirmation(&camera, &signed.fields).await
+                data::withdraw_manual_confirmation(&camera, &signed).await
             }
             .await;
             match result {
@@ -1541,21 +1539,13 @@ fn ModerationEditor(
                         firmware_scope: scope,
                     },
                 );
-                let credential = webauthn::profile_credential(session).await?;
-                let signed = webauthn::sign_request(
-                    crate::request_digest::RequestDomain::ModerateManualConfirmation,
+                let signed = webauthn::authorized_json(
+                    looklab_upload::RequestDomain::ModerateManualConfirmation,
                     &envelope.canonical_bytes(),
-                    Some(&credential),
                 )
                 .await?;
                 let body = envelope
-                    .request_body(
-                        &signed.fields.nonce,
-                        &signed.fields.credential_id,
-                        &signed.fields.authenticator_data,
-                        &signed.fields.client_data_json,
-                        &signed.fields.signature,
-                    )
+                    .request_body(&signed.nonce, signed.session_signature)
                     .map_err(|error| error.to_string())?;
                 data::moderate_manual_confirmation(&camera, key, &body)
                     .await
@@ -1788,10 +1778,6 @@ async fn submit_standalone(
     if session.require_profile().await.is_none() {
         return Err("Sign in was cancelled. Nothing was sent.".to_owned());
     }
-    let credential_id = match idb::get(idb::StorageKey::CREDENTIAL).await {
-        Ok(id) => id.and_then(|text| webauthn::decode_base64url(&text)),
-        Err(message) => return Err(message),
-    };
     let nonce = webauthn::fetch_nonce().await?;
     let mut worker = PrepWorker::spawn()?;
     let result = async {
@@ -1807,14 +1793,9 @@ async fn submit_standalone(
             .map_err(|error| error.message())?;
         let send =
             decode_build_send_manifest_reply(&reply.bytes).map_err(|error| error.to_string())?;
-        let assertion = webauthn::sign_batch(
-            send.challenge.as_bytes(),
-            credential_id.as_deref(),
-            &nonce.rp_id,
-        )
-        .await?;
+        let signature = webauthn::sign_challenge(send.challenge.as_bytes()).await?;
         let body = envelope
-            .request_body(&nonce.nonce, &assertion, &send.send_manifest_bytes)
+            .request_body(&nonce.nonce, signature, &send.send_manifest_bytes)
             .map_err(|error| error.to_string())?;
         data::submit_manual_confirmation(&body).await
     }

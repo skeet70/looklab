@@ -10,7 +10,7 @@ mod types;
 pub use error::ModuleError;
 pub use looklab_prep::PREP_VERSION;
 pub use types::{
-    AlignmentSummary, AssertionFields, BlobSummary, BuildManifestRequest, BuildManifestResponse,
+    AlignmentSummary, BlobSummary, BuildManifestRequest, BuildManifestResponse,
     BuildSendManifestRequest, BuildSendManifestResponse, EncodeEnvelopeRequest,
     EncodeEnvelopeResponse, ManifestImageInput, ParseEnvelopeRequest, ParseEnvelopeResponse,
     PowParamsSpec, PrepareRequest, PrepareResponse, PreparedImageView, PriorTransformSpec,
@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version of the postcard request and response contract behind `ll_call`.
-pub const MODULE_ABI_VERSION: u32 = 2;
+pub const MODULE_ABI_VERSION: u32 = 3;
 
 const BUILD_ID_TABLE: &[u8] = concat!(
     "looklab-prep-module/",

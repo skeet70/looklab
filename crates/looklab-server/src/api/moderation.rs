@@ -5,53 +5,24 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use looklab_trust::Actor;
-use serde::{Deserialize, Serialize};
+use looklab_upload::{RequestDomain, SessionSignature, request_digest};
+use serde::Deserialize;
 
 use crate::admin::{self, ModDecision, ModQueue};
-use crate::api::auth;
+use crate::api::auth::{self, SessionAuth};
+use crate::api::authorize_bound;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{ContributionId, CredentialId, ProposalId};
-use crate::rate_limit::Action;
-use crate::state::{AppState, MOD_SESSION_TTL};
-use crate::verify::{RequestDomain, SignedRequestPayload};
+use crate::state::AppState;
 
-#[derive(Serialize)]
-pub struct SessionResponse {
-    session_token: String,
-    expires_in_seconds: u64,
-}
-
-pub async fn session(
-    State(state): State<Arc<AppState>>,
-    payload: Result<Json<SignedRequestPayload>, JsonRejection>,
-) -> ApiResult<Response> {
-    let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
-    let actor = auth::authenticate(
-        &state,
-        &payload,
-        RequestDomain::ModSession,
-        &[],
-        Action::ModSession,
-    )
-    .await?;
+pub async fn queue(State(state): State<Arc<AppState>>, session: SessionAuth) -> ApiResult<Response> {
+    let actor = session
+        .authorize_header(request_digest(RequestDomain::ModQueue, &[]).as_bytes())
+        .await?;
     auth::require_moderator(&state, &actor).await?;
-    let token = state
-        .mod_sessions
-        .open(actor)
-        .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-    Ok(Json(SessionResponse {
-        session_token: token.as_str().to_owned(),
-        expires_in_seconds: MOD_SESSION_TTL.as_secs(),
-    })
-    .into_response())
-}
-
-pub async fn queue(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Response> {
-    let actor = auth::moderator_session(&state, &headers).await?;
-    let tier = auth::roles(&state, &actor).await?.tier;
+    let tier = auth::roles(&state, actor.credential()).await?.tier;
     let queue: ModQueue = admin::mod_queue(&state.db, tier, state.manuals.catalog()).await?;
     Ok(Json(queue).into_response())
 }
@@ -68,6 +39,18 @@ enum LookAction {
     Listing(ListingAction),
     Revert,
     ReAnchor,
+}
+
+impl LookAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Listing(ListingAction::Hide) => "hide",
+            Self::Listing(ListingAction::Remove) => "remove",
+            Self::Listing(ListingAction::Relist) => "relist",
+            Self::Revert => "revert",
+            Self::ReAnchor => "reanchor",
+        }
+    }
 }
 
 impl std::str::FromStr for LookAction {
@@ -87,12 +70,16 @@ impl std::str::FromStr for LookAction {
 
 #[derive(Deserialize)]
 pub struct ListingRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     look: String,
     reason: String,
 }
 
 #[derive(Deserialize)]
 pub struct RevertRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     look: String,
     target_version: u32,
     #[serde(default)]
@@ -102,12 +89,16 @@ pub struct RevertRequest {
 
 #[derive(Deserialize)]
 pub struct IntakeBlockRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     credential: String,
     reason: String,
 }
 
 #[derive(Deserialize)]
 pub struct ReAnchorRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     look: String,
     version: u32,
     reason: String,
@@ -115,11 +106,10 @@ pub struct ReAnchorRequest {
 
 pub async fn look_listing(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    session: SessionAuth,
     Path(action): Path<String>,
     payload: Result<Json<serde_json::Value>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let moderator = auth::moderator_session(&state, &headers).await?;
     let action: LookAction = action
         .parse()
         .map_err(|()| ApiError::new(ErrorCode::NotFound))?;
@@ -135,10 +125,28 @@ pub async fn look_listing(
                 .iter()
                 .map(|id| ContributionId::try_from(id.as_str()).map_err(|_| malformed()))
                 .collect::<Result<Vec<_>, _>>()?;
+            let version = request.target_version.to_string();
+            let mut parts: Vec<&[u8]> = vec![
+                action.as_str().as_bytes(),
+                look.as_str().as_bytes(),
+                version.as_bytes(),
+            ];
+            parts.extend(rejected.iter().map(|id| id.as_str().as_bytes()));
+            parts.push(request.reason.as_bytes());
+            let actor = authorize_bound(
+                &state,
+                &session,
+                &request.nonce,
+                &request.session_signature,
+                RequestDomain::ModLook,
+                &parts,
+            )
+            .await?;
+            auth::require_moderator(&state, &actor).await?;
             let record = admin::revert(
                 &state.db,
                 &state.config.blob_dir,
-                Actor::Credential(admin::trust_id(&moderator)?),
+                Actor::Credential(admin::trust_id(actor.credential())?),
                 &look,
                 request.target_version,
                 &rejected,
@@ -151,9 +159,25 @@ pub async fn look_listing(
             let request: ReAnchorRequest =
                 serde_json::from_value(payload).map_err(|_| malformed())?;
             let look = looklab_upload::LookSlug::try_from(request.look).map_err(|_| malformed())?;
+            let version = request.version.to_string();
+            let actor = authorize_bound(
+                &state,
+                &session,
+                &request.nonce,
+                &request.session_signature,
+                RequestDomain::ModLook,
+                &[
+                    action.as_str().as_bytes(),
+                    look.as_str().as_bytes(),
+                    version.as_bytes(),
+                    request.reason.as_bytes(),
+                ],
+            )
+            .await?;
+            auth::require_moderator(&state, &actor).await?;
             let record = admin::reanchor(
                 &state.db,
-                Actor::Credential(admin::trust_id(&moderator)?),
+                Actor::Credential(admin::trust_id(actor.credential())?),
                 &look,
                 request.version,
                 &request.reason,
@@ -165,15 +189,31 @@ pub async fn look_listing(
             let request: ListingRequest =
                 serde_json::from_value(payload).map_err(|_| malformed())?;
             let look = looklab_upload::LookSlug::try_from(request.look).map_err(|_| malformed())?;
+            let actor = authorize_bound(
+                &state,
+                &session,
+                &request.nonce,
+                &request.session_signature,
+                RequestDomain::ModLook,
+                &[
+                    action.as_str().as_bytes(),
+                    look.as_str().as_bytes(),
+                    request.reason.as_bytes(),
+                ],
+            )
+            .await?;
+            auth::require_moderator(&state, &actor).await?;
             let record = match listing {
                 ListingAction::Hide => {
-                    admin::hide_look(&state.db, &moderator, &look, &request.reason).await?
+                    admin::hide_look(&state.db, actor.credential(), &look, &request.reason).await?
                 }
                 ListingAction::Remove => {
-                    admin::remove_look(&state.db, &moderator, &look, &request.reason).await?
+                    admin::remove_look(&state.db, actor.credential(), &look, &request.reason)
+                        .await?
                 }
                 ListingAction::Relist => {
-                    admin::relist_look(&state.db, &moderator, &look, &request.reason).await?
+                    admin::relist_look(&state.db, actor.credential(), &look, &request.reason)
+                        .await?
                 }
             };
             Ok(Json(record).into_response())
@@ -183,6 +223,8 @@ pub async fn look_listing(
 
 #[derive(Deserialize)]
 pub struct DecisionRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     proposal_id: String,
     decision: ModDecision,
     reason: String,
@@ -190,16 +232,29 @@ pub struct DecisionRequest {
 
 pub async fn decision(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    session: SessionAuth,
     payload: Result<Json<DecisionRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let moderator = auth::moderator_session(&state, &headers).await?;
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
     let proposal = ProposalId::try_from(payload.proposal_id)
         .map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
+    let actor = authorize_bound(
+        &state,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        RequestDomain::ModDecision,
+        &[
+            proposal.as_str().as_bytes(),
+            payload.decision.as_str().as_bytes(),
+            payload.reason.as_bytes(),
+        ],
+    )
+    .await?;
+    auth::require_moderator(&state, &actor).await?;
     crate::api::proposals::decide(
         &state,
-        &moderator,
+        actor.credential(),
         &proposal,
         payload.decision,
         &payload.reason,
@@ -209,16 +264,25 @@ pub async fn decision(
 
 pub async fn block_intake(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    session: SessionAuth,
     payload: Result<Json<IntakeBlockRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let moderator = auth::moderator_session(&state, &headers).await?;
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
     let credential = CredentialId::try_from(payload.credential.as_str())
         .map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
+    let actor = authorize_bound(
+        &state,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        RequestDomain::ModBlock,
+        &[credential.as_str().as_bytes(), payload.reason.as_bytes()],
+    )
+    .await?;
+    auth::require_moderator(&state, &actor).await?;
     let record = admin::block_intake(
         &state.db,
-        Actor::Credential(admin::trust_id(&moderator)?),
+        Actor::Credential(admin::trust_id(actor.credential())?),
         &credential,
         &payload.reason,
     )

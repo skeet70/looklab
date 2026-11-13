@@ -16,21 +16,20 @@ use looklab_schema::{
     FixtureDonation, FixtureUpload, LabeledTag, ProposalKind, ProposalSigningBody, Sha256Hex,
     split_fixture_upload,
 };
-use looklab_upload::{Challenge, POW_K, PowSolutions};
+use looklab_upload::{Challenge, POW_K, PowSolutions, RequestDomain, SessionSignature, request_digest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::auth;
+use crate::api::auth::{self, SessionAuth};
+use crate::api::{authorize_bound, authorize_digest, decode_nonce};
 use crate::blob::BlobHash;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{BlobAttemptId, ProposalId};
 use crate::proposals::{
     MessageAuthor, ModProposal, ProposalError, ProposalMessage, SnapshotRecord, Submission,
 };
-use crate::rate_limit::Action;
 use crate::state::AppState;
 use crate::trust::CredentialStanding;
-use crate::verify::{RequestDomain, SignedRequestPayload, request_digest};
 
 impl From<ProposalError> for ApiError {
     fn from(error: ProposalError) -> Self {
@@ -61,12 +60,13 @@ pub struct SubmitRequest {
     #[serde(default)]
     fixtures: Vec<FixtureDonation>,
     pow: Vec<u64>,
-    #[serde(flatten)]
-    signed: SignedRequestPayload,
+    nonce: String,
+    session_signature: SessionSignature,
 }
 
 pub async fn submit(
     State(state): State<Arc<AppState>>,
+    session: SessionAuth,
     payload: Result<Json<SubmitRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
@@ -79,16 +79,17 @@ pub async fn submit(
         payload: &payload.payload,
         fixtures: &payload.fixtures,
     })?;
-    let credential = auth::authenticate(
+    let digest = request_digest(RequestDomain::Proposal, &bytes);
+    let actor = authorize_digest(
         &state,
-        &payload.signed,
-        RequestDomain::Proposal,
-        &bytes,
-        Action::Proposal,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        &digest,
     )
     .await?;
-    let (_, nonce) = payload.signed.decode()?;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Proposal, &bytes));
+    let credential = actor.credential().clone();
+    let challenge = Challenge::new(&decode_nonce(&payload.nonce)?, &digest);
     verify_pow(&state, &credential, challenge, &payload.pow).await?;
     let submitted = crate::proposals::submit(
         &state,
@@ -106,6 +107,7 @@ pub async fn submit(
 
 pub async fn submit_lut(
     State(state): State<Arc<AppState>>,
+    session: SessionAuth,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -129,16 +131,17 @@ pub async fn submit_lut(
         payload: &payload.payload,
         fixtures: &payload.fixtures,
     })?;
-    let credential = auth::authenticate(
+    let digest = request_digest(RequestDomain::Proposal, &bytes);
+    let actor = authorize_digest(
         &state,
-        &payload.signed,
-        RequestDomain::Proposal,
-        &bytes,
-        Action::Proposal,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        &digest,
     )
     .await?;
-    let (_, nonce) = payload.signed.decode()?;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Proposal, &bytes));
+    let credential = actor.credential().clone();
+    let challenge = Challenge::new(&decode_nonce(&payload.nonce)?, &digest);
     verify_pow(&state, &credential, challenge, &payload.pow).await?;
     let submitted = crate::proposals::submit(
         &state,
@@ -162,14 +165,15 @@ struct ConfirmationSigningBody<'a> {
 
 #[derive(Deserialize)]
 pub struct ConfirmRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     proposal_id: String,
     tags: Vec<LabeledTag>,
-    #[serde(flatten)]
-    signed: SignedRequestPayload,
 }
 
 pub async fn confirm(
     State(state): State<Arc<AppState>>,
+    session: SessionAuth,
     payload: Result<Json<ConfirmRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
@@ -179,15 +183,16 @@ pub async fn confirm(
         proposal_id: &payload.proposal_id,
         tags: &payload.tags,
     })?;
-    let credential = auth::authenticate(
+    let actor = authorize_digest(
         &state,
-        &payload.signed,
-        RequestDomain::ProposalConfirmation,
-        &bytes,
-        Action::Confirmation,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        &request_digest(RequestDomain::ProposalConfirmation, &bytes),
     )
     .await?;
-    let view = crate::proposals::confirm(&state.db, &credential, &proposal, payload.tags).await?;
+    let view =
+        crate::proposals::confirm(&state.db, actor.credential(), &proposal, payload.tags).await?;
     Ok(Json(view).into_response())
 }
 
@@ -198,9 +203,9 @@ struct ThreadSigningBody<'a> {
 
 #[derive(Deserialize)]
 pub struct ThreadRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     proposal_id: String,
-    #[serde(flatten)]
-    signed: SignedRequestPayload,
 }
 
 #[derive(Serialize)]
@@ -210,6 +215,7 @@ pub struct ThreadResponse {
 
 pub async fn thread(
     State(state): State<Arc<AppState>>,
+    session: SessionAuth,
     payload: Result<Json<ThreadRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
@@ -218,20 +224,23 @@ pub async fn thread(
     let bytes = signing_bytes(&ThreadSigningBody {
         proposal_id: &payload.proposal_id,
     })?;
-    let credential = auth::authenticate(
+    let actor = authorize_digest(
         &state,
-        &payload.signed,
-        RequestDomain::ProposalThread,
-        &bytes,
-        Action::ProposalThread,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        &request_digest(RequestDomain::ProposalThread, &bytes),
     )
     .await?;
-    let messages = crate::proposals::proposer_thread(&state.db, &credential, &proposal).await?;
+    let messages =
+        crate::proposals::proposer_thread(&state.db, actor.credential(), &proposal).await?;
     Ok(Json(ThreadResponse { messages }).into_response())
 }
 
 #[derive(Deserialize)]
-pub struct MessageRequest {
+pub struct ModeratorMessageRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     proposal_id: String,
     body: String,
 }
@@ -256,27 +265,44 @@ pub async fn detail(
 
 pub async fn mod_proposal(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
+    session: SessionAuth,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    auth::moderator_session(&state, &headers).await?;
     let proposal = ProposalId::try_from(id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let actor = session
+        .authorize_header(
+            request_digest(RequestDomain::ModProposal, proposal.as_str().as_bytes()).as_bytes(),
+        )
+        .await?;
+    auth::require_moderator(&state, &actor).await?;
     let record: ModProposal = crate::proposals::moderator_view(&state.db, &proposal).await?;
     Ok(Json(record).into_response())
 }
 
 pub async fn mod_message(
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    payload: Result<Json<MessageRequest>, JsonRejection>,
+    session: SessionAuth,
+    payload: Result<Json<ModeratorMessageRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
-    let moderator = auth::moderator_session(&state, &headers).await?;
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
-    let proposal = ProposalId::try_from(payload.proposal_id)
+    let proposal = ProposalId::try_from(payload.proposal_id.clone())
         .map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
+    let actor = authorize_bound(
+        &state,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        RequestDomain::ModMessage,
+        &[
+            payload.proposal_id.as_bytes(),
+            payload.body.as_bytes(),
+        ],
+    )
+    .await?;
+    auth::require_moderator(&state, &actor).await?;
     crate::proposals::post_message(
         &state.db,
-        &moderator,
+        actor.credential(),
         &proposal,
         MessageAuthor::Moderator,
         &payload.body,
@@ -293,14 +319,15 @@ struct ProposerMessageSigningBody<'a> {
 
 #[derive(Deserialize)]
 pub struct ProposerMessageRequest {
+    nonce: String,
+    session_signature: SessionSignature,
     proposal_id: String,
     body: String,
-    #[serde(flatten)]
-    signed: SignedRequestPayload,
 }
 
 pub async fn proposer_message(
     State(state): State<Arc<AppState>>,
+    session: SessionAuth,
     payload: Result<Json<ProposerMessageRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
@@ -310,17 +337,17 @@ pub async fn proposer_message(
         proposal_id: &payload.proposal_id,
         body: &payload.body,
     })?;
-    let credential = auth::authenticate(
+    let actor = authorize_digest(
         &state,
-        &payload.signed,
-        RequestDomain::ProposalThread,
-        &bytes,
-        Action::ProposalThread,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        &request_digest(RequestDomain::ProposalThread, &bytes),
     )
     .await?;
     crate::proposals::post_message(
         &state.db,
-        &credential,
+        actor.credential(),
         &proposal,
         MessageAuthor::Proposer,
         &payload.body,
@@ -335,8 +362,8 @@ pub struct DonateHeader {
     sha256: Sha256Hex,
     size: u64,
     pow: Vec<u64>,
-    #[serde(flatten)]
-    signed: SignedRequestPayload,
+    nonce: String,
+    session_signature: SessionSignature,
 }
 
 #[derive(Serialize)]
@@ -346,6 +373,7 @@ pub struct DonateResponse {
 
 pub async fn donate_fixture(
     State(state): State<Arc<AppState>>,
+    session: SessionAuth,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -373,19 +401,17 @@ pub async fn donate_fixture(
     }
     let signing_bytes =
         serde_json::to_vec(&upload).map_err(|_| ApiError::new(ErrorCode::Internal))?;
-    let credential = auth::authenticate(
+    let digest = request_digest(RequestDomain::FixtureUpload, &signing_bytes);
+    let actor = authorize_digest(
         &state,
-        &header.signed,
-        RequestDomain::FixtureUpload,
-        &signing_bytes,
-        Action::FixtureUpload,
+        &session,
+        &header.nonce,
+        &header.session_signature,
+        &digest,
     )
     .await?;
-    let (_, nonce) = header.signed.decode()?;
-    let challenge = Challenge::new(
-        &nonce,
-        &request_digest(RequestDomain::FixtureUpload, &signing_bytes),
-    );
+    let credential = actor.credential().clone();
+    let challenge = Challenge::new(&decode_nonce(&header.nonce)?, &digest);
     verify_pow(&state, &credential, challenge, &header.pow).await?;
 
     let hash = BlobHash::of(file_bytes);

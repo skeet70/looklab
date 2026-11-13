@@ -4,14 +4,13 @@
 use looklab_schema::{BodyId, ManualConfirmation};
 use serde::{Deserialize, Serialize};
 
+use crate::request::SessionSignature;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManualConfirmationRequest {
     pub nonce: String,
-    pub credential_id: String,
-    pub authenticator_data: String,
-    pub client_data_json: String,
-    pub signature: String,
+    pub session_signature: SessionSignature,
     pub send_manifest: String,
     pub confirmation: ManualConfirmation,
 }
@@ -26,12 +25,10 @@ impl ManualConfirmationRequest {
 #[serde(deny_unknown_fields)]
 pub struct ManualWithdrawalRequest {
     pub nonce: String,
-    pub credential_id: String,
-    pub authenticator_data: String,
-    pub client_data_json: String,
-    pub signature: String,
+    pub session_signature: SessionSignature,
     pub camera: BodyId,
 }
+
 
 impl ManualWithdrawalRequest {
     pub fn canonical_bytes(&self) -> Vec<u8> {

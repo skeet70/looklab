@@ -72,6 +72,17 @@ impl Challenge {
         Self::digest(nonce, send_manifest_hash.as_bytes())
     }
 
+    /// The sign-in challenge, which certifies the browser's session public key.
+    pub fn for_sign_in(nonce: &Nonce, digest: &ManifestHash, public_key: &[u8; 65]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(nonce.as_bytes());
+        hasher.update(digest.as_bytes());
+        hasher.update(public_key);
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&hasher.finalize());
+        Self::from_bytes(bytes)
+    }
+
     fn digest(nonce: &Nonce, hash: &[u8; 32]) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(nonce.as_bytes());
