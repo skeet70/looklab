@@ -29,10 +29,7 @@ fn splice(manifest: &BatchManifest, fixture: &Fixture) -> Vec<u8> {
     let manifest_bytes = canonical_manifest_bytes(manifest);
     let send = SendManifest::canonical(vec![manifest_hash(manifest)]).expect("send manifest");
     let send_bytes = canonical_send_manifest_bytes(&send);
-    assert_eq!(
-        manifest_bytes.len(),
-        offsets.credential_len - offsets.manifest
-    );
+    assert_eq!(manifest_bytes.len(), offsets.signature - offsets.manifest);
     assert_eq!(
         send_bytes.len(),
         offsets.manifest_len - offsets.send_manifest
@@ -127,8 +124,8 @@ fn the_classification_and_authorization_are_signed() {
 }
 
 #[test]
-fn envelope_version_four_rejects_three() {
-    assert_eq!(looklab_upload::VERSION, 4);
+fn envelope_version_five_rejects_three() {
+    assert_eq!(looklab_upload::VERSION, 5);
     let fixture = Fixture::new();
     let mut bytes = fixture.bytes();
     let offsets = fixture.offsets();

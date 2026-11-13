@@ -2,7 +2,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use looklab_upload::{
-    Challenge, ExpectedAssertion, ManifestHash, Nonce, SignatureAlgorithm, StructuralError,
+    Challenge, ExpectedAssertion, Nonce, SessionPublicKey, SignatureAlgorithm, StructuralError,
     StructuralVerdict, WebAuthnAssertion, check_structure,
 };
 use sha2::{Digest, Sha256};
@@ -105,70 +105,30 @@ pub fn verify_assertion(
     Ok(credential.into())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestDomain {
-    Session,
-    SessionRevoke,
-    Withdraw,
-    Grant,
-    RevokeGrant,
-    Endorse,
-    RevokeEndorsement,
-    AdmitRoot,
-    RevokeRoot,
-    ModSession,
-    Proposal,
-    ProposalConfirmation,
-    ProposalThread,
-    FixtureUpload,
-    WithdrawManualConfirmation,
-    ModerateManualConfirmation,
-}
-
-impl RequestDomain {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Session => "session",
-            Self::SessionRevoke => "session-revoke",
-            Self::Withdraw => "withdraw",
-            Self::Grant => "grant",
-            Self::RevokeGrant => "revoke-grant",
-            Self::Endorse => "endorse",
-            Self::RevokeEndorsement => "revoke-endorsement",
-            Self::AdmitRoot => "admit-root",
-            Self::RevokeRoot => "revoke-root",
-            Self::ModSession => "mod-session",
-            Self::Proposal => "proposal",
-            Self::ProposalConfirmation => "proposal-confirmation",
-            Self::ProposalThread => "proposal-thread",
-            Self::FixtureUpload => "fixture-upload",
-            Self::WithdrawManualConfirmation => "withdraw-manual-confirmation",
-            Self::ModerateManualConfirmation => "moderate-manual-confirmation",
-        }
-    }
-}
-
-pub fn request_digest(domain: RequestDomain, payload: &[u8]) -> ManifestHash {
-    let mut hasher = Sha256::new();
-    hasher.update(b"looklab-request-v1:");
-    hasher.update(domain.as_str().as_bytes());
-    hasher.update(b":");
-    hasher.update(payload);
-    let digest = hasher.finalize();
-    ManifestHash::from_bytes(digest.into())
-}
-
+/// The only WebAuthn body left: sign-in, which certifies the session public key.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SignedRequestPayload {
+pub struct SignInRequest {
     pub nonce: String,
     pub credential_id: String,
     pub authenticator_data: String,
     pub client_data_json: String,
     pub signature: String,
+    pub public_key: String,
+    #[serde(default)]
+    pub pow: Option<[u64; looklab_upload::POW_K]>,
 }
 
-impl SignedRequestPayload {
+impl SignInRequest {
+    pub fn pow_solutions(&self) -> Option<looklab_upload::PowSolutions> {
+        self.pow.map(looklab_upload::PowSolutions::new)
+    }
+
+    pub fn public_key(&self) -> Result<SessionPublicKey, ApiError> {
+        SessionPublicKey::from_base64url(&self.public_key)
+            .ok_or_else(|| ApiError::new(ErrorCode::MalformedEnvelope))
+    }
+
     pub fn decode(&self) -> Result<(WebAuthnAssertion, Nonce), ApiError> {
         let malformed = ApiError::new(ErrorCode::MalformedEnvelope);
         let nonce_bytes = URL_SAFE_NO_PAD.decode(&self.nonce).map_err(|_| malformed)?;

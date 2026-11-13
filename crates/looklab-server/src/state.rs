@@ -13,7 +13,7 @@ use crate::blob::{BlobError, BlobStore, FsBlobStore};
 use crate::body_schema::{Bodies, BodiesError};
 use crate::config::{Config, ConfigError, ServerSecret};
 use crate::db::{DbError, now_unix, open};
-use crate::ids::{CredentialId, RandomError, RegistrationHandle, StatusToken, TokenHash};
+use crate::ids::RegistrationHandle;
 use crate::manuals::{Manuals, ManualsError};
 use crate::rate_limit::RateLimiter;
 use crate::trust::{DefaultTrustPolicy, TrustPolicy};
@@ -304,75 +304,6 @@ impl Drop for BatchAttempt<'_> {
     }
 }
 
-pub const MOD_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
-const MAX_MOD_SESSIONS: usize = 1024;
-
-#[derive(Debug)]
-struct ModSessionEntry {
-    credential: CredentialId,
-    expires: Instant,
-}
-
-/// Moderator sessions opened by a passkey assertion.
-#[derive(Debug, Default)]
-pub struct ModSessions {
-    sessions: Mutex<HashMap<TokenHash, ModSessionEntry>>,
-}
-
-impl ModSessions {
-    pub fn open(&self, credential: CredentialId) -> Result<StatusToken, RandomError> {
-        let token = StatusToken::generate()?;
-        let Ok(mut sessions) = self.sessions.lock() else {
-            return Err(RandomError);
-        };
-        let now = Instant::now();
-        sessions.retain(|_, entry| entry.expires > now);
-        while sessions.len() >= MAX_MOD_SESSIONS {
-            let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, entry)| entry.expires)
-                .map(|(hash, _)| *hash)
-            else {
-                break;
-            };
-            sessions.remove(&oldest);
-        }
-        sessions.insert(
-            token.hash(),
-            ModSessionEntry {
-                credential,
-                expires: now + MOD_SESSION_TTL,
-            },
-        );
-        Ok(token)
-    }
-
-    pub fn authenticate(&self, token: &StatusToken) -> Option<CredentialId> {
-        let Ok(mut sessions) = self.sessions.lock() else {
-            return None;
-        };
-        let now = Instant::now();
-        sessions.retain(|_, entry| entry.expires > now);
-        sessions
-            .get(&token.hash())
-            .map(|entry| entry.credential.clone())
-    }
-
-    pub fn close(&self, token: &StatusToken) {
-        let Ok(mut sessions) = self.sessions.lock() else {
-            return;
-        };
-        sessions.remove(&token.hash());
-    }
-
-    pub fn close_credential(&self, credential: &CredentialId) {
-        let Ok(mut sessions) = self.sessions.lock() else {
-            return;
-        };
-        sessions.retain(|_, entry| &entry.credential != credential);
-    }
-}
-
 pub struct AppState {
     pub config: Config,
     pub db: SqlitePool,
@@ -384,10 +315,8 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,
     pub trust: Arc<dyn TrustPolicy>,
     pub upload_slots: Arc<Semaphore>,
-    pub mod_sessions: ModSessions,
     pub batch_admission: BatchAdmission,
     pending: Arc<Mutex<HashMap<RegistrationHandle, PendingRegistration>>>,
-    assertion_gate: tokio::sync::Mutex<()>,
 }
 
 impl core::fmt::Debug for AppState {
@@ -445,16 +374,9 @@ impl AppState {
             rate_limiter: RateLimiter::default(),
             trust,
             upload_slots: Arc::new(Semaphore::new(slots)),
-            mod_sessions: ModSessions::default(),
             batch_admission: BatchAdmission::default(),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            assertion_gate: tokio::sync::Mutex::new(()),
         })
-    }
-
-    /// Serializes first-assertion resolution, counter update and send binding.
-    pub(crate) async fn lock_assertion(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.assertion_gate.lock().await
     }
 
     pub fn insert_challenge(
@@ -567,14 +489,6 @@ impl AppState {
         verified: &Passkey,
     ) -> Result<PendingPromotion, PromotionError> {
         begin_promotion(&self.pending, original, verified)
-    }
-
-    pub(crate) fn claim_pending(
-        &self,
-        original: &Passkey,
-        verified: &Passkey,
-    ) -> Result<Option<PendingPromotion>, PromotionError> {
-        claim_pending(&self.pending, original, verified)
     }
 
     pub fn remove_pending_credential(&self, credential_id: &[u8]) {

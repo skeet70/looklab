@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use gloo_net::http::Request;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use looklab_trust::{EvidenceRef, Grant, Scope, ScopeRule};
-use looklab_upload::{BodyId, LookSlug};
+use looklab_upload::{BodyId, LookSlug, RequestDomain, SessionSignature};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct RecordedAction {}
 use crate::base::api_url;
-use crate::request_digest::RequestDomain;
 use crate::{data, session::use_session, ui, webauthn};
 
 macro_rules! internal_id {
@@ -267,8 +265,8 @@ struct Preview {
 
 #[derive(Serialize)]
 struct SignedBody<'a> {
-    #[serde(flatten)]
-    signed: webauthn::SignedFields,
+    nonce: &'a str,
+    session_signature: SessionSignature,
     #[serde(flatten)]
     body: &'a ActionBody,
 }
@@ -455,9 +453,8 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
         spawn_local(async move {
             dialog.set(false);
             let result = async {
-                let credential = webauthn::profile_credential(context).await?;
                 let crate::session::SessionState::SignedIn(session) = context.state.get_untracked() else {
-                    return Err("Sign in to your profile before confirming this action.".to_owned());
+                    return Err("Sign in to your profile before submitting this action.".to_owned());
                 };
                 let is_seeder = session.tier == webauthn::SessionTier::Seeder;
                 let is_admin = session.roles.contains(&webauthn::SessionRole::Admin);
@@ -465,10 +462,18 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                     return Err("Your current profile does not have permission for this action.".to_owned());
                 }
                 let binding = preview.body.binding()?;
-                let signed = webauthn::sign_request(preview.kind.domain(), &binding, Some(&credential)).await?;
-                let response = Request::post(&api_url(preview.kind.path()))
-                    .json(&SignedBody { signed: signed.fields, body: &preview.body }).map_err(|error| error.to_string())?
-                    .send().await.map_err(|error| error.to_string())?;
+                let signed = webauthn::authorized_json(preview.kind.domain(), &binding).await?;
+                let body = SignedBody {
+                    nonce: &signed.nonce,
+                    session_signature: signed.session_signature,
+                    body: &preview.body,
+                };
+                let response = signed
+                    .post(&api_url(preview.kind.path()), &body)
+                    .await?
+                    .send()
+                    .await
+                    .map_err(|error| error.to_string())?;
                 if !response.ok() { return Err(format!("The action was not recorded (HTTP {}). Check your role, scope and target, then review and confirm again.", response.status())); }
                 response.json::<RecordedAction>().await
                     .map_err(|_| "The server did not return a recorded action. Review the public log before trying again.".to_owned())?;
@@ -488,7 +493,7 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
     view! {
         <section class="trust-actions" hidden=!(seeder || admin)>
             <h3>"Trust actions"</h3>
-            <p>"Every action is public and requires a reason and a fresh passkey confirmation."</p>
+            <p>"Every action is public and requires a reason."</p>
             <form on:submit=move |event| {
                 event.prevent_default();
                 preview(event);
@@ -647,7 +652,7 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                     <button type="submit">"Review public audit entry"</button>
                 </fieldset>
             </form>
-            <ui::Dialog title="Confirm trust action".to_owned() open=dialog>
+            <ui::Dialog title="Review trust action".to_owned() open=dialog>
                 <h3>"Public audit-log preview"</h3>
                 <p>
                     {move || pending.get().map(|preview| preview.line).unwrap_or_default()}
@@ -668,11 +673,11 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                     </pre>
                 </ui::Disclosure>
                 <button type="button" disabled=move || busy.get() on:click=submit>
-                    "Confirm with passkey and submit"
+                    "Submit action"
                 </button>
             </ui::Dialog>
             {move || busy.get().then(|| view! {
-                <p role="status">"Confirm the action with your passkey…"</p>
+                <p role="status">"Submitting the action…"</p>
             })}
             {move || error.get().map(|message| view! {
                 <p class="error" role="alert">{message}</p>

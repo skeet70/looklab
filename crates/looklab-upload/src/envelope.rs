@@ -17,17 +17,20 @@ use crate::manifest::{
 use crate::metadata::MetadataError;
 use crate::nonce::{Challenge, ManifestHash, Nonce, SendManifestHash};
 use crate::pow::{POW_K, PowSolutions};
+use crate::request::{SESSION_SIGNATURE_LEN, SessionSignature};
 use crate::send::{
     DEFAULT_MAX_ATTESTATIONS, DEFAULT_MAX_BATCHES, SendManifest, SendManifestError,
     canonical_send_manifest_bytes, send_manifest_hash,
 };
 use crate::webauthn::{
-    MAX_AUTHENTICATOR_DATA, MAX_CLIENT_DATA_JSON, MAX_CREDENTIAL_ID, MAX_SIGNATURE,
-    WebAuthnAssertion,
+    MAX_AUTHENTICATOR_DATA, MAX_CLIENT_DATA_JSON, MAX_SIGNATURE, WebAuthnAssertion,
 };
 
 pub const MAGIC: [u8; 6] = *b"LLUPLD";
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
+
+/// The envelope version that carried one passkey assertion per send.
+pub const VERSION_V4: u16 = 4;
 
 const NONCE_OFFSET: usize = MAGIC.len() + 2;
 
@@ -69,7 +72,7 @@ pub struct EnvelopeParts<'a> {
     pub nonce: Nonce,
     pub send_manifest: &'a SendManifest,
     pub manifest: &'a BatchManifest,
-    pub assertion: &'a WebAuthnAssertion,
+    pub session_signature: &'a SessionSignature,
     pub pow: &'a PowSolutions,
     pub serial: Option<&'a RawSerial>,
     pub blobs: &'a [Vec<u8>],
@@ -82,10 +85,58 @@ pub struct Envelope {
     pub send_manifest_hash: SendManifestHash,
     pub manifest: BatchManifest,
     pub manifest_bytes: Vec<u8>,
+    pub session_signature: SessionSignature,
+    pub pow: PowSolutions,
+    pub serial: Option<RawSerial>,
+    pub blobs: Vec<Vec<u8>>,
+}
+
+/// An envelope recorded under the superseded passkey-per-send protocol.
+///
+/// Only `verify-payload` reads it, for HARs recorded before version 5.
+pub struct EnvelopeV4 {
+    pub nonce: Nonce,
+    pub send_manifest: SendManifest,
+    pub send_manifest_bytes: Vec<u8>,
+    pub send_manifest_hash: SendManifestHash,
+    pub manifest: BatchManifest,
+    pub manifest_bytes: Vec<u8>,
     pub assertion: WebAuthnAssertion,
     pub pow: PowSolutions,
     pub serial: Option<RawSerial>,
     pub blobs: Vec<Vec<u8>>,
+}
+
+impl EnvelopeV4 {
+    pub fn challenge(&self) -> Challenge {
+        Challenge::for_send(&self.nonce, &self.send_manifest_hash)
+    }
+
+    pub fn pow_challenge(&self) -> Challenge {
+        Challenge::new(&self.nonce, &self.manifest_hash())
+    }
+
+    pub fn manifest_hash(&self) -> ManifestHash {
+        manifest_hash(&self.manifest)
+    }
+}
+
+struct Parsed {
+    nonce: Nonce,
+    send_manifest: SendManifest,
+    send_manifest_bytes: Vec<u8>,
+    send_manifest_hash: SendManifestHash,
+    manifest: BatchManifest,
+    manifest_bytes: Vec<u8>,
+    signature: ParsedSignature,
+    pow: PowSolutions,
+    serial: Option<RawSerial>,
+    blobs: Vec<Vec<u8>>,
+}
+
+enum ParsedSignature {
+    Session(SessionSignature),
+    Assertion(WebAuthnAssertion),
 }
 
 impl Envelope {
@@ -256,26 +307,6 @@ pub fn encode_envelope(parts: &EnvelopeParts<'_>) -> Vec<u8> {
         parts.manifest.validate_render_class().is_ok(),
         "batch render classification is invalid"
     );
-    assert!(
-        parts.assertion.credential_id.len() <= MAX_CREDENTIAL_ID,
-        "credential id over the envelope limit"
-    );
-    assert!(
-        !parts.assertion.credential_id.is_empty(),
-        "credential id must be non-empty"
-    );
-    assert!(
-        parts.assertion.authenticator_data.len() <= MAX_AUTHENTICATOR_DATA,
-        "authenticator data over the envelope limit"
-    );
-    assert!(
-        parts.assertion.client_data_json.len() <= MAX_CLIENT_DATA_JSON,
-        "client_data_json over the envelope limit"
-    );
-    assert!(
-        parts.assertion.signature.len() <= MAX_SIGNATURE,
-        "signature over the envelope limit"
-    );
 
     let mut out = Vec::with_capacity(
         NONCE_OFFSET
@@ -295,11 +326,7 @@ pub fn encode_envelope(parts: &EnvelopeParts<'_>) -> Vec<u8> {
     out.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&manifest_bytes);
 
-    out.push(parts.assertion.credential_id.len() as u8);
-    out.extend_from_slice(&parts.assertion.credential_id);
-    push_u16_prefixed(&mut out, &parts.assertion.authenticator_data);
-    push_u16_prefixed(&mut out, &parts.assertion.client_data_json);
-    push_u16_prefixed(&mut out, &parts.assertion.signature);
+    out.extend_from_slice(parts.session_signature.as_bytes());
 
     out.push(POW_K as u8);
     for solution in parts.pow.iter() {
@@ -323,11 +350,6 @@ pub fn encode_envelope(parts: &EnvelopeParts<'_>) -> Vec<u8> {
     out
 }
 
-fn push_u16_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(bytes);
-}
-
 /// Reads the nonce at its fixed offset.
 pub fn peek_nonce(bytes: &[u8]) -> Result<Nonce, EnvelopeError> {
     let needed = NONCE_OFFSET + 32;
@@ -343,7 +365,51 @@ pub fn peek_nonce(bytes: &[u8]) -> Result<Nonce, EnvelopeError> {
     })
 }
 
+/// Parses a version-5 envelope; any other version is rejected.
 pub fn parse_envelope_strict(bytes: &[u8], limits: &Limits) -> Result<Envelope, EnvelopeError> {
+    let parsed = parse_envelope(bytes, limits, VERSION)?;
+    let ParsedSignature::Session(session_signature) = parsed.signature else {
+        return Err(EnvelopeError::UnsupportedVersion(VERSION_V4));
+    };
+    Ok(Envelope {
+        nonce: parsed.nonce,
+        send_manifest: parsed.send_manifest,
+        send_manifest_bytes: parsed.send_manifest_bytes,
+        send_manifest_hash: parsed.send_manifest_hash,
+        manifest: parsed.manifest,
+        manifest_bytes: parsed.manifest_bytes,
+        session_signature,
+        pow: parsed.pow,
+        serial: parsed.serial,
+        blobs: parsed.blobs,
+    })
+}
+
+/// Parses a version-4 envelope, which `verify-payload` still reads for historical HARs.
+pub fn parse_envelope_v4(bytes: &[u8], limits: &Limits) -> Result<EnvelopeV4, EnvelopeError> {
+    let parsed = parse_envelope(bytes, limits, VERSION_V4)?;
+    let ParsedSignature::Assertion(assertion) = parsed.signature else {
+        return Err(EnvelopeError::UnsupportedVersion(VERSION));
+    };
+    Ok(EnvelopeV4 {
+        nonce: parsed.nonce,
+        send_manifest: parsed.send_manifest,
+        send_manifest_bytes: parsed.send_manifest_bytes,
+        send_manifest_hash: parsed.send_manifest_hash,
+        manifest: parsed.manifest,
+        manifest_bytes: parsed.manifest_bytes,
+        assertion,
+        pow: parsed.pow,
+        serial: parsed.serial,
+        blobs: parsed.blobs,
+    })
+}
+
+fn parse_envelope(
+    bytes: &[u8],
+    limits: &Limits,
+    expected_version: u16,
+) -> Result<Parsed, EnvelopeError> {
     if bytes.len() > limits.max_body_bytes {
         return Err(EnvelopeError::BodyTooLarge {
             len: bytes.len(),
@@ -361,7 +427,7 @@ pub fn parse_envelope_strict(bytes: &[u8], limits: &Limits) -> Result<Envelope, 
         });
     }
     let version = reader.u16()?;
-    if version != VERSION {
+    if version != expected_version {
         return Err(EnvelopeError::UnsupportedVersion(version));
     }
     let nonce = Nonce::from_slice(reader.take(32)?).expect("slice of the requested length");
@@ -459,20 +525,36 @@ pub fn parse_envelope_strict(bytes: &[u8], limits: &Limits) -> Result<Envelope, 
         .validate_render_class()
         .map_err(|source| EnvelopeError::RenderClassInvalid { source })?;
 
-    let credential_len = usize::from(reader.u8()?);
-    if credential_len == 0 {
-        return Err(EnvelopeError::CredentialIdEmpty);
-    }
-    let credential_id = reader.take(credential_len)?.to_vec();
-    let authenticator_data = reader.u16_prefixed(MAX_AUTHENTICATOR_DATA, |len, max| {
-        EnvelopeError::AuthenticatorDataTooLong { len, max }
-    })?;
-    let client_data_json = reader.u16_prefixed(MAX_CLIENT_DATA_JSON, |len, max| {
-        EnvelopeError::ClientDataJsonTooLong { len, max }
-    })?;
-    let signature = reader.u16_prefixed(MAX_SIGNATURE, |len, max| {
-        EnvelopeError::SignatureTooLong { len, max }
-    })?;
+    let signature = match expected_version {
+        VERSION_V4 => {
+            let credential_len = usize::from(reader.u8()?);
+            if credential_len == 0 {
+                return Err(EnvelopeError::CredentialIdEmpty);
+            }
+            let credential_id = reader.take(credential_len)?.to_vec();
+            let authenticator_data = reader.u16_prefixed(MAX_AUTHENTICATOR_DATA, |len, max| {
+                EnvelopeError::AuthenticatorDataTooLong { len, max }
+            })?;
+            let client_data_json = reader.u16_prefixed(MAX_CLIENT_DATA_JSON, |len, max| {
+                EnvelopeError::ClientDataJsonTooLong { len, max }
+            })?;
+            let signature = reader.u16_prefixed(MAX_SIGNATURE, |len, max| {
+                EnvelopeError::SignatureTooLong { len, max }
+            })?;
+            ParsedSignature::Assertion(WebAuthnAssertion {
+                credential_id,
+                authenticator_data,
+                client_data_json,
+                signature,
+            })
+        }
+        _ => {
+            let signature = reader.take(SESSION_SIGNATURE_LEN)?;
+            ParsedSignature::Session(
+                SessionSignature::from_slice(signature).expect("slice of the requested length"),
+            )
+        }
+    };
 
     let k = reader.u8()?;
     if usize::from(k) != POW_K {
@@ -536,19 +618,14 @@ pub fn parse_envelope_strict(bytes: &[u8], limits: &Limits) -> Result<Envelope, 
         });
     }
 
-    Ok(Envelope {
+    Ok(Parsed {
         nonce,
         send_manifest_hash: send_manifest_hash(&send_manifest),
         send_manifest_bytes: send_manifest_bytes.to_vec(),
         send_manifest,
         manifest,
         manifest_bytes: manifest_bytes.to_vec(),
-        assertion: WebAuthnAssertion {
-            credential_id,
-            authenticator_data,
-            client_data_json,
-            signature,
-        },
+        signature,
         pow,
         serial,
         blobs,

@@ -136,7 +136,7 @@ async fn add_images(
     let id = ContributionId::new();
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent,
           target_look_id, card, body_id, firmware_version, sim_key, settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'library', NULL, 'native',
                  NULL, NULL, ?, ?, ?, '[]', 'pending', 0)",
@@ -182,7 +182,7 @@ async fn add_images(
 async fn add_serial_marker(worker: &Worker, credential: &CredentialId, hmac: [u8; 32]) {
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent,
           body_id, firmware_version, sim_key, settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'chart', ?, 'native',
                  ?, ?, ?, '[]', 'pending', 0)",
@@ -231,7 +231,7 @@ async fn insert_manual_check(
     let id = sqlx::query(
         "INSERT INTO manual_confirmations
          (credential_id, camera_id, camera_digest, firmware, scope_kind, scope_json,
-          payload_digest, assertion_hash, send_nonce, created_at)
+          payload_digest, session_token_hash, send_nonce, created_at)
          VALUES (?, ?, ?, '2.10', 'controls', ?, ?, x'00', ?, ?)",
     )
     .bind(credential.as_str())

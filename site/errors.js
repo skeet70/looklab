@@ -274,7 +274,6 @@
       return "contribute";
     }
     if (path === "/me") return "me";
-    if (path.startsWith("/status/")) return "status";
     if (path === "/review") return "moderation";
     if (
       path === "/community" ||

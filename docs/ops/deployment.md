@@ -274,8 +274,8 @@ The verified X-T4 proposal payload is the complete `data/bodies/fujifilm-x-t4.ya
 
 1. Sign in with the real administrator account at `https://looklab.fujimod.com`.
 2. Open `/community/propose?kind=schema_change`, select the advanced payload editor and replace the example with the complete X-T4 YAML. The example is for a different camera.
-3. Submit the schema with the account's passkey.
-4. Open Review, authenticate the review session and approve that schema proposal with an audit reason, for example: "Enable deferred Acros, Monochrome and Sepia measurements for model development, with explicit consent and 180-day retention. This does not enable a monochrome fitter." The administrator role permits this decision; a seeder grant is not required.
+3. Submit the schema; the signed-in session authorizes it.
+4. Open Review and approve that schema proposal with an audit reason, for example: "Enable deferred Acros, Monochrome and Sepia measurements for model development, with explicit consent and 180-day retention. This does not enable a monochrome fitter." The administrator role permits this decision; a seeder grant is not required.
 5. Check the proposal's published snapshot and the camera data reached through `/data/index.json`. Confirm that the X-T4 epoch exposes monochrome capability before asking for a resubmission.
 
 Approval publishes the camera catalog independently of fitting. A new monochrome send requires explicit model-development authorization, has a 180-day retention limit, and receives no colour-fitting or scientific credit. Do not reseed the production data directory, edit its authority files directly or substitute a test credential for the administrator.
@@ -376,7 +376,7 @@ sqlite3 'file:/var/lib/looklab/looklab.sqlite3?mode=ro' \
 
 `nix build .#checks.x86_64-linux.looklab-deploy -L` boots the module in a VM, waits for the server and both worker units, checks that the fit unit has `LOOKLAB_TRIM_AFTER_JOB=1`, checks `/healthz`, `/readyz`, `/`, `/data/index.json`, the state-dir and secret permissions, then restarts the units and checks that the secret, the published index and the migrated database survive. It also holds a running fit job with an expired lease and a queued fit job that sorts first, requests a publication through the generation counter, and checks that the publisher rewrites the index while both fit jobs stay untouched. The published index must list the six photo scenes and the three test charts with CC0 provenance, and a scene PNG must match its listed digest.
 
-To prove persistence and publication from the browser: register a passkey, upload one batch, and note the status URL. Restart the server and worker units, then reload `/status/<token>` (the SPA page) and its `.rss` feed; the feed must list the same contribution. The worker log or the `jobs` query must show the queued scoring and publication rows moving to `done`, and `/data/index.json` must keep the same digest unless the catalog changed.
+To prove persistence and publication from the browser: create a profile, sign in, upload one batch, and open Your contributions. Restart both services, then reload `/me`; the contribution must still be listed. The worker log or the `jobs` query must show the queued scoring and publication rows moving to `done`, and `/data/index.json` must keep the same digest unless the catalog changed.
 
 ## Containers
 

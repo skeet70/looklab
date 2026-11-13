@@ -6,7 +6,7 @@ use looklab_upload::{
     AttestationHash, BatchManifest, BlobKind, BodyId, Challenge, CommunitySnapshotVersion,
     ContributionKind, ControlSettings, FirmwareVersionString, Intent, Limits, ManifestHash,
     ManifestMetadata, MonochromeAuthorization, Nonce, POW_K, RenderClass, SendManifest,
-    SendManifestHash, SimKey,
+    SendManifestHash, SessionSignature, SimKey,
 };
 use serde::{Deserialize, Serialize};
 
@@ -97,20 +97,12 @@ pub struct BuildSendManifestResponse {
     pub challenge: Challenge,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssertionFields {
-    pub credential_id: Vec<u8>,
-    pub authenticator_data: Vec<u8>,
-    pub client_data_json: Vec<u8>,
-    pub signature: Vec<u8>,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncodeEnvelopeRequest {
     pub nonce: Nonce,
     pub send_manifest_bytes: Vec<u8>,
     pub manifest_bytes: Vec<u8>,
-    pub assertion: AssertionFields,
+    pub session_signature: SessionSignature,
     pub pow: [u64; POW_K],
     pub serial: Option<Vec<u8>>,
     pub blobs: Vec<Vec<u8>>,
@@ -169,7 +161,7 @@ pub struct ParseEnvelopeResponse {
     pub manifest_bytes: Vec<u8>,
     pub manifest_hash: ManifestHash,
     pub challenge: Challenge,
-    pub assertion: AssertionFields,
+    pub session_signature: SessionSignature,
     pub pow: [u64; POW_K],
     pub serial_present: bool,
     pub blobs: Vec<BlobSummary>,

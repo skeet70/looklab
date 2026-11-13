@@ -83,9 +83,13 @@ impl QueueFilter {
     }
 }
 
+enum QueueError {
+    Ended,
+    Message(String),
+}
+
 #[component]
 pub fn ModQueuePage() -> impl IntoView {
-    let session = RwSignal::new(data::moderation_session_open());
     let queue = RwSignal::new(Load::<ReviewQueue>::Loading);
     let selected = RwSignal::new(None::<ModeratorProposal>);
     let selected_proposal = selected;
@@ -121,12 +125,6 @@ pub fn ModQueuePage() -> impl IntoView {
             .unwrap_or_default()
             .as_str(),
     ));
-    let expiry_timer = StoredValue::new(None::<leptos::leptos_dom::helpers::TimeoutHandle>);
-    on_cleanup(move || {
-        if let Some(timer) = expiry_timer.get_value() {
-            timer.clear();
-        }
-    });
     let tab_ui = RwSignal::new(ReviewTab::Queue.id());
     let tab = Memo::new(move |_| ReviewTab::from_id(&tab_ui.get()));
     let can_moderate = move || matches!(profile.state.get(), crate::session::SessionState::SignedIn(session) if session.roles.iter().any(|role| matches!(role, crate::webauthn::SessionRole::Moderator | crate::webauthn::SessionRole::Admin)));
@@ -159,55 +157,53 @@ pub fn ModQueuePage() -> impl IntoView {
         }
     });
 
+    let ended = RwSignal::new(false);
     let refresh = move || {
         spawn_local(async move {
-            queue.set(match data::moderation_queue().await {
-                Ok(queue) => Load::Ready(queue),
-                Err(error) => Load::Failed(error),
-            });
+            let result = async {
+                let path = crate::base::api_url("/api/mod/queue");
+                let request =
+                    crate::webauthn::signed_get(&path, looklab_upload::RequestDomain::ModQueue)
+                        .await
+                        .map_err(|_| QueueError::Ended)?;
+                let response = request
+                    .send()
+                    .await
+                    .map_err(|error| QueueError::Message(error.to_string()))?;
+                if crate::webauthn::session_ended(response.status()) {
+                    return Err(QueueError::Ended);
+                }
+                if !response.ok() {
+                    return Err(QueueError::Message(format!(
+                        "Couldn't load the review queue (HTTP {}). Try again.",
+                        response.status()
+                    )));
+                }
+                response
+                    .json::<ReviewQueue>()
+                    .await
+                    .map_err(|error| QueueError::Message(error.to_string()))
+            }
+            .await;
+            match result {
+                Ok(loaded) => {
+                    ended.set(false);
+                    queue.set(Load::Ready(loaded));
+                }
+                Err(QueueError::Ended) => {
+                    ended.set(true);
+                    queue.set(Load::Loading);
+                }
+                Err(QueueError::Message(error)) => queue.set(Load::Failed(error)),
+            }
         });
     };
 
     Effect::new(move |_| {
-        if let Some(timer) = expiry_timer.get_value() {
-            timer.clear();
-            expiry_timer.set_value(None);
-        }
-        if session.get() {
+        if can_moderate() {
             refresh();
-            if let Some(remaining) = data::moderation_session_remaining() {
-                let timer = set_timeout_with_handle(
-                    move || {
-                        if !data::moderation_session_open() {
-                            session.set(false);
-                            queue.set(Load::Loading);
-                            selected.set(None);
-                            selected_id.set(None);
-                            selected_alert.set(None);
-                            dialog.set(false);
-                            notice.set(Some(
-                                "Your review session ended. Confirm it's you to continue."
-                                    .to_owned(),
-                            ));
-                        }
-                    },
-                    remaining,
-                );
-                match timer {
-                    Ok(timer) => expiry_timer.set_value(Some(timer)),
-                    Err(_) => notice.set(Some(
-                        "This browser could not schedule the review-session timeout.".to_owned(),
-                    )),
-                }
-            }
-        }
-    });
-    Effect::new(move |_| {
-        notice.track();
-        queue.track();
-        profile.state.track();
-        if session.get() && !data::moderation_session_open() {
-            session.set(false);
+        } else {
+            ended.set(false);
             queue.set(Load::Loading);
             selected.set(None);
             selected_id.set(None);
@@ -215,18 +211,6 @@ pub fn ModQueuePage() -> impl IntoView {
             dialog.set(false);
         }
     });
-
-    let open_session = move |_| {
-        busy.set(true);
-        notice.set(None);
-        spawn_local(async move {
-            match data::open_moderation_session(profile).await {
-                Ok(_) => session.set(true),
-                Err(error) => notice.set(Some(error)),
-            }
-            busy.set(false);
-        });
-    };
 
     let review = move |id: ProposalRef| {
         selected_alert.set(None);
@@ -378,7 +362,7 @@ pub fn ModQueuePage() -> impl IntoView {
             busy.set(false);
             block_notice.set(Some(match outcome {
                 Ok(receipt) => format!(
-                    "Blocked {} from new contributions. Withdrawal and status access remain available.",
+                    "Blocked {} from new contributions. Withdrawal remains available.",
                     receipt.credential
                 ),
                 Err(error) => error,
@@ -457,35 +441,10 @@ pub fn ModQueuePage() -> impl IntoView {
         <h1>"Review queue"</h1>
         <p class="lede">"Check the evidence. Explain the decision. Help keep camera data useful."</p>
         {(!available).then(ui::preview_notice)}
-        <section class="review-session" aria-labelledby="session" hidden=move || !available || !can_moderate()>
-            <h2 id="session">"Confirm it's you"</h2>
-            <p class="muted">"Use your passkey once to open a short-lived review session."</p>
-            <div class="field-row">
-                {move || {
-                    if session.get() {
-                        view! { <p class="muted" id="mod-session">"Session open."</p> }.into_any()
-                    } else {
-                        view! {
-                            <button
-                                type="button"
-                                id="mod-open-session"
-                                disabled=move || busy.get() || !available
-                                on:click=open_session
-                            >
-                                "Confirm it's you"
-                            </button>
-                        }
-                            .into_any()
-                    }
-                }}
-            </div>
-            {move || {
-                notice
-                    .get()
-                    .map(|text| view! { <p class="error" role="alert">{text}</p> })
-            }}
-        </section>
-        <div class="review-look-actions" hidden=move || !available || !can_moderate() || !session.get()>
+        {move || notice.get().map(|text| view! {
+            <p class="error" role="alert">{text}</p>
+        })}
+        <div class="review-look-actions" hidden=move || !available || !can_moderate()>
             <ui::Disclosure summary="Look actions".to_owned()>
                 <div class="review-maintenance">
                     <section aria-labelledby="look-listing">
@@ -530,7 +489,7 @@ pub fn ModQueuePage() -> impl IntoView {
                     </section>
                     <section aria-labelledby="profile-block">
                         <h2 id="profile-block">"Block future contributions"</h2>
-                        <p class="muted">"Denies new photo uploads, manual confirmations, proposals and fixture donations from one profile. Existing data, withdrawal, status access and sign-in stay available."</p>
+                        <p class="muted">"Denies new photo uploads, manual confirmations, proposals and fixture donations from one profile. Existing data, withdrawal and sign-in stay available."</p>
                         <div class="review-form-grid">
                             <label for="mod-block-credential">"Profile internal ID"
                                 <input id="mod-block-credential" type="text" on:input=move |event| block_credential.set(event_target_value(&event))/>
@@ -607,8 +566,13 @@ pub fn ModQueuePage() -> impl IntoView {
         </div>
         <div class="review-panes" class:has-selection=move || selected_id.get().is_some() || selected_alert.get().is_some()>
         {move || {
-            if !session.get() {
-                return ().into_any();
+            if ended.get() {
+                return view! {
+                    <section class="review-session">
+                        <p role="alert">"Sign in again to continue reviewing."</p>
+                        <button type="button" on:click=move |_| profile.dialog_open.set(true)>"Sign in"</button>
+                    </section>
+                }.into_any();
             }
             match queue.get() {
                 Load::Loading => ui::loading().into_any(),

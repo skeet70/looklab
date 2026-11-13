@@ -1800,7 +1800,6 @@ pub fn ContributePage() -> impl IntoView {
             ));
         }
     });
-    let status_links = RwSignal::new(Vec::<String>::new());
     let available = crate::base::server_available();
     let no_platform_store = RwSignal::new(false);
     let draft_loaded = RwSignal::new(false);
@@ -2091,7 +2090,6 @@ pub fn ContributePage() -> impl IntoView {
                     points.set(Vec::new());
                     furthest.set(StepIndex(1));
                     draft_complete.set(false);
-                    status_links.set(Vec::new());
                     match draft_file_entries(&files) {
                         Ok((references, entries)) => {
                             let pending = draft_store
@@ -2343,33 +2341,13 @@ pub fn ContributePage() -> impl IntoView {
             }
             send_parts.set(Some((0, photos)));
             message.set(Some(
-                "Confirm once on your device. Preparing your photos (this keeps spam out)."
-                    .to_owned(),
+                "Preparing your photos (this keeps spam out).".to_owned(),
             ));
             let outcome = upload_send(session_context, pending, confirmations, send_parts).await;
             if outcome.reload_required {
                 reload_required.set(true);
             }
-            for (id, reply) in outcome.accepted {
-                if let Some(token) = reply.status_token.as_ref()
-                    && let Ok(token) = webauthn::StatusToken::try_from(token.clone())
-                {
-                    let context = session_context;
-                    if let crate::session::SessionState::SignedIn(mut profile) =
-                        context.state.get_untracked()
-                    {
-                        profile.status_token = token;
-                        if context.set_signed_in(profile.clone()).await.is_err() {
-                            context
-                                .state
-                                .set(crate::session::SessionState::SignedIn(profile));
-                        }
-                    }
-                }
-                if let Some(token) = reply.status_token.as_ref() {
-                    let link = crate::base::site_url(&format!("/status/{token}"));
-                    status_links.update(|links| links.push(link));
-                }
+            for (id, _reply) in outcome.accepted {
                 completed.update(|done| done.push(id));
             }
             if let Some((_, error)) = outcome.error {
@@ -3067,18 +3045,6 @@ pub fn ContributePage() -> impl IntoView {
                         <h3>"Files left out"</h3>
                         {excluded_files(rows)}
                     </section>
-                })
-            }}
-            {move || {
-                let links = status_links.get();
-                (!links.is_empty()).then(|| view! {
-                    <Disclosure summary="Keep a link to these contributions".to_owned()>
-                        <ul class="status-links">
-                            {links.into_iter().map(|link| view! {
-                                <li><a href=link.clone()>{link.clone()}</a></li>
-                            }).collect_view()}
-                        </ul>
-                    </Disclosure>
                 })
             }}
         </section>
@@ -5028,10 +4994,6 @@ async fn upload_send(
             "Sign in was cancelled. Your prepared samples are still here.".to_owned(),
         );
     }
-    let credential_id = match idb::get(idb::StorageKey::CREDENTIAL).await {
-        Ok(id) => id.and_then(|text| webauthn::decode_base64url(&text)),
-        Err(message) => return error(0, message),
-    };
     let nonce = match webauthn::fetch_nonce().await {
         Ok(nonce) => nonce,
         Err(message) => return error(0, message),
@@ -5087,14 +5049,8 @@ async fn upload_send(
         Ok(send) => send,
         Err(failure) => return error(0, failure.to_string()),
     };
-    let assertion = match webauthn::sign_batch(
-        send.challenge.as_bytes(),
-        credential_id.as_deref(),
-        &nonce.rp_id,
-    )
-    .await
-    {
-        Ok(assertion) => assertion,
+    let signature = match webauthn::sign_challenge(send.challenge.as_bytes()).await {
+        Ok(signature) => signature,
         Err(message) => return error(0, message),
     };
     let defaults = default_pow();
@@ -5146,7 +5102,7 @@ async fn upload_send(
             nonce.nonce,
             send.send_manifest_bytes.clone(),
             manifest.manifest_bytes.clone(),
-            assertion.clone(),
+            signature,
             pow,
             batch.serial.clone(),
             blobs,
@@ -5167,9 +5123,6 @@ async fn upload_send(
         };
         match webauthn::upload_envelope(envelope).await {
             Ok(reply) => {
-                if let Some(token) = &reply.status_token {
-                    let _ = idb::put(idb::StorageKey::STATUS_TOKEN, token).await;
-                }
                 accepted.push((batch.id, reply));
                 photos_sent += batch.images.len();
                 send_parts.set(Some((photos_sent, total_photos)));
@@ -5191,7 +5144,7 @@ async fn upload_send(
     if !accepted.is_empty() {
         for (label, envelope) in &confirmations {
             let result =
-                match envelope.request_body(&nonce.nonce, &assertion, &send.send_manifest_bytes) {
+                match envelope.request_body(&nonce.nonce, signature, &send.send_manifest_bytes) {
                     Ok(body) => crate::data::submit_manual_confirmation(&body)
                         .await
                         .map(|_| ()),
@@ -5269,7 +5222,7 @@ mod tests {
             },
             removed: Vec::new(),
             rerender_group: None,
-            alignment: looklab_prep_module::AlignmentSummary {
+            alignment: looklab_wasm::AlignmentSummary {
                 correlation: 0.0,
                 residual_px: 0.0,
             },

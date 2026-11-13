@@ -4,7 +4,7 @@ mod common;
 use common::{Fixture, compact_limits, image, manifest};
 use looklab_upload::{
     BatchManifest, BlobKind, EnvelopeParts, Limits, ManifestImage, Nonce, PowSolutions, RawSerial,
-    SendManifest, WebAuthnAssertion, canonical_manifest_bytes, encode_envelope,
+    SendManifest, SessionSignature, canonical_manifest_bytes, encode_envelope,
     parse_envelope_strict, peek_nonce,
 };
 use proptest::prelude::*;
@@ -22,7 +22,7 @@ fn envelope_roundtrips() {
         parsed.manifest_bytes,
         canonical_manifest_bytes(&fixture.manifest)
     );
-    assert_eq!(parsed.assertion, fixture.assertion);
+    assert_eq!(parsed.session_signature, fixture.session_signature);
     assert_eq!(parsed.pow, fixture.pow);
     assert_eq!(parsed.blobs, fixture.blobs);
     assert!(parsed.serial.is_none());
@@ -39,7 +39,7 @@ fn envelope_roundtrips() {
         nonce: parsed.nonce,
         send_manifest: &parsed.send_manifest,
         manifest: &parsed.manifest,
-        assertion: &parsed.assertion,
+        session_signature: &parsed.session_signature,
         pow: &parsed.pow,
         serial: parsed.serial.as_ref(),
         blobs: &parsed.blobs,
@@ -59,7 +59,7 @@ fn envelope_roundtrips_with_serial() {
         nonce: parsed.nonce,
         send_manifest: &parsed.send_manifest,
         manifest: &parsed.manifest,
-        assertion: &parsed.assertion,
+        session_signature: &parsed.session_signature,
         pow: &parsed.pow,
         serial: parsed.serial.as_ref(),
         blobs: &parsed.blobs,
@@ -172,15 +172,12 @@ fn arb_manifest() -> impl Strategy<Value = (BatchManifest, Vec<Vec<u8>>)> {
     })
 }
 
-fn arb_assertion() -> impl Strategy<Value = WebAuthnAssertion> {
-    (1usize..=255, 0usize..=512, 0usize..=1024, 0usize..=512).prop_map(
-        |(credential, auth, client, signature)| WebAuthnAssertion {
-            credential_id: vec![0xaa; credential],
-            authenticator_data: vec![0xbb; auth],
-            client_data_json: vec![0xcc; client],
-            signature: vec![0xdd; signature],
-        },
-    )
+fn arb_session_signature() -> impl Strategy<Value = SessionSignature> {
+    prop::collection::vec(any::<u8>(), 64).prop_map(|bytes| {
+        let mut array = [0u8; 64];
+        array.copy_from_slice(&bytes);
+        SessionSignature::from_bytes(array)
+    })
 }
 
 fn arb_pow() -> impl Strategy<Value = PowSolutions> {
@@ -208,7 +205,7 @@ struct Generated {
     nonce: Nonce,
     send_manifest: SendManifest,
     manifest: BatchManifest,
-    assertion: WebAuthnAssertion,
+    session_signature: SessionSignature,
     pow: PowSolutions,
     serial: Option<String>,
     blobs: Vec<Vec<u8>>,
@@ -227,7 +224,7 @@ impl Generated {
             nonce: self.nonce,
             send_manifest: &self.send_manifest,
             manifest: &self.manifest,
-            assertion: &self.assertion,
+            session_signature: &self.session_signature,
             pow: &self.pow,
             serial: serial.as_ref(),
             blobs: &self.blobs,
@@ -239,24 +236,26 @@ fn arb_envelope() -> impl Strategy<Value = Generated> {
     (
         arb_manifest(),
         arb_nonce(),
-        arb_assertion(),
+        arb_session_signature(),
         arb_pow(),
         arb_serial(),
     )
-        .prop_map(|((manifest, blobs), nonce, assertion, pow, serial)| {
-            let send_manifest =
-                SendManifest::canonical(vec![looklab_upload::manifest_hash(&manifest)])
-                    .expect("send manifest");
-            Generated {
-                nonce,
-                send_manifest,
-                manifest,
-                assertion,
-                pow,
-                serial,
-                blobs,
-            }
-        })
+        .prop_map(
+            |((manifest, blobs), nonce, session_signature, pow, serial)| {
+                let send_manifest =
+                    SendManifest::canonical(vec![looklab_upload::manifest_hash(&manifest)])
+                        .expect("send manifest");
+                Generated {
+                    nonce,
+                    send_manifest,
+                    manifest,
+                    session_signature,
+                    pow,
+                    serial,
+                    blobs,
+                }
+            },
+        )
 }
 
 proptest! {
@@ -275,7 +274,7 @@ proptest! {
             &parsed.manifest_bytes,
             &canonical_manifest_bytes(&generated.manifest)
         );
-        prop_assert_eq!(&parsed.assertion, &generated.assertion);
+        prop_assert_eq!(&parsed.session_signature, &generated.session_signature);
         prop_assert_eq!(&parsed.pow, &generated.pow);
         prop_assert_eq!(&parsed.blobs, &generated.blobs);
         prop_assert_eq!(parsed.serial.is_some(), generated.serial.is_some());
@@ -283,7 +282,7 @@ proptest! {
             nonce: parsed.nonce,
             send_manifest: &parsed.send_manifest,
             manifest: &parsed.manifest,
-            assertion: &parsed.assertion,
+            session_signature: &parsed.session_signature,
             pow: &parsed.pow,
             serial: parsed.serial.as_ref(),
             blobs: &parsed.blobs,

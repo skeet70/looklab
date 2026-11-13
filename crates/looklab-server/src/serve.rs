@@ -97,12 +97,7 @@ pub fn production_router(state: Arc<AppState>) -> Result<Router, ServeError> {
     if assets.dist.is_some() {
         app = app.merge(spa_router(assets.clone()));
     }
-    Ok(app
-        .layer(middleware::from_fn_with_state(
-            assets.clone(),
-            spa_navigation,
-        ))
-        .layer(middleware::from_fn_with_state(assets, cors)))
+    Ok(app.layer(middleware::from_fn_with_state(assets, cors)))
 }
 
 impl Assets {
@@ -327,23 +322,6 @@ async fn serve_spa(
     not_found()
 }
 
-async fn spa_navigation(
-    State(assets): State<Arc<Assets>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let path = request.uri().path();
-    if request.method() == Method::GET
-        && path.starts_with("/status/")
-        && !path.ends_with(".rss")
-        && accepts_html(request.headers())
-        && let Some(dist) = assets.dist.as_ref()
-    {
-        return index_html(dist).await;
-    }
-    next.run(request).await
-}
-
 async fn cors(State(assets): State<Arc<Assets>>, request: Request, next: Next) -> Response {
     let origin = request
         .headers()
@@ -378,11 +356,11 @@ fn apply_cors(response: &mut Response, origin: Option<&[u8]>) {
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
-        HeaderValue::from_static("GET, HEAD, POST, OPTIONS"),
+        HeaderValue::from_static("GET, HEAD, POST, DELETE, OPTIONS"),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, content-type"),
+        HeaderValue::from_static("authorization, content-type, x-looklab-signature"),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,

@@ -1,4 +1,4 @@
-# AGENTS.md — working conventions
+# AGENTS.md: working conventions
 
 For anyone (human or agent) implementing looklab. Read [README](README.md) and the doc(s) for your task first.
 
@@ -29,7 +29,7 @@ For anyone (human or agent) implementing looklab. Read [README](README.md) and t
 - `unsafe` only with a justifying comment and a test. Prefer none.
 - Errors: `thiserror` in libraries, `anyhow` in binaries.
 - Every randomized algorithm takes an explicit seed parameter; tests use fixed seeds. **Exception (privacy):** in production, the sampling/shuffle seed is fresh CSPRNG output, never derived from server-known values, never uploaded or stored, and treated as sensitive in UI and logs ([docs/03 §2.1](docs/03-data-model.md)).
-- **Contribution upload content comes from the `looklab-wasm` module**, including the canonical upload envelope ([docs/03 §2.3](docs/03-data-model.md)). JavaScript only moves those bytes between the module, WebAuthn and `fetch`; it never builds, edits or adds contribution content. The separate pre-boot diagnostic channel accepts only the failure-location whitelist in [docs/06 §1.1](docs/06-privacy-and-payload.md#11-automatic-error-diagnostics), never console arguments, exception messages or contribution data.
+- **Contribution upload content comes from the `looklab-wasm` module**, including the canonical upload envelope ([docs/03 §2.3](docs/03-data-model.md)). JavaScript only moves those bytes between the module, the session key and `fetch`; it never builds, edits or adds contribution content. The separate pre-boot diagnostic channel accepts only the failure-location whitelist in [docs/06 §1.1](docs/06-privacy-and-payload.md#11-automatic-error-diagnostics), never console arguments, exception messages or contribution data.
 - **Payload reproducibility:** the reference prep is the `looklab-wasm` prep module. It must not use WASM relaxed-SIMD (CI checks the module's target features and validates the binary without it), and no NaN may reach stored values. Don't make prep output depend on anything except inputs, the seed file and the prior-transform version (no timestamps, no host-dependent paths). `looklab-cli verify-payload` must reproduce browser payloads byte for byte under wasmtime.
 - Cite each formula's source in doc comments (paper + equation, or the colour-science function).
 
@@ -42,6 +42,7 @@ For anyone (human or agent) implementing looklab. Read [README](README.md) and t
 - Trust is designed for **hobby scale** ([docs/05](docs/05-trust-and-integrity.md)): bound what can't be verified, and make rollback cheap.
 - Contribution kinds are client-claimed. Never let a client claim, reputation or elapsed time move a credential out of the `new` tier or past the new-tier group cap. Only human decisions (an admin grant or a seeder endorsement) change tier.
 - Serial merging must never increase the weight of any image belonging to the merged credentials, and must never transfer tier or reputation between credentials. Other contributors' renormalized shares may rise.
+- The acting credential always comes from the presented session token and its session-key signature; no request body names its own actor.
 - Grants, endorsements, root admissions, moderation actions, re-anchors and reverts always write an audit-log row. The audit log is append-only: no UPDATE/DELETE in application code.
 - Every published artifact is listed by hash in its version manifest. Clients check hashes.
 - Changes to `fit` or `trust` must pass targeted recovery and trust-policy tests. Fitter-to-trust integration follows the validation tiers below.
@@ -50,6 +51,7 @@ For anyone (human or agent) implementing looklab. Read [README](README.md) and t
 - Nothing derived from pixel positions may cross the `looklab-prep` → `looklab-samples` boundary. The sample type has no coordinate fields; order is shuffled with a fresh, never-uploaded CSPRNG seed. Re-render groups share one sample set; never send a RAW or content hash.
 - The sanitizer is whitelist-based. A new metadata field needs an update to [docs/06](docs/06-privacy-and-payload.md).
 - Never store IP addresses. Never publish credential public keys or serial HMACs; logs and changelogs use internal ids or display handles.
+- Session tokens are capability-grade secrets: stored as SHA-256 of their text, never logged, never in the audit log, and never placed in a URL that authorizes actions. A session public key is not a credential public key and is never published.
 - Raw serial numbers exist only in a type that implements neither `Serialize` nor `Debug`, and are HMAC'd on arrival. A test scans the DB and logs for raw serials.
 
 ## Data and fixtures

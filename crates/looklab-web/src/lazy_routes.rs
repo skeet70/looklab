@@ -90,22 +90,6 @@ impl LazyRoute for MeRoute {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct StatusRoute;
-
-#[leptos_router::lazy_route]
-impl LazyRoute for StatusRoute {
-    fn data() -> Self {
-        Self
-    }
-
-    fn view(this: Self) -> AnyView {
-        let _ = this;
-        crate::prefetch::route_rendered();
-        view! { <StatusPage/> }.into_any()
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
 pub(crate) struct PasskeysRoute;
 
 #[leptos_router::lazy_route]
@@ -310,7 +294,6 @@ pub(crate) async fn preload_all() {
     ContributeRoute::preload().await;
     BountiesRoute::preload().await;
     MeRoute::preload().await;
-    StatusRoute::preload().await;
     PasskeysRoute::preload().await;
     PatternRoute::preload().await;
     CommunityRoute::preload().await;

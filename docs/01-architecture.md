@@ -1,4 +1,4 @@
-# 01 — Architecture
+# 01: Architecture
 
 ## System shape
 
@@ -29,9 +29,9 @@
 
 **Division of work**
 
-- **Client:** everything that touches pixels. That means decode, alignment, masking, sampling, detection, sanitization and the payload inspector. Also local matching, verification, previews and proposal validation. Anonymous use is the default. A credential is created only on first contribution.
+- **Client:** everything that touches pixels. That means decode, alignment, masking, sampling, detection, sanitization and the payload inspector. Also local matching, verification, previews and proposal validation. Anonymous use is the default. A credential is created by the first work-bearing sign-in.
 - **Server:** intake, shared fits, trust and release gates, moderation, the audit log and publishing.
-- **Reads:** a static site served from a CDN. There are no user sessions for contributors, no OAuth and no email. Moderators authenticate per action, or with a short-lived session opened by a passkey assertion.
+- **Reads:** a static site served from a CDN. There are no accounts, no OAuth and no email. A contributor signs in with a passkey, which mints a session for that browser; moderators use the same session instead of re-authenticating per action ([05 §2](05-trust-and-integrity.md)).
 - **Client claims are bounded, not verified.** Contribution kinds are client-claimed. New-tier data is capped, so false claims have bounded effect ([05 §1](05-trust-and-integrity.md)).
 
 The **CLI** (`looklab-cli`) runs the same core crates natively. It's the Phase 1 deliverable, the dev and power-user tool, and the recommended path for privacy-sensitive users who don't want to trust a served client ([06 §5](06-privacy-and-payload.md)).

@@ -3,7 +3,7 @@
 
 use crate::{
     idb,
-    webauthn::{Session, SessionRole, SessionTier, StatusToken},
+    webauthn::{Session, SessionRole, SessionTier},
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
@@ -45,17 +45,24 @@ pub fn provide_session() -> SessionContext {
             });
         }
     });
+    leptos::task::spawn_local(idb::remove_legacy_status_token());
     let generation = context.generation.get_untracked();
     leptos::task::spawn_local(async move {
-        let token = idb::get(idb::StorageKey::STATUS_TOKEN)
+        let stored = idb::get(idb::StorageKey::SESSION)
             .await
             .ok()
             .flatten()
-            .and_then(|token| StatusToken::try_from(token).ok());
-        if let Some(token) = token
-            && let Ok(session) = crate::webauthn::restore_session(&token).await
+            .and_then(|text| serde_json::from_str::<Session>(&text).ok());
+        if let Some(stored) = stored
+            && !stored.expired()
+            && let Ok(session) = crate::webauthn::restore_session().await
             && context.generation.get_untracked() == generation
         {
+            let _ = idb::put(
+                idb::StorageKey::SESSION,
+                &serde_json::to_string(&session).unwrap_or_default(),
+            )
+            .await;
             context.state.set(SessionState::SignedIn(session));
         }
         context.ready.set(true);
@@ -73,21 +80,9 @@ impl SessionContext {
     }
     pub async fn set_signed_in(self, session: Session) -> Result<(), String> {
         self.supersede_restore();
-        idb::put(idb::StorageKey::STATUS_TOKEN, session.status_token.as_str()).await?;
-        self.apply_signed_in(session);
-        Ok(())
-    }
-
-    pub async fn set_status_link(self, session: Session) -> Result<(), String> {
-        if matches!(self.state.get_untracked(), SessionState::SignedIn(existing) if existing.status_token == session.status_token)
-        {
-            return self.set_signed_in(session).await;
-        }
-        self.supersede_restore();
-        idb::put_and_remove_atomically(
-            idb::StorageKey::STATUS_TOKEN,
-            session.status_token.as_str(),
-            idb::StorageKey::CREDENTIAL,
+        idb::put(
+            idb::StorageKey::SESSION,
+            &serde_json::to_string(&session).map_err(|error| error.to_string())?,
         )
         .await?;
         self.apply_signed_in(session);
@@ -100,17 +95,16 @@ impl SessionContext {
     }
 
     fn apply_signed_in(self, session: Session) {
-        crate::data::close_moderation_session();
         self.state.set(SessionState::SignedIn(session));
         self.dialog_open.set(false);
     }
 
     pub async fn sign_out(self) -> Result<(), String> {
         self.supersede_restore();
-        crate::data::close_moderation_session();
-        idb::remove(idb::StorageKey::STATUS_TOKEN).await?;
+        let _ = crate::webauthn::revoke_session().await;
         idb::remove(idb::StorageKey::SESSION).await?;
         idb::remove(idb::StorageKey::CREDENTIAL).await?;
+        crate::session_key::clear().await;
         self.state.set(SessionState::SignedOut);
         Ok(())
     }

@@ -342,7 +342,7 @@ async fn add_contribution_with_intent(
     let id = ContributionId::new();
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, intent, target_look_id,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent, target_look_id,
           body_id, firmware_version, sim_key, settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', ?, ?, ?, ?, '2.10', 'sim', '{}', 'pending', 0)",
     )

@@ -514,7 +514,7 @@ async fn admin_reverts_a_look_through_the_cli_actor() {
     let contribution = ContributionId::new();
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, intent, target_look_id,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent, target_look_id,
           body_id, firmware_version, sim_key, settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', ?, 'fujifilm/x-t5', '2.10',
                  'sim', '{}', 'accepted', 0)",

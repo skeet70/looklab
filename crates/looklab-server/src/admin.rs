@@ -4073,7 +4073,7 @@ pub enum ModDecision {
 }
 
 impl ModDecision {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Approve => "approve",
             Self::Reject => "reject",
