@@ -1146,7 +1146,8 @@ impl ComponentProblem {
                     let mut log_r = omega[0] + nuisance[1];
                     let mut log_b = omega[1] + nuisance[2];
                     for term in &recipe.terms[position] {
-                        let value = coefficients.get(term.index).copied().unwrap_or(0.0) * term.phi;
+                        let value =
+                            recipe_coefficients.get(term.index).copied().unwrap_or(0.0) * term.phi;
                         match term.component {
                             looklab_model::realization::ResponseComponent::WbR => log_r += value,
                             looklab_model::realization::ResponseComponent::WbB => log_b += value,
