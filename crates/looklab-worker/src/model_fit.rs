@@ -37,9 +37,10 @@ use looklab_schema::{
     IdentityResolutionRef, ImageRef, LookId, MatchParams, MatchParamsFormat,
     MatchRealizationParams, MatchStage, MatchTransform, ModelReportId, ModelSubject,
     ModelVersionId, PendingGeneration, ProbeSetId, ProfileId, ProjectionUse,
-    PublishedSchemaSnapshot, PublishedTargetId, QualificationCapability, RealizationStatus,
-    RealizationVersion, SafetyCheck, ScopeKey, Sha256Hex, StandingRef, SubjectKey, TargetBasis,
-    TargetEligibility, TargetEligibilityStatus, TargetVersion, WbModeKey, WbModeOffset,
+    PublishedSchemaSnapshot, PublishedTargetId, QualificationCapability, RealizationRevisionId,
+    RealizationStatus, RealizationVersion, SafetyCheck, ScopeKey, Sha256Hex, StandingRef,
+    SubjectKey, TargetBasis, TargetEligibility, TargetEligibilityStatus, TargetVersion, WbModeKey,
+    WbModeOffset,
 };
 use looklab_server::admin::{self, ManifestArtifact};
 use looklab_server::model_store::{
@@ -66,7 +67,8 @@ use crate::db::{self, ImageOutcome};
 use crate::error::{Result, WorkerError};
 use crate::jobs::{JobId, JobKind, JobOwnership, JobPayload};
 use crate::model_assessment::diagnostics::{
-    CameraLocalDiagnostics, DIAGNOSTIC_FORMAT, DiagnosticBudget, DiagnosticProbe, DiagnosticSource,
+    CameraLocalDiagnostics, DIAGNOSTIC_FIT_FORMAT, DIAGNOSTIC_FORMAT, DiagnosticBudget,
+    DiagnosticProbe, DiagnosticSource,
 };
 use crate::pool::{EvidenceRole, EvidenceScope, LookPool, PoolImage};
 use crate::refit::{GaugeConvention, LOOK_ARTIFACT, RefitOutcome, ReleaseRecord, StoredProbe};
@@ -3266,6 +3268,105 @@ async fn fit_component(
     Ok((outcomes, touched))
 }
 
+/// Whether a stored diagnostic fingerprint matches the inputs of this fit.
+fn diagnostic_unchanged(stored: Option<&str>, computed: &str) -> bool {
+    stored == Some(computed)
+}
+
+/// Digest of a diagnostic fit's inputs, on top of the subject fingerprint.
+fn diagnostic_digest(
+    base: &str,
+    input: &str,
+    options: &str,
+    snapshot_version: u64,
+    transform: Option<&[u8]>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(DIAGNOSTIC_FIT_FORMAT.as_bytes());
+    hasher.update(snapshot_version.to_le_bytes());
+    hasher.update(input.as_bytes());
+    hasher.update([0]);
+    hasher.update(options.as_bytes());
+    hasher.update([0]);
+    match transform {
+        Some(bytes) => {
+            hasher.update([1]);
+            hasher.update(Sha256::digest(bytes));
+        }
+        None => hasher.update([0]),
+    }
+    db::hex(&hasher.finalize())
+}
+
+/// Identity of a diagnostic fit's inputs. The subject fingerprint covers the
+/// experimental pool that shapes the stored record; the debug forms cover
+/// exactly what the deterministic fit consumes.
+#[allow(clippy::too_many_arguments)]
+fn diagnostic_fingerprint(
+    subject: &SubjectKey,
+    pool: &LookPool,
+    target: &FamilyTargetId,
+    input: &HierInput,
+    options: &HierOptions,
+    member: &ScopeMember,
+    transform: Option<&[u8]>,
+    snapshot_version: u64,
+) -> Result<String> {
+    let mut partitions = BTreeMap::new();
+    partitions.insert(
+        (member.body.clone(), member.realization.clone()),
+        partition_pool(pool, subject)?,
+    );
+    let base = subject_fingerprint(
+        subject,
+        std::slice::from_ref(pool),
+        &RootData::default(),
+        target,
+        &options.fit,
+        &partitions,
+        &FitQualification::default(),
+    )?;
+    Ok(diagnostic_digest(
+        &base,
+        &format!("{input:?}"),
+        &format!("{options:?}"),
+        snapshot_version,
+        transform,
+    ))
+}
+
+/// Fingerprint of the latest stored diagnostic for `subject`, when it has one.
+async fn stored_diagnostic_fingerprint(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    subject: &SubjectKey,
+) -> Result<Option<String>> {
+    let mut conn = db_pool.acquire().await?;
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM model_realization_revisions
+         WHERE subject_key = ? AND status = 'diagnostic'
+         ORDER BY version DESC LIMIT 1",
+    )
+    .bind(subject.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let Ok(id) = RealizationRevisionId::new(id) else {
+        return Ok(None);
+    };
+    let Some(revision) = model_store::realization_revision(&mut conn, &id).await? else {
+        return Ok(None);
+    };
+    drop(conn);
+    match crate::model_assessment::diagnostics::load(db_pool, config, &revision).await {
+        Ok(Some(diagnostics)) => Ok(diagnostics.fingerprint),
+        _ => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fit_diagnostic(
     db_pool: &SqlitePool,
@@ -3390,6 +3491,29 @@ async fn fit_diagnostic(
         Vec::new(),
         BodyPin::Free,
     );
+    // A body without a transform file is reported elsewhere; the diagnostic
+    // fingerprint must not turn it into a job failure.
+    let transform = TransformDir::new(&config.transforms)
+        .snapshot(&member.body)
+        .ok();
+    let fingerprint = diagnostic_fingerprint(
+        &subject,
+        &pool,
+        &target,
+        &input,
+        &options,
+        member,
+        transform.as_deref(),
+        snapshot_version,
+    )?;
+    if diagnostic_unchanged(
+        stored_diagnostic_fingerprint(db_pool, config, &subject)
+            .await?
+            .as_deref(),
+        &fingerprint,
+    ) {
+        return Ok(None);
+    }
     let fit = match fit_hierarchical(&input, &options) {
         Ok(fit) => fit,
         Err(looklab_fit::FitError::NoImages | looklab_fit::FitError::NoModelErrorEvidence) => {
@@ -3536,6 +3660,7 @@ async fn fit_diagnostic(
             sweeps: fit.diagnostics.outer_iterations,
             converged: fit.diagnostics.converged,
         },
+        fingerprint: Some(fingerprint),
     };
     let mut artifacts = vec![
         look_binding,
@@ -9270,6 +9395,46 @@ mod tests {
         assert!(!probe.evidence);
         assert!(!probe.supported(), "the mask ignored the evidence cause");
         assert!(candidate.probes.iter().any(|probe| probe.supported()));
+    }
+
+    #[test]
+    fn diagnostic_fingerprint_gate_requires_an_identical_stored_value() {
+        assert!(diagnostic_unchanged(Some("abc"), "abc"));
+        assert!(!diagnostic_unchanged(Some("abc"), "abd"));
+        assert!(!diagnostic_unchanged(None, "abc"));
+    }
+
+    #[test]
+    fn diagnostic_digest_changes_with_every_input() {
+        let reference = diagnostic_digest("base", "input", "options", 7, Some(b"transform"));
+        assert_eq!(
+            reference,
+            diagnostic_digest("base", "input", "options", 7, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("other", "input", "options", 7, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "other", "options", 7, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "other", 7, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "options", 8, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "options", 7, Some(b"other"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "options", 7, None)
+        );
     }
 
     #[tokio::test]
