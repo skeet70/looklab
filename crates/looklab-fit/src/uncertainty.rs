@@ -174,11 +174,10 @@ pub(crate) fn student_t_95(dof: f64) -> f64 {
         + (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) / (384.0 * v * v * v)
 }
 
-fn invert(h: &[f64], n: usize) -> Option<Vec<f64>> {
+fn invert(mut l: Vec<f64>, n: usize) -> Option<Vec<f64>> {
     if n == 0 {
         return Some(Vec::new());
     }
-    let mut l = h.to_vec();
     if !factor_in_place(&mut l, n) {
         return None;
     }
@@ -282,9 +281,15 @@ pub(crate) fn probe_uncertainty(
     for entry in 0..n * n {
         h[entry] += penalty[entry];
     }
-    let identity = crate::fit::identity_matrix(layout, block);
-    for entry in 0..n * n {
-        h[entry] += identity[entry];
+    for row in 0..n {
+        for column in 0..n {
+            if row != column {
+                h[row * n + column] += 0.0;
+            }
+        }
+    }
+    for (local, global) in block.params.iter().enumerate() {
+        h[local * n + local] += crate::fit::look_identity_diagonal(layout, *global).0;
     }
     for (local, global) in block.params.iter().enumerate() {
         h[local * n + local] += priors[*global];
@@ -304,21 +309,25 @@ pub(crate) fn probe_uncertainty(
         for index in 0..n {
             attempt[index * n + index] += bump;
         }
-        if let Some(found) = invert(&attempt, n) {
+        if let Some(found) = invert(attempt, n) {
             inverse = Some(found);
             break;
         }
         bump *= 10.0;
     }
-    let inverse = inverse.unwrap_or_else(|| {
+    let inverse = if let Some(found) = inverse {
+        drop(h);
+        found
+    } else {
         // A zero-curvature direction has no data or prior information; its diagonal
         // inverse keeps the probe covariance finite.
         let mut fallback = vec![0.0_f64; n * n];
         for index in 0..n {
             fallback[index * n + index] = 1.0 / h[index * n + index].max(ridge);
         }
+        drop(h);
         fallback
-    });
+    };
     let residual_diagonal =
         residual_inverse_diagonal(residual_samples, lambdas.residual, hessian_scale);
     let residual_start = layout.residual.start;
@@ -804,7 +813,7 @@ pub(crate) fn response_covariance(
         for index in 0..m {
             h[index * m + index] += 1e-9;
         }
-        let Some(inverse) = invert(&h, m) else {
+        let Some(inverse) = invert(h, m) else {
             continue;
         };
         let mut scores = vec![vec![0.0_f64; m]; per_image_gradient.len()];
@@ -909,8 +918,8 @@ mod review_tests {
 
     #[test]
     fn inverse_recovers_identity_across_batch_boundaries() {
-        assert_eq!(invert(&[], 0), Some(Vec::new()));
-        assert_eq!(invert(&[0.0], 1), None);
+        assert_eq!(invert(Vec::new(), 0), Some(Vec::new()));
+        assert_eq!(invert(vec![0.0], 1), None);
         for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 32, 33] {
             let mut matrix = vec![0.0; n * n];
             for i in 0..n {
@@ -920,7 +929,7 @@ mod review_tests {
                     matrix[(i + 1) * n + i] = 0.5;
                 }
             }
-            let inverse = invert(&matrix, n).expect("positive-definite matrix");
+            let inverse = invert(matrix.clone(), n).expect("positive-definite matrix");
             for i in 0..n {
                 for j in 0..n {
                     let product: f64 = (0..n).map(|k| matrix[i * n + k] * inverse[k * n + j]).sum();
