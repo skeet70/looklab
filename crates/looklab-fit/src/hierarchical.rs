@@ -5192,6 +5192,9 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             if moved > 1e-6 {
                 sigma = next_sigma;
                 problem.set_sigma(&sigma);
+                // Release the previous linearization before building its
+                // replacement so two full component models are never live.
+                drop(linear);
                 linear = match problem.linearize() {
                     Ok(linear) => linear,
                     Err(_) => {
@@ -5224,42 +5227,47 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             }
             let theta = problem.theta().to_vec();
             let cost = linear.cost;
-            let mut raw_direction = vec![0.0_f64; linear.raw_len];
-            let mut raw_out = vec![0.0_f64; linear.raw_len];
-            let mut scratch = crate::predict::CurvatureScratch::default();
-            let mut evaluate = |candidate: &[f64]| {
-                Some(
-                    problem
-                        .objective(candidate)
-                        .map_or((f64::INFINITY, false), |cost| (cost, true)),
-                )
-            };
-            let mut full = |direction: &[f64], out: &mut [f64]| {
-                linear.apply(
-                    direction,
-                    out,
-                    &mut raw_direction,
-                    &mut raw_out,
-                    &mut scratch,
-                )
-            };
             let before_evaluations = evaluations;
-            let outcome = fit::component_attempts(
-                &linear.model,
-                &theta,
-                cost,
-                &mut radius,
-                &mut positive_radius,
-                &mut gradient_scale,
-                &mut cert_warm,
-                &mut evaluations,
-                &mut remaining,
-                problem.samples(),
-                options.fit.sweep_budget,
-                solve.as_ref(),
-                &mut evaluate,
-                &mut full,
-            );
+            // The attempt's closures and pass scratch borrow the current
+            // linearization. Keep them in an inner scope so they are released
+            // before any replacement linearization is built.
+            let outcome = {
+                let mut raw_direction = vec![0.0_f64; linear.raw_len];
+                let mut raw_out = vec![0.0_f64; linear.raw_len];
+                let mut scratch = crate::predict::CurvatureScratch::default();
+                let mut evaluate = |candidate: &[f64]| {
+                    Some(
+                        problem
+                            .objective(candidate)
+                            .map_or((f64::INFINITY, false), |cost| (cost, true)),
+                    )
+                };
+                let mut full = |direction: &[f64], out: &mut [f64]| {
+                    linear.apply(
+                        direction,
+                        out,
+                        &mut raw_direction,
+                        &mut raw_out,
+                        &mut scratch,
+                    )
+                };
+                fit::component_attempts(
+                    &linear.model,
+                    &theta,
+                    cost,
+                    &mut radius,
+                    &mut positive_radius,
+                    &mut gradient_scale,
+                    &mut cert_warm,
+                    &mut evaluations,
+                    &mut remaining,
+                    problem.samples(),
+                    options.fit.sweep_budget,
+                    solve.as_ref(),
+                    &mut evaluate,
+                    &mut full,
+                )
+            };
             if crate::fit::fit_diag() {
                 let (label, step, iterations) = match &outcome {
                     fit::ComponentStepOutcome::Accepted {
@@ -5282,6 +5290,11 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                     update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
                     sigma = next_sigma;
                     problem.set_sigma(&sigma);
+                    // The accepted step is fully captured in `theta` and the
+                    // sigma update above. Release the consumed linearization
+                    // before rebuilding at the accepted state so the old and
+                    // replacement component models are never live together.
+                    drop(linear);
                     linear = match problem.linearize() {
                         Ok(linear) => linear,
                         Err(_) => {
