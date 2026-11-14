@@ -128,10 +128,6 @@ impl RowCache {
         self.bytes
     }
 
-    pub(super) fn wants_more(&self) -> bool {
-        !self.sealed && self.rows < self.total_rows
-    }
-
     pub(super) fn budget(&self) -> usize {
         self.budget
     }
