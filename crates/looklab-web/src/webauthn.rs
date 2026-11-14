@@ -299,7 +299,21 @@ pub async fn signed_bodyless(
     path: &str,
     domain: RequestDomain,
 ) -> Result<Request, String> {
-    let token = stored_token().await?;
+    let (text, pair) = crate::idb::session_bundle().await?;
+    let text = text.ok_or_else(|| "Sign in to continue.".to_owned())?;
+    let pair = pair.ok_or_else(|| "Sign in again to continue.".to_owned())?;
+    let session: Session =
+        serde_json::from_str(&text).map_err(|_| "Sign in again to continue.".to_owned())?;
+    signed_bodyless_with_pair(method, path, domain, &session.status_token, &pair).await
+}
+
+async fn signed_bodyless_with_pair(
+    method: &str,
+    path: &str,
+    domain: RequestDomain,
+    token: &StatusToken,
+    pair: &JsValue,
+) -> Result<Request, String> {
     let url = api_url(path);
     let signed_path = api_path(path);
     let time = format!("{}", (js_sys::Date::now() / 1000.0) as i64);
@@ -307,7 +321,7 @@ pub async fn signed_bodyless(
         domain,
         &looklab_upload::bind(&[method.as_bytes(), signed_path.as_bytes(), time.as_bytes()]),
     );
-    let signature = crate::session_key::sign(digest.as_bytes()).await?;
+    let signature = crate::session_key::sign_with_pair(pair, digest.as_bytes()).await?;
     let builder = match method {
         "GET" => Request::get(&url),
         "DELETE" => Request::delete(&url),
@@ -513,8 +527,11 @@ struct ErrorReply {
     error: String,
 }
 
-/// The server's error code for a rejected request, when it sent one.
+/// The server's error code for a rejected request, without consuming successful replies.
 async fn error_code(response: &gloo_net::http::Response) -> Option<String> {
+    if response.ok() {
+        return None;
+    }
     response
         .json::<ErrorReply>()
         .await
@@ -639,10 +656,17 @@ pub async fn restore_session() -> Result<Session, SignInError> {
 ///
 /// # Errors
 /// Reports a server rejection or an unavailable session key.
-pub async fn revoke_session() -> Result<(), SignInError> {
-    let request = signed_bodyless("DELETE", "/api/session", RequestDomain::SessionRevokeOne)
-        .await
-        .map_err(|_| SignInError::Storage)?;
+pub async fn revoke_session(text: &str, pair: &JsValue) -> Result<(), SignInError> {
+    let session: Session = serde_json::from_str(text).map_err(|_| SignInError::Storage)?;
+    let request = signed_bodyless_with_pair(
+        "DELETE",
+        "/api/session",
+        RequestDomain::SessionRevokeOne,
+        &session.status_token,
+        pair,
+    )
+    .await
+    .map_err(|_| SignInError::Storage)?;
     let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
         if error_code(&response).await.as_deref() == Some("CLOCK_SKEW") {
@@ -657,10 +681,17 @@ pub async fn revoke_session() -> Result<(), SignInError> {
 ///
 /// # Errors
 /// Reports a server rejection or an unavailable session key.
-pub async fn sign_out_everywhere() -> Result<(), SignInError> {
-    let request = signed_bodyless("POST", "/api/session/revoke", RequestDomain::SessionRevoke)
-        .await
-        .map_err(|_| SignInError::Storage)?;
+pub async fn sign_out_everywhere(text: &str, pair: &JsValue) -> Result<(), SignInError> {
+    let session: Session = serde_json::from_str(text).map_err(|_| SignInError::Storage)?;
+    let request = signed_bodyless_with_pair(
+        "POST",
+        "/api/session/revoke",
+        RequestDomain::SessionRevoke,
+        &session.status_token,
+        pair,
+    )
+    .await
+    .map_err(|_| SignInError::Storage)?;
     let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
         if error_code(&response).await.as_deref() == Some("CLOCK_SKEW") {

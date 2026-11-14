@@ -88,11 +88,6 @@ pub async fn pair() -> Result<JsValue, String> {
         .ok_or_else(|| "no session key is stored".to_owned())
 }
 
-/// Forgets the key. The next sign-in creates a new one.
-pub async fn clear() {
-    let _ = idb::remove_session_key().await;
-}
-
 /// The 65-byte uncompressed public point certified at sign-in.
 ///
 /// # Errors
@@ -115,7 +110,15 @@ pub async fn public_key_of(pair: &JsValue) -> Result<SessionPublicKey, String> {
 /// Reports a missing key or a failed signature.
 pub async fn sign(value: &[u8; 32]) -> Result<SessionSignature, String> {
     let pair = pair().await?;
-    let key = field(&pair, "privateKey")?;
+    sign_with_pair(&pair, value).await
+}
+
+/// Signs with the key from an already captured session bundle.
+///
+/// # Errors
+/// Reports an invalid key or a failed signature.
+pub async fn sign_with_pair(pair: &JsValue, value: &[u8; 32]) -> Result<SessionSignature, String> {
+    let key = field(pair, "privateKey")?;
     let algorithm = Object::new();
     Reflect::set(&algorithm, &"name".into(), &ALGORITHM.into())
         .map_err(|error| format!("{error:?}"))?;

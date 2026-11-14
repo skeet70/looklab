@@ -289,9 +289,43 @@ pub async fn session_key() -> Result<Option<JsValue>, String> {
     Ok((!value.is_undefined() && !value.is_null()).then_some(value))
 }
 
+/// Reads the session text and its key from one consistent storage snapshot.
+///
 /// # Errors
 /// Reports an unavailable or failing IndexedDB.
-pub async fn remove_session_key() -> Result<(), String> {
+pub async fn session_bundle() -> Result<(Option<String>, Option<JsValue>), String> {
+    let db = open().await?;
+    let transaction = db
+        .transaction_with_str_and_mode(STORE, IdbTransactionMode::Readonly)
+        .map_err(|error| format!("{error:?}"))?;
+    let store = transaction
+        .object_store(STORE)
+        .map_err(|error| format!("{error:?}"))?;
+    let session = store
+        .get(&JsValue::from_str(StorageKey::SESSION.0))
+        .map_err(|error| format!("{error:?}"))?;
+    let key = store
+        .get(&JsValue::from_str(SESSION_KEY_NAME))
+        .map_err(|error| format!("{error:?}"))?;
+    let session = request_success(&session);
+    let key = request_success(&key);
+    let session = JsFuture::from(session)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let key = JsFuture::from(key)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    Ok((
+        session.as_string(),
+        (!key.is_undefined() && !key.is_null()).then_some(key),
+    ))
+}
+
+/// Removes the complete session bundle only if no newer sign-in replaced it.
+///
+/// # Errors
+/// Reports an unavailable or failing IndexedDB.
+pub async fn remove_session_if_matches(expected: Option<&str>) -> Result<(), String> {
     let db = open().await?;
     let transaction = db
         .transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite)
@@ -300,9 +334,35 @@ pub async fn remove_session_key() -> Result<(), String> {
         .object_store(STORE)
         .map_err(|error| format!("{error:?}"))?;
     let request = store
-        .delete(&JsValue::from_str(SESSION_KEY_NAME))
+        .get(&JsValue::from_str(StorageKey::SESSION.0))
         .map_err(|error| format!("{error:?}"))?;
-    JsFuture::from(request_success(&request))
+    let expected = expected.map(str::to_owned);
+    let store_for_get = store.clone();
+    let transaction_for_get = transaction.clone();
+    let on_get = Closure::once_into_js(move |event: Event| {
+        let Some(target) = event.target() else {
+            return;
+        };
+        let Ok(request) = target.dyn_into::<IdbRequest>() else {
+            return;
+        };
+        let current = request.result().ok().and_then(|value| value.as_string());
+        if current != expected {
+            return;
+        }
+        for key in [
+            StorageKey::SESSION.0,
+            StorageKey::CREDENTIAL.0,
+            SESSION_KEY_NAME,
+        ] {
+            if store_for_get.delete(&JsValue::from_str(key)).is_err() {
+                let _ = transaction_for_get.abort();
+                return;
+            }
+        }
+    });
+    request.set_onsuccess(Some(on_get.unchecked_ref()));
+    JsFuture::from(transaction_complete(&transaction))
         .await
         .map(|_| ())
         .map_err(|error| format!("{error:?}"))

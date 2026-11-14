@@ -3888,15 +3888,31 @@ fn audit_json_action(
         ],
         RequestClass::ModBlock => &["nonce", "session_signature", "credential", "reason"],
         RequestClass::ModMessage => &["nonce", "session_signature", "proposal_id", "body"],
-        RequestClass::ModLook => &[
-            "nonce",
-            "session_signature",
-            "look",
-            "reason",
-            "target_version",
-            "rejected_contributions",
-            "version",
-        ],
+        RequestClass::ModLook => {
+            let Some(parts) = UrlParts::parse(&request.url) else {
+                findings.fail(format!("request {} is not a URL", request.url));
+                return;
+            };
+            match parts.path().rsplit('/').next().unwrap_or_default() {
+                "hide" | "remove" | "relist" => &["nonce", "session_signature", "look", "reason"],
+                "revert" => &[
+                    "nonce",
+                    "session_signature",
+                    "look",
+                    "reason",
+                    "target_version",
+                    "rejected_contributions",
+                ],
+                "reanchor" => &["nonce", "session_signature", "look", "reason", "version"],
+                action => {
+                    findings.fail(format!(
+                        "request {} {} moderation action {action:?} is not known",
+                        request.method, request.url
+                    ));
+                    return;
+                }
+            }
+        }
         _ => &[],
     };
     for key in object.keys() {

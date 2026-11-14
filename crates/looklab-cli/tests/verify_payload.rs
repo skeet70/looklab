@@ -2945,6 +2945,41 @@ fn accepts_a_moderation_action_with_nonce_and_signature() {
 }
 
 #[test]
+fn look_moderation_rejects_fields_from_other_actions_without_rejecting_the_signature() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let payload = looklab_upload::bind(&[b"hide", b"provia", b"reviewed"]);
+    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::ModLook, &payload));
+    let mut body = json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "session_signature": site.sign(&challenge).to_base64url(),
+        "look": "provia",
+        "reason": "reviewed",
+    });
+    let request = |body: &serde_json::Value| {
+        default_har(&site)
+            .post_auth(
+                "https://looklab.test/api/mod/look/hide",
+                &serde_json::to_vec(body).expect("moderation body"),
+            )
+            .json()
+    };
+    let valid = har_path("mod-look-valid", &request(&body));
+    let (success, output) = run(fixture, &[valid.as_path()], &state_path("mod-look-valid"));
+    assert!(success, "{output}");
+
+    body["rejected_contributions"] = json!({"unbound": "private data"});
+    let hidden = har_path("mod-look-hidden", &request(&body));
+    let (success, output) = run(fixture, &[hidden.as_path()], &state_path("mod-look-hidden"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("unaccounted key \"rejected_contributions\""),
+        "{output}"
+    );
+}
+
+#[test]
 fn fails_on_a_moderation_action_without_a_nonce() {
     let fixture = fixture();
     let site = Site::new();

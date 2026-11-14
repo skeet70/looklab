@@ -198,21 +198,16 @@ fn AccountMenu(
                 <button on:click=move |_| {
                     account_error.set(None);
                     spawn_local(async move {
-                        if session.sign_out().await.is_err() {
-                            account_error.set(Some("Could not forget this browser's sign-in. Try again or clear this site's browser storage.".to_owned()));
+                        if let Err(error) = session.sign_out().await {
+                            account_error.set(Some(error));
                         }
                     });
                 }>"Sign out"</button>
                 <button on:click=move |_| {
                     account_error.set(None);
                     spawn_local(async move {
-                        match webauthn::sign_out_everywhere().await {
-                            Ok(()) => {
-                                if session.sign_out().await.is_err() {
-                                    account_error.set(Some("Other browsers are signed out, but this browser couldn't forget its sign-in. Try Sign out or clear this site's browser storage.".to_owned()));
-                                }
-                            }
-                            Err(error) => account_error.set(Some(error.to_string())),
+                        if let Err(error) = session.sign_out_everywhere().await {
+                            account_error.set(Some(error));
                         }
                     });
                 }>"Sign out everywhere"</button>

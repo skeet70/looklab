@@ -107,11 +107,32 @@ impl SessionContext {
     }
 
     pub async fn sign_out(self) -> Result<(), String> {
+        self.end_session(false).await
+    }
+
+    pub async fn sign_out_everywhere(self) -> Result<(), String> {
+        self.end_session(true).await
+    }
+
+    async fn end_session(self, everywhere: bool) -> Result<(), String> {
         self.supersede_restore();
-        let revoked = crate::webauthn::revoke_session().await;
-        idb::remove(idb::StorageKey::SESSION).await?;
-        idb::remove(idb::StorageKey::CREDENTIAL).await?;
-        crate::session_key::clear().await;
+        let (stored, pair) = idb::session_bundle().await?;
+        let revoked = match (stored.as_deref(), pair.as_ref()) {
+            (Some(stored), Some(pair)) => {
+                if everywhere {
+                    crate::webauthn::sign_out_everywhere(stored, pair).await
+                } else {
+                    crate::webauthn::revoke_session(stored, pair).await
+                }
+            }
+            (None, _) if everywhere => Err(SignInError::MissingCredential),
+            (None, _) => Ok(()),
+            (Some(_), None) => Err(SignInError::Storage),
+        };
+        if everywhere && let Err(error) = &revoked {
+            return Err(error.to_string());
+        }
+        idb::remove_session_if_matches(stored.as_deref()).await?;
         self.state.set(SessionState::SignedOut);
         match revoked {
             Ok(()) => Ok(()),
