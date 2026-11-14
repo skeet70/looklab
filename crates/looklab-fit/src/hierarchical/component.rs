@@ -156,11 +156,99 @@ pub(super) struct RowCurvature {
     pub(super) firmware_raw: Vec<(u32, u32)>,
 }
 
+/// `(joint column, ∂p/∂θ, Jᵀr, ∂axis/∂θ)` of one retained column.
+type Mapped = (u32, [f64; 3], f64, [f64; DOMAIN_AXES]);
+
+/// `weight · P_gn` of one sample.
+type PenaltyGn = [[f64; DOMAIN_AXES]; DOMAIN_AXES];
+
+/// Owned summary of one canonical native sample. The visit passes the borrowed
+/// mapped-column scratch and penalty Gauss-Newton matrix alongside it.
+struct NativeRow {
+    image: u32,
+    /// Student-t contribution `w·α`; the retained row's weight.
+    weight: f64,
+    /// `−2(ν+3)/q²` times the sample weight.
+    robust: f64,
+    /// Native sample weight before the Student-t contribution.
+    sample_weight: f64,
+    squared: f64,
+    contributor: usize,
+    variance: f64,
+    penalty_value: f64,
+    penalty_gradient: [f64; DOMAIN_AXES],
+    curvature: Option<RowCurvature>,
+}
+
+/// Builds the owned retained row from one borrowed evaluation.
+fn retained_row(
+    mapped: &[Mapped],
+    image: u32,
+    weight: f64,
+    robust: f64,
+    penalty_gn: &PenaltyGn,
+) -> JointRow {
+    let gn_present = penalty_gn.iter().flatten().any(|value| *value != 0.0);
+    let penalty = gn_present.then(|| {
+        let mut values =
+            Vec::with_capacity(mapped.len() * DOMAIN_AXES + JointRowPenalty::MATRIX);
+        for (_, _, _, axis) in mapped {
+            values.extend_from_slice(axis);
+        }
+        for row in penalty_gn {
+            values.extend_from_slice(row);
+        }
+        JointRowPenalty::from_flat(values, false, true)
+    });
+    JointRow {
+        columns: mapped
+            .iter()
+            .map(|(joint, derivative, _, _)| (*joint, *derivative))
+            .collect(),
+        image: Some(image),
+        residual_columns: Vec::new(),
+        weight,
+        robust_terms: mapped.iter().map(|(_, _, term, _)| *term).collect(),
+        robust,
+        penalty,
+        second: None,
+    }
+}
+
+impl NativeRow {
+    /// Owned row plus its optional curvature payload.
+    fn into_row(
+        self,
+        mapped: &[Mapped],
+        penalty_gn: &PenaltyGn,
+    ) -> (JointRow, Option<RowCurvature>) {
+        (
+            retained_row(mapped, self.image, self.weight, self.robust, penalty_gn),
+            self.curvature,
+        )
+    }
+
+    /// Owned operator row with the summary terms attached.
+    #[allow(dead_code)]
+    fn into_evaluated(self, mapped: &[Mapped], penalty_gn: &PenaltyGn) -> EvaluatedRow {
+        EvaluatedRow {
+            row: retained_row(mapped, self.image, self.weight, self.robust, penalty_gn),
+            curvature: self.curvature,
+            weight: self.sample_weight,
+            squared: self.squared,
+            contributor: self.contributor,
+            variance: self.variance,
+            penalty_value: self.penalty_value,
+            penalty_gradient: self.penalty_gradient,
+        }
+    }
+}
+
 /// One canonical native sample evaluated at a frozen state.
 ///
-/// The visitor hands the sample's retained joint row plus the already computed
-/// scalar summary terms, so a consumer can accumulate the original cost, right
-/// hand side and data diagonal without re-evaluating the model.
+/// Owned adapter for the streaming operator path; the sweep consumes the
+/// borrowed evaluation directly and only builds this row when rows are wanted.
+#[allow(dead_code)]
 pub(super) struct EvaluatedRow {
     pub(super) row: JointRow,
     /// Prediction and penalty second-order payload; present when the visit asked
@@ -183,6 +271,7 @@ pub(super) struct EvaluatedRow {
 /// Frozen row source: the immutable definition plus the `theta`/`sigma` it was
 /// frozen at. The source never reads the mutable problem's state, so trial or
 /// accepted-state mutation cannot change an existing operator.
+#[allow(dead_code)]
 pub(super) struct FrozenRows {
     definition: Arc<ComponentDefinition>,
     theta: Vec<f64>,
@@ -207,11 +296,8 @@ impl FrozenRows {
         self.definition.raw_len
     }
 
-    /// Evaluates every canonical native sample in realization/sample order and
-    /// hands it to `visitor` one row at a time. `curvature` also retains each
-    /// sample's prediction and penalty second-order payload. Returns `None` when
-    /// a sample's domain penalty is missing or non-finite, exactly as the sweep
-    /// rejects that state.
+    /// Owned operator visitor over the frozen snapshot.
+    #[allow(dead_code)]
     pub(super) fn visit(
         &self,
         curvature: bool,
@@ -220,22 +306,43 @@ impl FrozenRows {
         self.visit_from(0, curvature, visitor)
     }
 
-    /// [`Self::visit`] restricted to the canonical native suffix starting at
-    /// global sample `start`: rows before it are skipped without regenerating
-    /// their evaluation, so a cached prefix is never recomputed. Whole
-    /// realizations that precede `start` are skipped before any look or image
-    /// context is built; a realization straddling `start` builds its active
-    /// looks once and then skips its cached sample prefix.
+    /// Owned operator visitor restricted to the canonical native suffix starting
+    /// at global sample `start`.
+    #[allow(dead_code)]
     pub(super) fn visit_from(
         &self,
         start: usize,
         curvature: bool,
         visitor: &mut dyn FnMut(EvaluatedRow),
     ) -> Option<()> {
-        let theta = &self.theta;
-        let definition = &self.definition;
+        self.definition.visit_native(
+            &self.theta,
+            &self.sigma,
+            start,
+            &|| curvature,
+            &mut |mapped, penalty_gn, row| {
+                visitor(row.into_evaluated(mapped, penalty_gn));
+            },
+        )
+    }
+}
+
+impl ComponentDefinition {
+    /// Core native evaluator: borrows the definition and the `theta`/`sigma`
+    /// arrays, reuses one mapped-column scratch buffer, and hands each evaluated
+    /// sample to `visitor` without retaining a row. Rows before `start` are
+    /// skipped without regeneration; whole realizations that precede `start` are
+    /// skipped before any look or image context is built.
+    fn visit_native(
+        &self,
+        theta: &[f64],
+        sigma: &[f64],
+        start: usize,
+        curvature: &dyn Fn() -> bool,
+        visitor: &mut dyn FnMut(&[Mapped], &PenaltyGn, NativeRow),
+    ) -> Option<()> {
         let mut base = 0usize;
-        for block in &definition.realizations {
+        for block in &self.realizations {
             let count = block.problem.samples.len();
             let local_start = start.saturating_sub(base);
             if local_start >= count {
@@ -243,7 +350,7 @@ impl FrozenRows {
                 base += count;
                 continue;
             }
-            let family = &definition.families[block.family];
+            let family = &self.families[block.family];
             let coefficients = response_coefficients(block, theta);
             let active = active_looks(
                 block,
@@ -254,12 +361,14 @@ impl FrozenRows {
                 &coefficients,
             );
             let delta = Delta6::new(core::array::from_fn(|index| {
-                theta[definition.bodies[block.body].delta[index]]
+                theta[self.bodies[block.body].delta[index]]
             }))
             .ok()?;
-            let body = &definition.bodies[block.body];
+            let body = &self.bodies[block.body];
             let mut jac = Jac::default();
+            let mut mapped: Vec<Mapped> = Vec::new();
             for sample in block.problem.samples.iter().skip(local_start) {
+                let curvature = curvature();
                 let position = sample.image as usize;
                 let tag = &block.tags[position];
                 let nuisance = [
@@ -300,7 +409,7 @@ impl FrozenRows {
                     wb_b: libm::exp(log_b),
                     tone_clamp: active.tone_clamp,
                 };
-                let offset = definition.column_offset;
+                let offset = self.column_offset;
                 let columns = ColumnMap {
                     mode: None,
                     image: Some(offset + block.image[position][0]),
@@ -354,16 +463,16 @@ impl FrozenRows {
                 let squared = residual[0] * residual[0]
                     + residual[1] * residual[1]
                     + residual[2] * residual[2];
-                let contributor = contributor_index(&definition.contributors, tag.image.contributor);
-                let variance = libm::exp(2.0 * self.sigma[contributor]);
+                let contributor = contributor_index(&self.contributors, tag.image.contributor);
+                let variance = libm::exp(2.0 * sigma[contributor]);
                 let weight = sample.weight;
-                let alpha = (definition.options.fit.nu + 3.0)
-                    / (definition.options.fit.nu * variance + squared);
+                let alpha = (self.options.fit.nu + 3.0)
+                    / (self.options.fit.nu * variance + squared);
                 let contribution = weight * alpha;
                 let retain_curvature = prediction_curvature.is_some();
                 let mut raw_to_joint: Vec<(u32, u32)> = Vec::new();
                 let mut firmware_raw: Vec<(u32, u32)> = Vec::new();
-                let nu = definition.options.fit.nu;
+                let nu = self.options.fit.nu;
                 let q = nu * variance + squared;
                 let robust = if !evaluated.crossing && q > 0.0 && q.is_finite() {
                     weight * (-2.0 * (nu + 3.0) / (q * q))
@@ -375,10 +484,7 @@ impl FrozenRows {
                 let penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES] = penalty_values
                     .gn_hessian
                     .map(|row| row.map(|value| weight * value));
-                let mut joint_columns: Vec<(u32, [f64; 3])> = Vec::new();
-                let mut robust_terms: Vec<f64> = Vec::new();
-                let gn_present = penalty_gn.iter().flatten().any(|value| *value != 0.0);
-                let mut penalty_flat: Vec<f64> = Vec::new();
+                mapped.clear();
                 let mut firmware_tone = [0.0_f64; 3];
                 let mut firmware_gain = [0.0_f64; 3];
                 let mut firmware_tone_axis = [0.0_f64; DOMAIN_AXES];
@@ -401,8 +507,8 @@ impl FrozenRows {
                             *value += evaluated.axis_terms[index][axis];
                         }
                     }
-                    let joint = if column >= definition.column_offset {
-                        (column - definition.column_offset) as u32
+                    let joint = if column >= self.column_offset {
+                        (column - self.column_offset) as u32
                     } else if column < block.problem.layout.residual.end {
                         family.look_joint.get(column).copied().unwrap_or(u32::MAX)
                     } else if column >= block.problem.layout.response.start {
@@ -414,7 +520,7 @@ impl FrozenRows {
                     } else {
                         u32::MAX
                     };
-                    if joint == u32::MAX || joint as usize >= definition.dim {
+                    if joint == u32::MAX || joint as usize >= self.dim {
                         continue;
                     }
                     if retain_curvature {
@@ -423,33 +529,21 @@ impl FrozenRows {
                     let term = derivative[0] * residual[0]
                         + derivative[1] * residual[1]
                         + derivative[2] * residual[2];
-                    joint_columns.push((joint, *derivative));
-                    robust_terms.push(term);
-                    if gn_present {
-                        penalty_flat.extend_from_slice(&evaluated.axis_terms[index]);
-                    }
+                    mapped.push((joint, *derivative, term, evaluated.axis_terms[index]));
                 }
                 if let Some((_, range)) = family.firmware.iter().find(|(id, _)| *id == tag.firmware)
                 {
                     let tone_term = firmware_tone[0] * residual[0]
                         + firmware_tone[1] * residual[1]
                         + firmware_tone[2] * residual[2];
-                    joint_columns.push((range[0] as u32, firmware_tone));
-                    robust_terms.push(tone_term);
-                    if gn_present {
-                        penalty_flat.extend_from_slice(&firmware_tone_axis);
-                    }
+                    mapped.push((range[0] as u32, firmware_tone, tone_term, firmware_tone_axis));
                     if retain_curvature {
                         firmware_raw.push((family.layout.tone_c0 as u32, range[0] as u32));
                     }
                     let gain_term = firmware_gain[0] * residual[0]
                         + firmware_gain[1] * residual[1]
                         + firmware_gain[2] * residual[2];
-                    joint_columns.push((range[1] as u32, firmware_gain));
-                    robust_terms.push(gain_term);
-                    if gn_present {
-                        penalty_flat.extend_from_slice(&firmware_gain_axis);
-                    }
+                    mapped.push((range[1] as u32, firmware_gain, gain_term, firmware_gain_axis));
                     if retain_curvature {
                         for local in family.layout.g.start..gain_end {
                             firmware_raw.push((local as u32, range[1] as u32));
@@ -473,32 +567,22 @@ impl FrozenRows {
                     }),
                     None => None,
                 };
-                let penalty = gn_present.then(|| {
-                    penalty_flat.reserve(JointRowPenalty::MATRIX);
-                    for row in &penalty_gn {
-                        penalty_flat.extend_from_slice(row);
-                    }
-                    JointRowPenalty::from_flat(penalty_flat, false, true)
-                });
-                visitor(EvaluatedRow {
-                    row: JointRow {
-                        columns: joint_columns,
-                        image: Some(block.image_slot[position] as u32),
-                        residual_columns: Vec::new(),
+                visitor(
+                    &mapped,
+                    &penalty_gn,
+                    NativeRow {
+                        image: block.image_slot[position] as u32,
                         weight: contribution,
-                        robust_terms,
                         robust,
-                        penalty,
-                        second: None,
+                        sample_weight: weight,
+                        squared,
+                        contributor,
+                        variance,
+                        penalty_value: penalty_values.value,
+                        penalty_gradient,
+                        curvature: row_curvature,
                     },
-                    curvature: row_curvature,
-                    weight,
-                    squared,
-                    contributor,
-                    variance,
-                    penalty_value: penalty_values.value,
-                    penalty_gradient,
-                });
+                );
             }
             base += count;
         }
@@ -1019,6 +1103,7 @@ impl ComponentProblem {
     /// Freezes the current definition at `theta` and the problem's `sigma`.
     /// Created once per accepted linearization; the frozen source never reads
     /// later `theta`, `sigma` or recipe-feasibility mutations.
+    #[allow(dead_code)]
     pub(super) fn freeze_rows(&self, theta: &[f64]) -> FrozenRows {
         FrozenRows {
             definition: Arc::clone(&self.definition),
@@ -1145,16 +1230,17 @@ impl ComponentProblem {
     /// model; the trial path only needs the cost and the feasibility verdict.
     fn sweep(&self, theta: &[f64], rows_wanted: bool, skip_recipe: bool) -> Option<Sweep> {
         if !rows_wanted {
-            return self.sweep_inner(theta, false, skip_recipe, &mut |_, _| {});
+            return self.sweep_inner(theta, false, &|| false, skip_recipe, &mut |_, _| {});
         }
         let mut rows: Vec<JointRow> = Vec::new();
         let mut row_curvatures: Vec<RowCurvature> = Vec::new();
-        let mut sweep = self.sweep_with_rows(theta, skip_recipe, &mut |row, curvature| {
-            rows.push(row);
-            if let Some(curvature) = curvature {
-                row_curvatures.push(curvature);
-            }
-        })?;
+        let mut sweep =
+            self.sweep_with_rows(theta, skip_recipe, &|| true, &mut |row, curvature| {
+                rows.push(row);
+                if let Some(curvature) = curvature {
+                    row_curvatures.push(curvature);
+                }
+            })?;
         sweep.rows = rows;
         sweep.row_curvatures = row_curvatures;
         Some(sweep)
@@ -1162,20 +1248,24 @@ impl ComponentProblem {
 
     /// Summary sweep for the streaming passes: identical accumulation order to
     /// [`Self::linearize_at`], but every evaluated row is moved to `visitor`
-    /// instead of being retained in the returned [`Sweep`].
+    /// instead of being retained in the returned [`Sweep`]. Rows, `pairs` and the
+    /// operator summary are always retained; `curvature` only decides whether each
+    /// sample's analytic curvature payload is also computed and forwarded.
     pub(super) fn sweep_with_rows(
         &self,
         theta: &[f64],
         skip_recipe: bool,
+        curvature: &dyn Fn() -> bool,
         visitor: &mut dyn FnMut(JointRow, Option<RowCurvature>),
     ) -> Option<Sweep> {
-        self.sweep_inner(theta, true, skip_recipe, visitor)
+        self.sweep_inner(theta, true, curvature, skip_recipe, visitor)
     }
 
     fn sweep_inner(
         &self,
         theta: &[f64],
-        curvature: bool,
+        rows_wanted: bool,
+        curvature: &dyn Fn() -> bool,
         skip_recipe: bool,
         visitor: &mut dyn FnMut(JointRow, Option<RowCurvature>),
     ) -> Option<Sweep> {
@@ -1322,46 +1412,48 @@ impl ComponentProblem {
             }
         }
 
-        let frozen = self.freeze_rows(theta);
-        frozen.visit(curvature, &mut |evaluated| {
-            let weight = evaluated.weight;
-            let squared = evaluated.squared;
-            let variance = evaluated.variance;
-            let nu = self.options.fit.nu;
-            cost += weight
-                * (0.5 * (nu + 3.0) * libm::log1p(squared / (nu * variance))
-                    + 1.5 * libm::log(variance)
-                    + evaluated.penalty_value);
-            if curvature {
-                pairs[evaluated.contributor].push((weight, squared));
-            }
-            let contribution = evaluated.row.weight;
-            for (position, (joint, derivative)) in evaluated.row.columns.iter().enumerate() {
-                let joint = *joint as usize;
-                data_diagonal[joint] += contribution
-                    * (derivative[0] * derivative[0]
-                        + derivative[1] * derivative[1]
-                        + derivative[2] * derivative[2]);
-                let mut penalty_term = 0.0;
-                if let Some(payload) = evaluated.row.penalty.as_ref()
-                    && let Some(gn) = payload.gn()
-                {
-                    let axis = payload.axis(position);
+        self.definition.visit_native(
+            theta,
+            &self.sigma,
+            0,
+            &|| rows_wanted && curvature(),
+            &mut |mapped, penalty_gn, row| {
+                let weight = row.sample_weight;
+                let squared = row.squared;
+                let variance = row.variance;
+                let nu = self.options.fit.nu;
+                cost += weight
+                    * (0.5 * (nu + 3.0) * libm::log1p(squared / (nu * variance))
+                        + 1.5 * libm::log(variance)
+                        + row.penalty_value);
+                if rows_wanted {
+                    pairs[row.contributor].push((weight, squared));
+                }
+                let contribution = row.weight;
+                for (joint, derivative, term, axis) in mapped {
+                    let joint = *joint as usize;
+                    data_diagonal[joint] += contribution
+                        * (derivative[0] * derivative[0]
+                            + derivative[1] * derivative[1]
+                            + derivative[2] * derivative[2]);
+                    let mut penalty_term = 0.0;
                     for (a, left) in axis.iter().enumerate() {
                         if *left == 0.0 {
                             continue;
                         }
-                        penalty_term += evaluated.penalty_gradient[a] * left;
+                        penalty_term += row.penalty_gradient[a] * left;
                         for (b, right) in axis.iter().enumerate() {
-                            data_diagonal[joint] += gn[a * DOMAIN_AXES + b] * left * right;
+                            data_diagonal[joint] += penalty_gn[a][b] * left * right;
                         }
                     }
+                    gradient[joint] += contribution * term + penalty_term;
                 }
-                gradient[joint] +=
-                    contribution * evaluated.row.robust_terms[position] + penalty_term;
-            }
-            visitor(evaluated.row, evaluated.curvature);
-        })?;
+                if rows_wanted {
+                    let (joint_row, row_curvature) = row.into_row(mapped, penalty_gn);
+                    visitor(joint_row, row_curvature);
+                }
+            },
+        )?;
 
         // When `skip_recipe` is set, the accepted point's recipe rows were
         // feasible and no recipe input moved, so the trial keeps that verdict.
@@ -1517,7 +1609,7 @@ impl ComponentProblem {
         for (index, value) in gradient.iter().enumerate() {
             rhs[index] = -*value;
         }
-        if !curvature
+        if !rows_wanted
             && fixed
                 .iter()
                 .chain(&floor)
@@ -1529,7 +1621,7 @@ impl ComponentProblem {
             // linear model assembly would.
             return None;
         }
-        if curvature && theta == self.theta.as_slice() {
+        if rows_wanted && theta == self.theta.as_slice() {
             self.recipe_checked.set(true);
         }
         Some(Sweep {
