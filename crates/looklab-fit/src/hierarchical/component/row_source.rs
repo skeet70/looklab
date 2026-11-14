@@ -131,6 +131,18 @@ impl JointRowSource for ComponentRowSource {
         self.visit_full(false, &mut |row, _| visitor(row))
     }
 
+    fn visit_image(
+        &self,
+        image: u32,
+        visitor: &mut dyn FnMut(&JointRow),
+    ) -> Result<(), SolveFailure> {
+        self.visit_full(false, &mut |row, _| {
+            if row.image == Some(image) {
+                visitor(row);
+            }
+        })
+    }
+
     fn row_count(&self) -> usize {
         self.stats.get().native_rows
     }

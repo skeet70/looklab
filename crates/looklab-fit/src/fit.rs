@@ -8713,11 +8713,21 @@ pub(crate) struct JointModelParts {
 /// Source of joint rows for a streamed component.
 ///
 /// The provider visits rows in their canonical realization/sample order and reports a
-/// [`SolveFailure`] when its backing cache cannot supply one. [`JointModel`] turns that
-/// failure into nonfinite operator output; it never substitutes zero rows.
+/// [`SolveFailure`] when its backing cache cannot supply one. Row operators turn that
+/// failure into nonfinite output; Schur construction and the solve return it. Neither
+/// path substitutes zero rows.
 pub(crate) trait JointRowSource {
     /// Visits every row in the order the retained path would.
     fn visit(&self, visitor: &mut dyn FnMut(&JointRow)) -> Result<(), SolveFailure>;
+    /// Visits only the rows assigned to `image`, in their original order.
+    ///
+    /// Compact residual coupling queries one image at a time; a provider must filter its
+    /// own rows rather than requiring the caller to scan them all.
+    fn visit_image(
+        &self,
+        image: u32,
+        visitor: &mut dyn FnMut(&JointRow),
+    ) -> Result<(), SolveFailure>;
     /// Number of rows the provider will visit.
     fn row_count(&self) -> usize;
 }
@@ -9538,8 +9548,10 @@ impl<'a> JointModel<'a> {
         }
     }
 
-    /// Compact residual couplings still read retained rows; streamed components
-    /// carry their free residual coordinates in the explicit outer space instead.
+    /// Compact residual couplings dispatch to the provider, but the residual block still
+    /// has retained-row consumers (`residual_samples` operators and the diagonal); streamed
+    /// components carry their free residual coordinates in the explicit outer space until
+    /// those are migrated.
     pub(crate) fn set_row_source(
         &mut self,
         source: Rc<dyn JointRowSource>,
@@ -10231,10 +10243,15 @@ impl JointSolve {
         let k = model.border_count;
         let nr = model.residual_count;
         let res = model.residual_start;
-        let mut rows_by_image: Vec<Vec<usize>> = vec![Vec::new(); model.images.len()];
-        for (index, row) in model.rows.iter().enumerate() {
-            if let Some(slot) = row.image {
-                rows_by_image[slot as usize].push(index);
+        // Retained rows keep the per-image index; a streamed source answers image
+        // queries directly and must not materialize an expanded row index.
+        let mut rows_by_image: Vec<Vec<usize>> = Vec::new();
+        if model.row_source.is_none() {
+            rows_by_image = vec![Vec::new(); model.images.len()];
+            for (index, row) in model.rows.iter().enumerate() {
+                if let Some(slot) = row.image {
+                    rows_by_image[slot as usize].push(index);
+                }
             }
         }
         let mut image_factor = Vec::with_capacity(model.images.len());
@@ -10315,9 +10332,9 @@ impl JointSolve {
         let mut border_residual = vec![0.0_f64; nr * k];
         if nr > 0 && k > 0 {
             let robust = if model.robust { 1.0 } else { 0.0 };
-            for row in &model.rows {
+            model.visit_rows(&mut |row| {
                 if row.residual_columns.is_empty() {
-                    continue;
+                    return;
                 }
                 let penalty = row.penalty.as_ref();
                 let exact = penalty.and_then(|penalty| penalty.exact());
@@ -10341,16 +10358,31 @@ impl JointSolve {
                             + curvature;
                     }
                 }
-            }
+            })?;
             let mut coupling = Vec::new();
             let mut values = vec![0.0_f64; model.image_width.max(1)];
             for index in 0..model.images.len() {
                 let m = model.images[index].len();
-                if m == 0 || rows_by_image[index].is_empty() {
+                if m == 0 {
                     continue;
                 }
-                coupling.resize(m * nr, 0.0);
-                image_residual_coupling(model, &rows_by_image[index], index, &mut coupling);
+                let matched = match &model.row_source {
+                    Some(source) => {
+                        coupling.resize(m * nr, 0.0);
+                        image_residual_coupling_source(model, source.as_ref(), index, &mut coupling)?
+                    }
+                    None => {
+                        if rows_by_image[index].is_empty() {
+                            continue;
+                        }
+                        coupling.resize(m * nr, 0.0);
+                        image_residual_coupling(model, &rows_by_image[index], index, &mut coupling);
+                        rows_by_image[index].len()
+                    }
+                };
+                if matched == 0 {
+                    continue;
+                }
                 for local in 0..nr {
                     for row in 0..m {
                         values[row] = coupling[row * nr + local];
@@ -10397,7 +10429,7 @@ impl JointSolve {
                 }
             }
         }
-        image_residual_product(model, &image_value, &mut residual_rhs, -1.0);
+        image_residual_product(model, &image_value, &mut residual_rhs, -1.0)?;
         let reduced_border = border_rhs.clone();
         if k > 0 {
             solve_in_place(&border_factor, k, &mut border_rhs);
@@ -10668,7 +10700,10 @@ impl JointSolve {
                 scratch.image[base + row] = value;
             }
         }
-        residual_image_product(model, v_residual, scratch.image, 1.0);
+        if residual_image_product(model, v_residual, scratch.image, 1.0).is_err() {
+            out.fill(f64::NAN);
+            return;
+        }
         for (index, globals_of_image) in model.images.iter().enumerate() {
             let m = globals_of_image.len();
             if m == 0 {
@@ -10697,7 +10732,9 @@ impl JointSolve {
                 }
             }
         }
-        image_residual_product(model, scratch.image, &mut out[res..res + nr], -1.0);
+        if image_residual_product(model, scratch.image, &mut out[res..res + nr], -1.0).is_err() {
+            out.fill(f64::NAN);
+        }
     }
 
     /// The reduced Schur operator over the outer and residual coordinates.
@@ -11019,7 +11056,7 @@ impl JointSolve {
                 scratch.image[base + row] = value;
             }
         }
-        residual_image_product(model, &x[q..], scratch.image, -1.0);
+        residual_image_product(model, &x[q..], scratch.image, -1.0)?;
         for (index, globals_of_image) in model.images.iter().enumerate() {
             let m = globals_of_image.len();
             if m == 0 {
@@ -11134,6 +11171,40 @@ impl JointSolve {
     }
 }
 
+/// Adds one row's `B_ur` entries for `slot` to `out`, `m × nr`, row-major.
+fn accumulate_image_residual_coupling(
+    model: &JointModel<'_>,
+    row: &JointRow,
+    slot: usize,
+    robust: f64,
+    out: &mut [f64],
+) {
+    let nr = model.residual_count;
+    if row.residual_columns.is_empty() {
+        return;
+    }
+    let penalty = row.penalty.as_ref();
+    let exact = penalty.and_then(|penalty| penalty.exact());
+    for (position, (joint, derivative)) in row.columns.iter().enumerate() {
+        if model.joint_image[*joint as usize] != slot as u32 {
+            continue;
+        }
+        let local = model.joint_local[*joint as usize] as usize;
+        for (residual_local, residual_derivative, residual_robust, residual_axis) in
+            &row.residual_columns
+        {
+            let mut curvature = 0.0;
+            if let (Some(exact), Some(payload)) = (exact, penalty) {
+                curvature = penalty_pair_flat(exact, payload.axis(position), residual_axis);
+            }
+            out[local * nr + *residual_local as usize] += row.weight
+                * dot3(*derivative, *residual_derivative)
+                + robust * row.robust * row.robust_terms[position] * residual_robust
+                + curvature;
+        }
+    }
+}
+
 /// `B_ur` for one image over the given retained rows, `m × nr`, row-major.
 fn image_residual_coupling(model: &JointModel<'_>, rows: &[usize], slot: usize, out: &mut [f64]) {
     let nr = model.residual_count;
@@ -11144,51 +11215,56 @@ fn image_residual_coupling(model: &JointModel<'_>, rows: &[usize], slot: usize, 
     }
     let robust = if model.robust { 1.0 } else { 0.0 };
     for &index in rows {
-        let row = &model.rows[index];
-        if row.residual_columns.is_empty() {
-            continue;
-        }
-        let penalty = row.penalty.as_ref();
-        let exact = penalty.and_then(|penalty| penalty.exact());
-        for (position, (joint, derivative)) in row.columns.iter().enumerate() {
-            if model.joint_image[*joint as usize] != slot as u32 {
-                continue;
-            }
-            let local = model.joint_local[*joint as usize] as usize;
-            for (residual_local, residual_derivative, residual_robust, residual_axis) in
-                &row.residual_columns
-            {
-                let mut curvature = 0.0;
-                if let (Some(exact), Some(payload)) = (exact, penalty) {
-                    curvature = penalty_pair_flat(exact, payload.axis(position), residual_axis);
-                }
-                out[local * nr + *residual_local as usize] += row.weight
-                    * dot3(*derivative, *residual_derivative)
-                    + robust * row.robust * row.robust_terms[position] * residual_robust
-                    + curvature;
-            }
-        }
+        accumulate_image_residual_coupling(model, &model.rows[index], slot, robust, out);
     }
 }
 
+/// `B_ur` for one image over a streamed source, `m × nr`, row-major.
+///
+/// Returns the number of rows the source matched so an image with no rows keeps the
+/// retained path's skip semantics without materializing an index copy.
+fn image_residual_coupling_source(
+    model: &JointModel<'_>,
+    source: &dyn JointRowSource,
+    slot: usize,
+    out: &mut [f64],
+) -> Result<usize, SolveFailure> {
+    let nr = model.residual_count;
+    let m = model.images[slot].len();
+    out.fill(0.0);
+    if nr == 0 || m == 0 {
+        return Ok(0);
+    }
+    let robust = if model.robust { 1.0 } else { 0.0 };
+    let mut matched = 0usize;
+    source.visit_image(slot as u32, &mut |row| {
+        matched += 1;
+        accumulate_image_residual_coupling(model, row, slot, robust, out);
+    })?;
+    Ok(matched)
+}
+
 /// `B_ur v` added to the per-image values, scaled by `sign`.
+///
+/// A source failure poisons the whole image output with NaN; it never leaves a partial
+/// product for the caller to consume.
 fn residual_image_product(
     model: &JointModel<'_>,
     v_residual: &[f64],
     image: &mut [f64],
     sign: f64,
-) {
+) -> Result<(), SolveFailure> {
     let nr = model.residual_count;
     if nr == 0 {
-        return;
+        return Ok(());
     }
     let width = model.image_width.max(1);
     let robust = if model.robust { 1.0 } else { 0.0 };
-    for row in &model.rows {
+    let result = model.visit_rows(&mut |row| {
         if row.residual_columns.is_empty() {
-            continue;
+            return;
         }
-        let Some(slot) = row.image else { continue };
+        let Some(slot) = row.image else { return };
         let penalty = row.penalty.as_ref();
         let exact = penalty.and_then(|penalty| penalty.exact());
         let mut projected = [0.0_f64; 3];
@@ -11219,27 +11295,35 @@ fn residual_image_product(
                     + robust * row.robust * row.robust_terms[position] * residual_robust
                     + curvature);
         }
+    });
+    if let Err(error) = result {
+        image.fill(f64::NAN);
+        return Err(error);
     }
+    Ok(())
 }
 
 /// `B_ru w` added to the residual output, scaled by `sign`.
+///
+/// A source failure poisons the whole residual output with NaN; it never leaves a partial
+/// product for the caller to consume.
 fn image_residual_product(
     model: &JointModel<'_>,
     image: &[f64],
     out_residual: &mut [f64],
     sign: f64,
-) {
+) -> Result<(), SolveFailure> {
     let nr = model.residual_count;
     if nr == 0 {
-        return;
+        return Ok(());
     }
     let width = model.image_width.max(1);
     let robust = if model.robust { 1.0 } else { 0.0 };
-    for row in &model.rows {
+    let result = model.visit_rows(&mut |row| {
         if row.residual_columns.is_empty() {
-            continue;
+            return;
         }
-        let Some(slot) = row.image else { continue };
+        let Some(slot) = row.image else { return };
         let penalty = row.penalty.as_ref();
         let exact = penalty.and_then(|penalty| penalty.exact());
         let base = slot as usize * width;
@@ -11273,7 +11357,12 @@ fn image_residual_product(
                     + robust * row.robust * robust_term * robust_projection
                     + curvature);
         }
+    });
+    if let Err(error) = result {
+        out_residual.fill(f64::NAN);
+        return Err(error);
     }
+    Ok(())
 }
 
 struct JointSolution {
