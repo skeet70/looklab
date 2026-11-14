@@ -12109,9 +12109,7 @@ impl ResidualMask {
         Self::from_support(&residual_support(samples))
     }
 
-    /// The mask carried by a streamed pass, or the sample-derived mask for a
-    /// retaining pass. The streamed support is accumulated from the same selected
-    /// samples and nodes as `from_samples`, so both paths agree.
+    /// Borrow frozen support decisions; retaining passes derive them from their samples.
     fn from_pass(pass: &PassOutput) -> std::borrow::Cow<'_, Self> {
         match pass.source.as_deref() {
             Some(source) => match source.residual_mask() {
@@ -17613,17 +17611,6 @@ mod analytic_oracle_tests {
                     assert_eq!(model.globals, reference.globals);
                     assert_eq!(bits(&model.rhs), bits(&reference.rhs));
                     let source = pass.source.as_ref().expect("source");
-                    assert_eq!(
-                        source
-                            .residual_support()
-                            .iter()
-                            .map(|value| value.to_bits())
-                            .collect::<Vec<_>>(),
-                        residual_support(&reference_pass.residual_samples)
-                            .iter()
-                            .map(|value| value.to_bits())
-                            .collect::<Vec<_>>()
-                    );
                     let before = source.stats();
                     assert!(before.cache_bytes <= budget);
                     if budget == 0 {

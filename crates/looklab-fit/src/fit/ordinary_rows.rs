@@ -99,7 +99,6 @@ pub(crate) struct OrdinaryRows {
     samples: Vec<usize>,
     image_samples: Vec<Vec<usize>>,
     diagonal: Vec<f64>,
-    support: Vec<f64>,
     mask: Option<ResidualMask>,
     budget: Arc<DerivativeBudget>,
     cache: RefCell<Option<BoundCache>>,
@@ -127,7 +126,6 @@ impl OrdinaryRows {
             samples,
             image_samples,
             diagonal,
-            support,
             mask,
             budget,
             cache: RefCell::new(None),
@@ -145,10 +143,6 @@ impl OrdinaryRows {
 
     pub(super) fn diagonal(&self) -> &[f64] {
         &self.diagonal
-    }
-
-    pub(super) fn residual_support(&self) -> &[f64] {
-        &self.support
     }
 
     pub(super) fn residual_mask(&self) -> Option<&ResidualMask> {

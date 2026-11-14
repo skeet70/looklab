@@ -42,10 +42,7 @@ impl DerivativeBudget {
     }
 }
 
-/// Reserve the requested storage before allocating it, then reconcile the
-/// allocator's actual capacity against the reservation. Returns the allocation
-/// and its admitted bytes, or drops the allocation and releases its reservation
-/// when the actual capacity cannot be covered.
+/// The quota covers owned `Vec` capacity, not just its requested length.
 fn reserve_vec<T>(budget: &DerivativeBudget, capacity: usize) -> Option<(Vec<T>, usize)> {
     let requested = capacity.checked_mul(core::mem::size_of::<T>())?;
     if !budget.reserve(requested) {
@@ -188,8 +185,6 @@ impl<T: HeapBytes> RowCache<T> {
         true
     }
 
-    /// Every block but the last holds exactly `BLOCK_ROWS` rows; a short block
-    /// is terminal and seals the cache, so ordinal division addresses it.
     pub(crate) fn get(&self, ordinal: usize) -> Option<&T> {
         self.blocks
             .get(ordinal / BLOCK_ROWS)?
