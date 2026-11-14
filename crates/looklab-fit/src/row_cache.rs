@@ -42,6 +42,29 @@ impl DerivativeBudget {
     }
 }
 
+/// Reserve the requested storage before allocating it, then reconcile the
+/// allocator's actual capacity against the reservation. Returns the allocation
+/// and its admitted bytes, or drops the allocation and releases its reservation
+/// when the actual capacity cannot be covered.
+fn reserve_vec<T>(budget: &DerivativeBudget, capacity: usize) -> Option<(Vec<T>, usize)> {
+    let requested = capacity.checked_mul(core::mem::size_of::<T>())?;
+    if !budget.reserve(requested) {
+        return None;
+    }
+    let vec = Vec::with_capacity(capacity);
+    let actual = vec.capacity() * core::mem::size_of::<T>();
+    if actual > requested {
+        if !budget.reserve(actual - requested) {
+            drop(vec);
+            budget.release(requested);
+            return None;
+        }
+    } else {
+        budget.release(requested - actual);
+    }
+    Some((vec, actual))
+}
+
 /// Owned heap capacities beyond the inline record, excluding allocator overhead.
 /// Capacities must stay fixed while a record is cached.
 pub(crate) trait HeapBytes {
@@ -75,9 +98,7 @@ impl<T: HeapBytes> RowCache<T> {
         );
         let maximum_rows = total_rows.min(budget.remaining() / core::mem::size_of::<T>());
         let maximum_blocks = maximum_rows.div_ceil(BLOCK_ROWS);
-        let blocks = Vec::with_capacity(maximum_blocks);
-        let bytes = blocks.capacity() * core::mem::size_of::<Block<T>>();
-        if !budget.reserve(bytes) {
+        let Some((blocks, bytes)) = reserve_vec(&budget, maximum_blocks) else {
             return Self {
                 blocks: Vec::new(),
                 budget,
@@ -86,7 +107,7 @@ impl<T: HeapBytes> RowCache<T> {
                 total_rows,
                 sealed: true,
             };
-        }
+        };
         Self {
             blocks,
             budget,
@@ -102,7 +123,7 @@ impl<T: HeapBytes> RowCache<T> {
             return;
         }
         let heap = row.heap_bytes();
-        let Some(remaining) = self.budget.remaining().checked_sub(heap) else {
+        let Some(available) = self.budget.remaining().checked_sub(heap) else {
             self.sealed = true;
             return;
         };
@@ -110,20 +131,34 @@ impl<T: HeapBytes> RowCache<T> {
             block.rows.len() == BLOCK_ROWS || block.rows.len() == block.rows.capacity()
         });
         if full {
+            // `get` addresses rows through whole blocks, so a short block may
+            // only ever be terminal: seal instead of appending past it.
+            if self
+                .blocks
+                .last()
+                .is_some_and(|block| block.rows.len() != BLOCK_ROWS)
+            {
+                self.sealed = true;
+                return;
+            }
             if self.blocks.len() == self.blocks.capacity() {
                 self.sealed = true;
                 return;
             }
             let capacity = BLOCK_ROWS
                 .min(self.total_rows - self.rows)
-                .min(remaining / core::mem::size_of::<T>());
+                .min(available / core::mem::size_of::<T>());
             if capacity == 0 {
                 self.sealed = true;
                 return;
             }
-            let rows = Vec::with_capacity(capacity);
-            let allocation = rows.capacity() * core::mem::size_of::<T>();
-            if allocation > remaining || !self.budget.reserve(allocation + heap) {
+            let Some((rows, allocation)) = reserve_vec(&self.budget, capacity) else {
+                self.sealed = true;
+                return;
+            };
+            if !self.budget.reserve(heap) {
+                drop(rows);
+                self.budget.release(allocation);
                 self.sealed = true;
                 return;
             }
@@ -153,6 +188,8 @@ impl<T: HeapBytes> RowCache<T> {
         true
     }
 
+    /// Every block but the last holds exactly `BLOCK_ROWS` rows; a short block
+    /// is terminal and seals the cache, so ordinal division addresses it.
     pub(crate) fn get(&self, ordinal: usize) -> Option<&T> {
         self.blocks
             .get(ordinal / BLOCK_ROWS)?
@@ -305,5 +342,51 @@ mod tests {
         drop(replacement);
         drop(second);
         assert_eq!(budget.remaining(), 8192);
+    }
+
+    #[test]
+    fn released_quota_never_appends_past_a_short_block() {
+        let limit = 8192;
+        let budget = Arc::new(DerivativeBudget::new(limit));
+        // Both directories are admitted while the allowance is whole, so the
+        // short cache keeps room for several blocks.
+        let mut short = RowCache::with_budget(Arc::clone(&budget), 65);
+        let mut hog = RowCache::with_budget(Arc::clone(&budget), 65);
+        hog.push(Row {
+            id: 0,
+            heap: Vec::with_capacity(6500),
+        });
+        // Only a short first block fits now; `short` admits its first row there.
+        short.push(Row {
+            id: 0,
+            heap: Vec::new(),
+        });
+        assert!(budget.remaining() < BLOCK_ROWS * core::mem::size_of::<Row>());
+        assert_eq!(
+            budget.used.load(Ordering::Relaxed),
+            short.bytes() + hog.bytes()
+        );
+        drop(hog);
+        assert_eq!(budget.remaining(), limit - short.bytes());
+        assert!(budget.remaining() >= BLOCK_ROWS * core::mem::size_of::<Row>());
+        for id in 1..short.total_rows() {
+            short.push(Row {
+                id,
+                heap: Vec::new(),
+            });
+            assert_eq!(short.bytes(), owned_bytes(&short));
+            assert!(short.bytes() <= limit);
+        }
+        let len = short.len();
+        // The short block stays terminal: the cache seals there instead of
+        // appending a block that `get` cannot address.
+        assert!(len < short.total_rows());
+        assert_eq!(identities(&short), (0..len).collect::<Vec<_>>());
+        for ordinal in 0..len {
+            assert_eq!(short.get(ordinal).map(|row| row.id), Some(ordinal));
+        }
+        assert!(short.get(len).is_none());
+        drop(short);
+        assert_eq!(budget.remaining(), limit);
     }
 }
