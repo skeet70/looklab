@@ -1062,15 +1062,8 @@ impl Problem {
                 return infeasible_pass(output);
             }
         }
-        let Some(first_image) = self.samples.first().map(|sample| sample.image as usize) else {
-            return output;
-        };
-        let mut current_image = first_image;
-        let mut current_look: Cow<'_, Look> =
-            match self.effective_look(params, &base, first_image) {
-                Ok(look) => look,
-                Err(_) => return infeasible_pass(output),
-            };
+        let mut current_image = None;
+        let mut current_look: Cow<'_, Look> = Cow::Borrowed(&base);
         let mut jac = Jac::default();
         let contexts: Vec<(ImageCtx, ColumnMap)> = self
             .images
@@ -1117,14 +1110,14 @@ impl Problem {
             columns.second = false;
             columns.curvature =
                 retain_rows && is_hessian && matches!(curvature, CurvatureMode::Analytic);
-            if current_image != image {
+            if current_image != Some(image) {
                 // Free the previous image's template before evaluating the next.
                 drop(current_look);
                 current_look = match self.effective_look(params, &base, image) {
                     Ok(look) => look,
                     Err(_) => return infeasible_pass(output),
                 };
-                current_image = image;
+                current_image = Some(image);
             }
             let look: &Look = current_look.as_ref();
             let terms: &[ResponseTerm] = if active.response {
