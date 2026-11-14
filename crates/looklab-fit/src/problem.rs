@@ -506,6 +506,11 @@ pub(crate) struct FrozenRow {
     pub residual: Option<ResidualSample>,
 }
 
+enum PassSink<'a> {
+    Rows(&'a mut dyn FnMut(FrozenRow)),
+    Residual(&'a mut dyn FnMut(usize, ResidualSample)),
+}
+
 /// Immutable per-pass row configuration shared by the live summary and the frozen source.
 #[derive(Clone, Copy)]
 struct RowConfig<'a> {
@@ -1634,7 +1639,7 @@ impl Problem {
             retain_rows,
             all_rows,
             CurvatureMode::GaussNewton,
-            Some(sink),
+            Some(PassSink::Rows(sink)),
         )
     }
 
@@ -1666,7 +1671,35 @@ impl Problem {
             true,
             matches!(rows, HessianRows::All),
             CurvatureMode::Analytic,
-            Some(sink),
+            Some(PassSink::Rows(sink)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pass_with_residual_sink(
+        &self,
+        params: &Params,
+        active: ActiveColumns,
+        blocks: &mut [BlockAcc],
+        want_residuals: bool,
+        want_per_image: bool,
+        neutral_only: bool,
+        intents: IntentFilter,
+        all_rows: bool,
+        sink: &mut dyn FnMut(usize, ResidualSample),
+    ) -> PassOutput {
+        self.pass_inner(
+            params,
+            active,
+            blocks,
+            want_residuals,
+            want_per_image,
+            neutral_only,
+            intents,
+            false,
+            all_rows,
+            CurvatureMode::GaussNewton,
+            Some(PassSink::Residual(sink)),
         )
     }
 
@@ -1683,7 +1716,7 @@ impl Problem {
         retain_rows: bool,
         all_rows: bool,
         curvature: CurvatureMode,
-        mut sink: Option<&mut dyn FnMut(FrozenRow)>,
+        mut sink: Option<PassSink<'_>>,
     ) -> PassOutput {
         let base = params.look();
         let slope = self.tone_slope(params);
@@ -1956,21 +1989,28 @@ impl Problem {
                     );
                 }
             }
-            if let Some(callback) = sink.as_mut() {
-                let callback: &mut dyn FnMut(FrozenRow) = &mut **callback;
-                if let Some(row) = evaluated.row {
-                    callback(FrozenRow {
-                        sample_index: index,
-                        row,
-                        residual: evaluated.residual_sample,
-                    });
+            match sink.as_mut() {
+                Some(PassSink::Rows(callback)) => {
+                    if let Some(row) = evaluated.row {
+                        callback(FrozenRow {
+                            sample_index: index,
+                            row,
+                            residual: evaluated.residual_sample,
+                        });
+                    }
                 }
-            } else {
-                if let Some(row) = evaluated.row {
-                    output.coupled_rows.push(row);
+                Some(PassSink::Residual(callback)) => {
+                    if let Some(residual) = evaluated.residual_sample {
+                        callback(index, residual);
+                    }
                 }
-                if let Some(residual) = evaluated.residual_sample {
-                    output.residual_samples.push(residual);
+                None => {
+                    if let Some(row) = evaluated.row {
+                        output.coupled_rows.push(row);
+                    }
+                    if let Some(residual) = evaluated.residual_sample {
+                        output.residual_samples.push(residual);
+                    }
                 }
             }
         }
@@ -2020,6 +2060,27 @@ impl Problem {
             want_residual: blocks.iter().any(|block| block.kind == BlockKind::Residual),
         }
     }
+
+    pub fn freeze_residual_rows(
+        &self,
+        params: &Params,
+        active: ActiveColumns,
+        neutral_only: bool,
+        intents: IntentFilter,
+        rows: HessianRows,
+    ) -> FrozenProblemRows {
+        FrozenProblemRows {
+            definition: Arc::clone(&self.definition),
+            params: params.clone(),
+            active,
+            retained_columns: Vec::new(),
+            neutral_only,
+            intents,
+            rows,
+            curvature: CurvatureMode::GaussNewton,
+            want_residual: true,
+        }
+    }
 }
 
 /// Frozen row source: the shared immutable definition, one `Params` clone and the
@@ -2045,6 +2106,32 @@ impl FrozenProblemRows {
         curvature_payload: bool,
         visitor: &mut dyn FnMut(FrozenRow) -> Option<()>,
     ) -> Option<()> {
+        self.try_visit_evaluated(samples, true, curvature_payload, &mut |sample_index, evaluated| {
+            visitor(FrozenRow {
+                sample_index,
+                row: evaluated.row?,
+                residual: evaluated.residual_sample,
+            })
+        })
+    }
+
+    pub fn try_visit_residual_samples(
+        &self,
+        samples: &[usize],
+        visitor: &mut dyn FnMut(usize, ResidualSample) -> Option<()>,
+    ) -> Option<()> {
+        self.try_visit_evaluated(samples, false, false, &mut |sample_index, evaluated| {
+            visitor(sample_index, evaluated.residual_sample?)
+        })
+    }
+
+    fn try_visit_evaluated(
+        &self,
+        samples: &[usize],
+        retain_rows: bool,
+        curvature_payload: bool,
+        visitor: &mut dyn FnMut(usize, EvaluatedRow) -> Option<()>,
+    ) -> Option<()> {
         let base = self.params.look();
         let slope = self.definition.tone_slope(&self.params);
         let clip_slope = self.params.clip_slope();
@@ -2059,7 +2146,7 @@ impl FrozenProblemRows {
                 retained_columns: self.retained_columns.as_slice(),
                 curvature: self.curvature,
                 curvature_payload,
-                retain_rows: true,
+                retain_rows,
                 want_residual: self.want_residual,
                 needs_jacobian: true,
                 all_rows: matches!(self.rows, HessianRows::All),
@@ -2080,16 +2167,7 @@ impl FrozenProblemRows {
             if !evaluated.is_hessian || !evaluated.usable {
                 return None;
             }
-            let row = evaluated.row?;
-            if visitor(FrozenRow {
-                sample_index,
-                row,
-                residual: evaluated.residual_sample,
-            })
-            .is_none()
-            {
-                return None;
-            }
+            visitor(sample_index, evaluated)?;
         }
         Some(())
     }
