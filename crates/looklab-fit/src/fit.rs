@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Staged Gauss-Newton/Levenberg-Marquardt with block solves and per-stage GCV.
 
+use std::rc::Rc;
+
 use looklab_model::basis::{CORE_TERMS, RESIDUAL_COEFS, S_COEFS, TONE_COEFS, VOLUME_COEFS};
 use looklab_model::domain_penalty::DOMAIN_AXES;
 use looklab_model::realization::{
@@ -8688,9 +8690,289 @@ pub(crate) struct JointModelParts {
     pub second: bool,
 }
 
+/// Source of joint rows for a streamed component.
+///
+/// The provider visits rows in their canonical realization/sample order and reports a
+/// [`SolveFailure`] when its backing cache cannot supply one. [`JointModel`] turns that
+/// failure into nonfinite operator output; it never substitutes zero rows.
+pub(crate) trait JointRowSource {
+    /// Visits every row in the order the retained path would.
+    fn visit(&self, visitor: &mut dyn FnMut(&JointRow)) -> Result<(), SolveFailure>;
+    /// Number of rows the provider will visit.
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Incremental accumulation of the row-dependent image/border Schur blocks.
+///
+/// This owns only the parameter-space matrices and the joint-to-image maps. Rows are
+/// folded in one at a time by [`Self::push`], so a streamed producer never has to retain
+/// them. [`JointModelParts::into_model`] runs the same accumulator over retained rows.
+pub(crate) struct JointRowAccumulator {
+    image_outer: Vec<Vec<f64>>,
+    image_border: Vec<Vec<f64>>,
+    image_data: Vec<Vec<f64>>,
+    outer_border: Vec<f64>,
+    border_data: Vec<f64>,
+    joint_image: Vec<u32>,
+    joint_local: Vec<u32>,
+    image_widths: Vec<usize>,
+    outer_count: usize,
+    border_count: usize,
+    dim: usize,
+    row_outer: Vec<(usize, [f64; 3], f64, usize)>,
+    row_border: Vec<(usize, [f64; 3], f64, usize)>,
+    row_image: Vec<(usize, [f64; 3], f64, usize)>,
+}
+
+impl JointRowAccumulator {
+    /// Allocates the parameter-space blocks for `images` and maps their joint indices.
+    pub(crate) fn new(
+        images: &[Vec<usize>],
+        dim: usize,
+        outer_count: usize,
+        border_count: usize,
+    ) -> Result<Self, SolveFailure> {
+        let image_total: usize = images.iter().map(Vec::len).sum();
+        if outer_count + border_count + image_total != dim {
+            eprintln!("into_model check failed");
+            return Err(SolveFailure::Nonfinite);
+        }
+        let mut seen = vec![false; dim];
+        for index in 0..outer_count + border_count {
+            seen[index] = true;
+        }
+        for globals_of_image in images {
+            for &joint in globals_of_image {
+                if joint < outer_count + border_count || joint >= dim || seen[joint] {
+                    return Err(SolveFailure::Nonfinite);
+                }
+                seen[joint] = true;
+            }
+        }
+        if seen.iter().any(|value| !*value) {
+            return Err(SolveFailure::Nonfinite);
+        }
+        let mut joint_image = vec![u32::MAX; dim];
+        let mut joint_local = vec![0u32; dim];
+        for (slot, globals_of_image) in images.iter().enumerate() {
+            for (local, &global) in globals_of_image.iter().enumerate() {
+                joint_image[global] = slot as u32;
+                joint_local[global] = local as u32;
+            }
+        }
+        let image_widths: Vec<usize> = images.iter().map(Vec::len).collect();
+        let image_outer: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * outer_count])
+            .collect();
+        let image_border: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * border_count])
+            .collect();
+        let image_data: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len().pow(2)])
+            .collect();
+        Ok(Self {
+            image_outer,
+            image_border,
+            image_data,
+            outer_border: vec![0.0_f64; outer_count * border_count],
+            border_data: vec![0.0_f64; border_count * border_count],
+            joint_image,
+            joint_local,
+            image_widths,
+            outer_count,
+            border_count,
+            dim,
+            row_outer: Vec::new(),
+            row_border: Vec::new(),
+            row_image: Vec::new(),
+        })
+    }
+
+    /// Checks that this accumulator matches `images` and the parts' dimension split
+    /// without copying the mapping metadata.
+    fn validate(
+        &self,
+        images: &[Vec<usize>],
+        dim: usize,
+        outer_count: usize,
+        border_count: usize,
+    ) -> Result<(), SolveFailure> {
+        let image_total: usize = images.iter().map(Vec::len).sum();
+        if outer_count + border_count + image_total != dim
+            || self.dim != dim
+            || self.outer_count != outer_count
+            || self.border_count != border_count
+            || self.image_widths.len() != images.len()
+            || self.image_data.len() != images.len()
+            || self.image_outer.len() != images.len()
+            || self.image_border.len() != images.len()
+            || self.joint_image.len() != dim
+            || self.joint_local.len() != dim
+            || self.outer_border.len() != outer_count * border_count
+            || self.border_data.len() != border_count * border_count
+        {
+            return Err(SolveFailure::Nonfinite);
+        }
+        let mut seen = vec![false; dim];
+        for index in 0..outer_count + border_count {
+            seen[index] = true;
+        }
+        for (slot, globals_of_image) in images.iter().enumerate() {
+            let width = globals_of_image.len();
+            if self.image_widths[slot] != width
+                || self.image_data[slot].len() != width * width
+                || self.image_outer[slot].len() != width * outer_count
+                || self.image_border[slot].len() != width * border_count
+            {
+                return Err(SolveFailure::Nonfinite);
+            }
+            for (local, &joint) in globals_of_image.iter().enumerate() {
+                if joint < outer_count + border_count
+                    || joint >= dim
+                    || seen[joint]
+                    || self.joint_image[joint] != slot as u32
+                    || self.joint_local[joint] != local as u32
+                {
+                    return Err(SolveFailure::Nonfinite);
+                }
+                seen[joint] = true;
+            }
+        }
+        if seen.iter().any(|value| !*value) {
+            return Err(SolveFailure::Nonfinite);
+        }
+        Ok(())
+    }
+
+    /// Image slot of a joint coordinate, `u32::MAX` outside the image blocks.
+    fn joint_image(&self, joint: usize) -> u32 {
+        self.joint_image[joint]
+    }
+
+    /// Folds one row's image, border and outer couplings into the reduced blocks.
+    pub(crate) fn push(&mut self, row: &JointRow, robust: bool) {
+        let Self {
+            image_outer,
+            image_border,
+            image_data,
+            outer_border,
+            border_data,
+            joint_image,
+            joint_local,
+            image_widths,
+            outer_count,
+            border_count,
+            row_outer,
+            row_border,
+            row_image,
+            ..
+        } = self;
+        let outer_count = *outer_count;
+        let border_count = *border_count;
+        row_outer.clear();
+        row_border.clear();
+        row_image.clear();
+        let mut slot = u32::MAX;
+        for (position, (joint, derivative)) in row.columns.iter().enumerate() {
+            let index = *joint as usize;
+            let robust_term = row.robust_terms[position];
+            if index < outer_count {
+                row_outer.push((index, *derivative, robust_term, position));
+            } else if index < outer_count + border_count {
+                row_border.push((index - outer_count, *derivative, robust_term, position));
+            } else {
+                slot = joint_image[index];
+                row_image.push((
+                    joint_local[index] as usize,
+                    *derivative,
+                    robust_term,
+                    position,
+                ));
+            }
+        }
+        let weight = row.weight;
+        let robust = if robust { row.robust } else { 0.0 };
+        // These blocks are eliminated against `apply_rows`, so they must carry the row's
+        // own penalty curvature. `penalty_gn` is the SPD stand-in the positive model and the
+        // group preconditioner use; folding it in here would make the reduced operator
+        // something other than the Schur complement of the joint metric and can leave it
+        // indefinite.
+        let penalty = row.penalty.as_ref();
+        let exact = penalty.and_then(|penalty| penalty.exact());
+        let pair = |left: &(usize, [f64; 3], f64, usize),
+                    right: &(usize, [f64; 3], f64, usize)|
+         -> f64 {
+            let mut curvature = 0.0;
+            if let (Some(exact), Some(payload)) = (exact, penalty) {
+                let left_axis = payload.axis(left.3);
+                let right_axis = payload.axis(right.3);
+                for (a, left) in left_axis.iter().enumerate() {
+                    if *left == 0.0 {
+                        continue;
+                    }
+                    for (b, right) in right_axis.iter().enumerate() {
+                        curvature += exact[a * DOMAIN_AXES + b] * left * right;
+                    }
+                }
+            }
+            weight * dot3(left.1, right.1) + robust * left.2 * right.2 + curvature
+        };
+        if slot != u32::MAX {
+            let slot = slot as usize;
+            let width = image_widths[slot];
+            for left in row_image.iter() {
+                for right in row_image.iter() {
+                    image_data[slot][left.0 * width + right.0] += pair(left, right);
+                }
+                for right in row_outer.iter() {
+                    image_outer[slot][left.0 * outer_count + right.0] += pair(left, right);
+                }
+                for right in row_border.iter() {
+                    image_border[slot][left.0 * border_count + right.0] += pair(left, right);
+                }
+            }
+        }
+        for left in row_outer.iter() {
+            for right in row_border.iter() {
+                outer_border[left.0 * border_count + right.0] += pair(left, right);
+            }
+        }
+        for left in row_border.iter() {
+            for right in row_border.iter() {
+                border_data[left.0 * border_count + right.0] += pair(left, right);
+            }
+        }
+    }
+}
+
 impl JointModelParts {
-    /// Builds the reduced linearization from rows whose columns are joint indices.
+    /// Builds the reduced linearization from retained rows whose columns are joint indices.
     pub(crate) fn into_model<'a>(self) -> Result<JointModel<'a>, SolveFailure> {
+        let accumulator = JointRowAccumulator::new(
+            &self.images,
+            self.globals.len(),
+            self.outer_count,
+            self.border_count,
+        )?;
+        self.into_model_with_accumulator(accumulator)
+    }
+
+    /// Finalizes a reduced linearization after a streamed component has pushed its rows
+    /// into `accumulator`.
+    ///
+    /// Rows still retained in [`Self::rows`] are folded in here in their original order;
+    /// a streamed component leaves that vector empty.
+    pub(crate) fn into_model_with_accumulator<'a>(
+        self,
+        mut accumulator: JointRowAccumulator,
+    ) -> Result<JointModel<'a>, SolveFailure> {
         let JointModelParts {
             images,
             globals,
@@ -8709,28 +8991,7 @@ impl JointModelParts {
             second,
         } = self;
         let dim = globals.len();
-        let image_total: usize = images.iter().map(Vec::len).sum();
-        if outer_count + border_count + image_total != dim {
-            {
-                eprintln!("into_model check failed");
-                return Err(SolveFailure::Nonfinite);
-            }
-        }
-        let mut seen = vec![false; dim];
-        for index in 0..outer_count + border_count {
-            seen[index] = true;
-        }
-        for globals_of_image in &images {
-            for &joint in globals_of_image {
-                if joint < outer_count + border_count || joint >= dim || seen[joint] {
-                    return Err(SolveFailure::Nonfinite);
-                }
-                seen[joint] = true;
-            }
-        }
-        if seen.iter().any(|value| !*value) {
-            return Err(SolveFailure::Nonfinite);
-        }
+        accumulator.validate(&images, dim, outer_count, border_count)?;
         if fixed.len() != dim
             || floor.len() != dim
             || rhs.len() != dim
@@ -8752,106 +9013,19 @@ impl JointModelParts {
         {
             return Err(SolveFailure::Nonfinite);
         }
-        let mut joint_image = vec![u32::MAX; dim];
-        let mut joint_local = vec![0u32; dim];
-        for (slot, globals_of_image) in images.iter().enumerate() {
-            for (local, &global) in globals_of_image.iter().enumerate() {
-                joint_image[global] = slot as u32;
-                joint_local[global] = local as u32;
-            }
-        }
-        let mut image_outer: Vec<Vec<f64>> = images
-            .iter()
-            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * outer_count])
-            .collect();
-        let mut image_border: Vec<Vec<f64>> = images
-            .iter()
-            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * border_count])
-            .collect();
-        let mut image_data: Vec<Vec<f64>> = images
-            .iter()
-            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len().pow(2)])
-            .collect();
-        let mut outer_border = vec![0.0_f64; outer_count * border_count];
-        let mut border_data = vec![0.0_f64; border_count * border_count];
-        let mut row_outer: Vec<(usize, [f64; 3], f64, usize)> = Vec::new();
-        let mut row_border: Vec<(usize, [f64; 3], f64, usize)> = Vec::new();
-        let mut row_image: Vec<(usize, [f64; 3], f64, usize)> = Vec::new();
         for row in &rows {
-            row_outer.clear();
-            row_border.clear();
-            row_image.clear();
-            let mut slot = u32::MAX;
-            for (position, (joint, derivative)) in row.columns.iter().enumerate() {
-                let index = *joint as usize;
-                let robust_term = row.robust_terms[position];
-                if index < outer_count {
-                    row_outer.push((index, *derivative, robust_term, position));
-                } else if index < outer_count + border_count {
-                    row_border.push((index - outer_count, *derivative, robust_term, position));
-                } else {
-                    slot = joint_image[index];
-                    row_image.push((
-                        joint_local[index] as usize,
-                        *derivative,
-                        robust_term,
-                        position,
-                    ));
-                }
-            }
-            let weight = row.weight;
-            let robust = if robust { row.robust } else { 0.0 };
-            // These blocks are eliminated against `apply_rows`, so they must carry the row's
-            // own penalty curvature. `penalty_gn` is the SPD stand-in the positive model and the
-            // group preconditioner use; folding it in here would make the reduced operator
-            // something other than the Schur complement of the joint metric and can leave it
-            // indefinite.
-            let penalty = row.penalty.as_ref();
-            let exact = penalty.and_then(|penalty| penalty.exact());
-            let pair = |left: &(usize, [f64; 3], f64, usize),
-                        right: &(usize, [f64; 3], f64, usize)|
-             -> f64 {
-                let mut curvature = 0.0;
-                if let (Some(exact), Some(payload)) = (exact, penalty) {
-                    let left_axis = payload.axis(left.3);
-                    let right_axis = payload.axis(right.3);
-                    for (a, left) in left_axis.iter().enumerate() {
-                        if *left == 0.0 {
-                            continue;
-                        }
-                        for (b, right) in right_axis.iter().enumerate() {
-                            curvature += exact[a * DOMAIN_AXES + b] * left * right;
-                        }
-                    }
-                }
-                weight * dot3(left.1, right.1) + robust * left.2 * right.2 + curvature
-            };
-            if slot != u32::MAX {
-                let slot = slot as usize;
-                let width = images[slot].len();
-                for left in &row_image {
-                    for right in &row_image {
-                        image_data[slot][left.0 * width + right.0] += pair(left, right);
-                    }
-                    for right in &row_outer {
-                        image_outer[slot][left.0 * outer_count + right.0] += pair(left, right);
-                    }
-                    for right in &row_border {
-                        image_border[slot][left.0 * border_count + right.0] += pair(left, right);
-                    }
-                }
-            }
-            for left in &row_outer {
-                for right in &row_border {
-                    outer_border[left.0 * border_count + right.0] += pair(left, right);
-                }
-            }
-            for left in &row_border {
-                for right in &row_border {
-                    border_data[left.0 * border_count + right.0] += pair(left, right);
-                }
-            }
+            accumulator.push(row, robust);
         }
+        let JointRowAccumulator {
+            mut image_outer,
+            mut image_border,
+            mut image_data,
+            mut outer_border,
+            mut border_data,
+            joint_image,
+            joint_local,
+            ..
+        } = accumulator;
         for &(row, column, value) in &penalty {
             let row = row as usize;
             let column = column as usize;
@@ -8876,6 +9050,7 @@ impl JointModelParts {
             images,
             globals,
             rows,
+            row_source: None,
             rhs,
             fixed,
             floor,
@@ -8915,6 +9090,8 @@ pub(crate) struct JointModel<'a> {
     pub(crate) globals: Vec<usize>,
     /// Retained rows, columns already mapped to joint coordinates.
     pub(crate) rows: Vec<JointRow>,
+    /// Streamed provider used instead of [`Self::rows`] by the row operators.
+    row_source: Option<Rc<dyn JointRowSource>>,
     /// `-g` over the joint space, priors and penalties included.
     pub(crate) rhs: Vec<f64>,
     /// Prior and identity curvature diagonal.
@@ -9170,15 +9347,21 @@ impl<'a> JointModel<'a> {
             return Err(SolveFailure::Nonfinite);
         }
 
-        let mut joint_image = vec![u32::MAX; dim];
-        let mut joint_local = vec![0u32; dim];
-        for (slot, globals_of_image) in images.iter().enumerate() {
-            for (local, &global) in globals_of_image.iter().enumerate() {
-                let joint = joint_of[global] as usize;
-                joint_image[joint] = slot as u32;
-                joint_local[joint] = local as u32;
-            }
-        }
+        let joint_images: Vec<Vec<usize>> = images
+            .iter()
+            .map(|globals_of_image| {
+                globals_of_image
+                    .iter()
+                    .map(|global| joint_of[*global] as usize)
+                    .collect()
+            })
+            .collect();
+        let mut accumulator = JointRowAccumulator::new(
+            &joint_images,
+            residual_start,
+            outer_count,
+            border_count,
+        )?;
         let mut rows = Vec::with_capacity(pass.coupled_rows.len());
         for row in &pass.coupled_rows {
             let exact_present = row
@@ -9255,7 +9438,7 @@ impl<'a> JointModel<'a> {
             }
             let image = columns.iter().find_map(|(joint, _)| {
                 let index = *joint as usize;
-                (index >= outer_count + border_count).then(|| joint_image[index])
+                (index >= outer_count + border_count).then(|| accumulator.joint_image(index))
             });
             let penalty = penalty_present
                 .then(|| JointRowPenalty::from_flat(penalty_values, exact_present, gn_present));
@@ -9285,103 +9468,27 @@ impl<'a> JointModel<'a> {
             });
         }
 
-        let mut image_outer: Vec<Vec<f64>> = images
-            .iter()
-            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * outer_count])
-            .collect();
-        let mut image_border: Vec<Vec<f64>> = images
-            .iter()
-            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * border_count])
-            .collect();
-        let mut image_data: Vec<Vec<f64>> = images
-            .iter()
-            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len().pow(2)])
-            .collect();
-        let mut outer_border = vec![0.0_f64; outer_count * border_count];
-        let mut border_data = vec![0.0_f64; border_count * border_count];
-        let mut row_outer: Vec<(usize, [f64; 3], f64, usize)> = Vec::new();
-        let mut row_border: Vec<(usize, [f64; 3], f64, usize)> = Vec::new();
-        let mut row_image: Vec<(usize, [f64; 3], f64, usize)> = Vec::new();
         for row in &rows {
-            row_outer.clear();
-            row_border.clear();
-            row_image.clear();
-            let mut slot = u32::MAX;
-            for (position, (joint, derivative)) in row.columns.iter().enumerate() {
-                let index = *joint as usize;
-                let robust_term = row.robust_terms[position];
-                if index < outer_count {
-                    row_outer.push((index, *derivative, robust_term, position));
-                } else if index < outer_count + border_count {
-                    row_border.push((index - outer_count, *derivative, robust_term, position));
-                } else {
-                    slot = joint_image[index];
-                    row_image.push((
-                        joint_local[index] as usize,
-                        *derivative,
-                        robust_term,
-                        position,
-                    ));
-                }
-            }
-            let weight = row.weight;
-            let robust = if robust { row.robust } else { 0.0 };
-            // These blocks are eliminated against `apply_rows`, so they must carry the row's
-            // own penalty curvature. `penalty_gn` is the SPD stand-in the positive model and the
-            // group preconditioner use; folding it in here would make the reduced operator
-            // something other than the Schur complement of the joint metric and can leave it
-            // indefinite.
-            let penalty = row.penalty.as_ref();
-            let exact = penalty.and_then(|penalty| penalty.exact());
-            let pair = |left: &(usize, [f64; 3], f64, usize),
-                        right: &(usize, [f64; 3], f64, usize)|
-             -> f64 {
-                let mut curvature = 0.0;
-                if let (Some(exact), Some(payload)) = (exact, penalty) {
-                    let left_axis = payload.axis(left.3);
-                    let right_axis = payload.axis(right.3);
-                    for (a, left) in left_axis.iter().enumerate() {
-                        if *left == 0.0 {
-                            continue;
-                        }
-                        for (b, right) in right_axis.iter().enumerate() {
-                            curvature += exact[a * DOMAIN_AXES + b] * left * right;
-                        }
-                    }
-                }
-                weight * dot3(left.1, right.1) + robust * left.2 * right.2 + curvature
-            };
-            if slot != u32::MAX {
-                let slot = slot as usize;
-                let width = images[slot].len();
-                for left in &row_image {
-                    for right in &row_image {
-                        image_data[slot][left.0 * width + right.0] += pair(left, right);
-                    }
-                    for right in &row_outer {
-                        image_outer[slot][left.0 * outer_count + right.0] += pair(left, right);
-                    }
-                    for right in &row_border {
-                        image_border[slot][left.0 * border_count + right.0] += pair(left, right);
-                    }
-                }
-            }
-            for left in &row_outer {
-                for right in &row_border {
-                    outer_border[left.0 * border_count + right.0] += pair(left, right);
-                }
-            }
-            for left in &row_border {
-                for right in &row_border {
-                    border_data[left.0 * border_count + right.0] += pair(left, right);
-                }
-            }
+            accumulator.push(row, robust);
         }
+        let JointRowAccumulator {
+            image_outer,
+            image_border,
+            image_data,
+            outer_border,
+            border_data,
+            mut joint_image,
+            mut joint_local,
+            ..
+        } = accumulator;
+        joint_image.resize(dim, u32::MAX);
+        joint_local.resize(dim, 0);
 
         Ok(Self {
             images,
             globals,
             rows,
+            row_source: None,
             rhs,
             fixed,
             floor,
@@ -9411,6 +9518,36 @@ impl<'a> JointModel<'a> {
         })
     }
 
+    /// Number of rows the row operators will consume.
+    pub(crate) fn row_count(&self) -> usize {
+        match &self.row_source {
+            Some(source) => source.len(),
+            None => self.rows.len(),
+        }
+    }
+
+    /// Attaches the streamed row provider. When present it supersedes [`Self::rows`] in
+    /// the row operators.
+    pub(crate) fn set_row_source(&mut self, source: Rc<dyn JointRowSource>) {
+        self.row_source = Some(source);
+    }
+
+    /// Visits the retained rows or the streamed provider, whichever is present.
+    fn visit_rows(
+        &self,
+        visitor: &mut dyn FnMut(&JointRow),
+    ) -> Result<(), SolveFailure> {
+        match &self.row_source {
+            Some(source) => source.visit(visitor),
+            None => {
+                for row in &self.rows {
+                    visitor(row);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Retained-row curvature: GN, the Student-t correction when `self.robust`, the
     /// penalty, and the prediction's second derivative when `self.second`.
     pub(crate) fn apply_rows(&self, v: &[f64], out: &mut [f64]) {
@@ -9420,7 +9557,10 @@ impl<'a> JointModel<'a> {
     /// [`Self::apply_rows`] with the second-order term forced on or off.
     pub(crate) fn apply_rows_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
         let second = self.second && with_second;
-        for row in &self.rows {
+        let robust_flag = self.robust;
+        let residual_start = self.residual_start;
+        let failed = {
+            let mut visit = |row: &JointRow| {
             let penalty = row.penalty.as_ref();
             let exact = penalty.and_then(|penalty| penalty.exact());
             let second_row = second.then(|| {
@@ -9467,12 +9607,12 @@ impl<'a> JointModel<'a> {
                 }
             }
             let weight = row.weight;
-            let robust = if self.robust { row.robust } else { 0.0 };
+            let robust = if robust_flag { row.robust } else { 0.0 };
             let mut residual_projected = [0.0_f64; 3];
             let mut residual_robust = 0.0_f64;
             let mut residual_axis = [0.0_f64; DOMAIN_AXES];
             for (local, derivative, robust_term, axis) in &row.residual_columns {
-                let value = v[self.residual_start + *local as usize];
+                let value = v[residual_start + *local as usize];
                 residual_projected[0] += derivative[0] * value;
                 residual_projected[1] += derivative[1] * value;
                 residual_projected[2] += derivative[2] * value;
@@ -9562,8 +9702,13 @@ impl<'a> JointModel<'a> {
                 if robust != 0.0 {
                     total += robust * robust_term * residual_robust;
                 }
-                out[self.residual_start + *local as usize] += total;
+                out[residual_start + *local as usize] += total;
             }
+            };
+            self.visit_rows(&mut visit).is_err()
+        };
+        if failed {
+            out.fill(f64::NAN);
         }
     }
 
@@ -9633,7 +9778,10 @@ impl<'a> JointModel<'a> {
 
     /// Retained-row part of [`Self::apply_positive`].
     fn apply_rows_positive(&self, v: &[f64], out: &mut [f64]) {
-        for row in &self.rows {
+        let robust_flag = self.robust;
+        let residual_start = self.residual_start;
+        let failed = {
+            let mut visit = |row: &JointRow| {
             let penalty = row.penalty.as_ref();
             let gn = penalty.and_then(|penalty| penalty.gn());
             let mut projected = [0.0_f64; 3];
@@ -9654,12 +9802,12 @@ impl<'a> JointModel<'a> {
                 }
             }
             let weight = row.weight;
-            let robust = if self.robust { row.robust } else { 0.0 };
+            let robust = if robust_flag { row.robust } else { 0.0 };
             let mut residual_projected = [0.0_f64; 3];
             let mut residual_robust = 0.0_f64;
             let mut residual_axis = [0.0_f64; DOMAIN_AXES];
             for (local, derivative, robust_term, axis) in &row.residual_columns {
-                let value = v[self.residual_start + *local as usize];
+                let value = v[residual_start + *local as usize];
                 residual_projected[0] += derivative[0] * value;
                 residual_projected[1] += derivative[1] * value;
                 residual_projected[2] += derivative[2] * value;
@@ -9708,8 +9856,13 @@ impl<'a> JointModel<'a> {
                 if robust != 0.0 {
                     total += robust * robust_term * residual_robust;
                 }
-                out[self.residual_start + *local as usize] += total;
+                out[residual_start + *local as usize] += total;
             }
+            };
+            self.visit_rows(&mut visit).is_err()
+        };
+        if failed {
+            out.fill(f64::NAN);
         }
     }
 }
@@ -17464,6 +17617,7 @@ mod fallback_tests {
             images: vec![vec![2]],
             globals: vec![0, 1, 2],
             rows: Vec::new(),
+            row_source: None,
             rhs: vec![1.0, 1.0, 0.0],
             fixed: vec![fixed[0], fixed[1], 0.0],
             floor: vec![0.0; 3],
