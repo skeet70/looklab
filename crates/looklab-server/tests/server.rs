@@ -1441,7 +1441,7 @@ async fn startup_quarantines_stored_excluded_images() {
     let contribution = looklab_server::ContributionId::new();
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, intent, body_id,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent, body_id,
           firmware_version, sim_key, settings, normalized_settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5', '2.10',
                  'classic_chrome', '[]', '[]', 'pending', 0)",
@@ -1539,7 +1539,7 @@ async fn startup_repair_invalidates_claims_that_used_an_excluded_row() {
     let contribution = looklab_server::ContributionId::new();
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, intent, body_id,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent, body_id,
           firmware_version, sim_key, settings, normalized_settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5', '2.10',
                  'classic_chrome', '[]', '[]', 'accepted', 0)",
@@ -1614,7 +1614,7 @@ async fn startup_repair_invalidates_claims_that_used_an_excluded_row() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invalid_signature_is_rejected() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());
     let nonce = server.nonce().await;
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));

@@ -424,7 +424,7 @@ async fn insert_intake_contribution(
     let id = ContributionId::new();
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent,
           target_look_id, card, body_id, firmware_version, sim_key, settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'library', NULL, 'native', NULL, NULL, ?, ?, ?, '[]',
                  'pending', ?)",
