@@ -3949,6 +3949,14 @@ async fn single_group_seed_is_source_limited_and_published() {
         .as_ref()
         .expect("support scalars");
     assert!(support.values.iter().all(|value| *value == 0.0));
+    let release = read_release(&fixture, 1);
+    assert!(
+        release
+            .probes
+            .iter()
+            .all(|probe| !probe.support.supported() && !probe.support.evidence),
+        "a single capture group records no held-out evidence cause"
+    );
     assert_eq!(
         count(
             worker,
@@ -3967,6 +3975,112 @@ async fn single_group_seed_is_source_limited_and_published() {
     .await
     .expect("family capture request");
     assert_eq!(observed, Some(1));
+}
+
+#[tokio::test]
+#[cfg(feature = "integration")]
+async fn a_two_group_seed_publishes_the_estimator_support_mask() {
+    const OTHER_BODY: &str = "fujifilm/x-t4";
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 4,
+        samples_per_image: 300,
+        ..SynthConfig::default()
+    });
+    std::fs::write(
+        worker.config().transforms.join("fujifilm-x-t4.yaml"),
+        TRANSFORM,
+    )
+    .expect("second body transform");
+    let credential = add_credential(worker, "seeder", 1.2).await;
+    add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
+    add_contribution_for_body(
+        worker,
+        &credential,
+        &dataset,
+        &[0, 1, 2, 3],
+        101,
+        OTHER_BODY,
+        SIM,
+    )
+    .await;
+    worker
+        .enqueue(
+            &JobPayload::NightlyRefit {
+                bodies: vec![
+                    BodyId::new(BODY).expect("body"),
+                    BodyId::new(OTHER_BODY).expect("body"),
+                ],
+            },
+            0,
+        )
+        .await
+        .expect("enqueue");
+    worker
+        .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
+        .await
+        .expect("refit");
+
+    let look_bytes = std::fs::read(
+        fixture
+            .site
+            .join("data/looks/classic-chrome/1.0.0/look.looklab"),
+    )
+    .expect("look artifact");
+    let document = LookDocument::decode(&look_bytes).expect("look document");
+    let mask = &document
+        .uncertainty
+        .support
+        .as_ref()
+        .expect("support scalars")
+        .values;
+    let release = read_release(&fixture, 1);
+    let bodies: std::collections::BTreeMap<&str, u32> = release
+        .provenance
+        .bodies
+        .iter()
+        .map(|body| (body.body.as_str(), body.images))
+        .collect();
+    assert_eq!(bodies.get(BODY), Some(&4), "{bodies:?}");
+    assert_eq!(bodies.get(OTHER_BODY), Some(&4), "{bodies:?}");
+    assert_eq!(mask.len(), release.probes.len());
+    let definitions = looklab_model::probes::v1();
+    let mut compared = 0usize;
+    for (bit, probe) in mask.iter().zip(&release.probes) {
+        let xyz = definitions
+            .probes
+            .iter()
+            .find(|definition| definition.id == probe.id)
+            .map(|definition| definition.xyz)
+            .expect("every release probe has a v1 definition");
+        if looklab_export::checked_appearance(&document.look, xyz).is_err() {
+            assert!(
+                !probe.support.supported() && !probe.support.evidence,
+                "infeasible probe {} recorded support",
+                probe.id.as_str()
+            );
+            continue;
+        }
+        compared += 1;
+        assert_eq!(
+            *bit > 0.5,
+            probe.support.supported(),
+            "probe {}: published {bit} but the estimator recorded {:?}",
+            probe.id.as_str(),
+            probe.support
+        );
+    }
+    assert!(compared > 0, "no feasible probe to compare");
+    assert!(
+        release.probes.iter().any(|probe| probe.support.evidence),
+        "the held-out estimator recorded no evidence for a two-group pool"
+    );
+    assert!(
+        release.probes.iter().any(|probe| !probe.support.evidence),
+        "every probe claimed held-out evidence"
+    );
 }
 
 #[tokio::test]

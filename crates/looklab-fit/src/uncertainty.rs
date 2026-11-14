@@ -955,6 +955,26 @@ mod review_tests {
     }
 
     #[test]
+    fn support_hysteresis_holds_a_probe_through_the_exit_threshold() {
+        let options = FitOptions::default();
+        let fresh = mark_support(1.6, 0.0, 10.0, 5, 0.0, false, false, &options);
+        assert!(!fresh.sigma);
+        assert!(fresh.density);
+        let held = mark_support(1.6, 0.0, 10.0, 5, 0.0, true, false, &options);
+        assert!(held.sigma);
+    }
+
+    #[test]
+    fn bias_hysteresis_holds_a_supported_probe_past_the_enter_threshold() {
+        let options = FitOptions::default();
+        let fresh = mark_support(0.2, 0.52, 10.0, 5, 0.0, false, false, &options);
+        assert!(!fresh.bias);
+        assert!(fresh.sigma);
+        let held = mark_support(0.2, 0.52, 10.0, 5, 0.0, false, true, &options);
+        assert!(held.bias);
+    }
+
+    #[test]
     fn post_clip_covariance_keeps_a_pre_clip_floor() {
         let pre = [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]];
         let mut post = [[0.0; 3]; 3];

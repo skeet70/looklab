@@ -164,6 +164,12 @@ pub fn evaluate(
     let neutral_at_resolution = output_space.white() == white
         && strict.responses[0] == strict.responses[1]
         && strict.responses[1] == strict.responses[2];
+    // A chromatic input deep in the upper clip shoulder clips to the neutral output
+    // channel. The post-clip XYZ equals the reference white only to matrix roundoff, so
+    // the predicate is on the clipped output channels, which are exactly the neutral.
+    let upper_shoulder_neutral = output_space.white() == white
+        && channels.iter().all(|value| *value > 1.0 - k)
+        && clipped.iter().all(|value| *value == 1.0);
     let derivative = if (pre.a == 0.0 && pre.b == 0.0) || neutral_at_resolution {
         checked(neutral_derivative(
             &Stages {
@@ -177,6 +183,39 @@ pub fn evaluate(
             output_space,
             k,
         ))
+    } else if upper_shoulder_neutral {
+        // Deep in the shoulder the post-clip output is the neutral and the post maps
+        // are undefined; keep the ordinary first-order chain through the soft clip.
+        let neutral_slope = soft_clip_derivative(xyz_pre.y, k);
+        let chroma = chroma_slope(xyz_pre, xyz_post, neutral_slope);
+        let regularity = CompositeRegularity::NeutralCrossing {
+            clip_active: true,
+            clip_slope: neutral_slope,
+            chroma_slope: chroma,
+        };
+        // The shoulder slope is about `2|d|/k` while the white-relative chart
+        // Jacobian grows only as `|d|^(-1/10)`, so the chain is `O(|d|^(9/10))`.
+        // Below `|d|^2 = f64::MIN_POSITIVE` the chart's opponent square underflows
+        // and the product cannot be formed; the clipped output is exactly the
+        // neutral there, so the chain value is zero.
+        let departure_squared: f64 = xyz_departure
+            .to_array()
+            .iter()
+            .map(|value| value * value)
+            .sum();
+        if departure_squared < f64::MIN_POSITIVE {
+            CompositeDerivative::Finite {
+                jacobian: [[0.0; 3]; 3],
+                jacobian_k: [0.0; 3],
+                regularity,
+            }
+        } else {
+            finite_derivative(
+                Mat3(rows).mul(&clip).mul(&Mat3(preclip)).0,
+                Mat3(rows).mul_vec(clip_k),
+                regularity,
+            )
+        }
     } else if value.a == 0.0 && value.b == 0.0 {
         CompositeDerivative::Singular(CompositeSingularity::ForwardNeutral)
     } else {
@@ -342,6 +381,205 @@ mod tests {
     use super::*;
 
     const K: f64 = 0.03;
+
+    #[test]
+    fn deep_saturated_white_is_a_finite_crossing() {
+        let pre = Ucs::new(
+            156.23438795679252,
+            0.0013351977762181627,
+            0.0028669182239574893,
+        );
+        let point = evaluate(pre, RgbSpace::Srgb, K).expect("strict inverse");
+        assert!(
+            point.channels.iter().all(|value| *value > 1.0 - K),
+            "the fixture is not in the upper shoulder: {:?}",
+            point.channels
+        );
+        let (jacobian, regularity) = match point.derivative {
+            CompositeDerivative::Finite {
+                jacobian,
+                regularity,
+                ..
+            } => (jacobian, regularity),
+            other => panic!("expected a finite derivative, got {other:?}"),
+        };
+        assert!(
+            matches!(
+                regularity,
+                CompositeRegularity::NeutralCrossing {
+                    clip_active: true,
+                    ..
+                }
+            ),
+            "the deep shoulder is not the output-neutral crossing: {regularity:?}"
+        );
+        assert!(
+            jacobian.iter().flatten().all(|value| value.is_finite()),
+            "the first-order chain is not finite: {jacobian:?}"
+        );
+        let step = 1e-6;
+        for axis in 0..3 {
+            let mut plus = pre.to_array();
+            let mut minus = pre.to_array();
+            plus[axis] += step;
+            minus[axis] -= step;
+            let plus = evaluate(Ucs::from_array(plus), RgbSpace::Srgb, K).expect("plus");
+            let minus = evaluate(Ucs::from_array(minus), RgbSpace::Srgb, K).expect("minus");
+            for (channel, row) in jacobian.iter().enumerate() {
+                let value = match channel {
+                    0 => plus.value.j - minus.value.j,
+                    1 => plus.value.a - minus.value.a,
+                    _ => plus.value.b - minus.value.b,
+                } / (2.0 * step);
+                assert!(
+                    (row[axis] - value).abs() <= 1e-9,
+                    "channel {channel} axis {axis}: analytic {:.9e} vs finite {value:.9e}",
+                    row[axis]
+                );
+            }
+        }
+    }
+
+    /// Central differences of the post-clip value at `pre`, one column per axis.
+    fn value_differences(pre: Ucs, space: RgbSpace, k: f64, step: f64) -> CompositeJacobian {
+        let mut out = [[0.0_f64; 3]; 3];
+        for axis in 0..3 {
+            for sign in [1.0_f64, -1.0] {
+                let mut moved = pre.to_array();
+                moved[axis] += sign * step;
+                let value = point(Ucs::from_array(moved), space, k).value.to_array();
+                for row in 0..3 {
+                    out[row][axis] += sign * value[row] / (2.0 * step);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn underflowed_shoulder_is_an_exact_zero_crossing() {
+        let pre = Ucs::new(150.77014677606502, 17.4220473090949, -5.41418398260977);
+        let k = 0.005;
+        let point = point(pre, RgbSpace::Srgb, k);
+        assert!(
+            point.channels.iter().all(|value| *value > 1.0 - k),
+            "the fixture is not in the upper shoulder: {:?}",
+            point.channels
+        );
+        assert!(
+            point.clip_slope.iter().all(|value| *value == 0.0),
+            "the fixture's clip slope did not underflow: {:?}",
+            point.clip_slope
+        );
+        let (jacobian, jacobian_k, regularity) = finite(&point);
+        assert!(
+            matches!(
+                regularity,
+                CompositeRegularity::NeutralCrossing {
+                    clip_active: true,
+                    ..
+                }
+            ),
+            "the deep shoulder is not the output-neutral crossing: {regularity:?}"
+        );
+        assert!(
+            jacobian.iter().flatten().all(|value| *value == 0.0),
+            "the constant output has a nonzero Jacobian: {jacobian:?}"
+        );
+        assert!(jacobian_k.iter().all(|value| *value == 0.0));
+        for row in value_differences(pre, RgbSpace::Srgb, k, 1e-6) {
+            for value in row {
+                assert!(value.abs() <= 1e-12, "the value is not constant: {value:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn subnormal_shoulder_departures_are_exact_zero_crossings() {
+        // Rows 385 and 1767 of the LUT composed fit: the departure square underflows
+        // while the clip slopes stay nonzero, so the chart Jacobian is infinite.
+        for pre in [
+            Ucs::new(133.4836356714912, -15.181539588415443, 11.043298953486072),
+            Ucs::new(129.12601332573078, 7.202965504639878, -5.549527744514249),
+        ] {
+            let k = 0.005;
+            let point = point(pre, RgbSpace::Srgb, k);
+            assert!(point.channels.iter().all(|value| *value > 1.0 - k));
+            assert!(
+                point.clip_slope.iter().any(|value| *value != 0.0),
+                "the fixture's clip slope fully underflowed: {:?}",
+                point.clip_slope
+            );
+            let (jacobian, jacobian_k, regularity) = finite(&point);
+            assert!(
+                matches!(
+                    regularity,
+                    CompositeRegularity::NeutralCrossing {
+                        clip_active: true,
+                        ..
+                    }
+                ),
+                "the shoulder is not the output-neutral crossing: {regularity:?}"
+            );
+            assert!(jacobian.iter().flatten().all(|value| *value == 0.0));
+            assert!(jacobian_k.iter().all(|value| *value == 0.0));
+            for row in value_differences(pre, RgbSpace::Srgb, k, 1e-6) {
+                for value in row {
+                    assert!(value.abs() <= 1e-12, "the value is not constant: {value:e}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finite_chart_shoulder_keeps_the_ordinary_chain() {
+        // The same chromatic row with a wider shoulder: the departure square stays
+        // above the underflow bound, so the chart Jacobian is finite and the chain is
+        // the ordinary product. The product is far below finite-difference resolution,
+        // so it is checked against the reconstructed chain, and the value is constant
+        // to roundoff.
+        let pre = Ucs::new(133.4836356714912, -15.181539588415443, 11.043298953486072);
+        let space = RgbSpace::Srgb;
+        let point = point(pre, space, K);
+        assert!(point.channels.iter().all(|value| *value > 1.0 - K));
+        assert!(point.clip_slope.iter().all(|value| *value > 0.0));
+        let (jacobian, jacobian_k, regularity) = finite(&point);
+        assert!(
+            matches!(
+                regularity,
+                CompositeRegularity::NeutralCrossing {
+                    clip_active: true,
+                    ..
+                }
+            ),
+            "the shoulder is not the output-neutral crossing: {regularity:?}"
+        );
+        let clip = space
+            .to_xyz_matrix()
+            .mul(&Mat3::diag(point.clip_slope))
+            .mul(&space.from_xyz_matrix());
+        let rows = Mat3(point.forward_jacobian);
+        let expected = rows.mul(&clip).mul(&Mat3(point.preclip_jacobian)).0;
+        let clip_k = space
+            .to_xyz_matrix()
+            .mul_vec(point.channels.map(|value| soft_clip_k_derivative(value, K)));
+        let expected_k = rows.mul_vec(clip_k);
+        for (got, want) in jacobian.iter().flatten().zip(expected.iter().flatten()) {
+            assert_eq!(got.to_bits(), want.to_bits(), "the chain changed: {got:e} vs {want:e}");
+        }
+        for (got, want) in jacobian_k.iter().zip(expected_k.iter()) {
+            assert_eq!(got.to_bits(), want.to_bits(), "the k chain changed: {got:e} vs {want:e}");
+        }
+        assert!(
+            jacobian.iter().flatten().any(|value| *value != 0.0),
+            "the finite-chain fixture has a zero Jacobian"
+        );
+        for row in value_differences(pre, space, K, 1e-6) {
+            for value in row {
+                assert!(value.abs() <= 1e-12, "the value is not constant: {value:e}");
+            }
+        }
+    }
 
     fn point(pre: Ucs, space: RgbSpace, k: f64) -> CompositePoint {
         evaluate(pre, space, k).expect("strict inverse")

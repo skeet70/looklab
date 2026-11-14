@@ -14,65 +14,12 @@ use serde::{Deserialize, Serialize};
 use crate::params::TrustParams;
 use crate::region::{EXPOSURE_MAX, EXPOSURE_MIN};
 
-/// One probe's fit output before support is decided.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProbePrediction {
-    pub id: ProbeId,
-    /// Pre-clip `J'a'b'` the Look defines.
-    pub pre_clip: [f64; 3],
-    /// `σ_ΔE` of the pre-clip prediction.
-    pub sigma_pre_clip: f64,
-    /// Post-clip `J'a'b'` in the version's reference output encoding.
-    pub post_clip: [f64; 3],
-    /// `σ_ΔE` of the post-clip prediction.
-    pub sigma_post_clip: f64,
-    /// `|b_p|`: the identity-prior-attributable bias, ΔE.
-    pub bias_de: f64,
-    /// Absolute tempered effective weight per bin at the probe.
-    pub density: f64,
-    /// Distinct images with non-negligible weight near the probe.
-    pub clusters: usize,
-    /// The soft clip at the pre-clip prediction is not saturated: its smallest
-    /// per-channel derivative is at least [`IDENTIFIED_CLIP_DERIVATIVE`].
-    pub pre_clip_identified: bool,
-}
-
 /// Smallest soft-clip derivative at which the pre-clip value counts as identified
-/// (docs/05 §8). The fit sets [`ProbePrediction::pre_clip_identified`].
+/// (docs/05 §8). The fit sets [`ProbeEstimate::pre_clip_identified`].
 pub const IDENTIFIED_CLIP_DERIVATIVE: f64 = 0.25;
 
-/// Thresholds for the four support tests (docs/05 §8). Mirror the fit's
-/// `FitOptions` support fields; a worker must configure both from the same values.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SupportThresholds {
-    /// Post-clip `σ_ΔE` at which a probe enters support.
-    pub sigma: f64,
-    /// Post-clip `σ_ΔE` at which a supported probe leaves support.
-    pub sigma_exit: f64,
-    /// `|b_p|` at which a probe enters support, as a fraction of [`Self::sigma`].
-    pub bias_fraction: f64,
-    /// Factor on the bias threshold once a probe is supported.
-    pub bias_exit_factor: f64,
-    /// Absolute tempered effective weight per bin a probe's region needs.
-    pub density_floor: f64,
-    /// Distinct-image clusters a probe needs.
-    pub min_clusters: usize,
-}
-
-impl Default for SupportThresholds {
-    fn default() -> Self {
-        Self {
-            sigma: 1.5,
-            sigma_exit: 1.65,
-            bias_fraction: 0.33,
-            bias_exit_factor: 1.1,
-            density_floor: 0.5,
-            min_clusters: 3,
-        }
-    }
-}
-
-/// The four support tests at one probe (docs/05 §8).
+/// The support causes at one probe (docs/05 §8). The fit decides each one; trust
+/// gates read them and never re-derive a threshold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeSupport {
     /// The post-clip σ passed the enter or the exit threshold.
@@ -83,12 +30,21 @@ pub struct ProbeSupport {
     pub clusters: bool,
     /// `|b_p|` passed the enter or the exit threshold.
     pub bias: bool,
+    /// Independent held-out model-error evidence exists for the probe's output
+    /// encoding and colour/exposure cell. Records written before this cause existed
+    /// deserialize as satisfied; their published support stands.
+    #[serde(default = "evidence_default")]
+    pub evidence: bool,
+}
+
+fn evidence_default() -> bool {
+    true
 }
 
 impl ProbeSupport {
     /// A probe is supported only when every cause is.
     pub fn supported(&self) -> bool {
-        self.sigma && self.density && self.clusters && self.bias
+        self.sigma && self.density && self.clusters && self.bias && self.evidence
     }
 }
 
@@ -106,49 +62,13 @@ pub struct ProbeEstimate {
     pub sigma_post_clip: f64,
     /// `|b_p|`: the identity-prior-attributable bias, ΔE.
     pub bias_de: f64,
+    /// The fit's per-cause support flags (docs/05 §8).
     pub support: ProbeSupport,
-    /// The pre-clip value is identified in this version (see [`ProbePrediction`]).
+    /// The pre-clip value is identified in this version (see [`IDENTIFIED_CLIP_DERIVATIVE`]).
     pub pre_clip_identified: bool,
 }
 
 impl ProbeEstimate {
-    /// Decides support from a fit's raw quantities, using each cause's exit
-    /// threshold where the previous published version supported it (docs/05 §8).
-    pub fn new(
-        prediction: ProbePrediction,
-        previous: Option<&ProbeEstimate>,
-        thresholds: &SupportThresholds,
-    ) -> Self {
-        let sigma_supported = previous.is_some_and(|probe| probe.support.sigma);
-        let bias_supported = previous.is_some_and(|probe| probe.support.bias);
-        let sigma_threshold = if sigma_supported {
-            thresholds.sigma_exit
-        } else {
-            thresholds.sigma
-        };
-        let bias_threshold = thresholds.bias_fraction * thresholds.sigma;
-        let bias_threshold = if bias_supported {
-            thresholds.bias_exit_factor * bias_threshold
-        } else {
-            bias_threshold
-        };
-        Self {
-            id: prediction.id,
-            pre_clip: prediction.pre_clip,
-            sigma_pre_clip: prediction.sigma_pre_clip,
-            post_clip: prediction.post_clip,
-            sigma_post_clip: prediction.sigma_post_clip,
-            bias_de: prediction.bias_de,
-            support: ProbeSupport {
-                sigma: prediction.sigma_post_clip <= sigma_threshold,
-                density: prediction.density >= thresholds.density_floor,
-                clusters: prediction.clusters >= thresholds.min_clusters,
-                bias: prediction.bias_de <= bias_threshold,
-            },
-            pre_clip_identified: prediction.pre_clip_identified,
-        }
-    }
-
     pub fn supported(&self) -> bool {
         self.support.supported()
     }

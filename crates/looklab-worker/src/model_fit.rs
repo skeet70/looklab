@@ -7144,7 +7144,7 @@ fn look_document(
     let mut sigma = Vec::with_capacity(count);
     let mut sigma_post = Vec::with_capacity(count);
     let mut pre_reliable = Vec::with_capacity(count);
-    let mut support = Vec::with_capacity(count);
+    let support = published_support(&family.look, &family.probes);
     let mut density = Vec::with_capacity(count);
     for probe in &family.probes.probes {
         for row in &probe.covariance {
@@ -7157,7 +7157,6 @@ fn look_document(
         sigma.push(probe.sigma_de);
         sigma_post.push(probe.post_sigma_de);
         pre_reliable.push(if probe.pre_clip_reliable { 1.0 } else { 0.0 });
-        support.push(if probe.supported { 1.0 } else { 0.0 });
         density.push(probe.density);
     }
     document = document.with_uncertainty(UncertaintyData {
@@ -7187,6 +7186,26 @@ fn probe_xyz() -> BTreeMap<ProbeId, looklab_color::Xyz> {
         .collect()
 }
 
+/// Published support bits. A probe outside the Look's renderable domain never publishes support.
+fn published_support(look: &Look, probes: &ProbeUncertainty) -> Vec<f64> {
+    let xyz = probe_xyz();
+    probes
+        .ids
+        .iter()
+        .zip(&probes.probes)
+        .map(|(id, probe)| {
+            let feasible = xyz
+                .get(id)
+                .is_some_and(|xyz| checked_appearance(look, *xyz).is_ok());
+            if feasible && probe.supported {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 fn clear_family_support(family: &mut looklab_fit::hierarchical::FamilyParameters) {
     for probe in &mut family.probes.probes {
         probe.supported = false;
@@ -7194,6 +7213,7 @@ fn clear_family_support(family: &mut looklab_fit::hierarchical::FamilyParameters
         probe.supported_density = false;
         probe.supported_clusters = false;
         probe.supported_bias = false;
+        probe.supported_evidence = false;
     }
 }
 
@@ -7223,6 +7243,7 @@ fn stored_probes(look: &Look, probes: &ProbeUncertainty) -> Vec<StoredProbe> {
                         density: probe.supported_density,
                         clusters: probe.supported_clusters,
                         bias: probe.supported_bias,
+                        evidence: probe.supported_evidence,
                     }
                 } else {
                     TrustProbeSupport::default()
@@ -7273,6 +7294,7 @@ fn candidate_estimates(
                             density: probe.supported_density,
                             clusters: probe.supported_clusters,
                             bias: probe.supported_bias,
+                            evidence: probe.supported_evidence,
                         }
                     } else {
                         TrustProbeSupport::default()
@@ -9174,6 +9196,82 @@ mod tests {
         SubjectKey::for_family(&LookId::new("classic-chrome").expect("family"))
     }
 
+    fn all_supported_probes(look: &looklab_model::Look) -> ProbeUncertainty {
+        let ids = looklab_model::probes::v1();
+        ProbeUncertainty {
+            probes: ids
+                .probes
+                .iter()
+                .enumerate()
+                .map(|(index, probe)| looklab_fit::ProbeEstimate {
+                    id_hint: index,
+                    ucs: look.eval(probe.xyz),
+                    covariance: [[0.0; 3]; 3],
+                    sigma_de: 0.0,
+                    post_ucs: look.eval(probe.xyz),
+                    post_covariance: [[0.0; 3]; 3],
+                    post_sigma_de: 0.0,
+                    bias_de: 0.0,
+                    pre_clip_reliable: true,
+                    gamut_edge: false,
+                    density: 1.0,
+                    supported_sigma: true,
+                    supported_density: true,
+                    supported_clusters: true,
+                    supported_bias: true,
+                    supported_evidence: true,
+                    supported: true,
+                    support_withheld: false,
+                    clusters: 5,
+                })
+                .collect(),
+            ids: ids.probes.iter().map(|probe| probe.id.clone()).collect(),
+            supported_fraction: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_published_mask_requires_a_renderable_probe() {
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let mut probes = all_supported_probes(&look);
+        probes.ids[0] = looklab_model::ProbeId::new("not-a-v1-probe");
+        let bits = published_support(&look, &probes);
+        assert_eq!(
+            bits[0], 0.0,
+            "a probe with no v1 definition published support"
+        );
+        assert!(
+            bits[1..].contains(&1.0),
+            "no feasible probe published support"
+        );
+
+        probes.ids[0] = looklab_model::probes::v1().probes[0].id.clone();
+        probes.probes[0].supported = false;
+        assert_eq!(published_support(&look, &probes)[0], 0.0);
+    }
+
+    #[test]
+    fn a_published_mask_requires_the_evidence_cause() {
+        const MID_GRAY: usize = 30;
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let mut probes = all_supported_probes(&look);
+        probes.probes[MID_GRAY].supported_evidence = false;
+        probes.probes[MID_GRAY].supported = false;
+
+        let stored = stored_probes(&look, &probes);
+        let probe = &stored[MID_GRAY].support;
+        assert!(!probe.evidence);
+        assert!(!probe.supported(), "the mask ignored the evidence cause");
+        assert!(probe.sigma && probe.density && probe.clusters && probe.bias);
+        assert!(stored.iter().any(|probe| probe.support.supported()));
+
+        let candidate = candidate_estimates(&look, &probes, looklab_color::RgbSpace::Srgb);
+        let probe = &candidate.probes[MID_GRAY].support;
+        assert!(!probe.evidence);
+        assert!(!probe.supported(), "the mask ignored the evidence cause");
+        assert!(candidate.probes.iter().any(|probe| probe.supported()));
+    }
+
     #[tokio::test]
     async fn no_data_pending_is_drained_and_a_new_arrival_queues_a_successor() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9779,6 +9877,7 @@ epochs:
                         density: true,
                         clusters: true,
                         bias: true,
+                        evidence: true,
                     }
                 } else {
                     TrustProbeSupport::default()

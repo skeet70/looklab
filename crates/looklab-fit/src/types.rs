@@ -16,6 +16,8 @@ pub enum FitError {
     NoSamples,
     #[error("held-out model error has no evidence")]
     NoModelErrorEvidence,
+    #[error("held-out model error could not be estimated")]
+    ModelErrorFailed,
     #[error(
         "probe {}: non-finite covariance, sigma, bias or pre-clip value",
         .probe.as_str()
@@ -529,6 +531,20 @@ pub struct FitState {
     /// Accepted-state objective samples from the final stage.
     #[serde(default)]
     pub plateau: PlateauHistory,
+}
+
+/// Opaque state the final refinement carries between visits and across resumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FinalStageState {
+    /// Trust radius of the analytic step model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_radius: Option<crate::TrustRadius>,
+    /// Trust radius of the positive step model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positive_trust_radius: Option<crate::TrustRadius>,
+    /// Gradient norm the relative inner tolerance is measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_reference: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

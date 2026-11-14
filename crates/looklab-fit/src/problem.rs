@@ -79,13 +79,15 @@ pub(crate) struct ResponseGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntentFilter {
     NativeOnly,
+    RecipeOnly,
     All,
 }
 
 impl IntentFilter {
-    fn includes(self, intent: ImageIntent) -> bool {
+    pub(crate) fn includes(self, intent: ImageIntent) -> bool {
         match self {
             Self::NativeOnly => intent == ImageIntent::Native,
+            Self::RecipeOnly => intent == ImageIntent::Recipe,
             Self::All => true,
         }
     }
@@ -162,6 +164,8 @@ pub(crate) struct Problem {
     pub response_groups: Vec<ResponseGroup>,
     /// Per-image clip when rows carry their own realization clip.
     pub row_clip: Option<Vec<f64>>,
+    /// Contributor variance is supplied by the caller and is not a free coordinate.
+    pub sigma_frozen: bool,
     /// Per-image constant firmware offset on `(T, log G)`.
     pub firmware: Vec<[f64; 2]>,
     pub terms: Vec<Vec<ResponseTerm>>,
@@ -753,6 +757,7 @@ impl Problem {
             parameter_ids,
             response_groups,
             row_clip,
+            sigma_frozen: per_row_clip,
             firmware,
             terms,
             settings,

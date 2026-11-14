@@ -562,6 +562,7 @@ impl Sim {
                         density: estimate.supported_density,
                         clusters: estimate.supported_clusters,
                         bias: estimate.supported_bias,
+                        evidence: estimate.supported_evidence,
                     }
                 } else {
                     ProbeSupport::default()

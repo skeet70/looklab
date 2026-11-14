@@ -78,12 +78,13 @@ pub use predict::post_clip;
 pub use trust_region::TrustRadius;
 pub use types::{
     CertificateOrigin, CertificateTermination, CertificateWork, ContributorId, ControlResponseFit,
-    Density, Diagnostics, ExcludeReason, ExcludedImage, ExposureModeId, ExposureOffset, FitError,
-    FitImage, FitOptions, FitResult, FitStage, FitState, FitStateGeneration, ImageFitStats,
-    ImageIntent, ImageNuisances, ImageScores, ImageWeights, Nats, ObjectiveNats, OutlierReason,
-    PLATEAU_SAMPLES, PlateauHistory, PlateauObjective, PreviousSupport, ProbeEstimate,
-    ProbeUncertainty, Realization, Result, SampleEvaluations, StageImageWeights, StageLambdas,
-    StationarityBounds, StationarityCertificate, StationarityReport, Verdict,
+    Density, Diagnostics, ExcludeReason, ExcludedImage, ExposureModeId, ExposureOffset,
+    FinalStageState, FitError, FitImage, FitOptions, FitResult, FitStage, FitState,
+    FitStateGeneration, ImageFitStats, ImageIntent, ImageNuisances, ImageScores, ImageWeights,
+    Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES, PlateauHistory, PlateauObjective,
+    PreviousSupport, ProbeEstimate, ProbeUncertainty, Realization, Result, SampleEvaluations,
+    StageImageWeights, StageLambdas, StationarityBounds, StationarityCertificate,
+    StationarityReport, Verdict,
 };
 pub use uncertainty::small_cluster_factor;
 
