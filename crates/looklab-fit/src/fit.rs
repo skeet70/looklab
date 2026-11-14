@@ -8504,6 +8504,7 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+#[cfg(test)]
 fn penalty_pair(
     matrix: &[[f64; DOMAIN_AXES]; DOMAIN_AXES],
     left: &[f64; DOMAIN_AXES],
@@ -8588,8 +8589,7 @@ impl JointRowPenalty {
         if !exact_present && !gn_present {
             return None;
         }
-        let mut values =
-            Vec::with_capacity(axes.len() * DOMAIN_AXES + Self::MATRIX * 2);
+        let mut values = Vec::with_capacity(axes.len() * DOMAIN_AXES + Self::MATRIX * 2);
         for axis in axes {
             values.extend_from_slice(axis);
         }
@@ -8607,8 +8607,7 @@ impl JointRowPenalty {
     }
 
     fn axes(&self) -> usize {
-        (self.values.len() - Self::MATRIX * (self.exact as usize + self.gn as usize))
-            / DOMAIN_AXES
+        (self.values.len() - Self::MATRIX * (self.exact as usize + self.gn as usize)) / DOMAIN_AXES
     }
 
     /// `∂axis/∂θ` of one retained column.
@@ -8629,8 +8628,7 @@ impl JointRowPenalty {
     /// `weight * P_gn`, absent when structurally zero.
     pub(crate) fn gn(&self) -> Option<&[f64]> {
         self.gn.then(|| {
-            let start =
-                self.axes() * DOMAIN_AXES + if self.exact { Self::MATRIX } else { 0 };
+            let start = self.axes() * DOMAIN_AXES + if self.exact { Self::MATRIX } else { 0 };
             &self.values[start..start + Self::MATRIX]
         })
     }
@@ -8651,20 +8649,6 @@ pub(crate) struct JointRowSecond {
     tint: [f64; 4],
     /// `α w Σ_c r_c ∂²p_c/∂l_k∂l_l`, scaled by `data_scale`.
     prediction: Box<[f64; 81]>,
-}
-
-impl JointRow {
-    /// Drops the penalty payload after its last consumer. The caller must have
-    /// already reduced the exact matrix, and the exact matrix must be structurally
-    /// zero so no later exact operator reads the axes.
-    pub(crate) fn release_penalty(&mut self) {
-        debug_assert!(
-            self.penalty
-                .as_ref()
-                .is_none_or(|penalty| penalty.exact().is_none())
-        );
-        self.penalty = None;
-    }
 }
 
 pub(crate) struct JointGroup {
@@ -8702,9 +8686,6 @@ pub(crate) struct JointModelParts {
     pub image_width: usize,
     pub robust: bool,
     pub second: bool,
-    /// Whether the rows retain the SPD penalty payload [`JointModel::apply_positive`]
-    /// reads. Component linearizations release it after the preconditioner is built.
-    pub positive: bool,
 }
 
 impl JointModelParts {
@@ -8726,7 +8707,6 @@ impl JointModelParts {
             image_width,
             robust,
             second,
-            positive,
         } = self;
         let dim = globals.len();
         let image_total: usize = images.iter().map(Vec::len).sum();
@@ -8922,7 +8902,6 @@ impl JointModelParts {
             dim,
             robust,
             second,
-            positive,
         })
     }
 }
@@ -8986,8 +8965,6 @@ pub(crate) struct JointModel<'a> {
     pub(crate) robust: bool,
     /// Whether the rows carry the prediction's second derivative.
     pub(crate) second: bool,
-    /// Whether the rows retain the SPD penalty payload [`Self::apply_positive`] reads.
-    pub(crate) positive: bool,
 }
 
 impl<'a> JointModel<'a> {
@@ -9219,8 +9196,7 @@ impl<'a> JointModel<'a> {
             if penalty_present {
                 penalty_values.reserve(
                     row.columns.len() * DOMAIN_AXES
-                        + JointRowPenalty::MATRIX
-                            * (exact_present as usize + gn_present as usize),
+                        + JointRowPenalty::MATRIX * (exact_present as usize + gn_present as usize),
                 );
             }
             let mut columns = Vec::with_capacity(row.columns.len());
@@ -9281,9 +9257,8 @@ impl<'a> JointModel<'a> {
                 let index = *joint as usize;
                 (index >= outer_count + border_count).then(|| joint_image[index])
             });
-            let penalty = penalty_present.then(|| {
-                JointRowPenalty::from_flat(penalty_values, exact_present, gn_present)
-            });
+            let penalty = penalty_present
+                .then(|| JointRowPenalty::from_flat(penalty_values, exact_present, gn_present));
             let second_payload = second.then(|| {
                 let mut scaled = Box::new([0.0_f64; 81]);
                 for (value, source) in scaled.iter_mut().zip(row.second.iter()) {
@@ -9433,7 +9408,6 @@ impl<'a> JointModel<'a> {
             dim,
             robust,
             second,
-            positive: true,
         })
     }
 
@@ -9568,12 +9542,8 @@ impl<'a> JointModel<'a> {
                                         + payload.tint[3] * slope * value
                                         + channel * tint_b_direction)
                         }
-                        Some(Layer::TintA) => {
-                            payload.motion[1] * slope * layer_direction[0]
-                        }
-                        Some(Layer::TintB) => {
-                            payload.motion[2] * slope * layer_direction[0]
-                        }
+                        Some(Layer::TintA) => payload.motion[1] * slope * layer_direction[0],
+                        Some(Layer::TintB) => payload.motion[2] * slope * layer_direction[0],
                         _ => 0.0,
                     };
                 }
@@ -9638,10 +9608,6 @@ impl<'a> JointModel<'a> {
     /// Positive Gauss-Newton curvature: retained rows and residual data with `penalty_gn`,
     /// the fixed diagonal and `λ·P`.
     pub(crate) fn apply_positive(&self, v: &[f64], out: &mut [f64]) {
-        assert!(
-            self.positive,
-            "positive curvature requires a model whose rows retain their penalty payload"
-        );
         out.fill(0.0);
         self.apply_rows_positive(v, out);
         if self.residual_count > 0 {
@@ -10196,7 +10162,8 @@ impl JointSolve {
                     {
                         let mut curvature = 0.0;
                         if let (Some(exact), Some(payload)) = (exact, penalty) {
-                            curvature = penalty_pair_flat(exact, payload.axis(index), residual_axis);
+                            curvature =
+                                penalty_pair_flat(exact, payload.axis(index), residual_axis);
                         }
                         border_residual[*local as usize * k + border] += row.weight
                             * dot3(*derivative, *residual_derivative)
@@ -11023,8 +10990,7 @@ fn image_residual_coupling(model: &JointModel<'_>, rows: &[usize], slot: usize, 
             {
                 let mut curvature = 0.0;
                 if let (Some(exact), Some(payload)) = (exact, penalty) {
-                    curvature =
-                        penalty_pair_flat(exact, payload.axis(position), residual_axis);
+                    curvature = penalty_pair_flat(exact, payload.axis(position), residual_axis);
                 }
                 out[local * nr + *residual_local as usize] += row.weight
                     * dot3(*derivative, *residual_derivative)
@@ -13039,7 +13005,6 @@ mod schur_tests {
             image_width: 1,
             robust: false,
             second: false,
-            positive: true,
         };
         let model = parts.into_model().expect("joint model");
         let expected = |left: usize, right: usize| -> f64 {
@@ -17528,7 +17493,6 @@ mod fallback_tests {
             dim: 3,
             robust: false,
             second: false,
-            positive: true,
         }
     }
 
@@ -18398,7 +18362,6 @@ mod component_solve_tests {
             image_width: 2,
             robust: false,
             second: false,
-            positive: true,
         }
         .into_model()
         .expect("small joint model")

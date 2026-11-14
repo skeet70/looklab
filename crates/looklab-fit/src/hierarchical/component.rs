@@ -1370,7 +1370,7 @@ impl ComponentProblem {
         let Sweep {
             cost,
             pairs,
-            mut rows,
+            rows,
             row_curvatures,
             rhs,
             fixed,
@@ -1380,12 +1380,6 @@ impl ComponentProblem {
             data_diagonal,
         } = sweep;
         let groups = self.groups(&rows);
-        // `groups` is the last consumer of the row axes and SPD penalty payload. The
-        // exact penalty is structurally zero on this path, so the retained operator
-        // does not read either after the preconditioner is assembled.
-        for row in &mut rows {
-            row.release_penalty();
-        }
         let model = JointModelParts {
             images: self
                 .realizations
@@ -1406,7 +1400,6 @@ impl ComponentProblem {
             image_width: 3,
             robust: false,
             second: false,
-            positive: false,
         }
         .into_model()
         .ok()?;
@@ -1546,9 +1539,8 @@ impl ComponentProblem {
                                         continue;
                                     }
                                     for (other, right_axis) in right_axis.iter().enumerate() {
-                                        curvature += gn[axis * DOMAIN_AXES + other]
-                                            * left_axis
-                                            * right_axis;
+                                        curvature +=
+                                            gn[axis * DOMAIN_AXES + other] * left_axis * right_axis;
                                     }
                                 }
                             }
@@ -1634,9 +1626,8 @@ impl ComponentProblem {
                                         continue;
                                     }
                                     for (other, right_axis) in right_axis.iter().enumerate() {
-                                        curvature += gn[axis * DOMAIN_AXES + other]
-                                            * left_axis
-                                            * right_axis;
+                                        curvature +=
+                                            gn[axis * DOMAIN_AXES + other] * left_axis * right_axis;
                                     }
                                 }
                             }

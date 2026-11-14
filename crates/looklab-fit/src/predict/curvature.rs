@@ -1574,7 +1574,14 @@ fn layer_build(
         }
         let c0 = Active::new(0, FLAVOR_TONE_C0, 0, input.tone_weights[0]);
         let response = response_params(&c0, terms, layout.response.start, &mut response_pairs);
-        push_active(&mut active, &mut dx_rows, &mut responses, c0, &rows, response);
+        push_active(
+            &mut active,
+            &mut dx_rows,
+            &mut responses,
+            c0,
+            &rows,
+            response,
+        );
 
         let d1 = basis::tone_basis_derivative(input.s_lookup);
         for k in 0..TONE_COEFS {
@@ -1601,8 +1608,16 @@ fn layer_build(
                 }
             }
             let term = Active::new(0, FLAVOR_TONE_BETA, (k + 1) as u32, weight);
-            let response = response_params(&term, terms, layout.response.start, &mut response_pairs);
-            push_active(&mut active, &mut dx_rows, &mut responses, term, &rows, response);
+            let response =
+                response_params(&term, terms, layout.response.start, &mut response_pairs);
+            push_active(
+                &mut active,
+                &mut dx_rows,
+                &mut responses,
+                term,
+                &rows,
+                response,
+            );
         }
     }
 
@@ -1615,11 +1630,25 @@ fn layer_build(
         tint_slope[index] = tint_d[m];
         let term = Active::new(1, FLAVOR_TINT_A, index as u32, tint_w[m]);
         let response = response_params(&term, terms, layout.response.start, &mut response_pairs);
-        push_active(&mut active, &mut dx_rows, &mut responses, term, &[row], response);
+        push_active(
+            &mut active,
+            &mut dx_rows,
+            &mut responses,
+            term,
+            &[row],
+            response,
+        );
 
         let term = Active::new(2, FLAVOR_TINT_B, index as u32, tint_w[m]);
         let response = response_params(&term, terms, layout.response.start, &mut response_pairs);
-        push_active(&mut active, &mut dx_rows, &mut responses, term, &[row], response);
+        push_active(
+            &mut active,
+            &mut dx_rows,
+            &mut responses,
+            term,
+            &[row],
+            response,
+        );
     }
 
     let (s_idx, s_w, s_d, s_dd) = basis::s_values_second(input.s_lookup);
@@ -1627,10 +1656,10 @@ fn layer_build(
     let (_, c_w, c_d, c_dd) = basis::c_values_second(input.c_in);
     let (core, core_d, core_dd) = basis::core_weights_derivatives(input.neutral.a, input.neutral.b);
 
-    for (layer, range, component) in [
-        (3u8, layout.g.clone(), &look.color.g),
-        (4u8, layout.r.clone(), &look.color.r),
-        (5u8, layout.lambda.clone(), &look.color.lambda),
+    for (layer, component) in [
+        (3u8, &look.color.g),
+        (4u8, &look.color.r),
+        (5u8, &look.color.lambda),
     ] {
         for s in 0..4 {
             let local = s_idx[s];
@@ -1658,7 +1687,14 @@ fn layer_build(
             let term = Active::new(layer, FLAVOR_LAYER, local as u32, weight);
             let response =
                 response_params(&term, terms, layout.response.start, &mut response_pairs);
-            push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
+            push_active(
+                &mut active,
+                &mut dx_rows,
+                &mut responses,
+                term,
+                &[dx],
+                response,
+            );
         }
         for h in 0..4 {
             for s in 0..4 {
@@ -1710,13 +1746,16 @@ fn layer_build(
                         }
                     }
                     let term = Active::new(layer, FLAVOR_LAYER, local as u32, weight);
-                    let response = response_params(
-                        &term,
-                        terms,
-                        layout.response.start,
-                        &mut response_pairs,
+                    let response =
+                        response_params(&term, terms, layout.response.start, &mut response_pairs);
+                    push_active(
+                        &mut active,
+                        &mut dx_rows,
+                        &mut responses,
+                        term,
+                        &[dx],
+                        response,
                     );
-                    push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
                 }
             }
         }
@@ -1769,7 +1808,14 @@ fn layer_build(
                 let term = Active::new(layer, FLAVOR_LAYER, local as u32, weight);
                 let response =
                     response_params(&term, terms, layout.response.start, &mut response_pairs);
-                push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
+                push_active(
+                    &mut active,
+                    &mut dx_rows,
+                    &mut responses,
+                    term,
+                    &[dx],
+                    response,
+                );
             }
         }
     }
@@ -2058,7 +2104,14 @@ fn layer_build(
                 start: response_pairs.len(),
                 len: 0,
             };
-            push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
+            push_active(
+                &mut active,
+                &mut dx_rows,
+                &mut responses,
+                term,
+                &[dx],
+                response,
+            );
         }
     }
 
