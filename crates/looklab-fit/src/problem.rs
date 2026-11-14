@@ -3,7 +3,7 @@
 
 use core::ops::Range;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use looklab_color::{Mat3, Rgb, RgbSpace};
 use looklab_model::Look;
@@ -17,6 +17,7 @@ use looklab_samples::OutputSpace;
 
 use crate::layout::{BlockKind, Layout, Params, softplus, softplus_slope};
 use crate::predict::{ColumnMap, ImageCtx, Jac, Layer, ResponseTerm, ToneClamp, evaluate_sample};
+use crate::row_cache::{DERIVATIVE_CACHE_BYTES, DerivativeBudget};
 use crate::types::{
     ContributorId, DomainExclusion, ExposureModeId, FitError, FitImage, FitOptions, ImageIntent,
     Result,
@@ -188,6 +189,7 @@ pub(crate) struct ProblemDefinition {
 /// there is a single coordinate authority. Production code never mutates it.
 pub(crate) struct Problem {
     definition: Arc<ProblemDefinition>,
+    cache_budget: OnceLock<Arc<DerivativeBudget>>,
 }
 
 impl core::ops::Deref for Problem {
@@ -471,6 +473,7 @@ pub(crate) struct PassOutput {
     pub active_samples: usize,
     pub hessian_rows: usize,
     pub coupled_rows: Vec<HessianRow>,
+    pub source: Option<std::rc::Rc<crate::fit::ordinary_rows::OrdinaryRows>>,
     /// A retained observation or prediction left the evaluator's domain.
     pub infeasible: bool,
 }
@@ -757,8 +760,7 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             prediction.a - target.a,
             prediction.b - target.b,
         ];
-        let squared =
-            fitting[0] * fitting[0] + fitting[1] * fitting[1] + fitting[2] * fitting[2];
+        let squared = fitting[0] * fitting[0] + fitting[1] * fitting[1] + fitting[2] * fitting[2];
         let contributor = definition.images[image].contributor;
         let nu_variance = self.likelihood[contributor].nu_variance;
         let log_scale = self.likelihood[contributor].log_scale;
@@ -943,16 +945,15 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             });
         }
         let (clip_jacobian, residual_indices, residual_weights) =
-            evaluated.as_ref().map_or(
-                (Mat3::IDENTITY, [0usize; 64], [0.0_f64; 64]),
-                |evaluated| {
+            evaluated
+                .as_ref()
+                .map_or((Mat3::IDENTITY, [0usize; 64], [0.0_f64; 64]), |evaluated| {
                     (
                         evaluated.clip_jacobian,
                         evaluated.residual_indices,
                         evaluated.residual_weights,
                     )
-                },
-            );
+                });
         let has_jacobian = evaluated.is_some();
         let evaluated = EvaluatedRow {
             image,
@@ -1308,6 +1309,7 @@ impl Problem {
                 excluded_regions,
                 excluded_samples,
             }),
+            cache_budget: OnceLock::new(),
         })
     }
 }
@@ -1429,6 +1431,27 @@ impl ProblemDefinition {
 }
 
 impl Problem {
+    pub(crate) fn cache_budget(&self) -> Arc<DerivativeBudget> {
+        Arc::clone(
+            self.cache_budget
+                .get_or_init(|| Arc::new(DerivativeBudget::new(DERIVATIVE_CACHE_BYTES))),
+        )
+    }
+
+    pub(crate) fn with_cache_budget_of(mut self, parent: &Problem) -> Self {
+        self.cache_budget = OnceLock::from(parent.cache_budget());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cache_budget_for_test(&self, bytes: usize) {
+        assert!(
+            self.cache_budget
+                .set(Arc::new(DerivativeBudget::new(bytes)))
+                .is_ok()
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn pass(
         &self,
@@ -1466,6 +1489,24 @@ impl Problem {
         retain_rows: bool,
         all_rows: bool,
     ) -> PassOutput {
+        if retain_rows {
+            return crate::fit::streamed_pass(
+                self,
+                params,
+                active,
+                blocks,
+                want_residuals,
+                want_per_image,
+                neutral_only,
+                intents,
+                if all_rows {
+                    HessianRows::All
+                } else {
+                    HessianRows::Retained
+                },
+                CurvatureMode::GaussNewton,
+            );
+        }
         self.pass_inner(
             params,
             active,
@@ -1483,6 +1524,62 @@ impl Problem {
 
     #[allow(clippy::too_many_arguments)]
     pub fn pass_with_analytic_rows(
+        &self,
+        params: &Params,
+        active: ActiveColumns,
+        blocks: &mut [BlockAcc],
+        want_residuals: bool,
+        want_per_image: bool,
+        neutral_only: bool,
+        intents: IntentFilter,
+        rows: HessianRows,
+    ) -> PassOutput {
+        crate::fit::streamed_pass(
+            self,
+            params,
+            active,
+            blocks,
+            want_residuals,
+            want_per_image,
+            neutral_only,
+            intents,
+            rows,
+            CurvatureMode::Analytic,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pass_with_retained_rows(
+        &self,
+        params: &Params,
+        active: ActiveColumns,
+        blocks: &mut [BlockAcc],
+        want_residuals: bool,
+        want_per_image: bool,
+        neutral_only: bool,
+        intents: IntentFilter,
+        retain_rows: bool,
+        all_rows: bool,
+    ) -> PassOutput {
+        self.pass_inner(
+            params,
+            active,
+            blocks,
+            want_residuals,
+            want_per_image,
+            neutral_only,
+            intents,
+            retain_rows,
+            all_rows,
+            CurvatureMode::GaussNewton,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pass_with_retained_analytic_rows(
         &self,
         params: &Params,
         active: ActiveColumns,
@@ -1643,6 +1740,7 @@ impl Problem {
             } else {
                 Vec::new()
             },
+            source: None,
             active_samples: 0,
             hessian_rows: 0,
             infeasible: false,
@@ -1681,201 +1779,201 @@ impl Problem {
             blocks.iter().map(|_| HessianBuffer::default()).collect();
 
         for index in 0..self.samples.len() {
-                    let (evaluated, contraction_failed) = match evaluator.evaluate(index) {
-                        RowVisit::Skipped => continue,
-                        RowVisit::LookFailed => return infeasible_pass(output),
-                        RowVisit::ContractionFailed(evaluated) => (evaluated, true),
-                        RowVisit::Evaluated(evaluated) => (evaluated, false),
-                    };
-                    let image = evaluated.image;
-                    let is_hessian = evaluated.is_hessian;
-                    let weight = evaluated.weight;
-                    let contribution = evaluated.contribution;
-                    let fitting = evaluated.fitting;
-                    let squared = evaluated.squared;
-                    let robust = evaluated.robust;
-                    if !evaluated.feasible {
-                        output.infeasible = true;
+            let (evaluated, contraction_failed) = match evaluator.evaluate(index) {
+                RowVisit::Skipped => continue,
+                RowVisit::LookFailed => return infeasible_pass(output),
+                RowVisit::ContractionFailed(evaluated) => (evaluated, true),
+                RowVisit::Evaluated(evaluated) => (evaluated, false),
+            };
+            let image = evaluated.image;
+            let is_hessian = evaluated.is_hessian;
+            let weight = evaluated.weight;
+            let contribution = evaluated.contribution;
+            let fitting = evaluated.fitting;
+            let squared = evaluated.squared;
+            let robust = evaluated.robust;
+            if !evaluated.feasible {
+                output.infeasible = true;
+            }
+            output.active_samples += 1;
+            if is_hessian {
+                output.hessian_rows += 1;
+            }
+            output.cost += weight * (evaluated.log_likelihood + evaluated.log_scale);
+            output.image_cost[image] += weight * (evaluated.log_likelihood + evaluated.log_scale);
+            if evaluated.feasible {
+                output.cost += weight * evaluated.penalty_value;
+                output.image_cost[image] += weight * evaluated.penalty_value;
+            } else {
+                output.cost = f64::INFINITY;
+                output.image_cost[image] = f64::INFINITY;
+            }
+            output.image_rss[image] += weight * squared;
+            output.image_weight[image] += weight;
+            let contributor = self.images[image].contributor;
+            output.contributor_rss[contributor] += weight * squared;
+            output.contributor_weight[contributor] += weight;
+            output.contributor_pairs[contributor].push((weight, squared));
+            if want_residuals {
+                output.residuals[index] = evaluated.residual;
+            }
+            output.rss += contribution * squared;
+            if is_hessian {
+                output.hessian_rss += contribution * squared;
+            }
+            if contraction_failed {
+                output.infeasible = true;
+                output.cost = f64::INFINITY;
+                output.image_cost[image] = f64::INFINITY;
+                continue;
+            }
+            if evaluated.has_jacobian {
+                if !evaluated.usable {
+                    output.infeasible = true;
+                    output.cost = f64::INFINITY;
+                    output.image_cost[image] = f64::INFINITY;
+                }
+                if evaluated.usable && want_per_image {
+                    for (column, term) in evaluator
+                        .scratch
+                        .jac
+                        .cols
+                        .iter()
+                        .zip(evaluator.scratch.column_terms.iter())
+                    {
+                        output.per_image_gradient[image][*column as usize] += contribution * term;
                     }
-                    output.active_samples += 1;
-                    if is_hessian {
-                        output.hessian_rows += 1;
+                }
+                if is_hessian {
+                    for buffer in &mut block_buffers {
+                        buffer.columns.clear();
                     }
-                    output.cost += weight * (evaluated.log_likelihood + evaluated.log_scale);
-                    output.image_cost[image] += weight * (evaluated.log_likelihood + evaluated.log_scale);
-                    if evaluated.feasible {
-                        output.cost += weight * evaluated.penalty_value;
-                        output.image_cost[image] += weight * evaluated.penalty_value;
-                    } else {
-                        output.cost = f64::INFINITY;
-                        output.image_cost[image] = f64::INFINITY;
-                    }
-                    output.image_rss[image] += weight * squared;
-                    output.image_weight[image] += weight;
-                    let contributor = self.images[image].contributor;
-                    output.contributor_rss[contributor] += weight * squared;
-                    output.contributor_weight[contributor] += weight;
-                    output.contributor_pairs[contributor].push((weight, squared));
-                    if want_residuals {
-                        output.residuals[index] = evaluated.residual;
-                    }
-                    output.rss += contribution * squared;
-                    if is_hessian {
-                        output.hessian_rss += contribution * squared;
-                    }
-                    if contraction_failed {
-                        output.infeasible = true;
-                        output.cost = f64::INFINITY;
-                        output.image_cost[image] = f64::INFINITY;
+                }
+                for (slot, block) in blocks.iter_mut().enumerate() {
+                    if !evaluated.usable || block.image.is_some_and(|other| other != image) {
                         continue;
                     }
-                    if evaluated.has_jacobian {
-                        if !evaluated.usable {
-                            output.infeasible = true;
-                            output.cost = f64::INFINITY;
-                            output.image_cost[image] = f64::INFINITY;
+                    let buffer = &mut block_buffers[slot];
+                    for (column_index, (column, derivative)) in evaluator
+                        .scratch
+                        .jac
+                        .cols
+                        .iter()
+                        .zip(evaluator.scratch.jac.derivs.iter())
+                        .enumerate()
+                    {
+                        let local = block.local[*column as usize];
+                        if local == u32::MAX {
+                            continue;
                         }
-                        if evaluated.usable && want_per_image {
-                            for (column, term) in evaluator
-                                .scratch
-                                .jac
-                                .cols
-                                .iter()
-                                .zip(evaluator.scratch.column_terms.iter())
-                            {
-                                output.per_image_gradient[image][*column as usize] += contribution * term;
-                            }
-                        }
-                        if is_hessian {
-                            for buffer in &mut block_buffers {
-                                buffer.columns.clear();
-                            }
-                        }
-                        for (slot, block) in blocks.iter_mut().enumerate() {
-                            if !evaluated.usable || block.image.is_some_and(|other| other != image) {
+                        let axis = evaluated.axis_terms[column_index];
+                        let mut gradient = 0.0;
+                        let mut diagonal = 0.0;
+                        for (a, left) in axis.iter().enumerate() {
+                            if *left == 0.0 {
                                 continue;
                             }
-                            let buffer = &mut block_buffers[slot];
-                            for (column_index, (column, derivative)) in evaluator
-                                .scratch
-                                .jac
-                                .cols
-                                .iter()
-                                .zip(evaluator.scratch.jac.derivs.iter())
-                                .enumerate()
-                            {
-                                let local = block.local[*column as usize];
-                                if local == u32::MAX {
-                                    continue;
-                                }
-                                let axis = evaluated.axis_terms[column_index];
-                                let mut gradient = 0.0;
-                                let mut diagonal = 0.0;
-                                for (a, left) in axis.iter().enumerate() {
-                                    if *left == 0.0 {
-                                        continue;
-                                    }
-                                    gradient += evaluated.penalty_gradient[a] * left;
-                                    for (b, right) in axis.iter().enumerate() {
-                                        diagonal += evaluated.penalty_gn[a][b] * left * right;
-                                    }
-                                }
-                                block.gradient[local as usize] +=
-                                    contribution * evaluator.scratch.column_terms[column_index] + gradient;
-                                block.full_diagonal[local as usize] +=
-                                    contribution * evaluator.scratch.column_norms[column_index] + diagonal;
-                                if is_hessian {
-                                    buffer.columns.push((
-                                        local,
-                                        *derivative,
-                                        evaluator.scratch.column_terms[column_index],
-                                        axis,
-                                    ));
-                                }
+                            gradient += evaluated.penalty_gradient[a] * left;
+                            for (b, right) in axis.iter().enumerate() {
+                                diagonal += evaluated.penalty_gn[a][b] * left * right;
                             }
                         }
-                    }
-                    if wants_residual_block && evaluated.has_jacobian && evaluated.usable {
-                        let mut clip_residual = [0.0_f64; 3];
-                        for (channel, value) in clip_residual.iter_mut().enumerate() {
-                            let mut gradient = 0.0;
-                            for row in 0..3 {
-                                gradient += evaluated.clip_jacobian.0[row][channel] * fitting[row];
-                            }
-                            *value = gradient;
-                        }
-                        let residual_penalty = [
-                            evaluated.penalty_gradient[1],
-                            evaluated.penalty_gradient[2] + evaluated.penalty_gradient[4],
-                            evaluated.penalty_gradient[3] + evaluated.penalty_gradient[5],
-                        ];
-                        for (m, node) in evaluated.residual_indices.iter().enumerate() {
-                            let weight = evaluated.residual_weights[m];
-                            for channel in 0..3 {
-                                output.residual_gradient[*node * 3 + channel] -=
-                                    contribution * weight * clip_residual[channel]
-                                        + weight * residual_penalty[channel];
-                            }
-                        }
-                    }
-                    if !is_hessian {
-                        continue;
-                    }
-                    for (slot, block) in blocks.iter_mut().enumerate() {
-                        if !evaluated.usable || block.image.is_some_and(|other| other != image) {
-                            continue;
-                        }
-                        let n = block.len();
-                        let entry = &mut block_buffers[slot];
-                        if entry.columns.is_empty() {
-                            continue;
-                        }
-                        if entry.mirror.resolve(&block.hessian, n) {
-                            accumulate_block::<true>(
-                                &mut block.hessian,
-                                &mut block.gn_hessian,
-                                &mut block.spd_hessian,
-                                &mut block.hessian_gradient,
-                                n,
-                                &entry.columns,
-                                contribution,
-                                fitting,
-                                robust,
-                                &evaluated.penalty_gn,
-                            );
-                        } else {
-                            accumulate_block::<false>(
-                                &mut block.hessian,
-                                &mut block.gn_hessian,
-                                &mut block.spd_hessian,
-                                &mut block.hessian_gradient,
-                                n,
-                                &entry.columns,
-                                contribution,
-                                fitting,
-                                robust,
-                                &evaluated.penalty_gn,
-                            );
-                        }
-                    }
-                    if let Some(callback) = sink.as_mut() {
-                        let callback: &mut dyn FnMut(FrozenRow) = &mut **callback;
-                        if let Some(row) = evaluated.row {
-                            callback(FrozenRow {
-                                sample_index: index,
-                                row,
-                                residual: evaluated.residual_sample,
-                            });
-                        }
-                    } else {
-                        if let Some(row) = evaluated.row {
-                            output.coupled_rows.push(row);
-                        }
-                        if let Some(residual) = evaluated.residual_sample {
-                            output.residual_samples.push(residual);
+                        block.gradient[local as usize] +=
+                            contribution * evaluator.scratch.column_terms[column_index] + gradient;
+                        block.full_diagonal[local as usize] +=
+                            contribution * evaluator.scratch.column_norms[column_index] + diagonal;
+                        if is_hessian {
+                            buffer.columns.push((
+                                local,
+                                *derivative,
+                                evaluator.scratch.column_terms[column_index],
+                                axis,
+                            ));
                         }
                     }
                 }
+            }
+            if wants_residual_block && evaluated.has_jacobian && evaluated.usable {
+                let mut clip_residual = [0.0_f64; 3];
+                for (channel, value) in clip_residual.iter_mut().enumerate() {
+                    let mut gradient = 0.0;
+                    for row in 0..3 {
+                        gradient += evaluated.clip_jacobian.0[row][channel] * fitting[row];
+                    }
+                    *value = gradient;
+                }
+                let residual_penalty = [
+                    evaluated.penalty_gradient[1],
+                    evaluated.penalty_gradient[2] + evaluated.penalty_gradient[4],
+                    evaluated.penalty_gradient[3] + evaluated.penalty_gradient[5],
+                ];
+                for (m, node) in evaluated.residual_indices.iter().enumerate() {
+                    let weight = evaluated.residual_weights[m];
+                    for channel in 0..3 {
+                        output.residual_gradient[*node * 3 + channel] -=
+                            contribution * weight * clip_residual[channel]
+                                + weight * residual_penalty[channel];
+                    }
+                }
+            }
+            if !is_hessian {
+                continue;
+            }
+            for (slot, block) in blocks.iter_mut().enumerate() {
+                if !evaluated.usable || block.image.is_some_and(|other| other != image) {
+                    continue;
+                }
+                let n = block.len();
+                let entry = &mut block_buffers[slot];
+                if entry.columns.is_empty() {
+                    continue;
+                }
+                if entry.mirror.resolve(&block.hessian, n) {
+                    accumulate_block::<true>(
+                        &mut block.hessian,
+                        &mut block.gn_hessian,
+                        &mut block.spd_hessian,
+                        &mut block.hessian_gradient,
+                        n,
+                        &entry.columns,
+                        contribution,
+                        fitting,
+                        robust,
+                        &evaluated.penalty_gn,
+                    );
+                } else {
+                    accumulate_block::<false>(
+                        &mut block.hessian,
+                        &mut block.gn_hessian,
+                        &mut block.spd_hessian,
+                        &mut block.hessian_gradient,
+                        n,
+                        &entry.columns,
+                        contribution,
+                        fitting,
+                        robust,
+                        &evaluated.penalty_gn,
+                    );
+                }
+            }
+            if let Some(callback) = sink.as_mut() {
+                let callback: &mut dyn FnMut(FrozenRow) = &mut **callback;
+                if let Some(row) = evaluated.row {
+                    callback(FrozenRow {
+                        sample_index: index,
+                        row,
+                        residual: evaluated.residual_sample,
+                    });
+                }
+            } else {
+                if let Some(row) = evaluated.row {
+                    output.coupled_rows.push(row);
+                }
+                if let Some(residual) = evaluated.residual_sample {
+                    output.residual_samples.push(residual);
+                }
+            }
+        }
         for (slot, block) in blocks.iter_mut().enumerate() {
             if block_buffers[slot].mirror == MirrorState::Canonical {
                 let n = block.len();

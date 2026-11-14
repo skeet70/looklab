@@ -31,6 +31,92 @@ use crate::types::{
 };
 use crate::uncertainty;
 
+pub(crate) mod ordinary_rows;
+mod row_source;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn streamed_pass(
+    problem: &Problem,
+    params: &Params,
+    active: ActiveColumns,
+    blocks: &mut [BlockAcc],
+    want_residuals: bool,
+    want_per_image: bool,
+    neutral_only: bool,
+    intents: IntentFilter,
+    rows: HessianRows,
+    curvature: crate::problem::CurvatureMode,
+) -> PassOutput {
+    use crate::problem::CurvatureMode;
+    let capacity = if matches!(rows, HessianRows::All) {
+        problem.samples.len()
+    } else {
+        problem.hessian.len()
+    };
+    let mut samples = Vec::with_capacity(capacity);
+    let mut image_samples: Vec<Vec<usize>> =
+        (0..problem.images.len()).map(|_| Vec::new()).collect();
+    let mut diagonal = if blocks.iter().any(|block| block.kind == BlockKind::Residual) {
+        vec![0.0; RESIDUAL_COEFS]
+    } else {
+        Vec::new()
+    };
+    let mut analytic_rows = 0;
+    let mut sink = |row: crate::problem::FrozenRow| {
+        samples.push(row.sample_index);
+        image_samples[problem.samples[row.sample_index].image as usize].push(row.sample_index);
+        analytic_rows += usize::from(row.row.curvature.is_some());
+        if let Some(sample) = &row.residual {
+            add_residual_diagonal(sample, &mut diagonal);
+        }
+    };
+    let mut pass = match curvature {
+        CurvatureMode::Analytic => problem.pass_with_analytic_row_sink(
+            params,
+            active,
+            blocks,
+            want_residuals,
+            want_per_image,
+            neutral_only,
+            intents,
+            rows,
+            &mut sink,
+        ),
+        CurvatureMode::GaussNewton => problem.pass_with_row_sink(
+            params,
+            active,
+            blocks,
+            want_residuals,
+            want_per_image,
+            neutral_only,
+            intents,
+            true,
+            matches!(rows, HessianRows::All),
+            &mut sink,
+        ),
+    };
+    if !pass.infeasible && pass.cost.is_finite() {
+        let frozen = problem.freeze_rows(
+            params,
+            active,
+            blocks,
+            neutral_only,
+            intents,
+            rows,
+            curvature,
+        );
+        pass.source = Some(Rc::new(ordinary_rows::OrdinaryRows::new(
+            frozen,
+            samples,
+            image_samples,
+            diagonal,
+            analytic_rows,
+            problem.cache_budget(),
+        )));
+    }
+    pass
+}
+
 const RESIDUAL_NODES: usize = RESIDUAL_COEFS / 3;
 const RESIDUAL_GRID: usize = 17;
 const STEP_RADIUS: f64 = 2.0;
@@ -1489,7 +1575,7 @@ pub(crate) fn condition_nuisances(
 fn exact_nuisance_curvature(
     layout: &Layout,
     blocks: &[BlockAcc],
-    rows: &[HessianRow],
+    pass: &PassOutput,
 ) -> Vec<Vec<f64>> {
     let total = layout.total;
     let mut direction = vec![0.0_f64; total];
@@ -1503,13 +1589,13 @@ fn exact_nuisance_curvature(
         }
         let mut hessian = [0.0_f64; 9];
         let mut failed = false;
-        for row in rows {
+        let mut visit = |row: &HessianRow| {
             if !row
                 .columns
                 .iter()
                 .any(|(column, _)| *column as usize == block.params[0])
             {
-                continue;
+                return true;
             }
             let mut positions = [usize::MAX; 3];
             for (slot, global) in block.params.iter().enumerate() {
@@ -1522,7 +1608,7 @@ fn exact_nuisance_curvature(
                 }
             }
             if positions.contains(&usize::MAX) {
-                continue;
+                return true;
             }
             let derivatives = [
                 row.columns[positions[0]].1,
@@ -1543,11 +1629,11 @@ fn exact_nuisance_curvature(
                 }
             }
             let Some(curvature) = &row.curvature else {
-                continue;
+                return true;
             };
             if curvature.prepare_scratch(&mut scratch).is_err() {
                 failed = true;
-                break;
+                return false;
             }
             for i in 0..3 {
                 for global in block.params.iter() {
@@ -1560,14 +1646,23 @@ fn exact_nuisance_curvature(
                     .is_err()
                 {
                     failed = true;
-                    break;
+                    return false;
                 }
                 for j in 0..3 {
                     hessian[i * 3 + j] += product[block.params[j]];
                 }
             }
-            if failed {
-                break;
+            true
+        };
+        if let Some(source) = &pass.source {
+            if source.visit_raw(block.image, &mut visit).is_err() {
+                failed = true;
+            }
+        } else {
+            for row in &pass.coupled_rows {
+                if !visit(row) {
+                    break;
+                }
             }
         }
         if failed {
@@ -1835,9 +1930,8 @@ fn condition_nuisances_inner(
         )
     };
     let mut exact = if use_analytic && !pass.infeasible {
-        let rows = core::mem::take(&mut pass.coupled_rows);
-        let exact = exact_nuisance_curvature(&layout, &blocks, &rows);
-        drop(rows);
+        let exact = exact_nuisance_curvature(&layout, &blocks, &pass);
+        pass.source = None;
         exact
     } else {
         Vec::new()
@@ -2046,9 +2140,8 @@ fn condition_nuisances_inner(
                     cost = pass.cost
                         + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options);
                 } else {
-                    let rows = core::mem::take(&mut analytic.coupled_rows);
-                    exact = exact_nuisance_curvature(&layout, &blocks, &rows);
-                    drop(rows);
+                    exact = exact_nuisance_curvature(&layout, &blocks, &analytic);
+                    analytic.source = None;
                     pass = analytic;
                     cost = pass.cost
                         + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options);
@@ -2275,7 +2368,7 @@ fn run_inner(
         && options.early_samples_per_image < options.max_samples_per_image
     {
         let early = subsample_images(&native, options.early_samples_per_image);
-        Some(Problem::new_with(&early, model.as_ref(), options)?)
+        Some(Problem::new_with(&early, model.as_ref(), options)?.with_cache_budget_of(&problem))
     } else {
         None
     };
@@ -2731,7 +2824,8 @@ fn run_inner(
     }
 
     if has_recipe {
-        let all_problem = Problem::new_with(images, model.as_ref(), options)?;
+        let all_problem =
+            Problem::new_with(images, model.as_ref(), options)?.with_cache_budget_of(&problem);
         let mut all_params =
             carry_params(&problem, &params, &all_problem, &native_positions, images);
         layout = all_problem.layout.clone();
@@ -8743,7 +8837,7 @@ pub(crate) struct JointRowAccumulator {
     image_data: Vec<Vec<f64>>,
     outer_border: Vec<f64>,
     border_data: Vec<f64>,
-    joint_image: Vec<u32>,
+    joint_image: Rc<Vec<u32>>,
     joint_local: Vec<u32>,
     image_widths: Vec<usize>,
     outer_count: usize,
@@ -8809,7 +8903,7 @@ impl JointRowAccumulator {
             image_data,
             outer_border: vec![0.0_f64; outer_count * border_count],
             border_data: vec![0.0_f64; border_count * border_count],
-            joint_image,
+            joint_image: Rc::new(joint_image),
             joint_local,
             image_widths,
             outer_count,
@@ -8875,11 +8969,6 @@ impl JointRowAccumulator {
             return Err(SolveFailure::Nonfinite);
         }
         Ok(())
-    }
-
-    /// Image slot of a joint coordinate, `u32::MAX` outside the image blocks.
-    fn joint_image(&self, joint: usize) -> u32 {
-        self.joint_image[joint]
     }
 
     /// Folds one row's image, border and outer couplings into the reduced blocks.
@@ -9099,6 +9188,7 @@ impl JointModelParts {
             residual_local_of: Vec::new(),
             residual_data_scale: 1.0,
             residual_samples: &[],
+            ordinary_rows: None,
             image_width,
             dim,
             robust,
@@ -9144,7 +9234,7 @@ pub(crate) struct JointModel<'a> {
     /// Joint range of each image block.
     image_range: Vec<(usize, usize)>,
     /// Image slot of each joint coordinate, `u32::MAX` outside image blocks.
-    joint_image: Vec<u32>,
+    joint_image: Rc<Vec<u32>>,
     /// Local image index of each joint coordinate.
     joint_local: Vec<u32>,
     /// Preconditioner blocks over the outer coordinates.
@@ -9161,6 +9251,7 @@ pub(crate) struct JointModel<'a> {
     residual_data_scale: f64,
     /// Linearization samples of the residual data block.
     residual_samples: &'a [ResidualSample],
+    ordinary_rows: Option<&'a ordinary_rows::OrdinaryRows>,
     /// Largest image block width, for scratch sizing.
     pub(crate) image_width: usize,
     pub(crate) dim: usize,
@@ -9241,7 +9332,12 @@ impl<'a> JointModel<'a> {
             residual_ridge = 2.0 * lam(lambdas, BlockKind::Residual);
             residual_identity = identity_weight(BlockKind::Residual);
             let space = ResidualSpace::new(mask, residual_ridge);
-            let data = residual_diagonal(&pass.residual_samples);
+            let data = match pass.source.as_deref() {
+                Some(source) if !source.diagonal().is_empty() => {
+                    std::borrow::Cow::Borrowed(source.diagonal())
+                }
+                _ => std::borrow::Cow::Owned(residual_diagonal(&pass.residual_samples)),
+            };
             for &local in &space.globals {
                 joint_of[layout.residual.start + local] = globals.len() as u32;
                 globals.push(layout.residual.start + local);
@@ -9384,133 +9480,63 @@ impl<'a> JointModel<'a> {
             .collect();
         let mut accumulator =
             JointRowAccumulator::new(&joint_images, residual_start, outer_count, border_count)?;
-        let mut rows = Vec::with_capacity(pass.coupled_rows.len());
-        for row in &pass.coupled_rows {
-            let exact_present = row
-                .penalty
-                .iter()
-                .flatten()
-                .any(|value| *value * data_scale != 0.0);
-            let gn_present = row
-                .penalty_gn
-                .iter()
-                .flatten()
-                .any(|value| *value * data_scale != 0.0);
-            let penalty_present = exact_present || gn_present;
-            let mut penalty_values = Vec::new();
-            if penalty_present {
-                penalty_values.reserve(
-                    row.columns.len() * DOMAIN_AXES
-                        + JointRowPenalty::MATRIX * (exact_present as usize + gn_present as usize),
-                );
-            }
-            let mut columns = Vec::with_capacity(row.columns.len());
-            let mut robust_terms = Vec::with_capacity(row.columns.len());
-            let mut layers = Vec::new();
-            let mut layer_weights = Vec::new();
-            let mut layer_slopes = Vec::new();
-            if second {
-                layers.reserve(row.columns.len());
-                layer_weights.reserve(row.columns.len());
-                layer_slopes.reserve(row.columns.len());
-            }
-            for (index, (global, derivative)) in row.columns.iter().enumerate() {
-                let joint = joint_of[*global as usize];
-                if joint != u32::MAX {
-                    columns.push((joint, *derivative));
-                    robust_terms.push(row.robust_terms[index]);
-                    if penalty_present {
-                        penalty_values.extend_from_slice(&row.axis_terms[index]);
-                    }
-                    if second {
-                        layers.push(row.layers[index]);
-                        layer_weights.push(row.layer_weights[index]);
-                        layer_slopes.push(row.layer_slopes[index]);
-                    }
-                }
-            }
-            if exact_present {
-                for entries in &row.penalty {
-                    for value in entries {
-                        penalty_values.push(*value * data_scale);
-                    }
-                }
-            }
-            if gn_present {
-                for entries in &row.penalty_gn {
-                    for value in entries {
-                        penalty_values.push(*value * data_scale);
-                    }
-                }
-            }
-            let mut residual_columns = Vec::with_capacity(row.residual_columns.len());
-            for (global, derivative, robust_term, axis) in &row.residual_columns {
-                let joint = joint_of[*global as usize];
-                if joint != u32::MAX {
-                    residual_columns.push((
-                        joint - residual_start as u32,
-                        *derivative,
-                        *robust_term,
-                        *axis,
-                    ));
-                }
-            }
-            if columns.is_empty() && residual_columns.is_empty() {
-                continue;
-            }
-            let image = columns.iter().find_map(|(joint, _)| {
-                let index = *joint as usize;
-                (index >= outer_count + border_count).then(|| accumulator.joint_image(index))
+        Rc::get_mut(&mut accumulator.joint_image)
+            .expect("unshared accumulator map")
+            .resize(dim, u32::MAX);
+        let mut rows = Vec::with_capacity(if pass.source.is_some() {
+            0
+        } else {
+            pass.coupled_rows.len()
+        });
+        let row_source: Option<Rc<dyn JointRowSource>> = if let Some(source) = &pass.source {
+            let binding = Rc::new(ordinary_rows::Binding {
+                joint_of,
+                image_of: Rc::clone(&accumulator.joint_image),
+                images: images.len(),
+                outer_count,
+                border_count,
+                residual_start,
+                data_scale,
+                second,
             });
-            let penalty = penalty_present
-                .then(|| JointRowPenalty::from_flat(penalty_values, exact_present, gn_present));
-            let second_payload = second.then(|| {
-                let mut scaled = Box::new([0.0_f64; 81]);
-                for (value, source) in scaled.iter_mut().zip(row.second.iter()) {
-                    *value = source * data_scale;
+            Some(source.bind(binding, &mut accumulator, robust)?)
+        } else {
+            let projection = row_source::Projection {
+                joint_of: &joint_of,
+                image_of: &accumulator.joint_image,
+                outer_count,
+                border_count,
+                residual_start,
+                data_scale,
+                second,
+            };
+            for row in &pass.coupled_rows {
+                if let Some(row) = projection.project(row) {
+                    rows.push(row);
                 }
-                Box::new(JointRowSecond {
-                    layers,
-                    layer_weights,
-                    layer_slopes,
-                    motion: row.motion.map(|value| value * data_scale),
-                    tint: row.tint,
-                    prediction: scaled,
-                })
-            });
-            rows.push(JointRow {
-                columns,
-                image,
-                residual_columns,
-                weight: row.weight * data_scale,
-                robust_terms,
-                robust: row.robust * data_scale,
-                penalty,
-                second: second_payload,
-            });
-        }
-
-        for row in &rows {
-            accumulator.push(row, robust);
-        }
+            }
+            for row in &rows {
+                accumulator.push(row, robust);
+            }
+            None
+        };
         let JointRowAccumulator {
             image_outer,
             image_border,
             image_data,
             outer_border,
             border_data,
-            mut joint_image,
+            joint_image,
             mut joint_local,
             ..
         } = accumulator;
-        joint_image.resize(dim, u32::MAX);
         joint_local.resize(dim, 0);
 
         Ok(Self {
             images,
             globals,
             rows,
-            row_source: None,
+            row_source,
             rhs,
             fixed,
             floor,
@@ -9533,6 +9559,7 @@ impl<'a> JointModel<'a> {
             residual_local_of,
             residual_data_scale: data_scale,
             residual_samples,
+            ordinary_rows: pass.source.as_deref(),
             image_width,
             dim,
             robust,
@@ -9548,10 +9575,8 @@ impl<'a> JointModel<'a> {
         }
     }
 
-    /// Compact residual couplings dispatch to the provider, but the residual block still
-    /// has retained-row consumers (`residual_samples` operators and the diagonal); streamed
-    /// components carry their free residual coordinates in the explicit outer space until
-    /// those are migrated.
+    /// A joint-row-only provider cannot supply compact residual data; the ordinary
+    /// constructor binds both providers together.
     pub(crate) fn set_row_source(
         &mut self,
         source: Rc<dyn JointRowSource>,
@@ -9751,10 +9776,17 @@ impl<'a> JointModel<'a> {
         out.fill(0.0);
         self.apply_rows_with(v, out, with_second);
         if self.residual_count > 0 {
-            self.apply_residual_data(
-                &v[self.residual_start..self.residual_start + self.residual_count],
-                &mut out[self.residual_start..self.residual_start + self.residual_count],
-            );
+            if self
+                .apply_residual_data(
+                    &v[self.residual_start..self.residual_start + self.residual_count],
+                    &mut out[self.residual_start..self.residual_start + self.residual_count],
+                    false,
+                )
+                .is_err()
+            {
+                out.fill(f64::NAN);
+                return;
+            }
         }
         for (index, slot) in out.iter_mut().enumerate() {
             *slot += self.fixed[index] * v[index];
@@ -9765,18 +9797,50 @@ impl<'a> JointModel<'a> {
     }
 
     /// Curvature over the compact free block.
-    fn apply_residual_data(&self, v: &[f64], out: &mut [f64]) {
-        residual_data_accumulate(
-            self.residual_samples,
-            v,
-            out,
-            self.residual_data_scale,
-            |global| {
-                let local = self.residual_local_of[global];
-                (local != u32::MAX).then_some(local as usize)
-            },
-            |sample| &sample.penalty_curvature,
-        );
+    fn apply_residual_data(
+        &self,
+        v: &[f64],
+        out: &mut [f64],
+        positive: bool,
+    ) -> Result<(), SolveFailure> {
+        let local = |global| {
+            let local = self.residual_local_of[global];
+            (local != u32::MAX).then_some(local as usize)
+        };
+        if let Some(source) = self.ordinary_rows {
+            source.visit_residual(&mut |sample| {
+                residual_sample_accumulate(
+                    sample,
+                    v,
+                    out,
+                    self.residual_data_scale,
+                    &local,
+                    &|sample| {
+                        if positive {
+                            &sample.penalty_gn
+                        } else {
+                            &sample.penalty_curvature
+                        }
+                    },
+                );
+            })
+        } else {
+            residual_data_accumulate(
+                self.residual_samples,
+                v,
+                out,
+                self.residual_data_scale,
+                local,
+                |sample| {
+                    if positive {
+                        &sample.penalty_gn
+                    } else {
+                        &sample.penalty_curvature
+                    }
+                },
+            );
+            Ok(())
+        }
     }
 
     /// Positive Gauss-Newton curvature: retained rows and residual data with `penalty_gn`,
@@ -9785,17 +9849,17 @@ impl<'a> JointModel<'a> {
         out.fill(0.0);
         self.apply_rows_positive(v, out);
         if self.residual_count > 0 {
-            residual_data_accumulate(
-                self.residual_samples,
-                &v[self.residual_start..self.residual_start + self.residual_count],
-                &mut out[self.residual_start..self.residual_start + self.residual_count],
-                self.residual_data_scale,
-                |global| {
-                    let local = self.residual_local_of[global];
-                    (local != u32::MAX).then_some(local as usize)
-                },
-                |sample| &sample.penalty_gn,
-            );
+            if self
+                .apply_residual_data(
+                    &v[self.residual_start..self.residual_start + self.residual_count],
+                    &mut out[self.residual_start..self.residual_start + self.residual_count],
+                    true,
+                )
+                .is_err()
+            {
+                out.fill(f64::NAN);
+                return;
+            }
         }
         for (index, slot) in out.iter_mut().enumerate() {
             *slot += self.fixed[index] * v[index];
@@ -9956,6 +10020,7 @@ struct FinalScratch {
 struct AnalyticModel<'a, 'b> {
     metric: &'a JointModel<'b>,
     rows: &'a [crate::problem::HessianRow],
+    source: Option<&'a ordinary_rows::OrdinaryRows>,
     scale: f64,
     total: usize,
     clip: Option<usize>,
@@ -9973,9 +10038,14 @@ impl<'a, 'b> AnalyticModel<'a, 'b> {
         if pass.infeasible || !pass.cost.is_finite() {
             return Err(AnalyticFailure::InvalidObjective);
         }
-        if pass.coupled_rows.len() != pass.hessian_rows
-            || pass.coupled_rows.iter().any(|row| row.curvature.is_none())
-        {
+        let missing = match pass.source.as_deref() {
+            Some(source) => source.row_count() != pass.hessian_rows || !source.has_analytic(),
+            None => {
+                pass.coupled_rows.len() != pass.hessian_rows
+                    || pass.coupled_rows.iter().any(|row| row.curvature.is_none())
+            }
+        };
+        if missing {
             return Err(AnalyticFailure::MissingPrediction);
         }
         let clip = metric
@@ -9993,6 +10063,7 @@ impl<'a, 'b> AnalyticModel<'a, 'b> {
         Ok(Self {
             metric,
             rows: &pass.coupled_rows,
+            source: pass.source.as_deref(),
             scale,
             total: params.layout.total,
             clip,
@@ -10028,12 +10099,20 @@ impl<'a, 'b> AnalyticModel<'a, 'b> {
             }
             scratch.diagonal[index] = diagonal;
         }
-        for row in self.rows {
-            row.curvature
-                .as_ref()
-                .ok_or(AnalyticFailure::MissingPrediction)?
-                .prepare_scratch(&mut scratch.hessian.prediction)
-                .map_err(AnalyticFailure::Prediction)?;
+        if let Some(source) = self.source {
+            source.visit_analytic(&mut |_, _, curvature| {
+                curvature
+                    .prepare_scratch(&mut scratch.hessian.prediction)
+                    .map_err(AnalyticFailure::Prediction)
+            })?;
+        } else {
+            for row in self.rows {
+                row.curvature
+                    .as_ref()
+                    .ok_or(AnalyticFailure::MissingPrediction)?
+                    .prepare_scratch(&mut scratch.hessian.prediction)
+                    .map_err(AnalyticFailure::Prediction)?;
+            }
         }
         Ok(())
     }
@@ -10049,48 +10128,27 @@ impl<'a, 'b> AnalyticModel<'a, 'b> {
             scratch.direction[*global] = direction[local];
         }
         scratch.product.fill(0.0);
-        for row in self.rows {
-            let mut projection = 0.0;
-            for ((global, _), term) in row.columns.iter().zip(&row.robust_terms) {
-                projection += term * scratch.direction[*global as usize];
-            }
-            for (global, _, term, _) in &row.residual_columns {
-                projection += term * scratch.direction[*global as usize];
-            }
-            let radial = row.robust * projection;
-            for ((global, _), term) in row.columns.iter().zip(&row.robust_terms) {
-                scratch.product[*global as usize] += radial * term;
-            }
-            for (global, _, term, _) in &row.residual_columns {
-                scratch.product[*global as usize] += radial * term;
-            }
-            let curvature = row
-                .curvature
-                .as_ref()
-                .ok_or(AnalyticFailure::MissingPrediction)?;
-            curvature
-                .add_hvp_unchecked(
-                    &scratch.direction,
-                    &mut scratch.product,
-                    &mut scratch.prediction,
-                )
-                .map_err(AnalyticFailure::Prediction)?;
-            // Only this row's entries changed since the last check, so the whole
-            // product buffer does not need another scan.
-            let product = &scratch.product;
-            let finite = row
-                .columns
-                .iter()
-                .all(|(global, _)| product[*global as usize].is_finite())
-                && row
-                    .residual_columns
+        if let Some(source) = self.source {
+            source.visit_analytic(&mut |terms, robust, curvature| {
+                apply_analytic_row(terms.iter().copied(), robust, curvature, scratch)
+            })?;
+        } else {
+            for row in self.rows {
+                let terms = row
+                    .columns
                     .iter()
-                    .all(|(global, _, _, _)| product[*global as usize].is_finite())
-                && curvature.touched().all(|index| product[index].is_finite());
-            if !finite {
-                return Err(AnalyticFailure::Prediction(
-                    crate::predict::CurvatureError::NonFinite,
-                ));
+                    .zip(&row.robust_terms)
+                    .map(|((global, _), term)| (*global, *term))
+                    .chain(
+                        row.residual_columns
+                            .iter()
+                            .map(|(global, _, term, _)| (*global, *term)),
+                    );
+                let curvature = row
+                    .curvature
+                    .as_ref()
+                    .ok_or(AnalyticFailure::MissingPrediction)?;
+                apply_analytic_row(terms, row.robust, curvature, scratch)?;
             }
         }
         for (local, global) in self.metric.globals.iter().enumerate() {
@@ -10104,6 +10162,42 @@ impl<'a, 'b> AnalyticModel<'a, 'b> {
         }
         Ok(())
     }
+}
+
+fn apply_analytic_row<I>(
+    mut terms: I,
+    robust: f64,
+    curvature: &crate::predict::SampleCurvature,
+    scratch: &mut AnalyticProductScratch,
+) -> Result<(), AnalyticFailure>
+where
+    I: Iterator<Item = (u32, f64)> + Clone,
+{
+    let mut projection = 0.0;
+    for (global, term) in terms.clone() {
+        projection += term * scratch.direction[global as usize];
+    }
+    let radial = robust * projection;
+    for (global, term) in terms.clone() {
+        scratch.product[global as usize] += radial * term;
+    }
+    curvature
+        .add_hvp_unchecked(
+            &scratch.direction,
+            &mut scratch.product,
+            &mut scratch.prediction,
+        )
+        .map_err(AnalyticFailure::Prediction)?;
+    if !terms.all(|(global, _)| scratch.product[global as usize].is_finite())
+        || !curvature
+            .touched()
+            .all(|index| scratch.product[index].is_finite())
+    {
+        return Err(AnalyticFailure::Prediction(
+            crate::predict::CurvatureError::NonFinite,
+        ));
+    }
+    Ok(())
 }
 
 /// Buffers shared by the reduced operator and its preconditioner.
@@ -10369,7 +10463,12 @@ impl JointSolve {
                 let matched = match &model.row_source {
                     Some(source) => {
                         coupling.resize(m * nr, 0.0);
-                        image_residual_coupling_source(model, source.as_ref(), index, &mut coupling)?
+                        image_residual_coupling_source(
+                            model,
+                            source.as_ref(),
+                            index,
+                            &mut coupling,
+                        )?
                     }
                     None => {
                         if rows_by_image[index].is_empty() {
@@ -10670,7 +10769,13 @@ impl JointSolve {
         }
         if nr > 0 {
             out[res..res + nr].copy_from_slice(&scratch.joint_out[res..res + nr]);
-            model.apply_residual_data(v_residual, &mut out[res..res + nr]);
+            if model
+                .apply_residual_data(v_residual, &mut out[res..res + nr], false)
+                .is_err()
+            {
+                out.fill(f64::NAN);
+                return;
+            }
             for local in 0..nr {
                 let joint = res + local;
                 out[joint] += (model.fixed[joint]
@@ -12447,22 +12552,26 @@ fn residual_penalty_value(theta: &[f64]) -> f64 {
 fn residual_diagonal(samples: &[ResidualSample]) -> Vec<f64> {
     let mut diagonal = vec![0.0_f64; RESIDUAL_COEFS];
     for sample in samples {
-        for (m, node) in sample.nodes.iter().enumerate() {
-            let weight = sample.weights[m];
-            if weight == 0.0 {
-                continue;
-            }
-            for channel in 0..3 {
-                let mut sum = 0.0;
-                for row in 0..3 {
-                    sum += sample.clip.0[row][channel] * sample.clip.0[row][channel];
-                }
-                diagonal[*node as usize * 3 + channel] +=
-                    weight * weight * (sample.alpha * sum + sample.penalty_gn[channel][channel]);
-            }
-        }
+        add_residual_diagonal(sample, &mut diagonal);
     }
     diagonal
+}
+
+fn add_residual_diagonal(sample: &ResidualSample, diagonal: &mut [f64]) {
+    for (m, node) in sample.nodes.iter().enumerate() {
+        let weight = sample.weights[m];
+        if weight == 0.0 {
+            continue;
+        }
+        for channel in 0..3 {
+            let mut sum = 0.0;
+            for row in 0..3 {
+                sum += sample.clip.0[row][channel] * sample.clip.0[row][channel];
+            }
+            diagonal[*node as usize * 3 + channel] +=
+                weight * weight * (sample.alpha * sum + sample.penalty_gn[channel][channel]);
+        }
+    }
 }
 
 /// Residual data curvature `B_data v` over the coordinates selected by `local`, where `local`
@@ -12479,39 +12588,53 @@ fn residual_data_accumulate<F, P>(
     P: Fn(&ResidualSample) -> &[[f64; 3]; 3],
 {
     for sample in samples {
-        let mut y = [0.0_f64; 3];
-        let mut residual_projection = [0.0_f64; 3];
-        for (m, node) in sample.nodes.iter().enumerate() {
-            let weight = sample.weights[m];
-            for channel in 0..3 {
-                let Some(index) = local(*node as usize * 3 + channel) else {
-                    continue;
-                };
-                let value = v[index];
-                residual_projection[channel] += weight * value;
-                for (row, slot) in y.iter_mut().enumerate() {
-                    *slot += sample.clip.0[row][channel] * weight * value;
-                }
+        residual_sample_accumulate(sample, v, product, hessian_scale, &local, &penalty);
+    }
+}
+
+fn residual_sample_accumulate<F, P>(
+    sample: &ResidualSample,
+    v: &[f64],
+    product: &mut [f64],
+    hessian_scale: f64,
+    local: &F,
+    penalty: &P,
+) where
+    F: Fn(usize) -> Option<usize>,
+    P: Fn(&ResidualSample) -> &[[f64; 3]; 3],
+{
+    let mut y = [0.0_f64; 3];
+    let mut residual_projection = [0.0_f64; 3];
+    for (m, node) in sample.nodes.iter().enumerate() {
+        let weight = sample.weights[m];
+        for channel in 0..3 {
+            let Some(index) = local(*node as usize * 3 + channel) else {
+                continue;
+            };
+            let value = v[index];
+            residual_projection[channel] += weight * value;
+            for (row, slot) in y.iter_mut().enumerate() {
+                *slot += sample.clip.0[row][channel] * weight * value;
             }
         }
-        let mut penalty_projection = [0.0_f64; 3];
-        for (row, total) in penalty_projection.iter_mut().enumerate() {
-            for (column, value) in residual_projection.iter().enumerate() {
-                *total += penalty(sample)[row][column] * value;
-            }
+    }
+    let mut penalty_projection = [0.0_f64; 3];
+    for (row, total) in penalty_projection.iter_mut().enumerate() {
+        for (column, value) in residual_projection.iter().enumerate() {
+            *total += penalty(sample)[row][column] * value;
         }
-        for (m, node) in sample.nodes.iter().enumerate() {
-            let weight = hessian_scale * sample.weights[m];
-            for channel in 0..3 {
-                let Some(index) = local(*node as usize * 3 + channel) else {
-                    continue;
-                };
-                let mut gradient = 0.0;
-                for (row, value) in y.iter().enumerate() {
-                    gradient += sample.clip.0[row][channel] * value;
-                }
-                product[index] += weight * (sample.alpha * gradient + penalty_projection[channel]);
+    }
+    for (m, node) in sample.nodes.iter().enumerate() {
+        let weight = hessian_scale * sample.weights[m];
+        for channel in 0..3 {
+            let Some(index) = local(*node as usize * 3 + channel) else {
+                continue;
+            };
+            let mut gradient = 0.0;
+            for (row, value) in y.iter().enumerate() {
+                gradient += sample.clip.0[row][channel] * value;
             }
+            product[index] += weight * (sample.alpha * gradient + penalty_projection[channel]);
         }
     }
 }
@@ -12811,7 +12934,7 @@ mod review_tests {
             .iter()
             .map(|block| block_penalty(&problem, block))
             .collect();
-        let mut pass = problem.pass_with_rows(
+        let mut pass = problem.pass_with_retained_rows(
             &params,
             ActiveColumns::ALL,
             &mut blocks,
@@ -13502,7 +13625,7 @@ mod schur_tests {
             .iter()
             .map(|block| block_penalty(&problem, block))
             .collect();
-        let pass = problem.pass_with_rows(
+        let pass = problem.pass_with_retained_rows(
             &params,
             ActiveColumns::ALL,
             &mut blocks,
@@ -14696,7 +14819,7 @@ mod fold_probe {
             .iter()
             .map(|block| block_penalty(&problem, block))
             .collect();
-        let pass = problem.pass_with_rows(
+        let pass = problem.pass_with_retained_rows(
             &params,
             STAGES[4].active,
             &mut blocks,
@@ -14900,7 +15023,7 @@ mod fold_probe {
 
     fn cold_certificate(state: &State, params: &Params) -> StationarityReport {
         let (mut blocks, penalties) = stage_blocks(&state.problem, &state.options);
-        let pass = state.problem.pass_with_rows(
+        let pass = state.problem.pass_with_retained_rows(
             params,
             STAGES[4].active,
             &mut blocks,
@@ -15771,7 +15894,7 @@ mod lifecycle_tests {
             for block in &mut self.blocks {
                 block.reset();
             }
-            self.pass = self.problem.pass_with_analytic_rows(
+            self.pass = self.problem.pass_with_retained_analytic_rows(
                 &self.params,
                 ActiveColumns::ALL,
                 &mut self.blocks,
@@ -15841,7 +15964,7 @@ mod lifecycle_tests {
             ..StageLambdas::default()
         };
         let (_, mut blocks, penalties) = stage_blocks(&STAGES[4], &problem, &options);
-        let pass = problem.pass_with_analytic_rows(
+        let pass = problem.pass_with_retained_analytic_rows(
             &params,
             ActiveColumns::ALL,
             &mut blocks,
@@ -16791,7 +16914,7 @@ mod analytic_oracle_tests {
         } else {
             crate::problem::HessianRows::All
         };
-        let pass = problem.pass_with_analytic_rows(
+        let pass = problem.pass_with_retained_analytic_rows(
             &params,
             ActiveColumns::ALL,
             &mut blocks,
@@ -17369,6 +17492,188 @@ mod analytic_oracle_tests {
     }
 
     #[test]
+    fn bounded_ordinary_cache_preserves_exact_positive_and_schur_products() {
+        use crate::problem::CurvatureMode;
+        fn bits(values: &[f64]) -> Vec<u64> {
+            values.iter().map(|value| value.to_bits()).collect()
+        }
+        for (samples, cap, response) in [(4, None, false), (8, Some(7), true)] {
+            for mode in [CurvatureMode::GaussNewton, CurvatureMode::Analytic] {
+                for budget in [0, 96 * 1024, 8 * 1024 * 1024] {
+                    let oracle = oracle(2, samples, true, response, cap, SEED ^ 0x71);
+                    oracle.problem.set_cache_budget_for_test(budget);
+                    let rows = if cap.is_some() {
+                        HessianRows::Retained
+                    } else {
+                        HessianRows::All
+                    };
+                    let (_, mut reference_blocks, _) =
+                        stage_blocks(&STAGES[4], &oracle.problem, &oracle.options);
+                    let reference_pass = match mode {
+                        CurvatureMode::Analytic => oracle.problem.pass_with_retained_analytic_rows(
+                            &oracle.params,
+                            ActiveColumns::ALL,
+                            &mut reference_blocks,
+                            false,
+                            false,
+                            STAGES[4].neutral,
+                            IntentFilter::NativeOnly,
+                            rows,
+                        ),
+                        CurvatureMode::GaussNewton => oracle.problem.pass_with_retained_rows(
+                            &oracle.params,
+                            ActiveColumns::ALL,
+                            &mut reference_blocks,
+                            false,
+                            false,
+                            STAGES[4].neutral,
+                            IntentFilter::NativeOnly,
+                            true,
+                            matches!(rows, HessianRows::All),
+                        ),
+                    };
+                    let reference = JointModel::new(
+                        &oracle.problem.layout,
+                        &oracle.problem,
+                        &oracle.params,
+                        &oracle.options,
+                        &reference_blocks,
+                        &oracle.penalties,
+                        &oracle.lambdas,
+                        &oracle.roles,
+                        &reference_pass,
+                        oracle.data_scale,
+                        false,
+                        false,
+                        &oracle.mask,
+                    )
+                    .expect("retained model");
+                    let (_, mut blocks, _) =
+                        stage_blocks(&STAGES[4], &oracle.problem, &oracle.options);
+                    let mut live_params = oracle.params.clone();
+                    let pass = streamed_pass(
+                        &oracle.problem,
+                        &live_params,
+                        ActiveColumns::ALL,
+                        &mut blocks,
+                        false,
+                        false,
+                        STAGES[4].neutral,
+                        IntentFilter::NativeOnly,
+                        rows,
+                        mode,
+                    );
+                    assert!(!pass.infeasible && pass.cost.is_finite());
+                    assert_eq!(pass.cost.to_bits(), reference_pass.cost.to_bits());
+                    assert_eq!(pass.hessian_rows, reference_pass.hessian_rows);
+                    assert_eq!(pass.active_samples, reference_pass.active_samples);
+                    let model = JointModel::new(
+                        &oracle.problem.layout,
+                        &oracle.problem,
+                        &live_params,
+                        &oracle.options,
+                        &blocks,
+                        &oracle.penalties,
+                        &oracle.lambdas,
+                        &oracle.roles,
+                        &pass,
+                        oracle.data_scale,
+                        false,
+                        false,
+                        &oracle.mask,
+                    )
+                    .expect("streamed model");
+                    assert!(model.residual_count > 0 && model.border_count > 0);
+                    assert_eq!(model.globals, reference.globals);
+                    assert_eq!(bits(&model.rhs), bits(&reference.rhs));
+                    let source = pass.source.as_ref().expect("source");
+                    let before = source.stats();
+                    assert!(before.cache_bytes <= budget);
+                    if budget == 0 {
+                        assert_eq!(before.cached_rows, 0);
+                    } else if budget == 8 * 1024 * 1024 {
+                        assert_eq!(before.cached_rows, before.rows);
+                    }
+                    let direction: Vec<f64> = (0..model.dim)
+                        .map(|index| ((index % 13) as f64 - 6.0) * 0.002)
+                        .collect();
+                    let mut actual = vec![0.0; model.dim];
+                    let mut expected = vec![0.0; model.dim];
+                    model.apply_positive(&direction, &mut actual);
+                    reference.apply_positive(&direction, &mut expected);
+                    assert!(actual.iter().all(|value| value.is_finite()));
+                    assert_eq!(bits(&actual), bits(&expected));
+                    if mode == CurvatureMode::Analytic {
+                        let full = AnalyticModel::new(
+                            &model,
+                            &pass,
+                            &live_params,
+                            &oracle.options,
+                            oracle.data_scale,
+                        )
+                        .expect("streamed analytic model");
+                        let (reference_full, mut reference_scratch) =
+                            prepared(&reference, &reference_pass, &oracle.params, &oracle.options);
+                        let mut scratch = FinalScratch::default();
+                        full.prepare(&mut scratch).expect("streamed scratch");
+                        full.apply(&direction, &mut actual, &mut scratch.hessian)
+                            .expect("streamed exact product");
+                        reference_full
+                            .apply(&direction, &mut expected, &mut reference_scratch.hessian)
+                            .expect("retained exact product");
+                        assert!(actual.iter().all(|value| value.is_finite()));
+                        assert_eq!(bits(&actual), bits(&expected));
+                        for value in &mut live_params.theta {
+                            *value += 0.01;
+                        }
+                        full.apply(&direction, &mut actual, &mut scratch.hessian)
+                            .expect("frozen exact product");
+                        assert_eq!(bits(&actual), bits(&expected));
+                    }
+                    let solve = JointSolve::new(&model, 0.1).expect("streamed Schur blocks");
+                    let reference_solve =
+                        JointSolve::new(&reference, 0.1).expect("retained Schur blocks");
+                    let reduced = model.outer_count + model.residual_count;
+                    let mut reduced_actual = vec![0.0; reduced];
+                    let mut reduced_expected = vec![0.0; reduced];
+                    let mut eliminated = vec![0.0; model.dim];
+                    let mut reference_eliminated = vec![0.0; model.dim];
+                    let mut buffer = scratch_buffer(&model);
+                    let mut reference_buffer = scratch_buffer(&reference);
+                    solve.apply_reduced(
+                        &model,
+                        &direction[..reduced],
+                        &mut reduced_actual,
+                        &mut eliminated,
+                        &mut split_scratch(&mut buffer, &model),
+                    );
+                    reference_solve.apply_reduced(
+                        &reference,
+                        &direction[..reduced],
+                        &mut reduced_expected,
+                        &mut reference_eliminated,
+                        &mut split_scratch(&mut reference_buffer, &reference),
+                    );
+                    assert!(reduced_actual.iter().all(|value| value.is_finite()));
+                    assert_eq!(bits(&reduced_actual), bits(&reduced_expected));
+                    let after = source.stats();
+                    assert_eq!(after.failed_visits, 0);
+                    if before.cached_rows == before.rows {
+                        assert_eq!(
+                            after.regenerated_linear_rows,
+                            before.regenerated_linear_rows
+                        );
+                        assert_eq!(
+                            after.regenerated_curvature_rows,
+                            before.regenerated_curvature_rows
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn analytic_gradient_matches_the_evaluated_penalized_gradient() {
         for response in [false, true] {
             let oracle = oracle(2, 8, true, response, None, SEED ^ response as u64);
@@ -17736,7 +18041,7 @@ mod fallback_tests {
             outer_border: Vec::new(),
             border_data: Vec::new(),
             image_range: vec![(2, 1)],
-            joint_image: vec![u32::MAX, u32::MAX, 0],
+            joint_image: Rc::new(vec![u32::MAX, u32::MAX, 0]),
             joint_local: vec![0, 0, 0],
             groups: vec![JointGroup {
                 start: 0,
@@ -17749,6 +18054,7 @@ mod fallback_tests {
             residual_local_of: Vec::new(),
             residual_data_scale: 1.0,
             residual_samples: &[],
+            ordinary_rows: None,
             image_width: 1,
             dim: 3,
             robust: false,
@@ -18141,7 +18447,8 @@ mod look_only_domain_tests {
         .expect("free-nuisance look solve");
         let layout = Problem::new_with_rows(&images, &rows, &options)
             .expect("problem")
-            .layout;
+            .layout
+            .clone();
         let columns = layout.image(0);
         let moved = (result.theta[columns.start] - initial[0][0]).abs()
             + (result.theta[columns.start + 1] - initial[0][1]).abs()
@@ -18318,7 +18625,7 @@ mod nuisance_curvature_tests {
         }
         params.theta[layout.clip] = crate::layout::zeta_from_clip(data.clip_k);
         let mut blocks = image_blocks(&layout, &problem);
-        let pass = problem.pass_with_analytic_rows(
+        let pass = problem.pass_with_retained_analytic_rows(
             &params,
             active(),
             &mut blocks,
@@ -18328,7 +18635,31 @@ mod nuisance_curvature_tests {
             IntentFilter::All,
             HessianRows::All,
         );
-        let exact = exact_nuisance_curvature(&layout, &blocks, &pass.coupled_rows);
+        let exact = exact_nuisance_curvature(&layout, &blocks, &pass);
+        let mut streamed_blocks = image_blocks(&layout, &problem);
+        let streamed = problem.pass_with_analytic_rows(
+            &params,
+            active(),
+            &mut streamed_blocks,
+            false,
+            false,
+            false,
+            IntentFilter::All,
+            HessianRows::All,
+        );
+        let streamed_exact = exact_nuisance_curvature(&layout, &streamed_blocks, &streamed);
+        assert_eq!(
+            streamed_exact
+                .iter()
+                .flatten()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            exact
+                .iter()
+                .flatten()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+        );
         let step = 1e-5;
         let gradient = |params: &Params, image: usize| {
             let mut blocks = image_blocks(&layout, &problem);
