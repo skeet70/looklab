@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Staged Gauss-Newton/Levenberg-Marquardt with block solves and per-stage GCV.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use looklab_model::basis::{CORE_TERMS, RESIDUAL_COEFS, S_COEFS, TONE_COEFS, VOLUME_COEFS};
@@ -32,6 +33,7 @@ use crate::types::{
 use crate::uncertainty;
 
 pub(crate) mod ordinary_rows;
+pub(crate) mod residual_rows;
 mod row_source;
 
 #[allow(clippy::too_many_arguments)]
@@ -123,6 +125,134 @@ pub(crate) fn streamed_pass(
         )));
     }
     pass
+}
+
+/// Plain Gauss-Newton pass that streams residual linearization samples into the
+/// residual-only bounded cache instead of retaining them on [`PassOutput`].
+///
+/// `blocks` must include the residual block for the cache to carry anything; the
+/// arguments otherwise match [`streamed_pass`] without the curvature mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn residual_pass(
+    problem: &Problem,
+    params: &Params,
+    active: ActiveColumns,
+    blocks: &mut [BlockAcc],
+    want_residuals: bool,
+    want_per_image: bool,
+    neutral_only: bool,
+    intents: IntentFilter,
+    rows: HessianRows,
+) -> PassOutput {
+    let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
+    let mut builder = residual_active.then(|| {
+        residual_rows::Builder::new(problem, params, active, neutral_only, intents, rows)
+    });
+    let mut sink = |index: usize, sample: ResidualSample| {
+        if let Some(builder) = builder.as_mut() {
+            builder.push(index, sample);
+        }
+    };
+    let mut pass = problem.pass_with_residual_sink(
+        params,
+        active,
+        blocks,
+        want_residuals,
+        want_per_image,
+        neutral_only,
+        intents,
+        matches!(rows, HessianRows::All),
+        &mut sink,
+    );
+    drop(sink);
+    if let Some(builder) = builder
+        && !pass.infeasible
+        && pass.cost.is_finite()
+    {
+        pass.residual_source = Some(Rc::new(builder.finish()));
+    }
+    pass
+}
+
+/// Borrowed residual linearization samples from whichever bounded source a pass
+/// retained. Retaining reference passes still expose their owned slice.
+pub(crate) enum ResidualSamples<'a> {
+    /// A retaining pass's owned samples (raw reference entry points and tests).
+    Slice(&'a [ResidualSample]),
+    /// The streamed ordinary-row cache.
+    Ordinary(&'a ordinary_rows::OrdinaryRows),
+    /// The residual-only bounded cache.
+    Residual(&'a residual_rows::ResidualRows),
+}
+
+impl<'a> ResidualSamples<'a> {
+    /// Dispatches on the source the pass attached. A residual-only source takes
+    /// precedence over an ordinary source; a retaining pass falls back to its slice.
+    pub(crate) fn from_pass(pass: &'a PassOutput) -> Self {
+        match (pass.residual_source.as_deref(), pass.source.as_deref()) {
+            (Some(source), _) => Self::Residual(source),
+            (None, Some(source)) => Self::Ordinary(source),
+            (None, None) => Self::Slice(&pass.residual_samples),
+        }
+    }
+
+    /// Visits the samples in their original order. Returns `false` on an evaluator
+    /// or visitor failure; a source-backed visit never returns a partial success.
+    pub(crate) fn visit(&self, visitor: &mut dyn FnMut(&ResidualSample) -> bool) -> bool {
+        match self {
+            Self::Slice(samples) => {
+                for sample in *samples {
+                    if !visitor(sample) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::Ordinary(source) => {
+                let mut keep_visiting = true;
+                let visited = source.visit_residual(&mut |sample| {
+                    if keep_visiting {
+                        keep_visiting = visitor(sample);
+                    }
+                });
+                visited.is_ok() && keep_visiting
+            }
+            Self::Residual(source) => source.visit(visitor),
+        }
+    }
+
+    /// Original residual data diagonal, borrowed from a source that retained it.
+    fn diagonal(&self) -> Cow<'_, [f64]> {
+        match self {
+            Self::Slice(samples) => Cow::Owned(residual_diagonal(samples)),
+            Self::Ordinary(source) if !source.diagonal().is_empty() => {
+                Cow::Borrowed(source.diagonal())
+            }
+            Self::Ordinary(_) => Cow::Owned(vec![0.0_f64; RESIDUAL_COEFS]),
+            Self::Residual(source) => Cow::Borrowed(source.diagonal()),
+        }
+    }
+
+    /// Support mask derived from the original per-sample support, never from the
+    /// penalty-inclusive diagonal.
+    fn mask(self) -> Cow<'a, ResidualMask> {
+        match self {
+            Self::Slice(samples) => Cow::Owned(ResidualMask::from_samples(samples)),
+            Self::Ordinary(source) => match source.residual_mask() {
+                Some(mask) => Cow::Borrowed(mask),
+                None => Cow::Owned(ResidualMask::empty()),
+            },
+            Self::Residual(source) => Cow::Borrowed(source.residual_mask()),
+        }
+    }
+
+    /// Releases residual-only derivative storage once its final contraction is
+    /// complete. Ordinary and retaining sources are left untouched.
+    pub(crate) fn release_cache(&self) {
+        if let Self::Residual(source) = self {
+            source.release_cache();
+        }
+    }
 }
 
 const RESIDUAL_NODES: usize = RESIDUAL_COEFS / 3;
@@ -1210,7 +1340,7 @@ pub(crate) fn run_look_only_rows(
                     &penalties,
                     &mut lambdas,
                     options,
-                );
+                )?;
                 gcv_done = true;
                 previous = Some((
                     pass.cost
@@ -1412,7 +1542,7 @@ pub(crate) fn look_only_probes(
         lambdas,
         &uncertainty_pass.per_image_gradient,
         &density,
-        &uncertainty_pass.residual_samples,
+        ResidualSamples::from_pass(&uncertainty_pass),
         options,
         previous,
     )?;
@@ -2675,7 +2805,7 @@ fn run_inner(
                     &penalties,
                     &mut lambdas,
                     options,
-                );
+                )?;
                 gcv_done = true;
                 cost = pass.cost
                     + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options);
@@ -2964,6 +3094,11 @@ fn run_inner(
         IntentFilter::All,
     );
     evaluations += 1;
+    // The final summary pass retains no residual contraction; release its derivative
+    // cache before the uncertainty pass charges the same shared allowance.
+    if let Some(source) = &final_pass.residual_source {
+        source.release_cache();
+    }
     let uncertainty_columns = ActiveColumns {
         response: problem.terms.iter().any(|terms| !terms.is_empty()),
         ..ActiveColumns::ALL
@@ -3067,7 +3202,7 @@ fn run_inner(
                     &lambdas,
                     &uncertainty_pass.per_image_gradient,
                     &density,
-                    &uncertainty_pass.residual_samples,
+                    ResidualSamples::from_pass(uncertainty_pass),
                     options,
                     previous,
                 );
@@ -3111,7 +3246,7 @@ fn run_inner(
                             &lambdas,
                             &fallback_pass.per_image_gradient,
                             &density,
-                            &fallback_pass.residual_samples,
+                            ResidualSamples::from_pass(&fallback_pass),
                             options,
                             previous,
                         )?
@@ -6624,8 +6759,9 @@ fn residual_prediction(
             - identity * before[index];
     }
     let mut curvature = vec![0.0_f64; RESIDUAL_COEFS];
+    let residuals = ResidualSamples::from_pass(pass);
     residual_undamped_apply(
-        &pass.residual_samples,
+        &residuals,
         delta,
         &mut curvature,
         &penalty,
@@ -8046,12 +8182,13 @@ fn choose_lambdas(
     penalties: &[Vec<f64>],
     lambdas: &mut StageLambdas,
     options: &FitOptions,
-) {
+) -> Result<()> {
     // The objective is tempered by n_eff per image, so the effective observation count is
     // `3 * n_eff * n_images`, not the raw sample count (docs/02 §4.1).
     let observations = 3.0 * options.n_eff * problem.active_images.max(1) as f64;
     let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
     let roles = prior_roles(problem, &problem.layout);
+    let residuals = ResidualSamples::from_pass(pass);
     for (index, block) in blocks.iter().enumerate() {
         if block.kind == BlockKind::Nuisance || lam(lambdas, block.kind) != 0.0 {
             continue;
@@ -8061,8 +8198,9 @@ fn choose_lambdas(
         }
         let choice = if block.kind == BlockKind::Residual {
             let identity = identity_weight(BlockKind::Residual);
-            let diagonal: Vec<f64> = residual_diagonal(&pass.residual_samples)
-                .into_iter()
+            let diagonal: Vec<f64> = residuals
+                .diagonal()
+                .iter()
                 .map(|value| value * hessian_scale)
                 .collect();
             let fixed_diagonal = vec![identity; diagonal.len()];
@@ -8070,7 +8208,9 @@ fn choose_lambdas(
                 .into_iter()
                 .map(|v| 2.0 * v)
                 .collect();
-            let (residual_rhs, rss) = residual_gradient(&pass.residual_samples);
+            let (residual_rhs, rss) = residual_gradient(&residuals).ok_or_else(|| {
+                FitError::RowContext("residual samples unavailable for GCV".to_string())
+            })?;
             let gradient: Vec<f64> = residual_rhs
                 .into_iter()
                 .map(|value| -value * hessian_scale)
@@ -8154,6 +8294,7 @@ fn choose_lambdas(
             );
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9187,8 +9328,7 @@ impl JointModelParts {
             residual_count: 0,
             residual_local_of: Vec::new(),
             residual_data_scale: 1.0,
-            residual_samples: &[],
-            ordinary_rows: None,
+            residuals: ResidualSamples::Slice(&[]),
             image_width,
             dim,
             robust,
@@ -9250,8 +9390,7 @@ pub(crate) struct JointModel<'a> {
     /// Residual data curvature scale.
     residual_data_scale: f64,
     /// Linearization samples of the residual data block.
-    residual_samples: &'a [ResidualSample],
-    ordinary_rows: Option<&'a ordinary_rows::OrdinaryRows>,
+    residuals: ResidualSamples<'a>,
     /// Largest image block width, for scratch sizing.
     pub(crate) image_width: usize,
     pub(crate) dim: usize,
@@ -9327,17 +9466,12 @@ impl<'a> JointModel<'a> {
         let mut residual_penalty_diagonal: Vec<f64> = Vec::new();
         let mut residual_penalty_entries: Vec<(u32, u32, f64)> = Vec::new();
         let mut residual_data_diagonal: Vec<f64> = Vec::new();
-        let mut residual_samples: &[ResidualSample] = &[];
+        let residuals = ResidualSamples::from_pass(pass);
         if residual_active {
             residual_ridge = 2.0 * lam(lambdas, BlockKind::Residual);
             residual_identity = identity_weight(BlockKind::Residual);
             let space = ResidualSpace::new(mask, residual_ridge);
-            let data = match pass.source.as_deref() {
-                Some(source) if !source.diagonal().is_empty() => {
-                    std::borrow::Cow::Borrowed(source.diagonal())
-                }
-                _ => std::borrow::Cow::Owned(residual_diagonal(&pass.residual_samples)),
-            };
+            let data = residuals.diagonal();
             for &local in &space.globals {
                 joint_of[layout.residual.start + local] = globals.len() as u32;
                 globals.push(layout.residual.start + local);
@@ -9354,7 +9488,6 @@ impl<'a> JointModel<'a> {
             residual_globals = space.globals;
             residual_penalty_diagonal = space.diagonal;
             residual_local_of = space.local_of;
-            residual_samples = &pass.residual_samples;
         }
         let dim = globals.len();
 
@@ -9558,8 +9691,7 @@ impl<'a> JointModel<'a> {
             residual_count,
             residual_local_of,
             residual_data_scale: data_scale,
-            residual_samples,
-            ordinary_rows: pass.source.as_deref(),
+            residuals,
             image_width,
             dim,
             robust,
@@ -9807,31 +9939,14 @@ impl<'a> JointModel<'a> {
             let local = self.residual_local_of[global];
             (local != u32::MAX).then_some(local as usize)
         };
-        if let Some(source) = self.ordinary_rows {
-            source.visit_residual(&mut |sample| {
-                residual_sample_accumulate(
-                    sample,
-                    v,
-                    out,
-                    self.residual_data_scale,
-                    &local,
-                    &|sample| {
-                        if positive {
-                            &sample.penalty_gn
-                        } else {
-                            &sample.penalty_curvature
-                        }
-                    },
-                );
-            })
-        } else {
-            residual_data_accumulate(
-                self.residual_samples,
+        let complete = self.residuals.visit(&mut |sample| {
+            residual_sample_accumulate(
+                sample,
                 v,
                 out,
                 self.residual_data_scale,
-                local,
-                |sample| {
+                &local,
+                &|sample| {
                     if positive {
                         &sample.penalty_gn
                     } else {
@@ -9839,7 +9954,12 @@ impl<'a> JointModel<'a> {
                     }
                 },
             );
+            true
+        });
+        if complete {
             Ok(())
+        } else {
+            Err(SolveFailure::Nonfinite)
         }
     }
 
@@ -12111,13 +12231,7 @@ impl ResidualMask {
 
     /// Borrow frozen support decisions; retaining passes derive them from their samples.
     fn from_pass(pass: &PassOutput) -> std::borrow::Cow<'_, Self> {
-        match pass.source.as_deref() {
-            Some(source) => match source.residual_mask() {
-                Some(mask) => std::borrow::Cow::Borrowed(mask),
-                None => std::borrow::Cow::Owned(Self::empty()),
-            },
-            None => std::borrow::Cow::Owned(Self::from_samples(&pass.residual_samples)),
-        }
+        ResidualSamples::from_pass(pass).mask()
     }
 
     fn empty() -> Self {
@@ -12205,18 +12319,19 @@ impl ResidualSpace {
         self.globals.len()
     }
 
-    /// Data curvature, `2λ·P` and the identity prior over the compact block.
+    /// Data curvature, `2λ·P` and the identity prior over the compact block. A
+    /// failed source poisons the whole product with NaNs.
     fn apply(
         &self,
-        samples: &[ResidualSample],
+        residuals: &ResidualSamples<'_>,
         v: &[f64],
         out: &mut [f64],
         hessian_scale: f64,
         identity: f64,
-    ) {
+    ) -> bool {
         out.fill(0.0);
-        residual_data_accumulate(
-            samples,
+        let complete = residual_data_accumulate(
+            residuals,
             v,
             out,
             hessian_scale,
@@ -12226,12 +12341,17 @@ impl ResidualSpace {
             },
             |sample| &sample.penalty_curvature,
         );
+        if !complete {
+            out.fill(f64::NAN);
+            return false;
+        }
         for &(row, column, value) in &self.penalty {
             out[row as usize] += value * v[column as usize];
         }
         for (slot, value) in out.iter_mut().enumerate() {
             *value += identity * v[slot];
         }
+        true
     }
 }
 
@@ -12527,10 +12647,10 @@ fn laplacian_at(values: &[f64], index: usize, penalty_diagonal: &[f64]) -> f64 {
 }
 
 /// The residual sum of squares excludes the domain barrier.
-fn residual_gradient(samples: &[ResidualSample]) -> (Vec<f64>, f64) {
+fn residual_gradient(residuals: &ResidualSamples<'_>) -> Option<(Vec<f64>, f64)> {
     let mut rhs = vec![0.0_f64; RESIDUAL_COEFS];
     let mut rss = 0.0;
-    for sample in samples {
+    let complete = residuals.visit(&mut |sample| {
         let squared = sample.residual[0] * sample.residual[0]
             + sample.residual[1] * sample.residual[1]
             + sample.residual[2] * sample.residual[2];
@@ -12546,8 +12666,9 @@ fn residual_gradient(samples: &[ResidualSample]) -> (Vec<f64>, f64) {
                     weight * (sample.alpha * gradient + sample.penalty_gradient[channel]);
             }
         }
-    }
-    (rhs, rss)
+        true
+    });
+    complete.then_some((rhs, rss))
 }
 
 /// Residual smoothness and identity energy matching the residual step's ridge and identity.
@@ -12597,21 +12718,24 @@ fn add_residual_diagonal(sample: &ResidualSample, diagonal: &mut [f64]) {
 }
 
 /// Residual data curvature `B_data v` over the coordinates selected by `local`, where `local`
-/// maps a global residual coordinate to its index in `v`/`product`.
+/// maps a global residual coordinate to its index in `v`/`product`. Returns `false` without
+/// finishing the product when the source fails.
 fn residual_data_accumulate<F, P>(
-    samples: &[ResidualSample],
+    residuals: &ResidualSamples<'_>,
     v: &[f64],
     product: &mut [f64],
     hessian_scale: f64,
     local: F,
     penalty: P,
-) where
+) -> bool
+where
     F: Fn(usize) -> Option<usize>,
     P: Fn(&ResidualSample) -> &[[f64; 3]; 3],
 {
-    for sample in samples {
+    residuals.visit(&mut |sample| {
         residual_sample_accumulate(sample, v, product, hessian_scale, &local, &penalty);
-    }
+        true
+    })
 }
 
 fn residual_sample_accumulate<F, P>(
@@ -12663,7 +12787,7 @@ fn residual_sample_accumulate<F, P>(
 
 #[cfg(all(test, feature = "synth"))]
 fn residual_undamped_accumulate(
-    samples: &[ResidualSample],
+    residuals: &ResidualSamples<'_>,
     v: &[f64],
     product: &mut [f64],
     penalty_diagonal: &[f64],
@@ -12671,9 +12795,12 @@ fn residual_undamped_accumulate(
     identity: f64,
     hessian_scale: f64,
 ) {
-    residual_data_accumulate(samples, v, product, hessian_scale, Some, |sample| {
+    if !residual_data_accumulate(residuals, v, product, hessian_scale, Some, |sample| {
         &sample.penalty_curvature
-    });
+    }) {
+        product.fill(f64::NAN);
+        return;
+    }
     for index in 0..RESIDUAL_COEFS {
         product[index] += ridge * laplacian_at(v, index, penalty_diagonal);
         product[index] += identity * v[index];
@@ -12682,7 +12809,7 @@ fn residual_undamped_accumulate(
 
 #[cfg(all(test, feature = "synth"))]
 fn residual_undamped_apply(
-    samples: &[ResidualSample],
+    residuals: &ResidualSamples<'_>,
     v: &[f64],
     product: &mut [f64],
     penalty_diagonal: &[f64],
@@ -12692,7 +12819,7 @@ fn residual_undamped_apply(
 ) {
     product.fill(0.0);
     residual_undamped_accumulate(
-        samples,
+        residuals,
         v,
         product,
         penalty_diagonal,
@@ -12716,7 +12843,8 @@ fn residual_step(
     let identity = identity_weight(BlockKind::Residual);
     let space = ResidualSpace::new(mask, ridge);
     let dim = space.len();
-    let data = residual_diagonal(&pass.residual_samples);
+    let residuals = ResidualSamples::from_pass(pass);
+    let data = residuals.diagonal();
     let mut data_diagonal = vec![0.0_f64; dim];
     let mut diagonal = vec![0.0_f64; dim];
     let mut rhs = vec![0.0_f64; dim];
@@ -12729,10 +12857,13 @@ fn residual_step(
             - identity * theta[local];
     }
     let mut solution = vec![0.0_f64; dim];
+    let failed = std::cell::Cell::new(false);
     crate::solve::conjugate_gradient(
         dim,
         |v, product| {
-            space.apply(&pass.residual_samples, v, product, hessian_scale, identity);
+            if !space.apply(&residuals, v, product, hessian_scale, identity) {
+                failed.set(true);
+            }
             for index in 0..dim {
                 product[index] += damping * data_diagonal[index] * v[index];
             }
@@ -12743,6 +12874,9 @@ fn residual_step(
         40,
         1e-6,
     );
+    if failed.get() {
+        return vec![f64::NAN; RESIDUAL_COEFS];
+    }
     if step_limit == StepLimit::PerBlock {
         clamp_values(&mut solution, STEP_RADIUS);
     }
@@ -15486,8 +15620,9 @@ mod fold_probe {
                 let identity = identity_weight(BlockKind::Residual);
                 let penalty = residual_penalty_diagonal();
                 let mut curvature = vec![0.0_f64; RESIDUAL_COEFS];
+                let residuals = ResidualSamples::from_pass(&state.pass);
                 residual_undamped_apply(
-                    &state.pass.residual_samples,
+                    &residuals,
                     &effective,
                     &mut curvature,
                     &penalty,
@@ -18077,8 +18212,7 @@ mod fallback_tests {
             residual_count: 0,
             residual_local_of: Vec::new(),
             residual_data_scale: 1.0,
-            residual_samples: &[],
-            ordinary_rows: None,
+            residuals: ResidualSamples::Slice(&[]),
             image_width: 1,
             dim: 3,
             robust: false,
@@ -19026,5 +19160,272 @@ mod component_solve_tests {
             error <= 1e-8 * scale.max(1.0),
             "joint solve error {error:.3e} residual {residual_error:.3e} scale {scale:.3e}"
         );
+    }
+}
+
+/// Residual-only storage must reproduce every retained-reference contraction at
+/// zero, partial and full derivative budgets.
+#[cfg(all(test, feature = "synth"))]
+mod residual_stream_tests {
+    use super::*;
+
+    const BUDGETS: [usize; 3] = [0, 40 * 1024, crate::row_cache::DERIVATIVE_CACHE_BYTES];
+
+    fn bits(values: &[f64]) -> Vec<u64> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    fn stage_residual_blocks(problem: &Problem) -> Vec<BlockAcc> {
+        let active = ActiveColumns::ALL;
+        vec![
+            make_look_block(&problem.layout, active),
+            make_block(problem, BlockKind::Residual, active),
+        ]
+    }
+
+    struct Fixture {
+        problem: Problem,
+        params: Params,
+        reference: PassOutput,
+        reference_mask: ResidualMask,
+        reference_diagonal: Vec<f64>,
+        theta: Vec<f64>,
+        hessian_scale: f64,
+    }
+
+    fn fixture(budget: usize) -> Fixture {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            seed: 0x5eed_7101,
+            images: 2,
+            samples_per_image: 24,
+            noise_ucs: 0.5,
+            ..crate::synth::SynthConfig::default()
+        });
+        let options = FitOptions {
+            fit_residual: true,
+            ..FitOptions::default()
+        };
+        let problem = Problem::new_with(&data.images, None, &options).expect("problem");
+        problem.set_cache_budget_for_test(budget);
+        let mut params = initial_params(&problem, &options);
+        let mut blocks = stage_residual_blocks(&problem);
+        let reference = problem.pass_with_retained_rows(
+            &params,
+            ActiveColumns::ALL,
+            &mut blocks,
+            false,
+            false,
+            false,
+            IntentFilter::NativeOnly,
+            true,
+            true,
+        );
+        assert!(!reference.infeasible, "retained reference is infeasible");
+        assert!(
+            !reference.residual_samples.is_empty(),
+            "synthetic fixture has no residual samples"
+        );
+        let reference_mask = ResidualMask::from_samples(&reference.residual_samples);
+        assert!(
+            reference_mask.free().iter().any(|free| *free),
+            "synthetic fixture has no free residual coordinates"
+        );
+        let residual_range = problem.layout.residual.clone();
+        // Nonzero free residual directions keep the step, curvature and prior terms
+        // discriminating; pinned coordinates stay at their production value of zero.
+        for (index, free) in reference_mask.free().iter().enumerate() {
+            params.theta[residual_range.start + index] = if *free {
+                0.05 + 0.01 * (index % 7) as f64
+            } else {
+                0.0
+            };
+        }
+        let reference_diagonal = residual_diagonal(&reference.residual_samples);
+        let theta = params.theta[residual_range].to_vec();
+        let hessian_scale =
+            reference.active_samples.max(1) as f64 / reference.hessian_rows.max(1) as f64;
+        Fixture {
+            problem,
+            params,
+            reference,
+            reference_mask,
+            reference_diagonal,
+            theta,
+            hessian_scale,
+        }
+    }
+
+    fn ordinary_pass(f: &Fixture) -> PassOutput {
+        let mut blocks = stage_residual_blocks(&f.problem);
+        streamed_pass(
+            &f.problem,
+            &f.params,
+            ActiveColumns::ALL,
+            &mut blocks,
+            false,
+            false,
+            false,
+            IntentFilter::NativeOnly,
+            HessianRows::All,
+            crate::problem::CurvatureMode::GaussNewton,
+        )
+    }
+
+    fn residual_only_pass(f: &Fixture) -> PassOutput {
+        let mut blocks = stage_residual_blocks(&f.problem);
+        residual_pass(
+            &f.problem,
+            &f.params,
+            ActiveColumns::ALL,
+            &mut blocks,
+            false,
+            false,
+            false,
+            IntentFilter::NativeOnly,
+            HessianRows::All,
+        )
+    }
+
+    fn compare_operators(f: &Fixture, candidate: &PassOutput, label: &str) {
+        assert!(!candidate.infeasible, "{label} candidate is infeasible");
+        let candidate_residuals = ResidualSamples::from_pass(candidate);
+        let candidate_mask = ResidualSamples::from_pass(candidate).mask();
+        assert_eq!(
+            f.reference_mask.free(),
+            candidate_mask.free(),
+            "{label} support mask"
+        );
+        assert_eq!(
+            bits(&f.reference_diagonal),
+            bits(&candidate_residuals.diagonal()),
+            "{label} residual diagonal"
+        );
+        let reference_gradient =
+            residual_gradient(&ResidualSamples::Slice(&f.reference.residual_samples))
+                .expect("retained residual gradient");
+        let candidate_gradient =
+            residual_gradient(&candidate_residuals).expect("streamed residual gradient");
+        assert_eq!(
+            bits(&reference_gradient.0),
+            bits(&candidate_gradient.0),
+            "{label} residual gradient"
+        );
+        assert_eq!(
+            reference_gradient.1.to_bits(),
+            candidate_gradient.1.to_bits(),
+            "{label} residual rss"
+        );
+        let lambda = 0.3;
+        let reference_step = residual_step(
+            &f.reference,
+            &f.theta,
+            lambda,
+            1e-2,
+            f.hessian_scale,
+            StepLimit::WholeStep,
+            &f.reference_mask,
+        );
+        let candidate_step = residual_step(
+            candidate,
+            &f.theta,
+            lambda,
+            1e-2,
+            f.hessian_scale,
+            StepLimit::WholeStep,
+            &candidate_mask,
+        );
+        assert_eq!(
+            bits(&reference_step),
+            bits(&candidate_step),
+            "{label} residual step"
+        );
+        let space = ResidualSpace::new(&f.reference_mask, 2.0 * lambda);
+        let mut direction = vec![0.0_f64; RESIDUAL_COEFS];
+        for (index, free) in f.reference_mask.free().iter().enumerate() {
+            if *free {
+                direction[index] = 0.25 + 0.05 * (index % 5) as f64;
+            }
+        }
+        let identity = identity_weight(BlockKind::Residual);
+        let mut reference_product = vec![0.0_f64; RESIDUAL_COEFS];
+        let mut candidate_product = vec![0.0_f64; RESIDUAL_COEFS];
+        space.apply(
+            &ResidualSamples::Slice(&f.reference.residual_samples),
+            &direction,
+            &mut reference_product,
+            f.hessian_scale,
+            identity,
+        );
+        space.apply(
+            &candidate_residuals,
+            &direction,
+            &mut candidate_product,
+            f.hessian_scale,
+            identity,
+        );
+        assert_eq!(
+            bits(&reference_product),
+            bits(&candidate_product),
+            "{label} residual curvature product"
+        );
+    }
+
+    fn compare_uncertainty_diagonal(f: &Fixture, candidate: &PassOutput, label: &str) {
+        let lambda = 0.3;
+        let reference = crate::uncertainty::residual_inverse_diagonal(
+            &ResidualSamples::Slice(&f.reference.residual_samples),
+            lambda,
+            f.hessian_scale,
+        )
+        .expect("retained uncertainty diagonal");
+        let actual = crate::uncertainty::residual_inverse_diagonal(
+            &ResidualSamples::from_pass(candidate),
+            lambda,
+            f.hessian_scale,
+        )
+        .expect("streamed uncertainty diagonal");
+        assert_eq!(
+            bits(&reference),
+            bits(&actual),
+            "{label} residual inverse diagonal"
+        );
+    }
+
+    #[test]
+    fn residual_operators_match_retained_reference_across_cache_budgets() {
+        for budget in BUDGETS {
+            let f = fixture(budget);
+            let ordinary = ordinary_pass(&f);
+            compare_operators(&f, &ordinary, "ordinary source");
+            drop(ordinary);
+            let streamed = residual_only_pass(&f);
+            compare_operators(&f, &streamed, "residual source");
+            // Regeneration after releasing the derivative cache is frozen to the
+            // pass's own definition and parameters.
+            ResidualSamples::from_pass(&streamed).release_cache();
+            let mut regenerated = vec![0.0_f64; RESIDUAL_COEFS];
+            let complete = ResidualSamples::from_pass(&streamed).visit(&mut |sample| {
+                add_residual_diagonal(sample, &mut regenerated);
+                true
+            });
+            assert!(complete, "budget {budget} residual regeneration failed");
+            assert_eq!(
+                bits(&f.reference_diagonal),
+                bits(&regenerated),
+                "budget {budget} frozen residual regeneration"
+            );
+        }
+    }
+
+    #[test]
+    fn residual_uncertainty_diagonal_matches_retained_reference_across_cache_budgets() {
+        for budget in BUDGETS {
+            let f = fixture(budget);
+            let ordinary = ordinary_pass(&f);
+            compare_uncertainty_diagonal(&f, &ordinary, "ordinary source");
+            drop(ordinary);
+            let streamed = residual_only_pass(&f);
+            compare_uncertainty_diagonal(&f, &streamed, "residual source");
+        }
     }
 }
