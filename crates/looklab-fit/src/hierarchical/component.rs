@@ -26,13 +26,12 @@ use crate::fit::{
 use crate::layout::Layout;
 use crate::predict::{ColumnMap, ImageCtx, Jac, ToneClamp, evaluate_sample};
 use crate::problem::Problem;
+use crate::row_cache::{DERIVATIVE_CACHE_BYTES, RowCache};
 use crate::types::{FitStage, ImageIntent, StageLambdas};
 
-mod row_cache;
+mod cached_row;
 mod row_groups;
 mod row_source;
-
-const DERIVATIVE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 use super::{
     BodyData, BodyState, ComponentGauge, ExposureModeId, FamilyFirmwareId, FirmwareId, HierImage,
@@ -1240,7 +1239,7 @@ impl ComponentProblem {
     ) -> Result<ComponentLinearization, SolveFailure> {
         let frozen = self.freeze_rows(theta);
         let raw_len = frozen.raw_len();
-        let mut cache = row_cache::RowCache::new(cache_bytes, frozen.sample_count());
+        let mut cache = RowCache::new(cache_bytes, frozen.sample_count());
         let images: Vec<Vec<usize>> = self
             .realizations
             .iter()
@@ -1259,7 +1258,7 @@ impl ComponentProblem {
                 groups.push(&row);
                 accumulator.push(&row, false);
                 assembly_curvature_rows += usize::from(curvature.is_some());
-                cache.push(row, curvature);
+                cache.push(cached_row::CachedRow { row, curvature });
             })
             .ok_or(SolveFailure::Nonfinite)?;
         let Sweep {

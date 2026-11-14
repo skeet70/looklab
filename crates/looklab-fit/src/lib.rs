@@ -15,6 +15,7 @@ pub mod model_error;
 mod outlier;
 mod predict;
 mod problem;
+mod row_cache;
 mod solve;
 mod trust_region;
 mod types;
