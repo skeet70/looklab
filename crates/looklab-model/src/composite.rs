@@ -129,9 +129,8 @@ pub fn evaluate(
         .to_xyz_matrix()
         .mul(&Mat3::diag(clip_slope))
         .mul(&output_space.from_xyz_matrix());
-    let clip_k = output_space
-        .to_xyz_matrix()
-        .mul_vec(channels.map(|value| soft_clip_k_derivative(value, k)));
+    let clip_k_slope = channels.map(|value| soft_clip_k_derivative(value, k));
+    let clip_k = output_space.to_xyz_matrix().mul_vec(clip_k_slope);
 
     let white = solve::reference_white();
     let xyz_departure = if output_space.white() == white {
@@ -158,18 +157,10 @@ pub fn evaluate(
             let (value, rows) = ucs_xyz_jacobian(xyz_post);
             (CompositeChart::Absolute, value, rows)
         };
-    let zero_departure = xyz_departure.to_array().iter().all(|value| *value == 0.0);
-    if zero_departure
+    let departure_norm = norm_inf(xyz_departure.to_array());
+    let shoulder_chain = departure_norm < f64::MIN_POSITIVE
         && channels.iter().all(|value| *value > 1.0 - k)
-        && clip_slope.iter().any(|value| *value != 0.0)
-        && rows.iter().flatten().any(|value| !value.is_finite())
-    {
-        // The direct shoulder departure underflowed even though a clip slope is
-        // representable. Its leading term is `-(k/2)·c'(x)` per channel; evaluate the
-        // chart at a normalized departure and rescale the chromatic rows by the
-        // `|d|^(-1/10)` law so the chain does not require the underflowed departure.
-        rows = shoulder_rows_from_slopes(output_space, clip_slope, k);
-    }
+        && clip_slope.iter().any(|value| *value != 0.0);
 
     // The inverse resolves no chroma when its reconstructed responses are equal, so such
     // an input is the neutral at the composition's resolution.
@@ -195,6 +186,24 @@ pub fn evaluate(
             output_space,
             k,
         ))
+    } else if shoulder_chain {
+        // The stored XYZ departure is subnormal, so its RGB direction may have been
+        // lost before scaling. Build the chain from normalized clip slopes instead.
+        let (jacobian, jacobian_k, actual_rows) =
+            shoulder_chain_from_slopes(output_space, clip_slope, clip_k_slope, k, preclip);
+        rows = actual_rows;
+        let regularity = if upper_shoulder_neutral {
+            let neutral_slope = soft_clip_derivative(xyz_pre.y, k);
+            let chroma = chroma_slope(xyz_pre, xyz_post, neutral_slope);
+            CompositeRegularity::NeutralCrossing {
+                clip_active: true,
+                clip_slope: neutral_slope,
+                chroma_slope: chroma,
+            }
+        } else {
+            CompositeRegularity::Smooth
+        };
+        finite_derivative(jacobian, jacobian_k, regularity)
     } else if upper_shoulder_neutral {
         // Deep in the shoulder the post-clip output is the neutral and the post maps
         // are undefined; keep the ordinary first-order chain through the soft clip.
@@ -414,16 +423,20 @@ fn chart_at_departure(departure: WhiteRelativeXyz) -> (Ucs, [[f64; 3]; 3]) {
     }
 }
 
-/// White-relative chart Jacobian at a shoulder departure that underflowed to zero.
+/// White-relative chart and clip chain at a subnormal shoulder departure.
 ///
-/// The leading shoulder departure is `-(k/2)·c'(x)` per channel. Evaluate the chart at
-/// a normalized departure built from the clip slopes, then apply the `|d|^(-1/10)`
-/// chromatic scaling with the ratio formed before the underflowed magnitude.
-fn shoulder_rows_from_slopes(
+/// The leading shoulder departure is `-(k/2)·c'(x)` per channel. Build a normalized
+/// RGB direction from the clip slopes before forming XYZ, so subnormal components do
+/// not lose the direction. Evaluate the chart at that normalized departure, keep the
+/// clip transform normalized as well, and apply the magnitude and `|d|^(-1/10)`
+/// chromatic scaling after the matrix products.
+fn shoulder_chain_from_slopes(
     output_space: RgbSpace,
     clip_slope: [f64; 3],
+    clip_k_slope: [f64; 3],
     k: f64,
-) -> [[f64; 3]; 3] {
+    preclip: [[f64; 3]; 3],
+) -> (CompositeJacobian, [f64; 3], [[f64; 3]; 3]) {
     let largest = clip_slope
         .iter()
         .fold(0.0_f64, |largest, value| largest.max(value.abs()));
@@ -436,12 +449,36 @@ fn shoulder_rows_from_slopes(
     let (_, mut rows) = ucs_xyz_jacobian_departure(scaled);
     let ratio = 0.5 * k * (largest / target);
     let factor = libm::pow(ratio, -0.1);
-    for row in &mut rows[1..] {
-        for value in row {
-            *value *= factor;
-        }
-    }
-    rows
+    let clip_unit = output_space
+        .to_xyz_matrix()
+        .mul(&Mat3::diag(unit))
+        .mul(&output_space.from_xyz_matrix());
+    let jacobian_unit = Mat3(rows).mul(&clip_unit).mul(&Mat3(preclip)).0;
+    let scaled_clip = factor * largest;
+    let jacobian = [
+        jacobian_unit[0].map(|value| value * largest),
+        jacobian_unit[1].map(|value| value * scaled_clip),
+        jacobian_unit[2].map(|value| value * scaled_clip),
+    ];
+    let k_largest = clip_k_slope
+        .iter()
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    let jacobian_k = if k_largest > 0.0 {
+        let unit_k = clip_k_slope.map(|value| value / k_largest);
+        let clip_k_unit = output_space.to_xyz_matrix().mul_vec(unit_k);
+        let jacobian_k_unit = Mat3(rows).mul_vec(clip_k_unit);
+        let scaled_k = factor * k_largest;
+        [
+            jacobian_k_unit[0] * k_largest,
+            jacobian_k_unit[1] * scaled_k,
+            jacobian_k_unit[2] * scaled_k,
+        ]
+    } else {
+        [0.0; 3]
+    };
+    rows[1] = rows[1].map(|value| value * factor);
+    rows[2] = rows[2].map(|value| value * factor);
+    (jacobian, jacobian_k, rows)
 }
 
 #[cfg(test)]
@@ -632,6 +669,34 @@ mod tests {
                     assert!(value.abs() <= 1e-12, "the value is not constant: {value:e}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shoulder_chain_preserves_rgb_direction_below_xyz_resolution() {
+        let minsubnormal = f64::from_bits(1);
+        for slope in [4.0e-321, 4.0 * minsubnormal] {
+            let (jacobian, jacobian_k, rows) = shoulder_chain_from_slopes(
+                RgbSpace::Srgb,
+                [0.0, 0.0, slope],
+                [0.0, 0.0, slope],
+                0.005,
+                Mat3::IDENTITY.0,
+            );
+            assert!(
+                jacobian.iter().flatten().all(|value| value.is_finite()),
+                "the normalized chain is not finite: {jacobian:?}"
+            );
+            assert!(
+                jacobian.iter().flatten().any(|value| *value != 0.0),
+                "the normalized chain is zero: {jacobian:?}"
+            );
+            assert!(
+                jacobian[0][0].abs() > 0.0 && jacobian[1][0].abs() > 0.0,
+                "the blue-primary direction lost an RGB component: {jacobian:?}"
+            );
+            assert!(jacobian_k.iter().all(|value| value.is_finite()));
+            assert!(rows.iter().flatten().all(|value| value.is_finite()));
         }
     }
 
