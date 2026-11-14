@@ -2,7 +2,9 @@
 //! Native/wasm bit-identity workload for Look evaluation; `cargo xtask bitid`
 //! compares it with a `wasm32-wasip1` run.
 
-use looklab_color::Xyz;
+use looklab_color::ucs::Ucs;
+use looklab_color::{RgbSpace, Xyz};
+use looklab_model::composite::{CompositeDerivative, evaluate};
 use looklab_model::look::{ColorLayer, Look, Residual, Tint};
 use looklab_model::{ClipSettings, Tone};
 
@@ -114,4 +116,29 @@ fn main() {
 
     println!("look_eval {:016x}", eval.finish());
     println!("output_encode_clip {:016x}", encoded.finish());
+
+    let point = evaluate(
+        Ucs::new(142.9141090636955, 29.65011265738996, -3.93119366325948),
+        RgbSpace::Srgb,
+        0.005000095,
+    )
+    .expect("strictly feasible tiny shoulder");
+    let CompositeDerivative::Finite {
+        jacobian,
+        jacobian_k,
+        ..
+    } = point.derivative
+    else {
+        panic!("tiny shoulder has a finite composite response");
+    };
+    let mut shoulder = Fnv::new();
+    for value in point.value.to_array() {
+        assert!(value.is_finite());
+        shoulder.mix(value);
+    }
+    for value in jacobian.iter().flatten().chain(jacobian_k.iter()) {
+        assert!(value.is_finite());
+        shoulder.mix(*value);
+    }
+    println!("tiny_shoulder_response {:016x}", shoulder.finish());
 }

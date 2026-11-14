@@ -550,12 +550,25 @@ impl ReferenceCam16 {
         &self,
         departure: WhiteRelativeXyz,
     ) -> (Ucs, [[f64; 3]; 3]) {
+        let magnitude = departure
+            .to_array()
+            .iter()
+            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+        let rescale = magnitude > 0.0 && magnitude < 1e-100;
+        let direction_scale = if rescale { 1e-100 } else { 1.0 };
+        // Hue partials can overflow before multiplication by tiny chroma.
+        // Directional AD is linear in its seed; undo its scale after the full map.
         let mut value = Ucs::new(0.0, 0.0, 0.0);
         let mut jacobian = [[0.0_f64; 3]; 3];
         for axis in 0..3 {
             let mut direction = [0.0_f64; 3];
-            direction[axis] = 1.0;
-            let (ucs, derivative) = self.ucs_dual_departure(departure, direction);
+            direction[axis] = direction_scale;
+            let (ucs, mut derivative) = self.ucs_dual_departure(departure, direction);
+            if rescale {
+                for value in &mut derivative {
+                    *value /= direction_scale;
+                }
+            }
             value = ucs;
             for channel in 0..3 {
                 jacobian[channel][axis] = derivative[channel];

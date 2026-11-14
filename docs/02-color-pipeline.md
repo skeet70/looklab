@@ -184,6 +184,8 @@ A chromatic pre-clip appearance deep in the upper clip shoulder whose clipped ou
 
 First, second, clip-width and mixed soft-clip derivatives share a cancellation-free exponential-tail evaluation.
 
+At tiny nonzero white-relative departures, the first-order CAM16-UCS derivative evaluates rescaled directional seeds through the complete map, then restores units at its output. This prevents overflowing hue partials from destroying a finite Cartesian response while leaving appearance values unchanged.
+
 Pre-clip values in saturated regions are only weakly constrained by data, because the clip's derivative → 0. Through the prior curvature floor (§5) this appears as a large pre-clip σ, while the post-clip value stays supported and gated. The clip derivative at the probe, not `x < k`, is the quantity that decides whether the pre-clip value is identifiable.
 
 ### 3.5 Residual LUT

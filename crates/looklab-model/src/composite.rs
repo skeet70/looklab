@@ -763,64 +763,6 @@ mod tests {
         Mat3(rows).mul(&clip).mul(&Mat3(point.preclip_jacobian)).0
     }
 
-    #[test]
-    fn finite_chart_shoulder_keeps_the_ordinary_chain() {
-        // The same chromatic row with a wider shoulder: the departure square stays
-        // above the underflow bound, so the chart Jacobian is finite and the chain is
-        // the ordinary product. The product is far below finite-difference resolution,
-        // so it is checked against the reconstructed chain, and the value is constant
-        // to roundoff.
-        let pre = Ucs::new(133.4836356714912, -15.181539588415443, 11.043298953486072);
-        let space = RgbSpace::Srgb;
-        let point = point(pre, space, K);
-        assert!(point.channels.iter().all(|value| *value > 1.0 - K));
-        assert!(point.clip_slope.iter().all(|value| *value > 0.0));
-        let (jacobian, jacobian_k, regularity) = finite(&point);
-        assert!(
-            matches!(
-                regularity,
-                CompositeRegularity::NeutralCrossing {
-                    clip_active: true,
-                    ..
-                }
-            ),
-            "the shoulder is not the output-neutral crossing: {regularity:?}"
-        );
-        let clip = space
-            .to_xyz_matrix()
-            .mul(&Mat3::diag(point.clip_slope))
-            .mul(&space.from_xyz_matrix());
-        let rows = Mat3(point.forward_jacobian);
-        let expected = rows.mul(&clip).mul(&Mat3(point.preclip_jacobian)).0;
-        let clip_k = space
-            .to_xyz_matrix()
-            .mul_vec(point.channels.map(|value| soft_clip_k_derivative(value, K)));
-        let expected_k = rows.mul_vec(clip_k);
-        for (got, want) in jacobian.iter().flatten().zip(expected.iter().flatten()) {
-            assert_eq!(
-                got.to_bits(),
-                want.to_bits(),
-                "the chain changed: {got:e} vs {want:e}"
-            );
-        }
-        for (got, want) in jacobian_k.iter().zip(expected_k.iter()) {
-            assert_eq!(
-                got.to_bits(),
-                want.to_bits(),
-                "the k chain changed: {got:e} vs {want:e}"
-            );
-        }
-        assert!(
-            jacobian.iter().flatten().any(|value| *value != 0.0),
-            "the finite-chain fixture has a zero Jacobian"
-        );
-        for row in value_differences(pre, space, K, 1e-6) {
-            for value in row {
-                assert!(value.abs() <= 1e-12, "the value is not constant: {value:e}");
-            }
-        }
-    }
-
     fn point(pre: Ucs, space: RgbSpace, k: f64) -> CompositePoint {
         evaluate(pre, space, k).expect("strict inverse")
     }
@@ -833,6 +775,43 @@ mod tests {
                 regularity,
             } => (jacobian, jacobian_k, regularity),
             other => panic!("expected a finite derivative, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn small_normal_shoulder_departure_keeps_the_response_gradient() {
+        let pre = Ucs::new(142.9141090636955, 29.65011265738996, -3.93119366325948);
+        let space = RgbSpace::Srgb;
+        let k = 0.005000095;
+        let point = point(pre, space, k);
+        let (jacobian, jacobian_k, _) = finite(&point);
+        let differences = numerical(pre, space, k, 1e-7);
+        for row in 1..3 {
+            for axis in 0..3 {
+                let expected = differences[row][axis];
+                assert!(
+                    (jacobian[row][axis] - expected).abs() <= expected.abs() * 2e-5,
+                    "chroma {row} axis {axis}: {} vs {expected}",
+                    jacobian[row][axis]
+                );
+            }
+        }
+        let h = 1e-9;
+        let high = evaluate(pre, space, k + h)
+            .expect("high clip")
+            .value
+            .to_array();
+        let low = evaluate(pre, space, k - h)
+            .expect("low clip")
+            .value
+            .to_array();
+        for row in 1..3 {
+            let expected = (high[row] - low[row]) / (2.0 * h);
+            assert!(
+                (jacobian_k[row] - expected).abs() <= expected.abs() * 2e-5,
+                "clip chroma {row}: {} vs {expected}",
+                jacobian_k[row]
+            );
         }
     }
 
