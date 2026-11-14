@@ -116,7 +116,7 @@ impl SessionContext {
         match revoked {
             Ok(()) => Ok(()),
             Err(SignInError::ClockSkew) => Err(
-                "This browser is signed out, but looklab could not end the session. Set the device clock to automatic, then use Sign out again."
+                "This browser is signed out, but looklab could not end the session. Set the device clock to automatic, then sign in and use Sign out everywhere."
                     .to_owned(),
             ),
             Err(_) => Ok(()),

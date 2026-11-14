@@ -156,6 +156,7 @@ pub async fn replace_if_matches(
     let value = value.to_owned();
     let key_name = key.0;
     let store_for_get = store.clone();
+    let transaction_for_get = transaction.clone();
     let on_get = Closure::once_into_js(move |event: Event| {
         let Some(target) = event.target() else {
             return;
@@ -167,9 +168,14 @@ pub async fn replace_if_matches(
         if current.as_deref() != Some(expected.as_str()) {
             return;
         }
+        if store_for_get
+            .put_with_key(&JsValue::from_str(&value), &JsValue::from_str(key_name))
+            .is_err()
+        {
+            let _ = transaction_for_get.abort();
+            return;
+        }
         matched.set(true);
-        let _ =
-            store_for_get.put_with_key(&JsValue::from_str(&value), &JsValue::from_str(key_name));
     });
     request.set_onsuccess(Some(on_get.unchecked_ref()));
     let completed = Promise::new(&mut |resolve, reject| {
