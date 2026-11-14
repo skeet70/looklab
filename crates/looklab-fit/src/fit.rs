@@ -8550,10 +8550,30 @@ pub(crate) struct JointRow {
     /// `−2(ν+3)/q²` times the sample weight and the data scale.
     pub(crate) robust: f64,
     /// Penalty payload: `∂axis/∂θ` per column and the exact and SPD matrices that
-    /// are not structurally zero. Released once the last consumer has run.
+    /// are not structurally zero.
     pub(crate) penalty: Option<JointRowPenalty>,
     /// Prediction second-derivative payload; present only when the model carries it.
     pub(crate) second: Option<Box<JointRowSecond>>,
+}
+
+impl JointRow {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = self.columns.capacity() * core::mem::size_of::<(u32, [f64; 3])>()
+            + self.robust_terms.capacity() * core::mem::size_of::<f64>()
+            + self.residual_columns.capacity()
+                * core::mem::size_of::<(u32, [f64; 3], f64, [f64; DOMAIN_AXES])>();
+        if let Some(penalty) = &self.penalty {
+            bytes += penalty.values.capacity() * core::mem::size_of::<f64>();
+        }
+        if let Some(second) = &self.second {
+            bytes += core::mem::size_of::<JointRowSecond>()
+                + core::mem::size_of::<[f64; 81]>()
+                + second.layers.capacity() * core::mem::size_of::<Option<Layer>>()
+                + second.layer_weights.capacity() * core::mem::size_of::<[f64; 4]>()
+                + second.layer_slopes.capacity() * core::mem::size_of::<f64>();
+        }
+        bytes
+    }
 }
 
 /// One allocation holding the row's axis derivatives and the present penalty
@@ -8699,11 +8719,7 @@ pub(crate) trait JointRowSource {
     /// Visits every row in the order the retained path would.
     fn visit(&self, visitor: &mut dyn FnMut(&JointRow)) -> Result<(), SolveFailure>;
     /// Number of rows the provider will visit.
-    fn len(&self) -> usize;
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+    fn row_count(&self) -> usize;
 }
 
 /// Incremental accumulation of the row-dependent image/border Schur blocks.
@@ -8906,24 +8922,23 @@ impl JointRowAccumulator {
         // indefinite.
         let penalty = row.penalty.as_ref();
         let exact = penalty.and_then(|penalty| penalty.exact());
-        let pair = |left: &(usize, [f64; 3], f64, usize),
-                    right: &(usize, [f64; 3], f64, usize)|
-         -> f64 {
-            let mut curvature = 0.0;
-            if let (Some(exact), Some(payload)) = (exact, penalty) {
-                let left_axis = payload.axis(left.3);
-                let right_axis = payload.axis(right.3);
-                for (a, left) in left_axis.iter().enumerate() {
-                    if *left == 0.0 {
-                        continue;
-                    }
-                    for (b, right) in right_axis.iter().enumerate() {
-                        curvature += exact[a * DOMAIN_AXES + b] * left * right;
+        let pair =
+            |left: &(usize, [f64; 3], f64, usize), right: &(usize, [f64; 3], f64, usize)| -> f64 {
+                let mut curvature = 0.0;
+                if let (Some(exact), Some(payload)) = (exact, penalty) {
+                    let left_axis = payload.axis(left.3);
+                    let right_axis = payload.axis(right.3);
+                    for (a, left) in left_axis.iter().enumerate() {
+                        if *left == 0.0 {
+                            continue;
+                        }
+                        for (b, right) in right_axis.iter().enumerate() {
+                            curvature += exact[a * DOMAIN_AXES + b] * left * right;
+                        }
                     }
                 }
-            }
-            weight * dot3(left.1, right.1) + robust * left.2 * right.2 + curvature
-        };
+                weight * dot3(left.1, right.1) + robust * left.2 * right.2 + curvature
+            };
         if slot != u32::MAX {
             let slot = slot as usize;
             let width = image_widths[slot];
@@ -8954,6 +8969,7 @@ impl JointRowAccumulator {
 
 impl JointModelParts {
     /// Builds the reduced linearization from retained rows whose columns are joint indices.
+    #[cfg(test)]
     pub(crate) fn into_model<'a>(self) -> Result<JointModel<'a>, SolveFailure> {
         let accumulator = JointRowAccumulator::new(
             &self.images,
@@ -9017,9 +9033,9 @@ impl JointModelParts {
             accumulator.push(row, robust);
         }
         let JointRowAccumulator {
-            mut image_outer,
-            mut image_border,
-            mut image_data,
+            image_outer,
+            image_border,
+            image_data,
             mut outer_border,
             mut border_data,
             joint_image,
@@ -9356,12 +9372,8 @@ impl<'a> JointModel<'a> {
                     .collect()
             })
             .collect();
-        let mut accumulator = JointRowAccumulator::new(
-            &joint_images,
-            residual_start,
-            outer_count,
-            border_count,
-        )?;
+        let mut accumulator =
+            JointRowAccumulator::new(&joint_images, residual_start, outer_count, border_count)?;
         let mut rows = Vec::with_capacity(pass.coupled_rows.len());
         for row in &pass.coupled_rows {
             let exact_present = row
@@ -9521,22 +9533,26 @@ impl<'a> JointModel<'a> {
     /// Number of rows the row operators will consume.
     pub(crate) fn row_count(&self) -> usize {
         match &self.row_source {
-            Some(source) => source.len(),
+            Some(source) => source.row_count(),
             None => self.rows.len(),
         }
     }
 
-    /// Attaches the streamed row provider. When present it supersedes [`Self::rows`] in
-    /// the row operators.
-    pub(crate) fn set_row_source(&mut self, source: Rc<dyn JointRowSource>) {
+    /// Compact residual couplings still read retained rows; streamed components
+    /// carry their free residual coordinates in the explicit outer space instead.
+    pub(crate) fn set_row_source(
+        &mut self,
+        source: Rc<dyn JointRowSource>,
+    ) -> Result<(), SolveFailure> {
+        if self.residual_count != 0 || !self.rows.is_empty() {
+            return Err(SolveFailure::Nonfinite);
+        }
         self.row_source = Some(source);
+        Ok(())
     }
 
     /// Visits the retained rows or the streamed provider, whichever is present.
-    fn visit_rows(
-        &self,
-        visitor: &mut dyn FnMut(&JointRow),
-    ) -> Result<(), SolveFailure> {
+    fn visit_rows(&self, visitor: &mut dyn FnMut(&JointRow)) -> Result<(), SolveFailure> {
         match &self.row_source {
             Some(source) => source.visit(visitor),
             None => {
@@ -9561,149 +9577,150 @@ impl<'a> JointModel<'a> {
         let residual_start = self.residual_start;
         let failed = {
             let mut visit = |row: &JointRow| {
-            let penalty = row.penalty.as_ref();
-            let exact = penalty.and_then(|penalty| penalty.exact());
-            let second_row = second.then(|| {
-                row.second
-                    .as_deref()
-                    .expect("second-order rows retain their payload")
-            });
-            let mut projected = [0.0_f64; 3];
-            let mut robust_projection = 0.0_f64;
-            let mut axis_projection = [0.0_f64; DOMAIN_AXES];
-            let mut layer_direction = [0.0_f64; 9];
-            let mut tint_a_direction = 0.0_f64;
-            let mut tint_b_direction = 0.0_f64;
-            for (position, (column, derivative)) in row.columns.iter().enumerate() {
-                let value = v[*column as usize];
-                projected[0] += derivative[0] * value;
-                projected[1] += derivative[1] * value;
-                projected[2] += derivative[2] * value;
-                robust_projection += row.robust_terms[position] * value;
-                if exact.is_some()
-                    && let Some(payload) = penalty
-                {
-                    for (axis, total) in axis_projection.iter_mut().enumerate() {
-                        *total += payload.axis(position)[axis] * value;
-                    }
-                }
-                if let Some(payload) = second_row {
-                    let weights = payload.layer_weights[position];
-                    for (k, direction) in layer_direction.iter_mut().enumerate().take(3) {
-                        *direction += weights[k] * value;
-                    }
-                    match payload.layers[position] {
-                        Some(Layer::TintA) => {
-                            tint_a_direction += payload.layer_slopes[position] * value;
-                        }
-                        Some(Layer::TintB) => {
-                            tint_b_direction += payload.layer_slopes[position] * value;
-                        }
-                        Some(layer) if layer.index() >= 3 => {
-                            layer_direction[layer.index()] += weights[3] * value;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let weight = row.weight;
-            let robust = if robust_flag { row.robust } else { 0.0 };
-            let mut residual_projected = [0.0_f64; 3];
-            let mut residual_robust = 0.0_f64;
-            let mut residual_axis = [0.0_f64; DOMAIN_AXES];
-            for (local, derivative, robust_term, axis) in &row.residual_columns {
-                let value = v[residual_start + *local as usize];
-                residual_projected[0] += derivative[0] * value;
-                residual_projected[1] += derivative[1] * value;
-                residual_projected[2] += derivative[2] * value;
-                residual_robust += robust_term * value;
-                for (slot, total) in residual_axis.iter_mut().enumerate() {
-                    *total += axis[slot] * value;
-                }
-            }
-            let mut penalty_projection = [0.0_f64; DOMAIN_AXES];
-            let mut residual_penalty = [0.0_f64; DOMAIN_AXES];
-            if let Some(exact) = exact {
-                for a in 0..DOMAIN_AXES {
-                    for b in 0..DOMAIN_AXES {
-                        penalty_projection[a] += exact[a * DOMAIN_AXES + b] * axis_projection[b];
-                        residual_penalty[a] += exact[a * DOMAIN_AXES + b] * residual_axis[b];
-                    }
-                }
-            }
-            let mut layer_curvature = [0.0_f64; 9];
-            if let Some(payload) = second_row {
-                for (k, value) in layer_curvature.iter_mut().enumerate() {
-                    let mut total = 0.0;
-                    for (l, direction) in layer_direction.iter().enumerate() {
-                        total += payload.prediction[k * 9 + l] * direction;
-                    }
-                    *value = total;
-                }
-            }
-            for (position, (column, derivative)) in row.columns.iter().enumerate() {
-                let mut penalty_value = 0.0;
-                if exact.is_some()
-                    && let Some(payload) = penalty
-                {
-                    for (slot, value) in payload.axis(position).iter().enumerate() {
-                        penalty_value +=
-                            value * (penalty_projection[slot] + residual_penalty[slot]);
-                    }
-                }
-                let mut total = weight * dot3(*derivative, projected)
-                    + robust * row.robust_terms[position] * robust_projection
-                    + penalty_value
-                    + weight * dot3(*derivative, residual_projected)
-                    + robust * row.robust_terms[position] * residual_robust;
-                if let Some(payload) = second_row {
-                    let layer = payload.layers[position];
-                    let slope = payload.layer_slopes[position];
+                let penalty = row.penalty.as_ref();
+                let exact = penalty.and_then(|penalty| penalty.exact());
+                let second_row = second.then(|| {
+                    row.second
+                        .as_deref()
+                        .expect("second-order rows retain their payload")
+                });
+                let mut projected = [0.0_f64; 3];
+                let mut robust_projection = 0.0_f64;
+                let mut axis_projection = [0.0_f64; DOMAIN_AXES];
+                let mut layer_direction = [0.0_f64; 9];
+                let mut tint_a_direction = 0.0_f64;
+                let mut tint_b_direction = 0.0_f64;
+                for (position, (column, derivative)) in row.columns.iter().enumerate() {
                     let value = v[*column as usize];
-                    let weights = payload.layer_weights[position];
-                    total += weights[0] * layer_curvature[0]
-                        + weights[1] * layer_curvature[1]
-                        + weights[2] * layer_curvature[2];
-                    if let Some(layer) = layer
-                        && layer.index() >= 3
+                    projected[0] += derivative[0] * value;
+                    projected[1] += derivative[1] * value;
+                    projected[2] += derivative[2] * value;
+                    robust_projection += row.robust_terms[position] * value;
+                    if exact.is_some()
+                        && let Some(payload) = penalty
                     {
-                        total += weights[3] * layer_curvature[layer.index()];
-                    }
-                    total += match layer {
-                        Some(Layer::Tone) => {
-                            let channel = weights[0];
-                            payload.motion[0] * slope * value
-                                + payload.motion[1]
-                                    * (payload.tint[0] * channel * layer_direction[0]
-                                        + payload.tint[2] * slope * value
-                                        + channel * tint_a_direction)
-                                + payload.motion[2]
-                                    * (payload.tint[1] * channel * layer_direction[0]
-                                        + payload.tint[3] * slope * value
-                                        + channel * tint_b_direction)
+                        for (axis, total) in axis_projection.iter_mut().enumerate() {
+                            *total += payload.axis(position)[axis] * value;
                         }
-                        Some(Layer::TintA) => payload.motion[1] * slope * layer_direction[0],
-                        Some(Layer::TintB) => payload.motion[2] * slope * layer_direction[0],
-                        _ => 0.0,
-                    };
-                }
-                out[*column as usize] += total;
-            }
-            for (local, derivative, robust_term, axis) in &row.residual_columns {
-                let mut penalty_value = 0.0;
-                if exact.is_some() {
-                    for (slot, value) in axis.iter().enumerate() {
-                        penalty_value += value * penalty_projection[slot];
+                    }
+                    if let Some(payload) = second_row {
+                        let weights = payload.layer_weights[position];
+                        for (k, direction) in layer_direction.iter_mut().enumerate().take(3) {
+                            *direction += weights[k] * value;
+                        }
+                        match payload.layers[position] {
+                            Some(Layer::TintA) => {
+                                tint_a_direction += payload.layer_slopes[position] * value;
+                            }
+                            Some(Layer::TintB) => {
+                                tint_b_direction += payload.layer_slopes[position] * value;
+                            }
+                            Some(layer) if layer.index() >= 3 => {
+                                layer_direction[layer.index()] += weights[3] * value;
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                let mut total = weight * dot3(*derivative, projected)
-                    + robust * robust_term * robust_projection
-                    + penalty_value;
-                if robust != 0.0 {
-                    total += robust * robust_term * residual_robust;
+                let weight = row.weight;
+                let robust = if robust_flag { row.robust } else { 0.0 };
+                let mut residual_projected = [0.0_f64; 3];
+                let mut residual_robust = 0.0_f64;
+                let mut residual_axis = [0.0_f64; DOMAIN_AXES];
+                for (local, derivative, robust_term, axis) in &row.residual_columns {
+                    let value = v[residual_start + *local as usize];
+                    residual_projected[0] += derivative[0] * value;
+                    residual_projected[1] += derivative[1] * value;
+                    residual_projected[2] += derivative[2] * value;
+                    residual_robust += robust_term * value;
+                    for (slot, total) in residual_axis.iter_mut().enumerate() {
+                        *total += axis[slot] * value;
+                    }
                 }
-                out[residual_start + *local as usize] += total;
-            }
+                let mut penalty_projection = [0.0_f64; DOMAIN_AXES];
+                let mut residual_penalty = [0.0_f64; DOMAIN_AXES];
+                if let Some(exact) = exact {
+                    for a in 0..DOMAIN_AXES {
+                        for b in 0..DOMAIN_AXES {
+                            penalty_projection[a] +=
+                                exact[a * DOMAIN_AXES + b] * axis_projection[b];
+                            residual_penalty[a] += exact[a * DOMAIN_AXES + b] * residual_axis[b];
+                        }
+                    }
+                }
+                let mut layer_curvature = [0.0_f64; 9];
+                if let Some(payload) = second_row {
+                    for (k, value) in layer_curvature.iter_mut().enumerate() {
+                        let mut total = 0.0;
+                        for (l, direction) in layer_direction.iter().enumerate() {
+                            total += payload.prediction[k * 9 + l] * direction;
+                        }
+                        *value = total;
+                    }
+                }
+                for (position, (column, derivative)) in row.columns.iter().enumerate() {
+                    let mut penalty_value = 0.0;
+                    if exact.is_some()
+                        && let Some(payload) = penalty
+                    {
+                        for (slot, value) in payload.axis(position).iter().enumerate() {
+                            penalty_value +=
+                                value * (penalty_projection[slot] + residual_penalty[slot]);
+                        }
+                    }
+                    let mut total = weight * dot3(*derivative, projected)
+                        + robust * row.robust_terms[position] * robust_projection
+                        + penalty_value
+                        + weight * dot3(*derivative, residual_projected)
+                        + robust * row.robust_terms[position] * residual_robust;
+                    if let Some(payload) = second_row {
+                        let layer = payload.layers[position];
+                        let slope = payload.layer_slopes[position];
+                        let value = v[*column as usize];
+                        let weights = payload.layer_weights[position];
+                        total += weights[0] * layer_curvature[0]
+                            + weights[1] * layer_curvature[1]
+                            + weights[2] * layer_curvature[2];
+                        if let Some(layer) = layer
+                            && layer.index() >= 3
+                        {
+                            total += weights[3] * layer_curvature[layer.index()];
+                        }
+                        total += match layer {
+                            Some(Layer::Tone) => {
+                                let channel = weights[0];
+                                payload.motion[0] * slope * value
+                                    + payload.motion[1]
+                                        * (payload.tint[0] * channel * layer_direction[0]
+                                            + payload.tint[2] * slope * value
+                                            + channel * tint_a_direction)
+                                    + payload.motion[2]
+                                        * (payload.tint[1] * channel * layer_direction[0]
+                                            + payload.tint[3] * slope * value
+                                            + channel * tint_b_direction)
+                            }
+                            Some(Layer::TintA) => payload.motion[1] * slope * layer_direction[0],
+                            Some(Layer::TintB) => payload.motion[2] * slope * layer_direction[0],
+                            _ => 0.0,
+                        };
+                    }
+                    out[*column as usize] += total;
+                }
+                for (local, derivative, robust_term, axis) in &row.residual_columns {
+                    let mut penalty_value = 0.0;
+                    if exact.is_some() {
+                        for (slot, value) in axis.iter().enumerate() {
+                            penalty_value += value * penalty_projection[slot];
+                        }
+                    }
+                    let mut total = weight * dot3(*derivative, projected)
+                        + robust * robust_term * robust_projection
+                        + penalty_value;
+                    if robust != 0.0 {
+                        total += robust * robust_term * residual_robust;
+                    }
+                    out[residual_start + *local as usize] += total;
+                }
             };
             self.visit_rows(&mut visit).is_err()
         };
@@ -9782,82 +9799,82 @@ impl<'a> JointModel<'a> {
         let residual_start = self.residual_start;
         let failed = {
             let mut visit = |row: &JointRow| {
-            let penalty = row.penalty.as_ref();
-            let gn = penalty.and_then(|penalty| penalty.gn());
-            let mut projected = [0.0_f64; 3];
-            let mut robust_projection = 0.0_f64;
-            let mut axis_projection = [0.0_f64; DOMAIN_AXES];
-            for (position, (column, derivative)) in row.columns.iter().enumerate() {
-                let value = v[*column as usize];
-                projected[0] += derivative[0] * value;
-                projected[1] += derivative[1] * value;
-                projected[2] += derivative[2] * value;
-                robust_projection += row.robust_terms[position] * value;
-                if gn.is_some()
-                    && let Some(payload) = penalty
-                {
-                    for (axis, total) in axis_projection.iter_mut().enumerate() {
-                        *total += payload.axis(position)[axis] * value;
+                let penalty = row.penalty.as_ref();
+                let gn = penalty.and_then(|penalty| penalty.gn());
+                let mut projected = [0.0_f64; 3];
+                let mut robust_projection = 0.0_f64;
+                let mut axis_projection = [0.0_f64; DOMAIN_AXES];
+                for (position, (column, derivative)) in row.columns.iter().enumerate() {
+                    let value = v[*column as usize];
+                    projected[0] += derivative[0] * value;
+                    projected[1] += derivative[1] * value;
+                    projected[2] += derivative[2] * value;
+                    robust_projection += row.robust_terms[position] * value;
+                    if gn.is_some()
+                        && let Some(payload) = penalty
+                    {
+                        for (axis, total) in axis_projection.iter_mut().enumerate() {
+                            *total += payload.axis(position)[axis] * value;
+                        }
                     }
                 }
-            }
-            let weight = row.weight;
-            let robust = if robust_flag { row.robust } else { 0.0 };
-            let mut residual_projected = [0.0_f64; 3];
-            let mut residual_robust = 0.0_f64;
-            let mut residual_axis = [0.0_f64; DOMAIN_AXES];
-            for (local, derivative, robust_term, axis) in &row.residual_columns {
-                let value = v[residual_start + *local as usize];
-                residual_projected[0] += derivative[0] * value;
-                residual_projected[1] += derivative[1] * value;
-                residual_projected[2] += derivative[2] * value;
-                residual_robust += robust_term * value;
-                for (slot, total) in residual_axis.iter_mut().enumerate() {
-                    *total += axis[slot] * value;
-                }
-            }
-            let mut penalty_projection = [0.0_f64; DOMAIN_AXES];
-            let mut residual_penalty = [0.0_f64; DOMAIN_AXES];
-            if let Some(gn) = gn {
-                for a in 0..DOMAIN_AXES {
-                    for b in 0..DOMAIN_AXES {
-                        penalty_projection[a] += gn[a * DOMAIN_AXES + b] * axis_projection[b];
-                        residual_penalty[a] += gn[a * DOMAIN_AXES + b] * residual_axis[b];
+                let weight = row.weight;
+                let robust = if robust_flag { row.robust } else { 0.0 };
+                let mut residual_projected = [0.0_f64; 3];
+                let mut residual_robust = 0.0_f64;
+                let mut residual_axis = [0.0_f64; DOMAIN_AXES];
+                for (local, derivative, robust_term, axis) in &row.residual_columns {
+                    let value = v[residual_start + *local as usize];
+                    residual_projected[0] += derivative[0] * value;
+                    residual_projected[1] += derivative[1] * value;
+                    residual_projected[2] += derivative[2] * value;
+                    residual_robust += robust_term * value;
+                    for (slot, total) in residual_axis.iter_mut().enumerate() {
+                        *total += axis[slot] * value;
                     }
                 }
-            }
-            for (position, (column, derivative)) in row.columns.iter().enumerate() {
-                let mut penalty_value = 0.0;
-                if gn.is_some()
-                    && let Some(payload) = penalty
-                {
-                    for (slot, value) in payload.axis(position).iter().enumerate() {
-                        penalty_value +=
-                            value * (penalty_projection[slot] + residual_penalty[slot]);
+                let mut penalty_projection = [0.0_f64; DOMAIN_AXES];
+                let mut residual_penalty = [0.0_f64; DOMAIN_AXES];
+                if let Some(gn) = gn {
+                    for a in 0..DOMAIN_AXES {
+                        for b in 0..DOMAIN_AXES {
+                            penalty_projection[a] += gn[a * DOMAIN_AXES + b] * axis_projection[b];
+                            residual_penalty[a] += gn[a * DOMAIN_AXES + b] * residual_axis[b];
+                        }
                     }
                 }
-                let total = weight * dot3(*derivative, projected)
-                    + robust * row.robust_terms[position] * robust_projection
-                    + penalty_value
-                    + weight * dot3(*derivative, residual_projected)
-                    + robust * row.robust_terms[position] * residual_robust;
-                out[*column as usize] += total;
-            }
-            for (local, derivative, robust_term, axis) in &row.residual_columns {
-                let mut penalty_value = 0.0;
-                if gn.is_some() {
-                    for (slot, value) in axis.iter().enumerate() {
-                        penalty_value += value * penalty_projection[slot];
+                for (position, (column, derivative)) in row.columns.iter().enumerate() {
+                    let mut penalty_value = 0.0;
+                    if gn.is_some()
+                        && let Some(payload) = penalty
+                    {
+                        for (slot, value) in payload.axis(position).iter().enumerate() {
+                            penalty_value +=
+                                value * (penalty_projection[slot] + residual_penalty[slot]);
+                        }
                     }
+                    let total = weight * dot3(*derivative, projected)
+                        + robust * row.robust_terms[position] * robust_projection
+                        + penalty_value
+                        + weight * dot3(*derivative, residual_projected)
+                        + robust * row.robust_terms[position] * residual_robust;
+                    out[*column as usize] += total;
                 }
-                let mut total = weight * dot3(*derivative, projected)
-                    + robust * robust_term * robust_projection
-                    + penalty_value;
-                if robust != 0.0 {
-                    total += robust * robust_term * residual_robust;
+                for (local, derivative, robust_term, axis) in &row.residual_columns {
+                    let mut penalty_value = 0.0;
+                    if gn.is_some() {
+                        for (slot, value) in axis.iter().enumerate() {
+                            penalty_value += value * penalty_projection[slot];
+                        }
+                    }
+                    let mut total = weight * dot3(*derivative, projected)
+                        + robust * robust_term * robust_projection
+                        + penalty_value;
+                    if robust != 0.0 {
+                        total += robust * robust_term * residual_robust;
+                    }
+                    out[residual_start + *local as usize] += total;
                 }
-                out[residual_start + *local as usize] += total;
-            }
             };
             self.visit_rows(&mut visit).is_err()
         };

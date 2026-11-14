@@ -5280,8 +5280,22 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 eprintln!(
                     "hier joint component {component} sweep {sweep} outcome {label} step {step} iterations {iterations} evaluations {} rows {} remaining {remaining:.3e}",
                     evaluations - before_evaluations,
-                    linear.model.rows.len()
+                    linear.model.row_count()
                 );
+                if let Some(stats) = linear.derivative_stats() {
+                    eprintln!(
+                        "hier joint derivatives cache_budget={} cache_bytes={} cached_rows={} native_rows={} assembly_curvature_rows={} cached_row_visits={} regenerated_linear_rows={} regenerated_curvature_rows={} failed_visits={}",
+                        stats.cache_budget,
+                        stats.cache_bytes,
+                        stats.cached_rows,
+                        stats.native_rows,
+                        stats.assembly_curvature_rows,
+                        stats.cached_row_visits,
+                        stats.regenerated_linear_rows,
+                        stats.regenerated_curvature_rows,
+                        stats.failed_visits,
+                    );
+                }
             }
             match outcome {
                 fit::ComponentStepOutcome::Accepted { theta, .. } => {

@@ -369,6 +369,19 @@ impl PredictionCurvature {
 }
 
 impl SampleCurvature {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let data = &self.data;
+        data.active.capacity() * core::mem::size_of::<Active>()
+            + data.dx.capacity() * core::mem::size_of::<[f64; 3]>()
+            + data.response_pairs.capacity() * core::mem::size_of::<(u32, f64)>()
+            + data.responses.capacity() * core::mem::size_of::<ResponseSpan>()
+            + (data.x_map.exposure.capacity()
+                + data.x_map.wb_r.capacity()
+                + data.x_map.wb_b.capacity())
+                * core::mem::size_of::<(u32, f64)>()
+            + data.clip.capacity() * core::mem::size_of::<(u32, f64, f64)>()
+    }
+
     pub(crate) fn prepare_scratch(
         &self,
         scratch: &mut CurvatureScratch,

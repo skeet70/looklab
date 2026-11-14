@@ -9,6 +9,7 @@
 //! and realization priors, the chart-anchor term and, in an unanchored component,
 //! the soft mean-zero `Δ` gauge prior.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use looklab_body::Delta6;
@@ -19,13 +20,19 @@ use looklab_model::realization::Delta;
 use looklab_schema::LookId;
 
 use crate::fit::{
-    self, JointGroup, JointModel, JointModelParts, JointRow, JointRowPenalty, SolveFailure,
-    look_penalty_entries, residual_prior_entries, response_penalty_entries,
+    self, JointGroup, JointModel, JointModelParts, JointRow, JointRowAccumulator, JointRowPenalty,
+    SolveFailure, look_penalty_entries, residual_prior_entries, response_penalty_entries,
 };
 use crate::layout::Layout;
 use crate::predict::{ColumnMap, ImageCtx, Jac, ToneClamp, evaluate_sample};
 use crate::problem::Problem;
 use crate::types::{FitStage, ImageIntent, StageLambdas};
+
+mod row_cache;
+mod row_groups;
+mod row_source;
+
+const DERIVATIVE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 use super::{
     BodyData, BodyState, ComponentGauge, ExposureModeId, FamilyFirmwareId, FirmwareId, HierImage,
@@ -190,8 +197,7 @@ fn retained_row(
 ) -> JointRow {
     let gn_present = penalty_gn.iter().flatten().any(|value| *value != 0.0);
     let penalty = gn_present.then(|| {
-        let mut values =
-            Vec::with_capacity(mapped.len() * DOMAIN_AXES + JointRowPenalty::MATRIX);
+        let mut values = Vec::with_capacity(mapped.len() * DOMAIN_AXES + JointRowPenalty::MATRIX);
         for (_, _, _, axis) in mapped {
             values.extend_from_slice(axis);
         }
@@ -228,18 +234,10 @@ impl NativeRow {
         )
     }
 
-    /// Owned operator row with the summary terms attached.
-    #[allow(dead_code)]
     fn into_evaluated(self, mapped: &[Mapped], penalty_gn: &PenaltyGn) -> EvaluatedRow {
         EvaluatedRow {
             row: retained_row(mapped, self.image, self.weight, self.robust, penalty_gn),
             curvature: self.curvature,
-            weight: self.sample_weight,
-            squared: self.squared,
-            contributor: self.contributor,
-            variance: self.variance,
-            penalty_value: self.penalty_value,
-            penalty_gradient: self.penalty_gradient,
         }
     }
 }
@@ -248,30 +246,16 @@ impl NativeRow {
 ///
 /// Owned adapter for the streaming operator path; the sweep consumes the
 /// borrowed evaluation directly and only builds this row when rows are wanted.
-#[allow(dead_code)]
 pub(super) struct EvaluatedRow {
     pub(super) row: JointRow,
     /// Prediction and penalty second-order payload; present when the visit asked
     /// for curvature.
     pub(super) curvature: Option<RowCurvature>,
-    /// Native sample weight before the Student-t contribution.
-    pub(super) weight: f64,
-    /// Squared residual norm at the sample.
-    pub(super) squared: f64,
-    /// Contributor index of the sample's image.
-    pub(super) contributor: usize,
-    /// Student-t data scale of the contributor, `exp(2σ)`.
-    pub(super) variance: f64,
-    /// Domain-penalty value at the sample, unweighted.
-    pub(super) penalty_value: f64,
-    /// Sample weight times the domain-penalty gradient.
-    pub(super) penalty_gradient: [f64; DOMAIN_AXES],
 }
 
 /// Frozen row source: the immutable definition plus the `theta`/`sigma` it was
 /// frozen at. The source never reads the mutable problem's state, so trial or
 /// accepted-state mutation cannot change an existing operator.
-#[allow(dead_code)]
 pub(super) struct FrozenRows {
     definition: Arc<ComponentDefinition>,
     theta: Vec<f64>,
@@ -279,9 +263,7 @@ pub(super) struct FrozenRows {
 }
 
 impl FrozenRows {
-    /// Canonical native samples visited by [`Self::visit`].
-    // The streaming cutover consumes this before the retained path is retired.
-    #[allow(dead_code)]
+    /// Number of native samples; recipe feasibility rows are excluded.
     pub(super) fn sample_count(&self) -> usize {
         self.definition
             .realizations
@@ -291,39 +273,11 @@ impl FrozenRows {
     }
 
     /// Width of the raw per-sample derivative buffer.
-    #[allow(dead_code)]
     pub(super) fn raw_len(&self) -> usize {
         self.definition.raw_len
     }
 
-    /// Owned operator visitor over the frozen snapshot.
-    #[allow(dead_code)]
-    pub(super) fn visit(
-        &self,
-        curvature: bool,
-        visitor: &mut dyn FnMut(EvaluatedRow),
-    ) -> Option<()> {
-        self.visit_from(0, curvature, visitor)
-    }
-
-    /// Owned operator visitor restricted to the canonical native suffix starting
-    /// at global sample `start`; the callback cannot stop the visit.
-    #[allow(dead_code)]
-    pub(super) fn visit_from(
-        &self,
-        start: usize,
-        curvature: bool,
-        visitor: &mut dyn FnMut(EvaluatedRow),
-    ) -> Option<()> {
-        self.try_visit_from(start, curvature, &mut |row| {
-            visitor(row);
-            Some(())
-        })
-    }
-
-    /// [`Self::visit_from`] with a fallible callback: the visit stops at the
-    /// first callback failure and does not regenerate later suffix rows.
-    #[allow(dead_code)]
+    /// Regenerates a canonical suffix and stops at the first callback failure.
     pub(super) fn try_visit_from(
         &self,
         start: usize,
@@ -346,14 +300,17 @@ impl ComponentDefinition {
     /// sample to `visitor` without retaining a row. Rows before `start` are
     /// skipped without regeneration; whole realizations that precede `start` are
     /// skipped before any look or image context is built.
-    fn visit_native(
+    fn visit_native<F>(
         &self,
         theta: &[f64],
         sigma: &[f64],
         start: usize,
         curvature: &dyn Fn() -> bool,
-        visitor: &mut dyn FnMut(&[Mapped], &PenaltyGn, NativeRow) -> Option<()>,
-    ) -> Option<()> {
+        visitor: &mut F,
+    ) -> Option<()>
+    where
+        F: FnMut(&[Mapped], &PenaltyGn, NativeRow) -> Option<()>,
+    {
         let mut base = 0usize;
         for block in &self.realizations {
             let count = block.problem.samples.len();
@@ -479,8 +436,8 @@ impl ComponentDefinition {
                 let contributor = contributor_index(&self.contributors, tag.image.contributor);
                 let variance = libm::exp(2.0 * sigma[contributor]);
                 let weight = sample.weight;
-                let alpha = (self.options.fit.nu + 3.0)
-                    / (self.options.fit.nu * variance + squared);
+                let alpha =
+                    (self.options.fit.nu + 3.0) / (self.options.fit.nu * variance + squared);
                 let contribution = weight * alpha;
                 let retain_curvature = prediction_curvature.is_some();
                 let mut raw_to_joint: Vec<(u32, u32)> = Vec::new();
@@ -549,14 +506,24 @@ impl ComponentDefinition {
                     let tone_term = firmware_tone[0] * residual[0]
                         + firmware_tone[1] * residual[1]
                         + firmware_tone[2] * residual[2];
-                    mapped.push((range[0] as u32, firmware_tone, tone_term, firmware_tone_axis));
+                    mapped.push((
+                        range[0] as u32,
+                        firmware_tone,
+                        tone_term,
+                        firmware_tone_axis,
+                    ));
                     if retain_curvature {
                         firmware_raw.push((family.layout.tone_c0 as u32, range[0] as u32));
                     }
                     let gain_term = firmware_gain[0] * residual[0]
                         + firmware_gain[1] * residual[1]
                         + firmware_gain[2] * residual[2];
-                    mapped.push((range[1] as u32, firmware_gain, gain_term, firmware_gain_axis));
+                    mapped.push((
+                        range[1] as u32,
+                        firmware_gain,
+                        gain_term,
+                        firmware_gain_axis,
+                    ));
                     if retain_curvature {
                         for local in family.layout.g.start..gain_end {
                             firmware_raw.push((local as u32, range[1] as u32));
@@ -612,7 +579,9 @@ pub(super) struct Sweep {
     pub(super) cost: f64,
     /// `(weight, squared residual)` per contributor, for the sigma profile.
     pub(super) pairs: Vec<Vec<(f64, f64)>>,
+    #[cfg(all(test, feature = "synth"))]
     pub(super) rows: Vec<JointRow>,
+    #[cfg(all(test, feature = "synth"))]
     pub(super) row_curvatures: Vec<RowCurvature>,
     pub(super) rhs: Vec<f64>,
     pub(super) fixed: Vec<f64>,
@@ -628,11 +597,25 @@ pub(super) struct ComponentLinearization {
     pub(super) cost: f64,
     /// `(weight, squared residual)` per contributor, for the sigma profile.
     pub(super) pairs: Vec<Vec<(f64, f64)>>,
-    row_curvatures: Vec<RowCurvature>,
+    rows: ComponentRows,
     pub(super) raw_len: usize,
 }
 
+enum ComponentRows {
+    Bounded(Rc<row_source::ComponentRowSource>),
+    #[cfg(all(test, feature = "synth"))]
+    Retained(Vec<RowCurvature>),
+}
+
 impl ComponentLinearization {
+    pub(super) fn derivative_stats(&self) -> Option<row_source::RowSourceStats> {
+        match &self.rows {
+            ComponentRows::Bounded(source) => Some(source.stats()),
+            #[cfg(all(test, feature = "synth"))]
+            ComponentRows::Retained(_) => None,
+        }
+    }
+
     /// Exact analytic curvature-vector product: the Gauss-Newton/robust model plus
     /// every sample's prediction and penalty second-order term.
     pub(super) fn apply(
@@ -644,57 +627,69 @@ impl ComponentLinearization {
         scratch: &mut crate::predict::CurvatureScratch,
     ) -> bool {
         self.model.apply_undamped(direction, out);
-        for row in &self.model.rows {
-            let mut projection = 0.0_f64;
-            for ((column, _), term) in row.columns.iter().zip(&row.robust_terms) {
-                projection += term * direction[*column as usize];
+        match &self.rows {
+            ComponentRows::Bounded(source) => {
+                if source.add_robust(direction, out).is_err()
+                    || !source.add_analytic(direction, out, raw_direction, raw_out, scratch)
+                {
+                    return false;
+                }
             }
-            let radial = row.robust * projection;
-            for ((column, _), term) in row.columns.iter().zip(&row.robust_terms) {
-                out[*column as usize] += radial * term;
-            }
-        }
-        for row in &self.row_curvatures {
-            // `add_hvp` reads and writes only the indices `touched` reports, so
-            // clearing those beats clearing the whole raw buffer per sample.
-            for index in row.curvature.touched() {
-                raw_direction[index] = 0.0;
-                raw_out[index] = 0.0;
-            }
-            for (raw, _) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
-                raw_direction[*raw as usize] = 0.0;
-                raw_out[*raw as usize] = 0.0;
-            }
-            for (raw, joint) in &row.raw_to_joint {
-                raw_direction[*raw as usize] += direction[*joint as usize];
-            }
-            for (raw, joint) in &row.firmware_raw {
-                raw_direction[*raw as usize] += direction[*joint as usize];
-            }
-            if row.curvature.prepare_scratch(scratch).is_err() {
-                return false;
-            }
-            if row
-                .curvature
-                .add_hvp_unchecked(raw_direction, raw_out, scratch)
-                .is_err()
-            {
-                return false;
-            }
-            let finite = row
-                .curvature
-                .touched()
-                .all(|index| raw_out[index].is_finite())
-                && row
-                    .raw_to_joint
-                    .iter()
-                    .chain(&row.firmware_raw)
-                    .all(|(raw, _)| raw_out[*raw as usize].is_finite());
-            if !finite {
-                return false;
-            }
-            for (raw, joint) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
-                out[*joint as usize] += raw_out[*raw as usize];
+            #[cfg(all(test, feature = "synth"))]
+            ComponentRows::Retained(row_curvatures) => {
+                for row in &self.model.rows {
+                    let mut projection = 0.0_f64;
+                    for ((column, _), term) in row.columns.iter().zip(&row.robust_terms) {
+                        projection += term * direction[*column as usize];
+                    }
+                    let radial = row.robust * projection;
+                    for ((column, _), term) in row.columns.iter().zip(&row.robust_terms) {
+                        out[*column as usize] += radial * term;
+                    }
+                }
+                for row in row_curvatures {
+                    // `add_hvp` reads and writes only the indices `touched` reports, so
+                    // clearing those beats clearing the whole raw buffer per sample.
+                    for index in row.curvature.touched() {
+                        raw_direction[index] = 0.0;
+                        raw_out[index] = 0.0;
+                    }
+                    for (raw, _) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
+                        raw_direction[*raw as usize] = 0.0;
+                        raw_out[*raw as usize] = 0.0;
+                    }
+                    for (raw, joint) in &row.raw_to_joint {
+                        raw_direction[*raw as usize] += direction[*joint as usize];
+                    }
+                    for (raw, joint) in &row.firmware_raw {
+                        raw_direction[*raw as usize] += direction[*joint as usize];
+                    }
+                    if row.curvature.prepare_scratch(scratch).is_err() {
+                        return false;
+                    }
+                    if row
+                        .curvature
+                        .add_hvp_unchecked(raw_direction, raw_out, scratch)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    let finite = row
+                        .curvature
+                        .touched()
+                        .all(|index| raw_out[index].is_finite())
+                        && row
+                            .raw_to_joint
+                            .iter()
+                            .chain(&row.firmware_raw)
+                            .all(|(raw, _)| raw_out[*raw as usize].is_finite());
+                    if !finite {
+                        return false;
+                    }
+                    for (raw, joint) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
+                        out[*joint as usize] += raw_out[*raw as usize];
+                    }
+                }
             }
         }
         out.iter().all(|value| value.is_finite())
@@ -1116,7 +1111,6 @@ impl ComponentProblem {
     /// Freezes the current definition at `theta` and the problem's `sigma`.
     /// Created once per accepted linearization; the frozen source never reads
     /// later `theta`, `sigma` or recipe-feasibility mutations.
-    #[allow(dead_code)]
     pub(super) fn freeze_rows(&self, theta: &[f64]) -> FrozenRows {
         FrozenRows {
             definition: Arc::clone(&self.definition),
@@ -1210,7 +1204,7 @@ impl ComponentProblem {
 
     pub(super) fn objective(&self, theta: &[f64]) -> Option<f64> {
         let skip_recipe = self.recipe_unmoved(theta);
-        self.sweep(theta, false, skip_recipe)
+        self.sweep_inner(theta, false, &|| false, skip_recipe, &mut |_, _| {})
             .map(|sweep| sweep.cost)
     }
 
@@ -1233,6 +1227,91 @@ impl ComponentProblem {
         &self,
         theta: &[f64],
     ) -> Result<ComponentLinearization, SolveFailure> {
+        self.linearize_with_cache(theta, DERIVATIVE_CACHE_BYTES)
+    }
+
+    fn linearize_with_cache(
+        &self,
+        theta: &[f64],
+        cache_bytes: usize,
+    ) -> Result<ComponentLinearization, SolveFailure> {
+        let frozen = self.freeze_rows(theta);
+        let raw_len = frozen.raw_len();
+        let mut cache = row_cache::RowCache::new(cache_bytes, frozen.sample_count());
+        let wants_curvature = std::cell::Cell::new(cache.wants_more());
+        let images: Vec<Vec<usize>> = self
+            .realizations
+            .iter()
+            .flat_map(|block| block.image.iter().map(|range| range.to_vec()))
+            .collect();
+        let mut accumulator = JointRowAccumulator::new(
+            &images,
+            self.dim,
+            self.outer_count,
+            self.image_start - self.outer_count,
+        )?;
+        let mut groups = row_groups::GroupAccumulator::new(&self.families, self.dim);
+        let mut assembly_curvature_rows = 0;
+        let sweep = self
+            .sweep_with_rows(
+                theta,
+                false,
+                &|| wants_curvature.get(),
+                &mut |row, curvature| {
+                    groups.push(&row);
+                    accumulator.push(&row, false);
+                    assembly_curvature_rows += usize::from(curvature.is_some());
+                    cache.push(row, curvature);
+                    wants_curvature.set(cache.wants_more());
+                },
+            )
+            .ok_or(SolveFailure::Nonfinite)?;
+        let Sweep {
+            cost,
+            pairs,
+            rhs,
+            fixed,
+            floor,
+            penalty,
+            penalty_diagonal,
+            data_diagonal,
+            ..
+        } = sweep;
+        let source = Rc::new(row_source::ComponentRowSource::new(
+            frozen,
+            cache,
+            assembly_curvature_rows,
+        ));
+        let mut model = JointModelParts {
+            images,
+            globals: (0..self.dim).collect(),
+            rows: Vec::new(),
+            rhs,
+            fixed,
+            floor,
+            penalty,
+            penalty_diagonal,
+            data_diagonal,
+            groups: groups.finish(&self.families),
+            outer_count: self.outer_count,
+            border_count: self.image_start - self.outer_count,
+            image_width: 3,
+            robust: false,
+            second: false,
+        }
+        .into_model_with_accumulator(accumulator)?;
+        model.set_row_source(source.clone())?;
+        Ok(ComponentLinearization {
+            model,
+            cost,
+            pairs,
+            rows: ComponentRows::Bounded(source),
+            raw_len,
+        })
+    }
+
+    #[cfg(all(test, feature = "synth"))]
+    fn linearize_retained(&self, theta: &[f64]) -> Result<ComponentLinearization, SolveFailure> {
         self.sweep(theta, true, false)
             .and_then(|sweep| self.assemble(sweep))
             .ok_or(SolveFailure::Nonfinite)
@@ -1241,6 +1320,7 @@ impl ComponentProblem {
     /// Objective value, gradient and curvature pieces at `theta`. `rows_wanted`
     /// also retains the joint rows and per-sample curvature used by the linear
     /// model; the trial path only needs the cost and the feasibility verdict.
+    #[cfg(all(test, feature = "synth"))]
     fn sweep(&self, theta: &[f64], rows_wanted: bool, skip_recipe: bool) -> Option<Sweep> {
         if !rows_wanted {
             return self.sweep_inner(theta, false, &|| false, skip_recipe, &mut |_, _| {});
@@ -1641,7 +1721,9 @@ impl ComponentProblem {
         Some(Sweep {
             cost,
             pairs,
+            #[cfg(all(test, feature = "synth"))]
             rows: Vec::new(),
+            #[cfg(all(test, feature = "synth"))]
             row_curvatures: Vec::new(),
             rhs,
             fixed,
@@ -1653,6 +1735,7 @@ impl ComponentProblem {
     }
 
     /// Assembles the joint linear model from one row-retaining sweep.
+    #[cfg(all(test, feature = "synth"))]
     fn assemble(&self, sweep: Sweep) -> Option<ComponentLinearization> {
         let Sweep {
             cost,
@@ -1694,7 +1777,7 @@ impl ComponentProblem {
             model,
             cost,
             pairs,
-            row_curvatures,
+            rows: ComponentRows::Retained(row_curvatures),
             raw_len: self.raw_len,
         })
     }
@@ -1779,6 +1862,7 @@ impl ComponentProblem {
         }
     }
 
+    #[cfg(all(test, feature = "synth"))]
     fn groups(&self, rows: &[JointRow]) -> Vec<JointGroup> {
         let mut groups = Vec::new();
         for family in &self.families {
@@ -2162,11 +2246,15 @@ mod tests {
     use crate::synth::{MultiBodyConfig, multi_body};
 
     fn fixture() -> (ComponentProblem, Vec<f64>) {
+        fixture_with_rows(4)
+    }
+
+    fn fixture_with_rows(samples_per_image: usize) -> (ComponentProblem, Vec<f64>) {
         let data = multi_body(&MultiBodyConfig {
             seed: 0x51e2_0021,
             bodies: 3,
             images_per_body: 2,
-            samples_per_image: 4,
+            samples_per_image,
             noise_ucs: 0.35,
             exposure_modes: 2,
             wb_modes: 2,
@@ -2292,6 +2380,114 @@ mod tests {
     }
 
     #[test]
+    fn bounded_cache_preserves_fixed_state_products_and_freezes_parameters() {
+        for samples_per_image in [4, 16] {
+            let (mut component, theta) = fixture_with_rows(samples_per_image);
+            let sigma = component.sigma.clone();
+            let reference = component
+                .linearize_retained(&theta)
+                .expect("retained reference");
+            let mut clip_direction = vec![0.0; theta.len()];
+            clip_direction[component.realizations[0].clip] = 1.0;
+            let directions = [
+                direction(theta.len()),
+                (0..theta.len())
+                    .map(|index| ((index * 37 % 101) as f64 - 50.0) / 64.0)
+                    .collect(),
+                clip_direction,
+            ];
+            let bits = |values: &[f64]| {
+                values
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            let products = |linear: &ComponentLinearization, direction: &[f64]| {
+                let mut metric = vec![0.0; direction.len()];
+                let mut positive = vec![0.0; direction.len()];
+                let mut exact = vec![0.0; direction.len()];
+                let mut raw_direction = vec![0.0; linear.raw_len];
+                let mut raw_out = vec![0.0; linear.raw_len];
+                let mut scratch = crate::predict::CurvatureScratch::default();
+                linear.model.apply_undamped(direction, &mut metric);
+                linear.model.apply_positive(direction, &mut positive);
+                assert!(linear.apply(
+                    direction,
+                    &mut exact,
+                    &mut raw_direction,
+                    &mut raw_out,
+                    &mut scratch
+                ));
+                (bits(&metric), bits(&positive), bits(&exact))
+            };
+            let expected: Vec<_> = directions
+                .iter()
+                .map(|direction| products(&reference, direction))
+                .collect();
+            for budget in [0, 1, 256 * 1024, 64 * 1024 * 1024] {
+                let linear = component
+                    .linearize_with_cache(&theta, budget)
+                    .expect("bounded model");
+                let before = linear.derivative_stats().expect("cache stats");
+                assert!(before.cache_bytes <= budget);
+                assert_eq!(linear.cost.to_bits(), reference.cost.to_bits());
+                assert_eq!(bits(&linear.model.rhs), bits(&reference.model.rhs));
+                assert_eq!(
+                    linear
+                        .pairs
+                        .iter()
+                        .map(|pairs| pairs
+                            .iter()
+                            .map(|(weight, squared)| (weight.to_bits(), squared.to_bits()))
+                            .collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                    reference
+                        .pairs
+                        .iter()
+                        .map(|pairs| pairs
+                            .iter()
+                            .map(|(weight, squared)| (weight.to_bits(), squared.to_bits()))
+                            .collect::<Vec<_>>())
+                        .collect::<Vec<_>>(),
+                );
+                if budget <= 1 {
+                    assert_eq!(before.cached_rows, 0);
+                    assert_eq!(before.assembly_curvature_rows, 0);
+                } else if budget == 256 * 1024 {
+                    assert!(before.cached_rows > 0 && before.cached_rows < before.native_rows);
+                } else {
+                    assert_eq!(before.cached_rows, before.native_rows);
+                }
+                for (direction, expected) in directions.iter().zip(&expected) {
+                    assert_eq!(&products(&linear, direction), expected, "budget {budget}");
+                }
+                let after = linear.derivative_stats().expect("cache stats");
+                let uncached = (before.native_rows - before.cached_rows) as u64;
+                assert_eq!(
+                    after.regenerated_linear_rows,
+                    4 * directions.len() as u64 * uncached
+                );
+                assert_eq!(
+                    after.regenerated_curvature_rows,
+                    directions.len() as u64 * uncached
+                );
+                assert_eq!(after.failed_visits, 0);
+                component.set_theta(shifted(&theta, 1e-4, &directions[0]));
+                component.set_sigma(&sigma.iter().map(|value| value + 0.3).collect::<Vec<_>>());
+                for (direction, expected) in directions.iter().zip(&expected) {
+                    assert_eq!(
+                        &products(&linear, direction),
+                        expected,
+                        "frozen budget {budget}"
+                    );
+                }
+                component.set_theta(theta.clone());
+                component.set_sigma(&sigma);
+            }
+        }
+    }
+
+    #[test]
     fn component_gradient_matches_central_differences() {
         let (component, theta) = fixture();
         let linear = component.linearize().expect("linearization");
@@ -2370,63 +2566,67 @@ mod tests {
     #[test]
     fn a_component_step_decreases_the_objective_and_the_certificate_reports_nonstationary() {
         let (component, theta) = fixture();
-        let linear = component.linearize().expect("linearization");
-        let initial_cost = linear.cost;
-        let mut radius = None;
-        let mut positive_radius = None;
-        let mut gradient_scale = None;
-        let mut cert_warm = None;
-        let mut evaluations = 0usize;
-        let mut remaining = 1.0e9;
-        let mut raw_direction = vec![0.0; linear.raw_len];
-        let mut raw_out = vec![0.0; linear.raw_len];
-        let mut scratch = crate::predict::CurvatureScratch::default();
-        let mut evaluate =
-            |candidate: &[f64]| component.objective(candidate).map(|cost| (cost, true));
-        let mut full = |direction: &[f64], out: &mut [f64]| {
-            linear.apply(
-                direction,
-                out,
-                &mut raw_direction,
-                &mut raw_out,
-                &mut scratch,
-            )
-        };
-        let outcome = crate::fit::component_attempts(
-            &linear.model,
-            &theta,
-            initial_cost,
-            &mut radius,
-            &mut positive_radius,
-            &mut gradient_scale,
-            &mut cert_warm,
-            &mut evaluations,
-            &mut remaining,
-            component.samples(),
-            1.0e9,
-            crate::fit::JointSolve::new(&linear.model, 0.0)
-                .ok()
-                .as_ref(),
-            &mut evaluate,
-            &mut full,
-        );
-        match outcome {
-            crate::fit::ComponentStepOutcome::Accepted { theta, .. } => {
-                let next = component.linearize_at(&theta).expect("next linearization");
-                assert!(next.cost < initial_cost, "{} vs {initial_cost}", next.cost);
-                let solve = crate::fit::JointSolve::new(&next.model, 0.0).expect("factor");
-                let report = crate::fit::certified_bound(
-                    &next.model,
-                    &solve,
-                    &mut None,
-                    crate::types::CertificateOrigin::FinalStage,
-                );
-                assert!(
-                    !report.certificate.is_certified_stationary(),
-                    "one step certified from a non-stationary state"
-                );
+        for budget in [0, DERIVATIVE_CACHE_BYTES] {
+            let linear = component
+                .linearize_with_cache(&theta, budget)
+                .expect("linearization");
+            let initial_cost = linear.cost;
+            let mut radius = None;
+            let mut positive_radius = None;
+            let mut gradient_scale = None;
+            let mut cert_warm = None;
+            let mut evaluations = 0usize;
+            let mut remaining = 1.0e9;
+            let mut raw_direction = vec![0.0; linear.raw_len];
+            let mut raw_out = vec![0.0; linear.raw_len];
+            let mut scratch = crate::predict::CurvatureScratch::default();
+            let mut evaluate =
+                |candidate: &[f64]| component.objective(candidate).map(|cost| (cost, true));
+            let mut full = |direction: &[f64], out: &mut [f64]| {
+                linear.apply(
+                    direction,
+                    out,
+                    &mut raw_direction,
+                    &mut raw_out,
+                    &mut scratch,
+                )
+            };
+            let outcome = crate::fit::component_attempts(
+                &linear.model,
+                &theta,
+                initial_cost,
+                &mut radius,
+                &mut positive_radius,
+                &mut gradient_scale,
+                &mut cert_warm,
+                &mut evaluations,
+                &mut remaining,
+                component.samples(),
+                1.0e9,
+                crate::fit::JointSolve::new(&linear.model, 0.0)
+                    .ok()
+                    .as_ref(),
+                &mut evaluate,
+                &mut full,
+            );
+            match outcome {
+                crate::fit::ComponentStepOutcome::Accepted { theta, .. } => {
+                    let next = component.linearize_at(&theta).expect("next linearization");
+                    assert!(next.cost < initial_cost, "{} vs {initial_cost}", next.cost);
+                    let solve = crate::fit::JointSolve::new(&next.model, 0.0).expect("factor");
+                    let report = crate::fit::certified_bound(
+                        &next.model,
+                        &solve,
+                        &mut None,
+                        crate::types::CertificateOrigin::FinalStage,
+                    );
+                    assert!(
+                        !report.certificate.is_certified_stationary(),
+                        "one step certified from a non-stationary state"
+                    );
+                }
+                other => panic!("no accepted component step: {other:?}"),
             }
-            other => panic!("no accepted component step: {other:?}"),
         }
     }
 
