@@ -8597,7 +8597,8 @@ pub(crate) struct JointRow {
 pub(crate) struct JointGroup {
     /// First outer index of the group.
     pub(crate) start: usize,
-    /// Sampled data curvature plus `λ·P` over the group's coordinates.
+    /// Gauss-Newton data and penalty curvature plus `λ·P` over the group's coordinates,
+    /// without the Student-t rank-1 term the analytic operator adds separately.
     pub(crate) matrix: Vec<f64>,
 }
 
@@ -9045,9 +9046,16 @@ impl<'a> JointModel<'a> {
             }
             let width = locals.len();
             let mut matrix = vec![0.0_f64; width * width];
+            // A robust model's operator and eliminated blocks carry the rank-1 term, so its
+            // groups must too. The production metric is Gauss-Newton and uses the SPD block.
+            let group_hessian = if robust {
+                &block.hessian
+            } else {
+                &block.spd_hessian
+            };
             for (row, &left) in locals.iter().enumerate() {
                 for (column, &right) in locals.iter().enumerate() {
-                    matrix[row * width + column] = data_scale * block.hessian[left * n + right]
+                    matrix[row * width + column] = data_scale * group_hessian[left * n + right]
                         + lambda * penalties[index][left * n + right];
                 }
             }
@@ -10270,6 +10278,14 @@ impl JointSolve {
         let mut recorder = Recorder(Vec::new());
         let solve = Self::build_observed(model, damping, diagonal_fallback, &mut recorder)?;
         Ok((solve, recorder.0))
+    }
+
+    /// The branch each preconditioner group selected under the production fallback policy.
+    #[cfg(all(test, feature = "synth"))]
+    pub(crate) fn group_choices(
+        model: &JointModel<'_>,
+    ) -> Result<Vec<PreconditionerGroupChoice>, SolveFailure> {
+        Self::diagnostic(model, 0.0, PRODUCTION_DIAGONAL_FALLBACK).map(|(_, choices)| choices)
     }
 
     /// `[[S_yy, S_ys, S_yr], [S_sy, S_ss, S_sr], [S_ry, S_rs, S_rr]]` applied to `(v_outer, v_border, v_residual)`, images eliminated.
@@ -12783,13 +12799,13 @@ mod schur_tests {
         axes[0][0] = 0.5;
         axes[1][1] = 0.4;
         axes[2][3] = 0.6;
-        let derivatives = [
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-        ];
+        let derivatives = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let row = JointRow {
-            columns: vec![(0, derivatives[0]), (1, derivatives[1]), (2, derivatives[2])],
+            columns: vec![
+                (0, derivatives[0]),
+                (1, derivatives[1]),
+                (2, derivatives[2]),
+            ],
             image: Some(0),
             residual_columns: Vec::new(),
             weight: 2.0,
@@ -17177,6 +17193,29 @@ mod analytic_oracle_tests {
                         "response {response} preconditioner is asymmetric on probes {left}/{right}: {forward:.9e} vs {reverse:.9e}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn joint_preconditioner_groups_use_the_gauss_newton_metric() {
+        for response in [false, true] {
+            let oracle = oracle(2, 8, true, response, None, SEED ^ 0x505 ^ response as u64);
+            let model = oracle.model();
+            let choices = JointSolve::group_choices(&model).expect("preconditioner factorization");
+            assert!(
+                !choices.is_empty(),
+                "the joint model has no preconditioner groups"
+            );
+            for choice in &choices {
+                assert_eq!(
+                    choice.choice,
+                    PreconditionerChoice::Reduced,
+                    "response {response}: group {}+{} fell back to {}",
+                    choice.start,
+                    choice.width,
+                    choice.choice.label()
+                );
             }
         }
     }

@@ -1506,7 +1506,7 @@ impl ComponentProblem {
                 (family.layout.lambda.start, family.layout.lambda.end),
             ];
             let entries = look_penalty_entries(&family.layout, &family.lambdas);
-            let mut in_group: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+            let mut in_group: Vec<(usize, [f64; 3], [f64; DOMAIN_AXES])> = Vec::new();
             for (local_start, local_end) in layers {
                 let positions: Vec<usize> = family
                     .look_coords
@@ -1526,33 +1526,27 @@ impl ComponentProblem {
                     for (index, (joint, derivative)) in data.columns.iter().enumerate() {
                         let joint = *joint as usize;
                         if joint >= start && joint < start + width {
-                            in_group.push((
-                                joint - start,
-                                *derivative,
-                                data.robust_terms[index],
-                                data.axis_terms[index],
-                            ));
+                            in_group.push((joint - start, *derivative, data.axis_terms[index]));
                         }
                     }
                     for left in &in_group {
                         for right in &in_group {
                             let mut curvature = 0.0;
-                            for (axis, left_axis) in left.3.iter().enumerate() {
+                            for (axis, left_axis) in left.2.iter().enumerate() {
                                 if *left_axis == 0.0 {
                                     continue;
                                 }
-                                for (other, right_axis) in right.3.iter().enumerate() {
+                                for (other, right_axis) in right.2.iter().enumerate() {
                                     curvature +=
                                         data.penalty_gn[axis][other] * left_axis * right_axis;
                                 }
                             }
-                            matrix[left.0 * width + right.0] += data.weight * dot3(left.1, right.1)
-                                + if data.robust != 0.0 {
-                                    data.robust * left.2 * right.2
-                                } else {
-                                    0.0
-                                }
-                                + curvature;
+                            // The eliminated image and border blocks are the Schur complement of
+                            // the Gauss-Newton metric, which carries no Student-t rank-1 term.
+                            // Folding that negative term into a group block here would leave the
+                            // reduced principal block indefinite and force the block fallback.
+                            matrix[left.0 * width + right.0] +=
+                                data.weight * dot3(left.1, right.1) + curvature;
                         }
                     }
                 }
@@ -1576,7 +1570,7 @@ impl ComponentProblem {
             }
             let mut residual = vec![0.0_f64; family.look_coords.len()];
             for data in rows {
-                for (index, (joint, derivative)) in data.columns.iter().enumerate() {
+                for (joint, derivative) in &data.columns {
                     let joint = *joint as usize;
                     if joint < family.start || joint >= family.start + family.look_coords.len() {
                         continue;
@@ -1585,12 +1579,9 @@ impl ComponentProblem {
                     if family.look_coords[position] < family.layout.residual.start {
                         continue;
                     }
-                    residual[position] += data.weight * dot3(*derivative, *derivative)
-                        + if data.robust != 0.0 {
-                            data.robust * data.robust_terms[index] * data.robust_terms[index]
-                        } else {
-                            0.0
-                        };
+                    // The residual preconditioner block is the Gauss-Newton diagonal; the
+                    // Student-t rank-1 term belongs to the analytic operator, not this metric.
+                    residual[position] += data.weight * dot3(*derivative, *derivative);
                 }
             }
             for (position, value) in residual.into_iter().enumerate() {
@@ -1633,11 +1624,6 @@ impl ComponentProblem {
                             }
                             matrix[left * 2 + right] += data.weight
                                 * dot3(data.columns[a].1, data.columns[b].1)
-                                + if data.robust != 0.0 {
-                                    data.robust * data.robust_terms[a] * data.robust_terms[b]
-                                } else {
-                                    0.0
-                                }
                                 + curvature;
                         }
                     }
@@ -2144,6 +2130,27 @@ mod tests {
                 );
             }
             other => panic!("no accepted component step: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn joint_preconditioner_groups_use_the_gauss_newton_metric() {
+        let (component, _theta) = fixture();
+        let linear = component.linearize().expect("linearization");
+        let choices = crate::fit::JointSolve::group_choices(&linear.model).expect("preconditioner");
+        assert!(
+            !choices.is_empty(),
+            "the component has no preconditioner groups"
+        );
+        for choice in &choices {
+            assert_eq!(
+                choice.choice,
+                crate::fit::PreconditionerChoice::Reduced,
+                "group {}+{} fell back to {}",
+                choice.start,
+                choice.width,
+                choice.choice.label()
+            );
         }
     }
 
