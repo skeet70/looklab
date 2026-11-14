@@ -2132,6 +2132,9 @@ impl FrozenProblemRows {
         curvature_payload: bool,
         visitor: &mut dyn FnMut(usize, EvaluatedRow) -> Option<()>,
     ) -> Option<()> {
+        if samples.is_empty() {
+            return Some(());
+        }
         let base = self.params.look();
         let slope = self.definition.tone_slope(&self.params);
         let clip_slope = self.params.clip_slope();
