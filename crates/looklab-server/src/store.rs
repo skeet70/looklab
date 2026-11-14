@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::{BTreeSet, HashMap};
 
-use looklab_upload::{BodyId, LookSlug, MonochromeAuthorization, Nonce, RenderClass, SimKey};
+use looklab_upload::{
+    BodyId, LookSlug, ManifestMetadata, MonochromeAuthorization, Nonce, RenderClass, SimKey,
+};
 use serde::Serialize;
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use webauthn_rs::prelude::Passkey;
@@ -34,6 +36,15 @@ impl ContributionStatus {
             _ => None,
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Quarantined => "quarantined",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -53,6 +64,15 @@ impl ImageStatus {
             "down_weighted" => Some(Self::DownWeighted),
             "quarantined" => Some(Self::Quarantined),
             _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::DownWeighted => "down_weighted",
+            Self::Quarantined => "quarantined",
         }
     }
 }
@@ -774,6 +794,8 @@ pub struct NewImage {
     pub native_sim: Option<looklab_upload::SimKey>,
     pub family: Option<looklab_schema::LookId>,
     pub mono_filter: Option<looklab_schema::MonoFilter>,
+    pub status: ImageStatus,
+    pub status_reason: Option<String>,
 }
 
 pub struct NewContribution {
@@ -797,6 +819,7 @@ pub struct NewContribution {
     pub render_class: RenderClass,
     pub monochrome_authorization: Option<MonochromeAuthorization>,
     pub deferred_until: Option<i64>,
+    pub status: ContributionStatus,
     pub images: Vec<NewImage>,
 }
 
@@ -811,7 +834,7 @@ pub async fn insert_contribution(
           serial_hmac, intent, target_look_id, card, body_id, firmware_version, sim_key, settings,
           normalized_settings, community_snapshot_version, render_class,
           monochrome_authorization, deferred_until, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(contribution.id.as_str())
     .bind(contribution.credential_id.as_str())
@@ -836,6 +859,7 @@ pub async fn insert_contribution(
     .bind(render_class_str(contribution.render_class))
     .bind(contribution.monochrome_authorization.map(authorization_str))
     .bind(contribution.deferred_until)
+    .bind(contribution.status.as_str())
     .bind(now_unix())
     .execute(&mut **tx)
     .await?;
@@ -852,8 +876,8 @@ pub async fn insert_contribution(
         sqlx::query(
             "INSERT INTO contribution_images
              (id, contribution_id, samples_hash, n_samples, meta, rerender_group, setting_source,
-              render_class, native_sim, family, mono_filter, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+              render_class, native_sim, family, mono_filter, status, status_reason)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.as_str())
         .bind(contribution.id.as_str())
@@ -871,6 +895,8 @@ pub async fn insert_contribution(
         )
         .bind(image.family.as_ref().map(looklab_schema::LookId::as_str))
         .bind(image.mono_filter.map(mono_filter_str))
+        .bind(image.status.as_str())
+        .bind(image.status_reason.as_deref())
         .execute(&mut **tx)
         .await?;
     }
@@ -878,6 +904,64 @@ pub async fn insert_contribution(
     if let Some(due_at) = contribution.deferred_until {
         schedule_deferred_expiry(tx, &contribution.id, due_at).await?;
     }
+    Ok(())
+}
+
+/// Quarantines stored images whose metadata now classifies as excluded.
+///
+/// Idempotent. Withdrawn contributions and already-quarantined images are left
+/// untouched. A contribution that changes loses its scoped claims through the
+/// same exclusion event a moderator rejection uses.
+pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT i.id, i.contribution_id, i.meta FROM contribution_images i
+         JOIN contributions c ON c.id = i.contribution_id
+         WHERE i.status != 'quarantined' AND c.status != 'withdrawn'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut changed = BTreeSet::new();
+    for (id, contribution, meta) in rows {
+        let Ok(metadata) = serde_json::from_str::<ManifestMetadata>(&meta) else {
+            continue;
+        };
+        let Some(reason) = crate::intake::Disposition::of(&metadata).reason() else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE contribution_images SET status = 'quarantined', status_reason = ?
+             WHERE id = ? AND status != 'quarantined'",
+        )
+        .bind(reason)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        changed.insert(contribution);
+    }
+    let now = now_unix();
+    for contribution in changed {
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM contribution_images
+             WHERE contribution_id = ? AND status != 'quarantined'",
+        )
+        .bind(&contribution)
+        .fetch_one(&mut *tx)
+        .await?;
+        if remaining == 0 {
+            sqlx::query(
+                "UPDATE contributions SET status = 'quarantined'
+                 WHERE id = ? AND status != 'withdrawn'",
+            )
+            .bind(&contribution)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let id = ContributionId::try_from(contribution.as_str())
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        crate::model_events::contribution_rejected(&mut tx, &id, now).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

@@ -16,7 +16,7 @@
 
 - The client is open source and can be modified, so **contribution kinds (chart, pattern, gradient, re-render) are client-claimed**. At this scale that's acceptable: a false claim from a new-tier credential only shifts weight *within* the capped new-tier pool (§6). Server re-verification of kinds can be added later if needed.
 - The published models (Looks, input transforms, control-response models) let anyone synthesize data that agrees with them. That can farm reputation (§4), but reputation can't lift a credential out of the new tier, so the effect is bounded by the cap.
-- Honest mistakes (wrong sim, auto DR, edited JPEGs) are handled by the per-image consistency checks ([02 §4.4](02-color-pipeline.md)). They apply to every tier, seeders included.
+- Honest mistakes such as a wrong sim or auto DR are handled by the per-image consistency checks ([02 §4.4](02-color-pipeline.md)). They apply to every tier, seeders included. A JPEG whose `Software` names Lightroom, Capture One, darktable or RapidRAW, and a Fujifilm JPEG with no camera settings the sanitizer recognized, are excluded at intake ([07 §2](07-contribution.md)); an edit whose `Software` tag is stripped or unrecognized still relies on the consistency checks.
 - A session token is a bearer capability for its credential's actions until revocation or expiry, and it acts only with the session key held in the browser profile. The token is hashed at rest and never logged. A token copied together with its browser profile, including the key, is equivalent to the profile.
 
 ## 2. Identity
@@ -55,7 +55,7 @@
   r ← clip(r + η·(a − 0.5) − penalties, 0.2, 1.5),   η = 0.1
   ```
   - `a` = the fraction of the contributor's images in that release accepted without down-weighting.
-  - Penalties: 0.2 per quarantine judged deliberate by a moderator, 0.05 per automatic quarantine.
+  - Penalties: 0.2 per quarantine judged deliberate by a moderator, 0.05 per automatic quarantine. An image excluded at intake never enters a pool, so it carries neither penalty nor credit.
   - Bonus: +0.05 per chart session that passes consistency.
   - Decay toward 0.5 with a 1-year half-life.
 - **Reputation raises weight only within a tier.** It never moves a credential out of the new tier and never bypasses the group cap. Farming it with synthetic data is therefore bounded.

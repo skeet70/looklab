@@ -22,12 +22,13 @@ use crate::body_schema::{
 use crate::db::now_unix;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{BlobAttemptId, ContributionId, CredentialId};
+use crate::intake::Disposition;
 use crate::preparse::{EnvelopeHeader, parse_header};
 use crate::rate_limit::{Action, RateKey};
 use crate::state::{AppState, BatchAdmissionError, PromotionError};
 use crate::store::{
-    self, ContributionKind, EstablishSend, IntentKind, NewContribution, NewImage, NewSend,
-    StoredSend,
+    self, ContributionKind, ContributionStatus, EstablishSend, ImageStatus, IntentKind,
+    NewContribution, NewImage, NewSend, StoredSend,
 };
 
 const NONCE_END: usize = 40;
@@ -236,55 +237,79 @@ pub async fn upload(
         }
         _ => None,
     };
-    let classified = classify_renders(
-        body_record,
-        RenderDeclaration {
-            firmware: envelope.manifest.firmware_version.as_str(),
-            sim_key: &envelope.manifest.sim_key,
-            signed_class: envelope.manifest.render_class,
+    let dispositions = envelope
+        .manifest
+        .images
+        .iter()
+        .map(|image| Disposition::of(&image.meta))
+        .collect::<Vec<_>>();
+    let camera_images = dispositions
+        .iter()
+        .filter(|disposition| **disposition == Disposition::Camera)
+        .count();
+    let classified = if camera_images == 0 {
+        Vec::new()
+    } else {
+        classify_renders(
+            body_record,
+            RenderDeclaration {
+                firmware: envelope.manifest.firmware_version.as_str(),
+                sim_key: &envelope.manifest.sim_key,
+                signed_class: envelope.manifest.render_class,
+                card,
+                card_family: card_family.as_ref(),
+                setting_filter: mono_filter_setting(
+                    body_record,
+                    envelope.manifest.firmware_version.as_str(),
+                    &envelope.manifest.settings,
+                ),
+            },
+            envelope
+                .manifest
+                .images
+                .iter()
+                .zip(&dispositions)
+                .filter(|(_, disposition)| **disposition == Disposition::Camera)
+                .map(|(image, _)| &image.meta),
+        )
+        .map_err(render_class_error)?
+    };
+    if camera_images > 0 {
+        validate_settings(
+            body_record,
+            envelope.manifest.firmware_version.as_str(),
+            &envelope.manifest.sim_key,
+            card_family.as_ref(),
+            &envelope.manifest.settings,
             card,
-            card_family: card_family.as_ref(),
-            setting_filter: mono_filter_setting(
-                body_record,
-                envelope.manifest.firmware_version.as_str(),
-                &envelope.manifest.settings,
-            ),
-        },
-        envelope.manifest.images.iter().map(|image| &image.meta),
-    )
-    .map_err(render_class_error)?;
-    validate_settings(
-        body_record,
-        envelope.manifest.firmware_version.as_str(),
-        &envelope.manifest.sim_key,
-        card_family.as_ref(),
-        &envelope.manifest.settings,
-        card,
-        envelope.manifest.render_class == looklab_upload::RenderClass::Monochrome,
-    )
-    .map_err(settings_error)?;
+            envelope.manifest.render_class == looklab_upload::RenderClass::Monochrome,
+        )
+        .map_err(settings_error)?;
+    }
 
-    let model_scope =
-        if envelope.manifest.render_class == looklab_upload::RenderClass::Colour && !card {
-            let epoch = body_record
-                .schema
-                .epoch_for(envelope.manifest.firmware_version.as_str())
-                .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
-            let classified = classified
-                .first()
-                .ok_or_else(|| ApiError::new(ErrorCode::MalformedEnvelope))?;
-            Some(ModelEvidenceScope {
-                realization: looklab_schema::BodyRealizationId {
-                    body: body_record.schema.body.clone(),
-                    epoch: looklab_schema::ControlEpochId::new(epoch.id),
-                    native_sim: classified.native_sim.clone(),
-                },
-                native_family: matches!(envelope.manifest.intent, looklab_upload::Intent::Native)
-                    .then(|| classified.family.clone()),
-            })
-        } else {
-            None
-        };
+    let model_scope = if camera_images > 0
+        && envelope.manifest.render_class == looklab_upload::RenderClass::Colour
+        && !card
+    {
+        let epoch = body_record
+            .schema
+            .epoch_for(envelope.manifest.firmware_version.as_str())
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        let classified = classified
+            .first()
+            .ok_or_else(|| ApiError::new(ErrorCode::MalformedEnvelope))?;
+        Some(ModelEvidenceScope {
+            realization: looklab_schema::BodyRealizationId {
+                body: body_record.schema.body.clone(),
+                epoch: looklab_schema::ControlEpochId::new(epoch.id),
+                native_sim: classified.native_sim.clone(),
+            },
+            native_family: matches!(envelope.manifest.intent, looklab_upload::Intent::Native)
+                .then(|| classified.family.clone()),
+        })
+    } else {
+        None
+    };
 
     let serial_hmac = match envelope.serial.take() {
         Some(serial) => {
@@ -312,12 +337,23 @@ pub async fn upload(
             .collect::<Vec<_>>(),
     )
     .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let mut classified = classified.into_iter();
     let images = manifest
         .images
         .iter()
         .zip(counts)
-        .zip(classified)
-        .map(|((image, n_samples), classified)| -> ApiResult<NewImage> {
+        .zip(dispositions)
+        .map(|((image, n_samples), disposition)| -> ApiResult<NewImage> {
+            let excluded = disposition.excluded();
+            let classification = if excluded {
+                None
+            } else {
+                Some(
+                    classified
+                        .next()
+                        .ok_or_else(|| ApiError::new(ErrorCode::MalformedEnvelope))?,
+                )
+            };
             Ok(NewImage {
                 samples_hash: image.blob_sha256,
                 n_samples,
@@ -325,13 +361,30 @@ pub async fn upload(
                     .map_err(|_| ApiError::new(ErrorCode::Internal))?,
                 rerender_group: image.rerender_group.map(|group| hex(group.as_bytes())),
                 setting_source: setting_source.clone(),
-                render_class: classified.render_class,
-                native_sim: Some(classified.native_sim),
-                family: Some(classified.family),
-                mono_filter: classified.mono_filter,
+                render_class: classification
+                    .as_ref()
+                    .map_or(manifest.render_class, |classified| classified.render_class),
+                native_sim: classification
+                    .as_ref()
+                    .map(|classified| classified.native_sim.clone()),
+                family: classification
+                    .as_ref()
+                    .map(|classified| classified.family.clone()),
+                mono_filter: classification.and_then(|classified| classified.mono_filter),
+                status: if excluded {
+                    ImageStatus::Quarantined
+                } else {
+                    ImageStatus::Pending
+                },
+                status_reason: disposition.reason(),
             })
         })
         .collect::<ApiResult<Vec<_>>>()?;
+    let status = if camera_images == 0 {
+        ContributionStatus::Quarantined
+    } else {
+        ContributionStatus::Pending
+    };
 
     let (intent, target_look, card) = match &manifest.intent {
         looklab_upload::Intent::Native => (IntentKind::Native, None, None),
@@ -390,6 +443,7 @@ pub async fn upload(
             render_class: manifest.render_class,
             monochrome_authorization: manifest.monochrome_authorization,
             deferred_until,
+            status,
             images,
         },
         &staged,
@@ -520,7 +574,9 @@ async fn complete(
         return Err(ApiError::new(ErrorCode::BatchReplayed));
     }
     store::increment_send_received(&mut tx, &contribution.send_nonce).await?;
-    if contribution.render_class == looklab_upload::RenderClass::Colour {
+    if contribution.status == ContributionStatus::Pending
+        && contribution.render_class == looklab_upload::RenderClass::Colour
+    {
         store::enqueue_consistency_score(&mut tx, &contribution.id).await?;
     }
     store::clear_staged(&mut tx, &staged.attempt).await?;
@@ -766,6 +822,7 @@ mod tests {
             render_class: RenderClass::Colour,
             monochrome_authorization: None,
             deferred_until: None,
+            status: crate::store::ContributionStatus::Pending,
             images: Vec::new(),
         }
     }

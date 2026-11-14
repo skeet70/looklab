@@ -44,6 +44,12 @@ pub async fn run(pool: &SqlitePool) -> Result<()> {
 
     let mut groups: BTreeMap<GroupKey, Vec<(i64, db::ImageId)>> = BTreeMap::new();
     for image in images {
+        // An excluded render cannot represent or absorb camera evidence.
+        if image.status == Some(db::ImageOutcome::Quarantined)
+            || meta::renderer(&image.meta_json).is_ok_and(|disposition| disposition.excluded())
+        {
+            continue;
+        }
         let Some(contribution) = by_id.get(image.contribution.as_str()) else {
             continue;
         };

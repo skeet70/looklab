@@ -17,7 +17,7 @@
 | Render classification and authorization | Signed `colour` or `monochrome`, separate from contribution kind and intent; explicit 180-day model-development authorization for monochrome | Analysis isolation and bounded deferred retention |
 | Exposure | ISO, shutter, aperture, EC, as-shot WB multipliers | Nuisance priors, CCT |
 | Capture date | **Month only** | Epoch sanity, drift analysis |
-| Software tag | String | Edited-JPEG detection |
+| Software tag | String | Edited-JPEG detection; the server re-derives the renderer from it and the look fields at intake ([07 §2](07-contribution.md)) |
 | Card render tag | Parsed fields only: format version, firmware id and version, look slug and version, 8-byte content-id prefix ([04 §8.4](04-matching-and-export.md)), plus a `render_tag_malformed` boolean for a recognizable card token that fails parsing; the raw `UserComment` string is dropped | Routing card renders out of every fit; per-firmware verification; keeping a malformed card token from becoming a stock render |
 | Re-render group id | Random 16 bytes, client-generated per group | Server-verifiable grouping without a RAW hash |
 | Body serial (optional, opt-out) | Sent in a dedicated request field; the server HMACs it on arrival and discards it ([05 §2](05-trust-and-integrity.md)) | Effective-contributor merging for caps only |

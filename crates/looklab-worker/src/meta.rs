@@ -5,10 +5,16 @@ use looklab_meta::{
     Aperture, ExposureCompensation, ExposureTime, FocalLength, Iso, SanitizedMetadata,
     WhiteBalanceMultipliers as MetaWhiteBalance, YearMonth,
 };
+use looklab_server::intake::Disposition;
 use looklab_trust::CaptureTuple;
 use looklab_upload::ManifestMetadata;
 
 use crate::error::Result;
+
+pub fn renderer(meta_json: &str) -> Result<Disposition> {
+    let meta: ManifestMetadata = serde_json::from_str(meta_json)?;
+    Ok(Disposition::of(&meta))
+}
 
 pub fn capture_tuple(meta_json: &str) -> Result<CaptureTuple> {
     let meta: ManifestMetadata = serde_json::from_str(meta_json)?;

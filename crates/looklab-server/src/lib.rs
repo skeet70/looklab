@@ -12,6 +12,7 @@ mod config;
 mod db;
 mod error;
 mod ids;
+pub mod intake;
 pub mod operator;
 mod preparse;
 mod proposals;
@@ -57,6 +58,7 @@ pub async fn manual_summary(
     manual_confirm::summary(db, camera).await
 }
 pub use looklab_upload::{RequestDomain, request_digest};
+pub use store::quarantine_excluded_images;
 
 mod manual_confirm;
 mod manuals;
