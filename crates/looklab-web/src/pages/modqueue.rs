@@ -161,15 +161,21 @@ pub fn ModQueuePage() -> impl IntoView {
     let refresh = move || {
         spawn_local(async move {
             let result = async {
-                let path = crate::base::api_url("/api/mod/queue");
-                let request =
-                    crate::webauthn::signed_get(&path, looklab_upload::RequestDomain::ModQueue)
-                        .await
-                        .map_err(|_| QueueError::Ended)?;
+                let request = crate::webauthn::signed_get(
+                    "/api/mod/queue",
+                    looklab_upload::RequestDomain::ModQueue,
+                )
+                .await
+                .map_err(|_| QueueError::Ended)?;
                 let response = request
                     .send()
                     .await
                     .map_err(|error| QueueError::Message(error.to_string()))?;
+                if crate::webauthn::clock_skew(&response).await {
+                    return Err(QueueError::Message(
+                        crate::webauthn::SignInError::ClockSkew.to_string(),
+                    ));
+                }
                 if crate::webauthn::session_ended(response.status()) {
                     return Err(QueueError::Ended);
                 }

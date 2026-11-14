@@ -1559,15 +1559,16 @@ impl core::fmt::Display for LookListingAction {
 /// Reports a missing session or a server failure.
 pub async fn moderation_queue() -> Result<ReviewQueue, String> {
     let path = api_url("/api/mod/queue");
-    let request = webauthn::signed_get(&path, RequestDomain::ModQueue).await?;
+    let request = webauthn::signed_get("/api/mod/queue", RequestDomain::ModQueue).await?;
     api_send(&path, request).await
 }
 
 /// # Errors
 /// Reports a missing session or a server failure.
 pub async fn moderator_proposal(id: &ProposalRef) -> Result<ModeratorProposal, String> {
-    let path = api_url(&format!("/api/mod/proposal/{}", id.as_str()));
-    let request = webauthn::signed_get(&path, RequestDomain::ModProposal).await?;
+    let proposal = format!("/api/mod/proposal/{}", id.as_str());
+    let path = api_url(&proposal);
+    let request = webauthn::signed_get(&proposal, RequestDomain::ModProposal).await?;
     api_send(&path, request).await
 }
 

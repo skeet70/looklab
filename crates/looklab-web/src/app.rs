@@ -198,21 +198,16 @@ fn AccountMenu(
                 <button on:click=move |_| {
                     account_error.set(None);
                     spawn_local(async move {
-                        if session.sign_out().await.is_err() {
-                            account_error.set(Some("Could not forget this browser's sign-in. Try again or clear this site's browser storage.".to_owned()));
+                        if let Err(error) = session.sign_out().await {
+                            account_error.set(Some(error));
                         }
                     });
                 }>"Sign out"</button>
                 <button on:click=move |_| {
                     account_error.set(None);
                     spawn_local(async move {
-                        match webauthn::sign_out_everywhere().await {
-                            Ok(()) => {
-                                if session.sign_out().await.is_err() {
-                                    account_error.set(Some("Other browsers are signed out, but this browser couldn't forget its sign-in. Try Sign out or clear this site's browser storage.".to_owned()));
-                                }
-                            }
-                            Err(error) => account_error.set(Some(error.to_string())),
+                        if let Err(error) = session.sign_out_everywhere().await {
+                            account_error.set(Some(error));
                         }
                     });
                 }>"Sign out everywhere"</button>
@@ -271,10 +266,7 @@ fn SignInDialog(open: RwSignal<bool>) -> impl IntoView {
                     None
                 };
                 let session = webauthn::sign_in(selected.as_ref()).await?;
-                session_context
-                    .set_signed_in(session)
-                    .await
-                    .map_err(|_| webauthn::SignInError::Storage)?;
+                session_context.adopt_signed_in(session);
                 Ok::<(), webauthn::SignInError>(())
             }
             .await;
@@ -330,6 +322,9 @@ pub(crate) fn MePage() -> impl IntoView {
             crate::session::SessionState::SignedOut => view! {
                 <section class="account-intro">
                     <h1>"Your contributions"</h1>
+                    {move || session.notice.get().map(|text| view! {
+                        <p class="notice" role="alert">{text}</p>
+                    })}
                     <p>"Sign in to see which photos counted and how they helped build looks."</p>
                     <button hidden=!base::server_available() on:click=move |_| session.dialog_open.set(true)>"Sign in"</button>
                 </section>

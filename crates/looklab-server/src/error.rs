@@ -20,6 +20,7 @@ pub enum ErrorCode {
     NonceExpired,
     NonceReplayed,
     SignatureInvalid,
+    ClockSkew,
     PowInvalid,
     SendManifestInvalid,
     SendReplayed,
@@ -62,7 +63,7 @@ impl ErrorCode {
             Self::SendReplayed | Self::BatchReplayed => StatusCode::CONFLICT,
             Self::SendCredentialMismatch => StatusCode::UNAUTHORIZED,
             Self::SendExpired => StatusCode::BAD_REQUEST,
-            Self::SignatureInvalid => StatusCode::UNAUTHORIZED,
+            Self::SignatureInvalid | Self::ClockSkew => StatusCode::UNAUTHORIZED,
             Self::PowInvalid => StatusCode::BAD_REQUEST,
             Self::BodyUnknown
             | Self::SchemaInvalid
@@ -103,6 +104,7 @@ impl ErrorCode {
             Self::SendCredentialMismatch => "SEND_CREDENTIAL_MISMATCH",
             Self::SendExpired => "SEND_EXPIRED",
             Self::SignatureInvalid => "SIGNATURE_INVALID",
+            Self::ClockSkew => "CLOCK_SKEW",
             Self::PowInvalid => "POW_INVALID",
             Self::BodyUnknown => "BODY_UNKNOWN",
             Self::SchemaInvalid => "SCHEMA_INVALID",

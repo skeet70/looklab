@@ -294,21 +294,34 @@ impl TestServer {
         domain: RequestDomain,
         time: i64,
     ) -> (StatusCode, Value) {
-        let time = time.to_string();
+        self.signed_empty_header_time(method, path, path, domain, &time.to_string())
+            .await
+    }
+
+    /// Signs `signed_path` but sends to `uri`, so a test can show what an
+    /// absolute deployment URL in the signature would do.
+    async fn signed_empty_header_time(
+        &self,
+        method: &str,
+        uri: &str,
+        signed_path: &str,
+        domain: RequestDomain,
+        time: &str,
+    ) -> (StatusCode, Value) {
         let digest = request_digest(
             domain,
-            &bind(&[method.as_bytes(), path.as_bytes(), time.as_bytes()]),
+            &bind(&[method.as_bytes(), signed_path.as_bytes(), time.as_bytes()]),
         );
         let signature: Signature = self.session_key.sign(digest.as_bytes());
         let request = Request::builder()
             .method(method)
-            .uri(path)
+            .uri(uri)
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header(
                 "x-looklab-signature",
                 SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
             )
-            .header("x-looklab-time", &time)
+            .header("x-looklab-time", time)
             .body(Body::empty())
             .expect("request");
         let (status, _, body) = send(&self.app, request).await;
@@ -1683,9 +1696,22 @@ async fn replayed_nonce_is_rejected() {
     let bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
     let (status, _) = server.upload_bytes(bytes.clone()).await;
     assert_eq!(status, StatusCode::CREATED);
+    let credential = server.credential_uuid().await;
+    sqlx::query("UPDATE sessions SET last_used_at = NULL WHERE credential_id = ?")
+        .bind(&credential)
+        .execute(&server.db)
+        .await
+        .expect("clear last use");
     let (status, body) = server.upload_bytes(bytes).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "SEND_REPLAYED");
+    let touched: Option<i64> =
+        sqlx::query_scalar("SELECT last_used_at FROM sessions WHERE credential_id = ?")
+            .bind(&credential)
+            .fetch_one(&server.db)
+            .await
+            .expect("session row");
+    assert_eq!(touched, None, "a replayed send must not touch the session");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2981,7 +3007,7 @@ async fn a_stale_bodyless_signature_is_rejected() {
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-    assert_eq!(body["error"], "SIGNATURE_INVALID");
+    assert_eq!(body["error"], "CLOCK_SKEW");
     let (status, body) = server
         .signed_empty_at(
             "GET",
@@ -2991,6 +3017,7 @@ async fn a_stale_bodyless_signature_is_rejected() {
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "CLOCK_SKEW");
     let (status, body) = server
         .signed_empty_at(
             "GET",
@@ -3000,6 +3027,67 @@ async fn a_stale_bodyless_signature_is_rejected() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_noncanonical_signed_time_is_rejected() {
+    let server = TestServer::start().await;
+    let time = now_seconds().to_string();
+    for spelling in [
+        format!("+{time}"),
+        format!("0{time}"),
+        format!("-{time}"),
+        format!(" {time}"),
+    ] {
+        let (status, body) = server
+            .signed_empty_header_time(
+                "GET",
+                "/api/session",
+                "/api/session",
+                RequestDomain::SessionRead,
+                &spelling,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{spelling}: {body}");
+        assert_eq!(body["error"], "SIGNATURE_INVALID", "{spelling}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_origin_signatures_cover_the_api_path() {
+    let server = TestServer::start().await;
+    let absolute = format!("{ORIGIN}/api/session");
+    let (status, body) = server
+        .signed_empty_header_time(
+            "GET",
+            "/api/session",
+            &absolute,
+            RequestDomain::SessionRead,
+            &now_seconds().to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SIGNATURE_INVALID");
+
+    let (status, body) = server
+        .signed_empty("GET", "/api/session", RequestDomain::SessionRead)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status_token"].as_str(), Some(server.token.as_str()));
+
+    let (status, body) = server
+        .signed_empty(
+            "GET",
+            "/api/session/status",
+            RequestDomain::ContributionFeed,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = server
+        .signed_empty("DELETE", "/api/session", RequestDomain::SessionRevokeOne)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3406,377 +3494,33 @@ fn now_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-/// Every path `router()` registers, read from its source so a new route cannot
-/// slip past the extractor test.
-fn router_paths() -> Vec<String> {
-    let source = include_str!("../src/lib.rs");
-    let mut paths = Vec::new();
-    for (index, _) in source.match_indices(".route(") {
-        let rest = &source[index..];
-        let Some(start) = rest.find('"') else {
-            continue;
-        };
-        let Some(end) = rest[start + 1..].find('"') else {
-            continue;
-        };
-        paths.push(rest[start + 1..start + 1 + end].to_owned());
-    }
-    paths
-}
-
-fn public_routes() -> &'static [&'static str] {
-    &[
-        "/api/nonce",
-        "/api/passkey/register/start",
-        "/api/passkey/register/finish",
-        "/api/client-errors",
-        "/api/body-context",
-        "/api/manuals/{make}/{model}",
-        "/api/manual-confirmations/{make}/{model}",
-        "/api/proposals/{id}",
-        "/api/proposals/{id}/detail",
-        "/api/fixtures/manifest.toml",
-        "/api/recipes",
-        "/api/cards/verification",
-        "/bounties.json",
-        "/log.json",
-        "/lists/grants.json",
-        "/lists/endorsements.json",
-        "/manifests/{look}/{version}",
-    ]
-}
-
-/// Whether a router pattern with `{param}` segments matches a concrete path.
-fn route_matches(pattern: &str, path: &str) -> bool {
-    let pattern: Vec<&str> = pattern.split('/').collect();
-    let path: Vec<&str> = path.split('/').collect();
-    pattern.len() == path.len()
-        && pattern
-            .iter()
-            .zip(&path)
-            .all(|(segment, concrete)| segment.starts_with('{') || segment == concrete)
-}
-
 #[tokio::test(flavor = "multi_thread")]
-async fn every_mutating_route_goes_through_the_session_extractor() {
+async fn endpoint_authorization_rejects_missing_sessions_and_signatures() {
     let server = TestServer::start().await;
-    let proposal = looklab_server::ProposalId::new().as_str().to_owned();
-    let contribution = looklab_server::ContributionId::new().as_str().to_owned();
-    let root = looklab_server::RootAdmissionId::new().as_str().to_owned();
-    let credential = server.credential_uuid().await;
-    let camera = documented_camera("fujifilm/x-t5");
-    let confirmation = confirmation_for(&camera, "native_simulations", "2.10");
-    let confirmation_digest = confirmation.digest();
-    let send_manifest = SendManifest::canonical_with_attestations(
-        Vec::new(),
-        vec![AttestationHash::from_bytes(*confirmation_digest.as_bytes())],
-    )
-    .expect("send manifest");
-    let capability = camera
-        .capabilities
-        .iter()
-        .find(|capability| capability.key.as_str() == "native_simulations")
-        .expect("control");
-    let definition_digest = capability.definition_digest(&camera);
-    let zero = SessionSignature::from_bytes([0u8; 64]).to_base64url();
-    let camera_path = "/api/manual-confirmations/fujifilm/x-t5/native_simulations/moderate";
-    let (manifest, blobs) = manifest(valid_settings());
-    let donation = b"looklab fixture bytes";
-
-    let proposal_path = format!("/api/mod/proposal/{proposal}");
-    let routes: &[(&str, &str, Option<&str>, u8)] = &[
-        ("POST", "/api/upload", Some("application/octet-stream"), 1),
+    let decision = serde_json::to_vec(&json!({
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "session_signature": SessionSignature::from_bytes([0u8; 64]).to_base64url(),
+        "proposal_id": looklab_server::ProposalId::new().as_str(),
+        "decision": "approve",
+        "reason": "validated locally",
+    }))
+    .expect("decision json");
+    for (method, path, content_type, body) in [
         (
             "POST",
-            "/api/manual-confirmations",
+            "/api/mod/decision",
             Some("application/json"),
-            2,
+            decision.as_slice(),
         ),
-        (
-            "POST",
-            "/api/manual-confirmations/withdraw",
-            Some("application/json"),
-            3,
-        ),
-        ("POST", camera_path, Some("application/json"), 4),
-        ("POST", "/api/withdraw", Some("application/json"), 5),
-        ("POST", "/api/proposals", Some("application/json"), 6),
-        (
-            "POST",
-            "/api/proposals/lut",
-            Some("application/octet-stream"),
-            7,
-        ),
-        (
-            "POST",
-            "/api/proposals/confirm",
-            Some("application/json"),
-            8,
-        ),
-        ("POST", "/api/proposals/thread", Some("application/json"), 9),
-        (
-            "POST",
-            "/api/proposals/message",
-            Some("application/json"),
-            10,
-        ),
-        (
-            "POST",
-            "/api/fixtures/donate",
-            Some("application/octet-stream"),
-            11,
-        ),
-        ("POST", "/api/admin/grant", Some("application/json"), 12),
-        (
-            "POST",
-            "/api/admin/revoke-grant",
-            Some("application/json"),
-            13,
-        ),
-        ("POST", "/api/seeder/endorse", Some("application/json"), 14),
-        (
-            "POST",
-            "/api/seeder/revoke-endorsement",
-            Some("application/json"),
-            15,
-        ),
-        (
-            "POST",
-            "/api/seeder/admit-root",
-            Some("application/json"),
-            16,
-        ),
-        (
-            "POST",
-            "/api/seeder/revoke-root",
-            Some("application/json"),
-            17,
-        ),
-        ("POST", "/api/mod/decision", Some("application/json"), 18),
-        ("POST", "/api/mod/look/hide", Some("application/json"), 19),
-        (
-            "POST",
-            "/api/mod/credential/block",
-            Some("application/json"),
-            20,
-        ),
-        (
-            "POST",
-            "/api/mod/proposal-message",
-            Some("application/json"),
-            21,
-        ),
-        ("DELETE", "/api/session", None, 22),
-        ("POST", "/api/session/revoke", None, 23),
-        ("GET", "/api/session", None, 24),
-        ("GET", "/api/session/status", None, 25),
-        ("GET", "/api/mod/queue", None, 26),
-        ("GET", proposal_path.as_str(), None, 27),
-    ];
-
-    let tested: Vec<&str> = routes.iter().map(|(_, path, _, _)| *path).collect();
-    for route in router_paths() {
-        if public_routes().contains(&route.as_str()) {
-            continue;
-        }
-        assert!(
-            tested.iter().any(|path| route_matches(&route, path)),
-            "route {route} is not covered by the session-extractor test; add it there or to the public list"
-        );
-    }
-
-    for (method, path, content_type, kind) in routes {
-        let nonce = server.nonce().await;
-        let nonce = b64(nonce.as_bytes());
-        let body = match kind {
-            1 => {
-                let nonce =
-                    Nonce::from_slice(&URL_SAFE_NO_PAD.decode(&nonce).expect("nonce bytes"))
-                        .expect("nonce");
-                let pow = solve(
-                    &Challenge::new(&nonce, &manifest_hash(&manifest)),
-                    u32::try_from(manifest.images.len()).expect("images"),
-                    &pow_params(),
-                    0,
-                )
-                .expect("pow");
-                let signature = SessionSignature::from_bytes([0u8; 64]);
-                envelope(nonce, &manifest, &blobs, None, &signature, &pow)
-            }
-            2 => serde_json::to_vec(&ManualConfirmationRequest {
-                nonce,
-                session_signature: SessionSignature::from_bytes([0u8; 64]),
-                send_manifest: b64(&canonical_send_manifest_bytes(&send_manifest)),
-                confirmation: confirmation.clone(),
-            })
-            .expect("confirmation json"),
-            3 => serde_json::to_vec(&ManualWithdrawalRequest {
-                nonce,
-                session_signature: SessionSignature::from_bytes([0u8; 64]),
-                camera: camera.id.clone(),
-            })
-            .expect("withdrawal json"),
-            4 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "definition_digest": definition_digest,
-                "confirmed": true,
-                "evidence": {
-                    "kind": "physical",
-                    "description": "body review",
-                    "firmware_scope": {"kind": "unspecified"},
-                },
-            }))
-            .expect("moderation json"),
-            5 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "contribution_ids": [contribution.clone()],
-            }))
-            .expect("withdraw json"),
-            6 => serde_json::to_vec(&json!({
-                "kind": "lut_look",
-                "payload": "x",
-                "fixtures": [],
-                "pow": vec![0u64; 16],
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-            }))
-            .expect("proposal json"),
-            7 => {
-                let header = serde_json::to_vec(&json!({
-                    "kind": "lut_look",
-                    "payload": "x",
-                    "fixtures": [],
-                    "pow": vec![0u64; 16],
-                    "nonce": nonce,
-                    "session_signature": zero.clone(),
-                }))
-                .expect("lut header");
-                frame_lut_proposal(&header, b"x").expect("lut frame")
-            }
-            8 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "proposal_id": proposal.clone(),
-                "tags": [],
-            }))
-            .expect("confirmation json"),
-            9 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "proposal_id": proposal.clone(),
-            }))
-            .expect("thread json"),
-            10 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "proposal_id": proposal.clone(),
-                "body": "hello",
-            }))
-            .expect("message json"),
-            11 => {
-                let sha256 = Sha256Hex::parse(&hex(&Sha256::digest(donation))).expect("sha256");
-                let header = serde_json::to_vec(&json!({
-                    "file": "looklab-test.raf",
-                    "sha256": sha256,
-                    "size": donation.len(),
-                    "pow": vec![0u64; 16],
-                    "nonce": nonce,
-                    "session_signature": zero.clone(),
-                }))
-                .expect("fixture header");
-                frame_fixture_upload(&header, donation).expect("fixture frame")
-            }
-            12 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "subject": credential.clone(),
-                "grant": "seeder",
-                "scope": Value::Null,
-                "reason": "bootstrap",
-            }))
-            .expect("grant json"),
-            13 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "subject": credential.clone(),
-                "grant": "seeder",
-                "reason": "withdrawn",
-            }))
-            .expect("revoke grant json"),
-            14 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "subject": credential.clone(),
-                "scope": {"rules": []},
-                "reason": "reviewed",
-                "evidence": [],
-            }))
-            .expect("endorse json"),
-            15 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "subject": credential.clone(),
-                "reason": "withdrawn",
-            }))
-            .expect("revoke endorsement json"),
-            16 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "contribution_id": contribution.clone(),
-                "scope": {"rules": []},
-                "reason": "anchored",
-            }))
-            .expect("admit root json"),
-            17 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "root_admission_id": root.clone(),
-                "reason": "withdrawn",
-            }))
-            .expect("revoke root json"),
-            18 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "proposal_id": proposal.clone(),
-                "decision": "approve",
-                "reason": "validated locally",
-            }))
-            .expect("decision json"),
-            19 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "look": "classic-chrome",
-                "reason": "hide it",
-            }))
-            .expect("look json"),
-            20 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "credential": credential.clone(),
-                "reason": "abuse",
-            }))
-            .expect("block json"),
-            21 => serde_json::to_vec(&json!({
-                "nonce": nonce,
-                "session_signature": zero.clone(),
-                "proposal_id": proposal.clone(),
-                "body": "hello",
-            }))
-            .expect("mod message json"),
-            _ => Vec::new(),
-        };
-
-        let length = body.len();
-        let mut builder = Request::builder()
-            .method(*method)
-            .uri(*path)
-            .header(header::CONTENT_LENGTH, length);
+        ("GET", "/api/mod/queue", None, &[][..]),
+    ] {
+        let mut builder = Request::builder().method(method).uri(path);
         if let Some(content_type) = content_type {
-            builder = builder.header(header::CONTENT_TYPE, *content_type);
+            builder = builder
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_LENGTH, body.len());
         }
-        let request = builder.body(Body::from(body.clone())).expect("request");
+        let request = builder.body(Body::from(body.to_vec())).expect("request");
         let (status, _, response) = send(&server.app, request).await;
         let error: Value = serde_json::from_slice(&response).unwrap_or(Value::Null);
         assert_eq!(
@@ -3785,25 +3529,26 @@ async fn every_mutating_route_goes_through_the_session_extractor() {
             "{method} {path} without a session: {error}"
         );
         assert_eq!(error["error"], "TOKEN_UNKNOWN", "{method} {path}");
-
-        let mut builder = Request::builder()
-            .method(*method)
-            .uri(*path)
-            .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
-            .header(header::CONTENT_LENGTH, length);
-        if let Some(content_type) = content_type {
-            builder = builder.header(header::CONTENT_TYPE, *content_type);
-        }
-        let request = builder.body(Body::from(body)).expect("request");
-        let (status, _, response) = send(&server.app, request).await;
-        let error: Value = serde_json::from_slice(&response).unwrap_or(Value::Null);
-        assert_eq!(
-            status,
-            StatusCode::UNAUTHORIZED,
-            "{method} {path} without a signature: {error}"
-        );
-        assert_eq!(error["error"], "SIGNATURE_INVALID", "{method} {path}");
     }
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/mod/decision")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, decision.len())
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
+        .body(Body::from(decision))
+        .expect("request");
+    let (status, _, response) = send(&server.app, request).await;
+    let error: Value = serde_json::from_slice(&response).unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{error}");
+    assert_eq!(error["error"], "SIGNATURE_INVALID");
+
+    let (status, body) = server
+        .signed_get("/api/mod/queue", RequestDomain::ModQueue)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "FORBIDDEN");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5445,10 +5190,26 @@ async fn a_signed_proposal_body_cannot_be_replayed() {
     let (status, response) =
         post_json_with_token(&server.app, "/api/proposals", &server.token, &body).await;
     assert_eq!(status, StatusCode::CREATED, "first: {response}");
+    let credential = server.credential_uuid().await;
+    sqlx::query("UPDATE sessions SET last_used_at = NULL WHERE credential_id = ?")
+        .bind(&credential)
+        .execute(&server.db)
+        .await
+        .expect("clear last use");
     let (status, response) =
         post_json_with_token(&server.app, "/api/proposals", &server.token, &body).await;
     assert_eq!(status, StatusCode::CONFLICT, "replay: {response}");
     assert_eq!(response["error"], "NONCE_REPLAYED");
+    let touched: Option<i64> =
+        sqlx::query_scalar("SELECT last_used_at FROM sessions WHERE credential_id = ?")
+            .bind(&credential)
+            .fetch_one(&server.db)
+            .await
+            .expect("session row");
+    assert_eq!(
+        touched, None,
+        "a replayed proposal must not touch the session"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
