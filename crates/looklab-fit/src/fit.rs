@@ -3036,6 +3036,15 @@ fn run_inner(
                 Vec::new(),
             ),
         };
+    let final_cost = final_pass.cost;
+    // The parent fit's block and pass scratch is complete. Release it before
+    // the held-out model-error fits so those fits do not share the peak with
+    // the finished parent pass.
+    drop(uncertainty_blocks);
+    drop(uncertainty_pass);
+    drop(blocks);
+    drop(penalties);
+    drop(final_pass);
     if want_uncertainty && (4..=64).contains(&native.len()) && !probe_result.probes.is_empty() {
         // The published σ includes the same body/image K-fold model-error term the
         // bootstrap path uses, so systematic basis misfit widens support probes.
@@ -3093,7 +3102,7 @@ fn run_inner(
         sweeps: 0,
         evaluations,
         sample_evaluations,
-        final_cost: final_pass.cost + prior_cost,
+        final_cost: final_cost + prior_cost,
         sigma_v: sigma_v.clone(),
         gcv: lambdas,
         hessian_samples: problem.hessian.len(),

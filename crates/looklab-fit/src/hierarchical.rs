@@ -5433,6 +5433,11 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         ) {
             Ok((mut probes, density, output_space)) => {
                 evaluations += 1;
+                // The look-only parent fit is complete; its sample/hessian
+                // working set is not an input to the held-out refits.
+                drop(problem);
+                drop(params);
+                drop(nuisances);
                 probes_bound &= apply_family_model_error(
                     &mut probes,
                     &pool,
