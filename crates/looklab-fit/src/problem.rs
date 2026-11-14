@@ -474,6 +474,7 @@ pub(crate) struct PassOutput {
     pub hessian_rows: usize,
     pub coupled_rows: Vec<HessianRow>,
     pub source: Option<std::rc::Rc<crate::fit::ordinary_rows::OrdinaryRows>>,
+    pub residual_source: Option<std::rc::Rc<crate::fit::residual_rows::ResidualRows>>,
     /// A retained observation or prediction left the evaluator's domain.
     pub infeasible: bool,
 }
@@ -1774,6 +1775,7 @@ impl Problem {
                 Vec::new()
             },
             source: None,
+            residual_source: None,
             active_samples: 0,
             hessian_rows: 0,
             infeasible: false,
