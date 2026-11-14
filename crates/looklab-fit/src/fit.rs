@@ -56,7 +56,13 @@ pub(crate) fn streamed_pass(
     let mut samples = Vec::with_capacity(capacity);
     let mut image_samples: Vec<Vec<usize>> =
         (0..problem.images.len()).map(|_| Vec::new()).collect();
-    let mut diagonal = if blocks.iter().any(|block| block.kind == BlockKind::Residual) {
+    let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
+    let mut diagonal = if residual_active {
+        vec![0.0; RESIDUAL_COEFS]
+    } else {
+        Vec::new()
+    };
+    let mut support = if residual_active {
         vec![0.0; RESIDUAL_COEFS]
     } else {
         Vec::new()
@@ -68,6 +74,7 @@ pub(crate) fn streamed_pass(
         analytic_rows += usize::from(row.row.curvature.is_some());
         if let Some(sample) = &row.residual {
             add_residual_diagonal(sample, &mut diagonal);
+            add_residual_support(sample, &mut support);
         }
     };
     let mut pass = match curvature {
@@ -110,6 +117,7 @@ pub(crate) fn streamed_pass(
             samples,
             image_samples,
             diagonal,
+            support,
             analytic_rows,
             problem.cache_budget(),
         )));
@@ -1234,7 +1242,7 @@ pub(crate) fn run_look_only_rows(
             }
             let residual_mask = kinds
                 .contains(&BlockKind::Residual)
-                .then(|| ResidualMask::from_samples(&pass.residual_samples));
+                .then(|| ResidualMask::from_pass(&pass));
             if let Some(mask) = &residual_mask {
                 let lambda = lam(&lambdas, BlockKind::Residual);
                 let delta = residual_step(
@@ -1490,7 +1498,7 @@ fn certify_look(
             ));
         }
         let data_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
-        let mask = ResidualMask::from_samples(&pass.residual_samples);
+        let mask = ResidualMask::from_pass(&pass);
         let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
         if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
             if pinned_residual_blocks(
@@ -2704,7 +2712,7 @@ fn run_inner(
             }
             let residual_mask = kinds
                 .contains(&BlockKind::Residual)
-                .then(|| ResidualMask::from_samples(&pass.residual_samples));
+                .then(|| ResidualMask::from_pass(&pass));
             if let Some(mask) = &residual_mask {
                 let delta = residual_step(
                     &pass,
@@ -3511,11 +3519,7 @@ fn converge_sweep(
     }
     let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
     let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
-    let mask = if residual_active {
-        ResidualMask::from_samples(&pass.residual_samples)
-    } else {
-        ResidualMask::empty()
-    };
+    let mask = ResidualMask::from_pass(&pass);
     if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
         if infeasible == InfeasiblePolicy::Report {
             if !pin_residual_trial(
@@ -5842,11 +5846,7 @@ fn fixed_linearization_base(
     }
     let data_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
     let residual_active = kinds.contains(&BlockKind::Residual);
-    let mask = if residual_active {
-        ResidualMask::from_samples(&pass.residual_samples)
-    } else {
-        ResidualMask::empty()
-    };
+    let mask = ResidualMask::from_pass(&pass).into_owned();
     let roles = prior_roles(&problem, &layout);
     Ok(FixedLinearizationBase {
         problem,
@@ -12068,33 +12068,57 @@ fn update_sigma(problem: &Problem, params: &mut Params, pass: &PassOutput, optio
     }
 }
 
+fn add_residual_support(sample: &ResidualSample, support: &mut [f64]) {
+    for (m, node) in sample.nodes.iter().enumerate() {
+        let weight = sample.weights[m];
+        for channel in 0..3 {
+            support[*node as usize * 3 + channel] += sample.alpha * weight * weight;
+        }
+    }
+}
+
 fn residual_support(samples: &[ResidualSample]) -> Vec<f64> {
     let mut support = vec![0.0_f64; RESIDUAL_COEFS];
     for sample in samples {
-        for (m, node) in sample.nodes.iter().enumerate() {
-            let weight = sample.weights[m];
-            for channel in 0..3 {
-                support[*node as usize * 3 + channel] += sample.alpha * weight * weight;
-            }
-        }
+        add_residual_support(sample, &mut support);
     }
     support
 }
 
 /// Free and pinned residual-grid coordinates at one linearization.
+#[derive(Clone)]
 struct ResidualMask {
     free: Vec<bool>,
 }
 
 impl ResidualMask {
-    fn from_samples(samples: &[ResidualSample]) -> Self {
-        let support = residual_support(samples);
+    fn from_support(support: &[f64]) -> Self {
+        if support.is_empty() {
+            return Self::empty();
+        }
         let peak = support.iter().copied().fold(0.0_f64, f64::max);
         Self {
             free: support
                 .iter()
                 .map(|value| peak > 0.0 && *value >= 1e-4 * peak)
                 .collect(),
+        }
+    }
+
+    fn from_samples(samples: &[ResidualSample]) -> Self {
+        Self::from_support(&residual_support(samples))
+    }
+
+    /// The mask carried by a streamed pass, or the sample-derived mask for a
+    /// retaining pass. The streamed support is accumulated from the same selected
+    /// samples and nodes as `from_samples`, so both paths agree.
+    fn from_pass(pass: &PassOutput) -> std::borrow::Cow<'_, Self> {
+        match pass.source.as_deref() {
+            Some(source) => match source.residual_mask() {
+                Some(mask) => std::borrow::Cow::Borrowed(mask),
+                None => std::borrow::Cow::Owned(Self::empty()),
+            },
+            None => std::borrow::Cow::Owned(Self::from_samples(&pass.residual_samples)),
         }
     }
 
@@ -12316,7 +12340,7 @@ fn recertify_native(
             );
         }
         let data_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
-        let mask = ResidualMask::from_samples(&pass.residual_samples);
+        let mask = ResidualMask::from_pass(&pass);
         let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
         if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
             mask.pin(&mut params.theta[layout.residual.clone()]);
@@ -17567,6 +17591,8 @@ mod analytic_oracle_tests {
                     assert_eq!(pass.cost.to_bits(), reference_pass.cost.to_bits());
                     assert_eq!(pass.hessian_rows, reference_pass.hessian_rows);
                     assert_eq!(pass.active_samples, reference_pass.active_samples);
+                    let streamed_mask = ResidualMask::from_pass(&pass);
+                    assert_eq!(streamed_mask.free(), oracle.mask.free());
                     let model = JointModel::new(
                         &oracle.problem.layout,
                         &oracle.problem,
@@ -17580,13 +17606,24 @@ mod analytic_oracle_tests {
                         oracle.data_scale,
                         false,
                         false,
-                        &oracle.mask,
+                        &streamed_mask,
                     )
                     .expect("streamed model");
                     assert!(model.residual_count > 0 && model.border_count > 0);
                     assert_eq!(model.globals, reference.globals);
                     assert_eq!(bits(&model.rhs), bits(&reference.rhs));
                     let source = pass.source.as_ref().expect("source");
+                    assert_eq!(
+                        source
+                            .residual_support()
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>(),
+                        residual_support(&reference_pass.residual_samples)
+                            .iter()
+                            .map(|value| value.to_bits())
+                            .collect::<Vec<_>>()
+                    );
                     let before = source.stats();
                     assert!(before.cache_bytes <= budget);
                     if budget == 0 {

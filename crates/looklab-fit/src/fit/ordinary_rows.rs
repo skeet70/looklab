@@ -8,7 +8,9 @@ use crate::predict::{CurvatureError, SampleCurvature};
 use crate::problem::{FrozenProblemRows, FrozenRow, HessianRow, ResidualSample};
 use crate::row_cache::{DerivativeBudget, HeapBytes, RowCache};
 
-use super::{AnalyticFailure, JointRow, JointRowAccumulator, JointRowSource, SolveFailure};
+use super::{
+    AnalyticFailure, JointRow, JointRowAccumulator, JointRowSource, ResidualMask, SolveFailure,
+};
 
 #[derive(PartialEq)]
 pub(super) struct Binding {
@@ -97,6 +99,8 @@ pub(crate) struct OrdinaryRows {
     samples: Vec<usize>,
     image_samples: Vec<Vec<usize>>,
     diagonal: Vec<f64>,
+    support: Vec<f64>,
+    mask: Option<ResidualMask>,
     budget: Arc<DerivativeBudget>,
     cache: RefCell<Option<BoundCache>>,
     stats: Cell<Stats>,
@@ -108,6 +112,7 @@ impl OrdinaryRows {
         samples: Vec<usize>,
         image_samples: Vec<Vec<usize>>,
         diagonal: Vec<f64>,
+        support: Vec<f64>,
         initial_curvature_rows: usize,
         budget: Arc<DerivativeBudget>,
     ) -> Self {
@@ -116,11 +121,14 @@ impl OrdinaryRows {
             initial_curvature_rows,
             ..Stats::default()
         };
+        let mask = (!support.is_empty()).then(|| ResidualMask::from_support(&support));
         Self {
             frozen,
             samples,
             image_samples,
             diagonal,
+            support,
+            mask,
             budget,
             cache: RefCell::new(None),
             stats: Cell::new(stats),
@@ -137,6 +145,14 @@ impl OrdinaryRows {
 
     pub(super) fn diagonal(&self) -> &[f64] {
         &self.diagonal
+    }
+
+    pub(super) fn residual_support(&self) -> &[f64] {
+        &self.support
+    }
+
+    pub(super) fn residual_mask(&self) -> Option<&ResidualMask> {
+        self.mask.as_ref()
     }
 
     pub(super) fn stats(&self) -> Stats {
