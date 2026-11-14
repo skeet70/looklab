@@ -26,13 +26,12 @@ use crate::fit::{
 use crate::layout::Layout;
 use crate::predict::{ColumnMap, ImageCtx, Jac, ToneClamp, evaluate_sample};
 use crate::problem::Problem;
+use crate::row_cache::{DERIVATIVE_CACHE_BYTES, DerivativeBudget, RowCache};
 use crate::types::{FitStage, ImageIntent, StageLambdas};
 
-mod row_cache;
+mod cached_row;
 mod row_groups;
 mod row_source;
-
-const DERIVATIVE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 use super::{
     BodyData, BodyState, ComponentGauge, ExposureModeId, FamilyFirmwareId, FirmwareId, HierImage,
@@ -147,6 +146,7 @@ pub(super) struct ComponentProblem {
     theta: Vec<f64>,
     /// Set when the last sweep found every recipe row feasible at its `theta`.
     recipe_checked: std::cell::Cell<bool>,
+    cache_budget: std::sync::LazyLock<Arc<DerivativeBudget>>,
 }
 
 impl std::ops::Deref for ComponentProblem {
@@ -1106,6 +1106,9 @@ impl ComponentProblem {
             sigma: sigma.to_vec(),
             theta: Vec::new(),
             recipe_checked: std::cell::Cell::new(false),
+            cache_budget: std::sync::LazyLock::new(|| {
+                Arc::new(DerivativeBudget::new(DERIVATIVE_CACHE_BYTES))
+            }),
         };
         problem.seed_theta(family_theta, body_states, realization_states, firmware);
         Some(problem)
@@ -1230,17 +1233,26 @@ impl ComponentProblem {
         &self,
         theta: &[f64],
     ) -> Result<ComponentLinearization, SolveFailure> {
-        self.linearize_with_cache(theta, DERIVATIVE_CACHE_BYTES)
+        self.linearize_with_budget(theta, Arc::clone(&self.cache_budget))
     }
 
+    #[cfg(test)]
     fn linearize_with_cache(
         &self,
         theta: &[f64],
         cache_bytes: usize,
     ) -> Result<ComponentLinearization, SolveFailure> {
+        self.linearize_with_budget(theta, Arc::new(DerivativeBudget::new(cache_bytes)))
+    }
+
+    fn linearize_with_budget(
+        &self,
+        theta: &[f64],
+        budget: Arc<DerivativeBudget>,
+    ) -> Result<ComponentLinearization, SolveFailure> {
         let frozen = self.freeze_rows(theta);
         let raw_len = frozen.raw_len();
-        let mut cache = row_cache::RowCache::new(cache_bytes, frozen.sample_count());
+        let mut cache = RowCache::with_budget(budget, frozen.sample_count());
         let images: Vec<Vec<usize>> = self
             .realizations
             .iter()
@@ -1259,7 +1271,7 @@ impl ComponentProblem {
                 groups.push(&row);
                 accumulator.push(&row, false);
                 assembly_curvature_rows += usize::from(curvature.is_some());
-                cache.push(row, curvature);
+                cache.push(cached_row::CachedRow { row, curvature });
             })
             .ok_or(SolveFailure::Nonfinite)?;
         let Sweep {

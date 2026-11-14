@@ -4805,7 +4805,9 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             fit::ProbeRequest::Defer(&mut deferred),
         )?;
         evaluations += result.evaluations;
-        let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?.layout;
+        let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?
+            .layout
+            .clone();
         let origins = pool.origins.clone();
         drop(pool);
         apply_family_theta(&result.theta, &layout, &origins, &mut realization_states);
@@ -5092,7 +5094,9 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 fit::ProbeRequest::Defer(&mut deferred),
             )?;
             evaluations += result.evaluations;
-            let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?.layout;
+            let layout = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?
+                .layout
+                .clone();
             let origins = pool.origins.clone();
             drop(pool);
             apply_family_theta(&result.theta, &layout, &origins, &mut realization_states);

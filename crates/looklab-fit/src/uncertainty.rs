@@ -4,9 +4,10 @@
 use looklab_model::basis::RESIDUAL_COEFS;
 use looklab_model::{Look, LookInput};
 
+use crate::fit::ResidualSamples;
 use crate::layout::Params;
 use crate::predict::{Jac, evaluate_probe};
-use crate::problem::{BlockAcc, Problem, ResidualSample};
+use crate::problem::{BlockAcc, Problem};
 use crate::solve::{factor_in_place, solve_four_in_place, solve_in_place};
 use crate::types::{
     Density, FitError, FitOptions, PreviousSupport, ProbeEstimate, ProbeUncertainty, Result,
@@ -267,7 +268,7 @@ pub(crate) fn probe_uncertainty(
     lambdas: &crate::types::StageLambdas,
     per_image_gradient: &[Vec<f64>],
     density: &Density,
-    residual_samples: &[ResidualSample],
+    residuals: ResidualSamples<'_>,
     options: &FitOptions,
     previous: Option<&PreviousSupport>,
 ) -> Result<ProbeUncertainty> {
@@ -328,8 +329,13 @@ pub(crate) fn probe_uncertainty(
         drop(h);
         fallback
     };
-    let residual_diagonal =
-        residual_inverse_diagonal(residual_samples, lambdas.residual, hessian_scale);
+    let residual_diagonal = residual_inverse_diagonal(&residuals, lambdas.residual, hessian_scale)
+        .ok_or_else(|| {
+            FitError::RowContext("residual samples unavailable for probe uncertainty".to_string())
+        })?;
+    // The inverse diagonal is the final residual contraction; release a residual-only
+    // derivative cache before the probe loop's larger scratch allocations.
+    residuals.release_cache();
     let residual_start = layout.residual.start;
     let residual_prior: Vec<f64> = crate::fit::residual_penalty_diagonal()
         .into_iter()
@@ -876,13 +882,13 @@ fn response_lambda(
     }
 }
 
-fn residual_inverse_diagonal(
-    samples: &[ResidualSample],
+pub(crate) fn residual_inverse_diagonal(
+    residuals: &ResidualSamples<'_>,
     lambda: f64,
     hessian_scale: f64,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     let mut diagonal = vec![0.0_f64; RESIDUAL_COEFS];
-    for sample in samples {
+    let complete = residuals.visit(&mut |sample| {
         for (m, node) in sample.nodes.iter().enumerate() {
             let weight = sample.weights[m];
             for channel in 0..3 {
@@ -894,6 +900,10 @@ fn residual_inverse_diagonal(
                     sample.alpha * weight * weight * sum * hessian_scale;
             }
         }
+        true
+    });
+    if !complete {
+        return None;
     }
     let identity = crate::fit::identity_weight(crate::layout::BlockKind::Residual);
     let penalty = crate::fit::residual_penalty_diagonal();
@@ -909,7 +919,7 @@ fn residual_inverse_diagonal(
             0.0
         };
     }
-    diagonal
+    Some(diagonal)
 }
 
 #[cfg(test)]

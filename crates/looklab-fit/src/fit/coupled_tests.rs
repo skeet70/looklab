@@ -95,7 +95,7 @@ fn fixture(images: usize, samples: usize, identity_scale: f64, seed: u64) -> Fix
         .iter()
         .map(|block| block_penalty(&problem, block))
         .collect();
-    let pass = problem.pass_with_rows(
+    let pass = problem.pass_with_retained_rows(
         &params,
         ActiveColumns::ALL,
         &mut blocks,
@@ -171,7 +171,7 @@ fn rebuild_pass(f: &mut Fixture) {
     for block in &mut f.blocks {
         block.reset();
     }
-    f.pass = f.problem.pass_with_rows(
+    f.pass = f.problem.pass_with_retained_rows(
         &f.params,
         ActiveColumns::ALL,
         &mut f.blocks,
@@ -1179,7 +1179,7 @@ fn response_fixture(images: usize, samples: usize, seed: u64) -> Fixture {
         ..StageLambdas::default()
     };
     let (_, mut blocks, penalties) = stage_blocks(&STAGES[4], &problem, &options);
-    let pass = problem.pass_with_rows(
+    let pass = problem.pass_with_retained_rows(
         &params,
         ActiveColumns::ALL,
         &mut blocks,

@@ -2,9 +2,10 @@
 
 use std::cell::Cell;
 
-use super::row_cache::{CachedRow, RowCache};
+use super::cached_row::CachedRow;
 use super::{FrozenRows, JointRow, RowCurvature, SolveFailure};
 use crate::fit::JointRowSource;
+use crate::row_cache::RowCache;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RowSourceStats {
@@ -21,12 +22,16 @@ pub(crate) struct RowSourceStats {
 
 pub(super) struct ComponentRowSource {
     frozen: FrozenRows,
-    cache: RowCache,
+    cache: RowCache<CachedRow>,
     stats: Cell<RowSourceStats>,
 }
 
 impl ComponentRowSource {
-    pub(super) fn new(frozen: FrozenRows, cache: RowCache, assembly_curvature_rows: usize) -> Self {
+    pub(super) fn new(
+        frozen: FrozenRows,
+        cache: RowCache<CachedRow>,
+        assembly_curvature_rows: usize,
+    ) -> Self {
         let stats = RowSourceStats {
             cache_budget: cache.budget(),
             cache_bytes: cache.bytes(),
@@ -124,6 +129,18 @@ impl ComponentRowSource {
 impl JointRowSource for ComponentRowSource {
     fn visit(&self, visitor: &mut dyn FnMut(&JointRow)) -> Result<(), SolveFailure> {
         self.visit_full(false, &mut |row, _| visitor(row))
+    }
+
+    fn visit_image(
+        &self,
+        image: u32,
+        visitor: &mut dyn FnMut(&JointRow),
+    ) -> Result<(), SolveFailure> {
+        self.visit_full(false, &mut |row, _| {
+            if row.image == Some(image) {
+                visitor(row);
+            }
+        })
     }
 
     fn row_count(&self) -> usize {
