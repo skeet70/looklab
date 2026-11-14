@@ -78,14 +78,6 @@ pub async fn generate() -> Result<JsValue, String> {
     })
 }
 
-/// Stores the key a sign-in just certified, replacing any earlier one.
-///
-/// # Errors
-/// Reports a browser that cannot keep the key.
-pub async fn store(pair: &JsValue) -> Result<(), String> {
-    idb::put_session_key(pair).await
-}
-
 /// The key a session was signed in with, if this browser still has it.
 ///
 /// # Errors

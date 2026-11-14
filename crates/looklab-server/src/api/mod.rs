@@ -56,7 +56,9 @@ pub(crate) async fn authorize_digest(
 ) -> ApiResult<ActingCredential> {
     let nonce = decode_nonce(nonce)?;
     let challenge = Challenge::new(&nonce, digest);
-    let actor = session.authorize(challenge.as_bytes(), signature).await?;
+    let actor = session
+        .authorize_without_touch(challenge.as_bytes(), signature)
+        .await?;
     consume_nonce(state, &nonce).await?;
     if !state.rate_limiter.check(&RateKey::GlobalSigned) {
         return Err(ApiError::new(ErrorCode::RateLimited));
@@ -67,6 +69,7 @@ pub(crate) async fn authorize_digest(
     }) {
         return Err(ApiError::new(ErrorCode::RateLimited));
     }
+    session.touch().await;
     Ok(actor)
 }
 
@@ -82,8 +85,8 @@ pub(crate) async fn authorize_bodyless(
     let time = session
         .header_time()
         .ok_or_else(|| ApiError::new(ErrorCode::SignatureInvalid))?;
-    if (now_unix() - time).abs() > MAX_SIGNATURE_SKEW_SECONDS {
-        return Err(ApiError::new(ErrorCode::SignatureInvalid));
+    if now_unix().abs_diff(time) > MAX_SIGNATURE_SKEW_SECONDS.unsigned_abs() {
+        return Err(ApiError::new(ErrorCode::ClockSkew));
     }
     let time = time.to_string();
     let digest = request_digest(

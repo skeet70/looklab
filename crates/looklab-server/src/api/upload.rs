@@ -88,7 +88,7 @@ pub async fn upload(
 
     let challenge = Challenge::for_send(&header.nonce, &header.send_manifest_hash);
     let actor = session
-        .authorize(challenge.as_bytes(), &header.session_signature)
+        .authorize_without_touch(challenge.as_bytes(), &header.session_signature)
         .await?;
     let credential = actor.credential().clone();
     if store::intake_blocked(&state.db, &credential)
@@ -169,6 +169,7 @@ pub async fn upload(
     }) {
         return Err(ApiError::new(ErrorCode::RateLimited));
     }
+    session.touch().await;
 
     let send_expires_at = send_expires_at.ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
     let attempt = state

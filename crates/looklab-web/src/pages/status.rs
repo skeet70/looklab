@@ -255,11 +255,16 @@ pub fn MyContributions() -> impl IntoView {
         spawn_local(async move {
             let result = async {
                 let request = crate::webauthn::signed_get(
-                    &crate::base::api_url("/api/session/status"),
+                    "/api/session/status",
                     looklab_upload::RequestDomain::ContributionFeed,
                 )
                 .await?;
                 let response = request.send().await.map_err(|error| error.to_string())?;
+                if crate::webauthn::clock_skew(&response).await {
+                    return Err(FeedError::Message(
+                        crate::webauthn::SignInError::ClockSkew.to_string(),
+                    ));
+                }
                 if crate::webauthn::session_ended(response.status()) {
                     return Err(FeedError::Ended);
                 }

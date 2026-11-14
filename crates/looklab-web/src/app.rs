@@ -271,10 +271,7 @@ fn SignInDialog(open: RwSignal<bool>) -> impl IntoView {
                     None
                 };
                 let session = webauthn::sign_in(selected.as_ref()).await?;
-                session_context
-                    .set_signed_in(session)
-                    .await
-                    .map_err(|_| webauthn::SignInError::Storage)?;
+                session_context.adopt_signed_in(session);
                 Ok::<(), webauthn::SignInError>(())
             }
             .await;
@@ -330,6 +327,9 @@ pub(crate) fn MePage() -> impl IntoView {
             crate::session::SessionState::SignedOut => view! {
                 <section class="account-intro">
                     <h1>"Your contributions"</h1>
+                    {move || session.notice.get().map(|text| view! {
+                        <p class="notice" role="alert">{text}</p>
+                    })}
                     <p>"Sign in to see which photos counted and how they helped build looks."</p>
                     <button hidden=!base::server_available() on:click=move |_| session.dialog_open.set(true)>"Sign in"</button>
                 </section>

@@ -10,7 +10,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use looklab_upload::{Challenge, Nonce, RequestDomain, SessionSignature, request_digest};
 
-use crate::base::api_url;
+use crate::base::{api_path, api_url};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialId(Vec<u8>);
@@ -300,16 +300,18 @@ pub async fn signed_bodyless(
     domain: RequestDomain,
 ) -> Result<Request, String> {
     let token = stored_token().await?;
+    let url = api_url(path);
+    let signed_path = api_path(path);
     let time = format!("{}", (js_sys::Date::now() / 1000.0) as i64);
     let digest = request_digest(
         domain,
-        &looklab_upload::bind(&[method.as_bytes(), path.as_bytes(), time.as_bytes()]),
+        &looklab_upload::bind(&[method.as_bytes(), signed_path.as_bytes(), time.as_bytes()]),
     );
     let signature = crate::session_key::sign(digest.as_bytes()).await?;
     let builder = match method {
-        "GET" => Request::get(path),
-        "DELETE" => Request::delete(path),
-        _ => Request::post(path),
+        "GET" => Request::get(&url),
+        "DELETE" => Request::delete(&url),
+        _ => Request::post(&url),
     };
     builder
         .header("Authorization", &format!("Bearer {}", token.as_str()))
@@ -470,6 +472,7 @@ pub enum SignInError {
     InvalidResponse,
     MissingCredential,
     Expired,
+    ClockSkew,
     Storage,
 }
 
@@ -486,6 +489,7 @@ impl core::fmt::Display for SignInError {
             Self::InvalidResponse => "looklab returned an unreadable response. Try again later.",
             Self::MissingCredential => "Sign out here, then sign in with your profile's passkey before continuing.",
             Self::Expired => "This sign-in link no longer works. Sign in with your passkey instead.",
+            Self::ClockSkew => "Your device's clock is more than two minutes away from looklab's. Set the date and time to automatic, then reload this page.",
             Self::Storage => "This browser couldn't remember your sign-in. Allow site storage and try again.",
         })
     }
@@ -502,6 +506,25 @@ enum SessionErrorCode {
 #[derive(Deserialize)]
 struct SessionErrorReply {
     error: SessionErrorCode,
+}
+
+#[derive(Deserialize)]
+struct ErrorReply {
+    error: String,
+}
+
+/// The server's error code for a rejected request, when it sent one.
+async fn error_code(response: &gloo_net::http::Response) -> Option<String> {
+    response
+        .json::<ErrorReply>()
+        .await
+        .ok()
+        .map(|reply| reply.error)
+}
+
+/// Whether the server refused the request because the device clock is off.
+pub async fn clock_skew(response: &gloo_net::http::Response) -> bool {
+    error_code(response).await.as_deref() == Some("CLOCK_SKEW")
 }
 
 /// # Errors
@@ -577,29 +600,29 @@ pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInE
         .json()
         .await
         .map_err(|_| SignInError::InvalidResponse)?;
-    crate::session_key::store(&pair)
-        .await
-        .map_err(|_| SignInError::Storage)?;
-    crate::idb::put(crate::idb::StorageKey::CREDENTIAL, &credential_id)
-        .await
-        .map_err(|_| SignInError::Storage)?;
-    if pending_profile {
-        crate::idb::remove(crate::idb::StorageKey::PENDING_PROFILE)
-            .await
-            .map_err(|_| SignInError::Storage)?;
-    }
+    let serialized = serde_json::to_string(&session).map_err(|_| SignInError::Storage)?;
+    crate::idb::store_session(
+        &serialized,
+        &pair,
+        &credential_id,
+        pending_profile.then_some(crate::idb::StorageKey::PENDING_PROFILE),
+    )
+    .await
+    .map_err(|_| SignInError::Storage)?;
     Ok(session)
 }
 
 /// # Errors
 /// Reports a missing or expired session, or a server failure.
 pub async fn restore_session() -> Result<Session, SignInError> {
-    let path = api_url("/api/session");
-    let request = signed_get(&path, RequestDomain::SessionRead)
+    let request = signed_get("/api/session", RequestDomain::SessionRead)
         .await
         .map_err(|_| SignInError::Storage)?;
     let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
+        if error_code(&response).await.as_deref() == Some("CLOCK_SKEW") {
+            return Err(SignInError::ClockSkew);
+        }
         return Err(if session_ended(response.status()) {
             SignInError::Expired
         } else {
@@ -617,15 +640,14 @@ pub async fn restore_session() -> Result<Session, SignInError> {
 /// # Errors
 /// Reports a server rejection or an unavailable session key.
 pub async fn revoke_session() -> Result<(), SignInError> {
-    let request = signed_bodyless(
-        "DELETE",
-        &api_url("/api/session"),
-        RequestDomain::SessionRevokeOne,
-    )
-    .await
-    .map_err(|_| SignInError::Storage)?;
+    let request = signed_bodyless("DELETE", "/api/session", RequestDomain::SessionRevokeOne)
+        .await
+        .map_err(|_| SignInError::Storage)?;
     let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
+        if error_code(&response).await.as_deref() == Some("CLOCK_SKEW") {
+            return Err(SignInError::ClockSkew);
+        }
         return Err(SignInError::Rejected);
     }
     Ok(())
@@ -636,15 +658,14 @@ pub async fn revoke_session() -> Result<(), SignInError> {
 /// # Errors
 /// Reports a server rejection or an unavailable session key.
 pub async fn sign_out_everywhere() -> Result<(), SignInError> {
-    let request = signed_bodyless(
-        "POST",
-        &api_url("/api/session/revoke"),
-        RequestDomain::SessionRevoke,
-    )
-    .await
-    .map_err(|_| SignInError::Storage)?;
+    let request = signed_bodyless("POST", "/api/session/revoke", RequestDomain::SessionRevoke)
+        .await
+        .map_err(|_| SignInError::Storage)?;
     let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
+        if error_code(&response).await.as_deref() == Some("CLOCK_SKEW") {
+            return Err(SignInError::ClockSkew);
+        }
         return Err(SignInError::Rejected);
     }
     Ok(())

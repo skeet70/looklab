@@ -79,16 +79,6 @@ impl SessionAuth {
         &self.token
     }
 
-    pub async fn authorize(
-        &self,
-        digest: &[u8; 32],
-        signature: &SessionSignature,
-    ) -> ApiResult<ActingCredential> {
-        let actor = self.verify(digest, signature)?;
-        self.touch().await;
-        Ok(actor)
-    }
-
     /// Verifies without extending the idle expiry, for a request whose
     /// signature a replay could reuse within the skew window.
     pub async fn authorize_without_touch(
@@ -124,7 +114,7 @@ impl SessionAuth {
         self.header_signature
     }
 
-    async fn touch(&self) {
+    pub(crate) async fn touch(&self) {
         let now = now_unix();
         let idle = self.state.config.session_idle;
         let absolute = self
@@ -173,7 +163,7 @@ impl FromRequestParts<Arc<AppState>> for SessionAuth {
             .headers
             .get(SIGNATURE_TIME_HEADER)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<i64>().ok());
+            .and_then(canonical_unix_time);
         Ok(Self {
             state: state.clone(),
             token_hash: token.hash(),
@@ -187,6 +177,13 @@ impl FromRequestParts<Arc<AppState>> for SessionAuth {
             last_used_at: row.last_used_at,
         })
     }
+}
+
+/// Parses the only header spelling a bodyless signature may cover: the
+/// canonical decimal Unix time, without a sign, leading zeroes or whitespace.
+pub(crate) fn canonical_unix_time(value: &str) -> Option<i64> {
+    let time = value.parse::<i64>().ok()?;
+    (time >= 0 && time.to_string() == value).then_some(time)
 }
 
 fn session_key(row: &store::SessionRow) -> ApiResult<VerifyingKey> {

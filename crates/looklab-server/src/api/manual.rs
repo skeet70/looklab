@@ -131,7 +131,7 @@ pub async fn confirm(
 
     let challenge = Challenge::for_send(&nonce, &manifest_hash);
     let actor = session
-        .authorize(challenge.as_bytes(), &request.session_signature)
+        .authorize_without_touch(challenge.as_bytes(), &request.session_signature)
         .await?;
     let credential = actor.credential().clone();
     if !state.rate_limiter.check(&RateKey::Action {
@@ -201,6 +201,7 @@ pub async fn confirm(
         Some(Some(_)) => return Err(ApiError::new(ErrorCode::Conflict)),
         Some(None) => {}
     }
+    session.touch().await;
 
     match manual_confirm::record(
         &state.db,

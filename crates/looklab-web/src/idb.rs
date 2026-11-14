@@ -7,13 +7,13 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Event, IdbDatabase, IdbOpenDbRequest, IdbRequest, IdbTransactionMode, IdbVersionChangeEvent,
+    Event, IdbDatabase, IdbOpenDbRequest, IdbRequest, IdbTransaction, IdbTransactionMode,
+    IdbVersionChangeEvent,
 };
 
 const DATABASE: &str = "looklab";
-const DATABASE_VERSION: u32 = 2;
+const DATABASE_VERSION: u32 = 3;
 const STORE: &str = "kv";
-const KEY_STORE: &str = "keys";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageKey(&'static str);
@@ -25,7 +25,7 @@ impl StorageKey {
     pub const DRAFT: Self = Self("contribution-draft");
 }
 
-pub const SESSION_KEY_NAME: &str = "session";
+pub const SESSION_KEY_NAME: &str = "session-key";
 
 /// # Errors
 /// Reports an unavailable or failing IndexedDB.
@@ -86,6 +86,131 @@ pub async fn put_and_remove_atomically(
         .map_err(|error| format!("{error:?}"))
 }
 
+/// Stores the token, its certified key and the credential id in one
+/// transaction, so a cancelled or failed write leaves no mismatched pair.
+///
+/// # Errors
+/// Reports an unavailable or failing IndexedDB.
+pub async fn store_session(
+    session: &str,
+    key: &JsValue,
+    credential: &str,
+    pending: Option<StorageKey>,
+) -> Result<(), String> {
+    let db = open().await?;
+    let transaction = db
+        .transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite)
+        .map_err(|error| format!("{error:?}"))?;
+    let store = transaction
+        .object_store(STORE)
+        .map_err(|error| format!("{error:?}"))?;
+    let operations = (|| {
+        store.put_with_key(
+            &JsValue::from_str(session),
+            &JsValue::from_str(StorageKey::SESSION.0),
+        )?;
+        store.put_with_key(key, &JsValue::from_str(SESSION_KEY_NAME))?;
+        store.put_with_key(
+            &JsValue::from_str(credential),
+            &JsValue::from_str(StorageKey::CREDENTIAL.0),
+        )?;
+        if let Some(pending) = pending {
+            store.delete(&JsValue::from_str(pending.0))?;
+        }
+        Ok::<(), JsValue>(())
+    })();
+    if let Err(error) = operations {
+        let _ = transaction.abort();
+        return Err(format!("{error:?}"));
+    }
+    let completed = transaction_complete(&transaction);
+    JsFuture::from(completed)
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// Replaces `key` only when its stored string still equals `expected`, in one
+/// transaction, so a stale restore cannot overwrite a newer sign-in.
+///
+/// # Errors
+/// Reports an unavailable or failing IndexedDB.
+pub async fn replace_if_matches(
+    key: StorageKey,
+    expected: &str,
+    value: &str,
+) -> Result<bool, String> {
+    let db = open().await?;
+    let transaction = db
+        .transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite)
+        .map_err(|error| format!("{error:?}"))?;
+    let store = transaction
+        .object_store(STORE)
+        .map_err(|error| format!("{error:?}"))?;
+    let request = store
+        .get(&JsValue::from_str(key.0))
+        .map_err(|error| format!("{error:?}"))?;
+    let replaced = std::rc::Rc::new(std::cell::Cell::new(false));
+    let matched = std::rc::Rc::clone(&replaced);
+    let expected = expected.to_owned();
+    let value = value.to_owned();
+    let key_name = key.0;
+    let store_for_get = store.clone();
+    let on_get = Closure::once_into_js(move |event: Event| {
+        let Some(target) = event.target() else {
+            return;
+        };
+        let Ok(request) = target.dyn_into::<IdbRequest>() else {
+            return;
+        };
+        let current = request.result().ok().and_then(|result| result.as_string());
+        if current.as_deref() != Some(expected.as_str()) {
+            return;
+        }
+        matched.set(true);
+        let _ =
+            store_for_get.put_with_key(&JsValue::from_str(&value), &JsValue::from_str(key_name));
+    });
+    request.set_onsuccess(Some(on_get.unchecked_ref()));
+    let completed = Promise::new(&mut |resolve, reject| {
+        let replaced = std::rc::Rc::clone(&replaced);
+        let complete = Closure::once_into_js(move |_event: Event| {
+            let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(replaced.get()));
+        });
+        transaction.set_oncomplete(Some(complete.unchecked_ref()));
+        let abort = Closure::once_into_js(move |_event: Event| {
+            let _ = reject.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("IndexedDB transaction failed"),
+            );
+        });
+        transaction.set_onabort(Some(abort.unchecked_ref()));
+    });
+    JsFuture::from(completed)
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .as_bool()
+        .ok_or_else(|| "IndexedDB returned no replacement result".to_owned())
+}
+
+/// Waits for an IndexedDB transaction to commit.
+fn transaction_complete(transaction: &IdbTransaction) -> Promise {
+    let transaction = transaction.clone();
+    Promise::new(&mut move |resolve, reject| {
+        let complete = Closure::once_into_js(move |_event: Event| {
+            let _ = resolve.call0(&JsValue::NULL);
+        });
+        transaction.set_oncomplete(Some(complete.unchecked_ref()));
+        let abort = Closure::once_into_js(move |_event: Event| {
+            let _ = reject.call1(
+                &JsValue::NULL,
+                &JsValue::from_str("IndexedDB transaction failed"),
+            );
+        });
+        transaction.set_onabort(Some(abort.unchecked_ref()));
+    })
+}
+
 /// # Errors
 /// Reports an unavailable or failing IndexedDB.
 pub async fn get(key: StorageKey) -> Result<Option<String>, String> {
@@ -141,32 +266,13 @@ pub async fn remove_legacy_status_token() {
 
 /// # Errors
 /// Reports an unavailable or failing IndexedDB.
-pub async fn put_session_key(value: &JsValue) -> Result<(), String> {
-    let db = open().await?;
-    let transaction = db
-        .transaction_with_str_and_mode(KEY_STORE, IdbTransactionMode::Readwrite)
-        .map_err(|error| format!("{error:?}"))?;
-    let store = transaction
-        .object_store(KEY_STORE)
-        .map_err(|error| format!("{error:?}"))?;
-    let request = store
-        .put_with_key(value, &JsValue::from_str(SESSION_KEY_NAME))
-        .map_err(|error| format!("{error:?}"))?;
-    JsFuture::from(request_success(&request))
-        .await
-        .map(|_| ())
-        .map_err(|error| format!("{error:?}"))
-}
-
-/// # Errors
-/// Reports an unavailable or failing IndexedDB.
 pub async fn session_key() -> Result<Option<JsValue>, String> {
     let db = open().await?;
     let transaction = db
-        .transaction_with_str_and_mode(KEY_STORE, IdbTransactionMode::Readonly)
+        .transaction_with_str_and_mode(STORE, IdbTransactionMode::Readonly)
         .map_err(|error| format!("{error:?}"))?;
     let store = transaction
-        .object_store(KEY_STORE)
+        .object_store(STORE)
         .map_err(|error| format!("{error:?}"))?;
     let request = store
         .get(&JsValue::from_str(SESSION_KEY_NAME))
@@ -182,10 +288,10 @@ pub async fn session_key() -> Result<Option<JsValue>, String> {
 pub async fn remove_session_key() -> Result<(), String> {
     let db = open().await?;
     let transaction = db
-        .transaction_with_str_and_mode(KEY_STORE, IdbTransactionMode::Readwrite)
+        .transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite)
         .map_err(|error| format!("{error:?}"))?;
     let store = transaction
-        .object_store(KEY_STORE)
+        .object_store(STORE)
         .map_err(|error| format!("{error:?}"))?;
     let request = store
         .delete(&JsValue::from_str(SESSION_KEY_NAME))
@@ -218,10 +324,11 @@ async fn open() -> Result<IdbDatabase, String> {
         let Ok(database) = database.dyn_into::<IdbDatabase>() else {
             return;
         };
-        for name in [STORE, KEY_STORE] {
-            if !database.object_store_names().contains(name) {
-                let _ = database.create_object_store(name);
-            }
+        if !database.object_store_names().contains(STORE) {
+            let _ = database.create_object_store(STORE);
+        }
+        if database.object_store_names().contains("keys") {
+            let _ = database.delete_object_store("keys");
         }
     });
     request.set_onupgradeneeded(Some(upgrade.unchecked_ref()));

@@ -360,7 +360,9 @@ fn apply_cors(response: &mut Response, origin: Option<&[u8]>) {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, content-type, x-looklab-signature"),
+        HeaderValue::from_static(
+            "authorization, content-type, x-looklab-signature, x-looklab-time",
+        ),
     );
     headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,

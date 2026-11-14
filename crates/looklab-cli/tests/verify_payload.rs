@@ -1144,6 +1144,26 @@ impl HarBuilder {
         self
     }
 
+    fn get_signed_at(mut self, url: &str, time: &str) -> Self {
+        self.entries.push(entry_at(
+            "GET",
+            url,
+            None,
+            self.token.as_deref(),
+            true,
+            time,
+        ));
+        self
+    }
+
+    fn started_at(mut self, started: &str) -> Self {
+        let Some(entry) = self.entries.last_mut() else {
+            panic!("a start time needs a request");
+        };
+        entry["startedDateTime"] = json!(started);
+        self
+    }
+
     fn post(mut self, url: &str) -> Self {
         self.entries.push(entry("POST", url, None, None, false));
         self
@@ -1294,6 +1314,24 @@ fn entry(
     token: Option<&str>,
     signature: bool,
 ) -> Value {
+    entry_at(
+        method,
+        url,
+        body,
+        token,
+        signature,
+        &HEADER_TIME.to_string(),
+    )
+}
+
+fn entry_at(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    token: Option<&str>,
+    signature: bool,
+    time: &str,
+) -> Value {
     let mut headers = vec![
         json!({"name": "Host", "value": "looklab.test"}),
         json!({"name": "Accept", "value": "*/*"}),
@@ -1307,7 +1345,6 @@ fn entry(
             .split_once("://")
             .and_then(|(_, rest)| rest.find('/').map(|index| &rest[index..]))
             .unwrap_or(url);
-        let time = HEADER_TIME.to_string();
         let digest = request_digest(
             header_domain(method, path),
             &looklab_upload::bind(&[method.as_bytes(), path.as_bytes(), time.as_bytes()]),
@@ -1332,7 +1369,10 @@ fn entry(
             "encoding": "base64",
         });
     }
-    json!({"request": request})
+    json!({
+        "startedDateTime": "2025-10-09T08:53:20.000Z",
+        "request": request,
+    })
 }
 
 fn run(fixture: &Fixture, hars: &[&Path], state: &Path) -> (bool, String) {
@@ -2670,6 +2710,70 @@ fn accepts_a_revoke_request_with_the_same_token() {
 }
 
 #[test]
+fn fails_when_the_signed_time_is_not_canonical() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .get_signed_at(
+            "https://looklab.test/api/session",
+            &format!("+{HEADER_TIME}"),
+        )
+        .json();
+    let har = har_path("noncanonical-time", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("noncanonical-time"));
+
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not the canonical decimal Unix time"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_the_signed_time_is_far_from_the_har_start() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .get_signed("https://looklab.test/api/session")
+        .started_at("2025-10-09T10:53:20.000Z")
+        .json();
+    let har = har_path("time-offset", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("time-offset"));
+
+    assert!(!success, "{output}");
+    assert!(output.contains("more than 5 s from its HAR"), "{output}");
+}
+
+#[test]
+fn fails_when_the_har_start_time_is_malformed() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .get_signed("https://looklab.test/api/session")
+        .started_at("yesterday")
+        .json();
+    let har = har_path("bad-start-time", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("bad-start-time"));
+
+    assert!(!success, "{output}");
+    assert!(output.contains("not an ISO 8601 UTC time"), "{output}");
+}
+
+#[test]
+fn accepts_a_signed_time_within_the_har_tolerance() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .get_signed("https://looklab.test/api/session")
+        .started_at("2025-10-09T08:53:23.000Z")
+        .json();
+    let har = har_path("time-tolerance", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("time-tolerance"));
+
+    assert!(success, "{output}");
+}
+
+#[test]
 fn accepts_a_withdraw_request_with_a_session_signature() {
     let fixture = fixture();
     let site = Site::new();
@@ -3555,17 +3659,31 @@ fn manual_moderation_body(
     );
     let signature = signer.sign(&Challenge::new(nonce, &digest));
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    serde_json::to_vec(&json!({
-        "nonce": engine.encode(nonce.as_bytes()),
-        "session_signature": signature.to_base64url(),
-        "definition_digest": definition_digest,
-        "confirmed": true,
-        "evidence": {
-            "kind": "physical",
-            "description": "Body review confirms the documented control.",
-            "firmware_scope": {"kind": "unspecified"},
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        nonce: &'a str,
+        session_signature: SessionSignature,
+        definition_digest: looklab_schema::Sha256Hex,
+        confirmed: bool,
+        evidence: Evidence<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct Evidence<'a> {
+        kind: looklab_schema::ModeratorEvidenceKind,
+        description: &'a str,
+        firmware_scope: looklab_schema::ModeratorFirmwareScope,
+    }
+    serde_json::to_vec(&Request {
+        nonce: &engine.encode(nonce.as_bytes()),
+        session_signature: signature,
+        definition_digest,
+        confirmed: true,
+        evidence: Evidence {
+            kind: looklab_schema::ModeratorEvidenceKind::Physical,
+            description: "Body review confirms the documented control.",
+            firmware_scope: looklab_schema::ModeratorFirmwareScope::Unspecified {},
         },
-    }))
+    })
     .expect("moderation body")
 }
 

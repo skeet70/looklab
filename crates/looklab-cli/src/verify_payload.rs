@@ -41,7 +41,7 @@ use looklab_upload::{
     parse_envelope_v4, request_digest, send_manifest_hash, verify as verify_pow,
 };
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmtime::{Engine, Instance, Module, Store};
 
@@ -683,6 +683,7 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
             if UrlParts::parse(&entry.request.url).is_some_and(|parts| parts.origin() == origin.0) {
                 audit_request(
                     &entry.request,
+                    entry.started_date_time.as_deref(),
                     class,
                     &service,
                     &mut auth,
@@ -1967,7 +1968,7 @@ fn manual_moderation_path(path: &str) -> Option<(String, String, String)> {
     ))
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManualModerationBody {
     nonce: String,
@@ -1977,11 +1978,11 @@ struct ManualModerationBody {
     evidence: ManualModerationEvidence,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManualModerationEvidence {
     kind: ModeratorEvidenceKind,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     url: Option<String>,
     description: String,
     firmware_scope: ModeratorFirmwareScope,
@@ -2035,11 +2036,43 @@ fn audit_manual_moderation(
         );
         return;
     };
-    if manuals.camera(&camera).is_none() {
+    let Some(catalog_camera) = manuals.camera(&camera) else {
         findings.fail(format!(
             "the manual moderation names camera {}, which is not in the local documented manual catalog",
             escaped(camera.as_str())
         ));
+        return;
+    };
+    let Some(capability) = catalog_camera
+        .capabilities
+        .iter()
+        .find(|capability| capability.key == key)
+    else {
+        findings.fail(format!(
+            "the manual moderation names control {}, which camera {} does not document",
+            key.as_str(),
+            escaped(camera.as_str())
+        ));
+        return;
+    };
+    if body.definition_digest != capability.definition_digest(catalog_camera) {
+        findings.fail(format!(
+            "the manual moderation definition_digest does not match the local catalog's definition for control {}",
+            key.as_str()
+        ));
+        return;
+    }
+    if body.evidence.description != body.evidence.description.trim() {
+        findings.fail(
+            "the manual moderation evidence description is not trimmed, so the server would sign different bytes",
+        );
+        return;
+    }
+    let canonical_request = serde_json::to_vec(&body).unwrap_or_default();
+    if canonical_request != raw {
+        findings.fail(
+            "the manual moderation is not the canonical encoding: whitespace, escapes or field order differ from the builder's bytes",
+        );
         return;
     }
     let url = match body.evidence.url.as_deref().map(ManualUrl::new).transpose() {
@@ -3303,6 +3336,102 @@ fn file_kind(path: &Path) -> Result<FileKind> {
     bail!("{} is not a RAW or JPEG file name", path.display());
 }
 
+/// How far a bodyless request's signed time may be from the HAR's own
+/// `startedDateTime`. Both come from the contributor's device, so this only
+/// allows for the moment between recording the request and signing it.
+const MAX_HAR_TIME_SKEW_SECONDS: i64 = 5;
+
+/// The only X-Looklab-Time spelling a signature may cover: canonical decimal.
+fn canonical_unix_time(value: &str) -> Option<i64> {
+    let time = value.parse::<i64>().ok()?;
+    (time >= 0 && time.to_string() == value).then_some(time)
+}
+
+/// Parses a HAR `startedDateTime` (ISO 8601 with `Z` or a numeric offset) into
+/// Unix seconds, rejecting malformed dates and times.
+fn parse_har_time(value: &str) -> Option<i64> {
+    let (date, rest) = value.split_once('T')?;
+    if date.len() != 10
+        || !date.bytes().enumerate().all(|(index, byte)| {
+            if index == 4 || index == 7 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+    {
+        return None;
+    }
+    let mut fields = date.split('-');
+    let year: i64 = fields.next()?.parse().ok()?;
+    let month: i64 = fields.next()?.parse().ok()?;
+    let day: i64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+    {
+        return None;
+    }
+    let (clock, offset) = match rest.strip_suffix('Z') {
+        Some(clock) => (clock, 0),
+        None => {
+            let index = rest.rfind(['+', '-'])?;
+            let (clock, zone) = rest.split_at(index);
+            let sign = if zone.starts_with('+') { 1 } else { -1 };
+            let (hours, minutes) = zone[1..].split_once(':')?;
+            let hours: i64 = hours.parse().ok()?;
+            let minutes: i64 = minutes.parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (clock, sign * (hours * 3600 + minutes * 60))
+        }
+    };
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, ""));
+    if clock.len() != 8
+        || !clock.bytes().enumerate().all(|(index, byte)| {
+            if index == 2 || index == 5 {
+                byte == b':'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut fields = clock.split(':');
+    let hours: i64 = fields.next()?.parse().ok()?;
+    let minutes: i64 = fields.next()?.parse().ok()?;
+    let seconds: i64 = fields.next()?.parse().ok()?;
+    if fields.next().is_some() || hours > 23 || minutes > 59 || seconds > 59 {
+        return None;
+    }
+    Some(
+        days_from_civil(year, month, day) * 86_400 + hours * 3600 + minutes * 60 + seconds - offset,
+    )
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = (month + 9) % 12;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 #[derive(Debug, Deserialize)]
 struct Har {
     log: HarLog,
@@ -3314,7 +3443,10 @@ struct HarLog {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct HarEntry {
+    /// The browser's wall-clock time when it started the request.
+    started_date_time: Option<String>,
     request: HarRequest,
     response: Option<HarResponse>,
 }
@@ -3425,6 +3557,7 @@ fn is_browser_header(name: &str) -> bool {
 
 fn audit_request(
     request: &HarRequest,
+    started: Option<&str>,
     class: RequestClass,
     service: &Service<'_>,
     auth: &mut AuthExpectation,
@@ -3447,7 +3580,7 @@ fn audit_request(
         audit_authorization(request, class, auth, findings);
     }
     if class.signs_header() {
-        audit_header_signature(request, class, session, findings);
+        audit_header_signature(request, started, class, session, findings);
     }
     match class {
         RequestClass::Nonce
@@ -3561,6 +3694,7 @@ fn audit_authorization(
 
 fn audit_header_signature(
     request: &HarRequest,
+    started: Option<&str>,
     class: RequestClass,
     session: Option<SessionPublicKey>,
     findings: &mut Findings,
@@ -3602,9 +3736,30 @@ fn audit_header_signature(
         ));
         return;
     };
-    if time.parse::<i64>().is_err() {
+    let Some(signed_time) = canonical_unix_time(&time) else {
         findings.fail(format!(
-            "request {} {} X-Looklab-Time is not a Unix time",
+            "request {} {} X-Looklab-Time is not the canonical decimal Unix time",
+            request.method, request.url
+        ));
+        return;
+    };
+    let Some(started) = started else {
+        findings.fail(format!(
+            "request {} {} has no startedDateTime to compare its signed time with",
+            request.method, request.url
+        ));
+        return;
+    };
+    let Some(started_time) = parse_har_time(started) else {
+        findings.fail(format!(
+            "request {} {} startedDateTime {started:?} is not an ISO 8601 UTC time",
+            request.method, request.url
+        ));
+        return;
+    };
+    if signed_time.abs_diff(started_time) > MAX_HAR_TIME_SKEW_SECONDS.unsigned_abs() {
+        findings.fail(format!(
+            "request {} {} signs time {signed_time}, which is more than {MAX_HAR_TIME_SKEW_SECONDS} s from its HAR startedDateTime {started}",
             request.method, request.url
         ));
         return;
@@ -3723,6 +3878,35 @@ fn audit_json_action(
         ));
         return;
     };
+    let allowed: &[&str] = match class {
+        RequestClass::ModDecision => &[
+            "nonce",
+            "session_signature",
+            "proposal_id",
+            "decision",
+            "reason",
+        ],
+        RequestClass::ModBlock => &["nonce", "session_signature", "credential", "reason"],
+        RequestClass::ModMessage => &["nonce", "session_signature", "proposal_id", "body"],
+        RequestClass::ModLook => &[
+            "nonce",
+            "session_signature",
+            "look",
+            "reason",
+            "target_version",
+            "rejected_contributions",
+            "version",
+        ],
+        _ => &[],
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            findings.fail(format!(
+                "request {} {} body carries an unaccounted key {key:?}",
+                request.method, request.url
+            ));
+        }
+    }
     audit_nonce_and_signature(object, request, findings);
     let Some(domain) = class.action_domain() else {
         return;
@@ -3761,6 +3945,58 @@ fn audit_json_action(
     }
 }
 
+fn required_string(
+    object: &serde_json::Map<String, serde_json::Value>,
+    request: &HarRequest,
+    key: &str,
+    findings: &mut Findings,
+) -> Option<String> {
+    match object.get(key) {
+        Some(serde_json::Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            findings.fail(format!(
+                "request {} {} body field {key} is not a string",
+                request.method, request.url
+            ));
+            None
+        }
+        None => {
+            findings.fail(format!(
+                "request {} {} body has no {key}",
+                request.method, request.url
+            ));
+            None
+        }
+    }
+}
+
+fn required_u64(
+    object: &serde_json::Map<String, serde_json::Value>,
+    request: &HarRequest,
+    key: &str,
+    findings: &mut Findings,
+) -> Option<u64> {
+    match object.get(key) {
+        Some(value) => match value.as_u64() {
+            Some(number) => Some(number),
+            None => {
+                findings.fail(format!(
+                    "request {} {} body field {key} is not an unsigned integer",
+                    request.method, request.url
+                ));
+                None
+            }
+        },
+        None => {
+            findings.fail(format!(
+                "request {} {} body has no {key}",
+                request.method, request.url
+            ));
+            None
+        }
+    }
+}
+
 /// The `bind([...])` payload each moderation route signs, with the same fields
 /// and order the server uses.
 fn moderation_payload(
@@ -3769,20 +4005,9 @@ fn moderation_payload(
     object: &serde_json::Map<String, serde_json::Value>,
     findings: &mut Findings,
 ) -> Option<Vec<u8>> {
-    let text = |key: &str| object.get(key).and_then(serde_json::Value::as_str);
-    let mut required = |key: &str| match text(key) {
-        Some(value) => Some(value.to_owned()),
-        None => {
-            findings.fail(format!(
-                "request {} {} body has no {key}",
-                request.method, request.url
-            ));
-            None
-        }
-    };
     let parts: Vec<Vec<u8>> = match class {
         RequestClass::ModDecision => {
-            let decision = required("decision")?;
+            let decision = required_string(object, request, "decision", findings)?;
             if !matches!(decision.as_str(), "approve" | "reject" | "request_info") {
                 findings.fail(format!(
                     "request {} {} decision is not a known value: {decision:?}",
@@ -3791,21 +4016,25 @@ fn moderation_payload(
                 return None;
             }
             vec![
-                required("proposal_id")?.into_bytes(),
+                required_string(object, request, "proposal_id", findings)?.into_bytes(),
                 decision.into_bytes(),
-                required("reason")?.into_bytes(),
+                required_string(object, request, "reason", findings)?.into_bytes(),
             ]
         }
         RequestClass::ModBlock => vec![
-            required("credential")?.into_bytes(),
-            required("reason")?.into_bytes(),
+            required_string(object, request, "credential", findings)?.into_bytes(),
+            required_string(object, request, "reason", findings)?.into_bytes(),
         ],
         RequestClass::ModMessage => vec![
-            required("proposal_id")?.into_bytes(),
-            required("body")?.into_bytes(),
+            required_string(object, request, "proposal_id", findings)?.into_bytes(),
+            required_string(object, request, "body", findings)?.into_bytes(),
         ],
         RequestClass::ModLook => {
-            let action = UrlParts::parse(&request.url)?
+            let Some(parts) = UrlParts::parse(&request.url) else {
+                findings.fail(format!("request {} is not a URL", request.url));
+                return None;
+            };
+            let action = parts
                 .path()
                 .rsplit('/')
                 .next()
@@ -3814,34 +4043,50 @@ fn moderation_payload(
             match action.as_str() {
                 "hide" | "remove" | "relist" => vec![
                     action.into_bytes(),
-                    required("look")?.into_bytes(),
-                    required("reason")?.into_bytes(),
+                    required_string(object, request, "look", findings)?.into_bytes(),
+                    required_string(object, request, "reason", findings)?.into_bytes(),
                 ],
                 "revert" => {
-                    let version = object
-                        .get("target_version")
-                        .and_then(serde_json::Value::as_u64)?;
+                    let version = required_u64(object, request, "target_version", findings)?;
                     let mut parts = vec![
                         action.into_bytes(),
-                        required("look")?.into_bytes(),
+                        required_string(object, request, "look", findings)?.into_bytes(),
                         version.to_string().into_bytes(),
                     ];
-                    let rejected = object
-                        .get("rejected_contributions")
-                        .and_then(serde_json::Value::as_array)?;
+                    let Some(rejected) = object.get("rejected_contributions") else {
+                        findings.fail(format!(
+                            "request {} {} body has no rejected_contributions",
+                            request.method, request.url
+                        ));
+                        return None;
+                    };
+                    let Some(rejected) = rejected.as_array() else {
+                        findings.fail(format!(
+                            "request {} {} body field rejected_contributions is not an array",
+                            request.method, request.url
+                        ));
+                        return None;
+                    };
                     for id in rejected {
-                        parts.push(id.as_str()?.as_bytes().to_vec());
+                        let Some(id) = id.as_str() else {
+                            findings.fail(format!(
+                                "request {} {} rejected_contributions holds a non-string id",
+                                request.method, request.url
+                            ));
+                            return None;
+                        };
+                        parts.push(id.as_bytes().to_vec());
                     }
-                    parts.push(required("reason")?.into_bytes());
+                    parts.push(required_string(object, request, "reason", findings)?.into_bytes());
                     parts
                 }
                 "reanchor" => {
-                    let version = object.get("version").and_then(serde_json::Value::as_u64)?;
+                    let version = required_u64(object, request, "version", findings)?;
                     vec![
                         action.into_bytes(),
-                        required("look")?.into_bytes(),
+                        required_string(object, request, "look", findings)?.into_bytes(),
                         version.to_string().into_bytes(),
-                        required("reason")?.into_bytes(),
+                        required_string(object, request, "reason", findings)?.into_bytes(),
                     ]
                 }
                 other => {
