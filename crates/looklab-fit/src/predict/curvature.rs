@@ -125,7 +125,7 @@ pub(crate) struct PredictionCurvature {
 }
 
 pub(crate) struct SampleCurvature {
-    prediction: Box<PredictionCurvature>,
+    data: SampleData,
     f_x: [f64; 3],
     f_l: [f64; 9],
     f_k: f64,
@@ -172,7 +172,19 @@ impl PredictionCurvature {
         residual_adjoint: [f64; 3],
         penalty_adjoint: f64,
     ) -> Result<SampleCurvature, CurvatureError> {
-        if let Some(error) = self.data.error {
+        let PredictionCurvature {
+            data,
+            f_x: prediction_x,
+            f_l: prediction_l,
+            f_k: prediction_k,
+            f_xx: prediction_xx,
+            f_xl: prediction_xl,
+            f_xk: prediction_xk,
+            f_ll: prediction_ll,
+            f_lk: prediction_lk,
+            f_kk: prediction_kk,
+        } = *self;
+        if let Some(error) = data.error {
             return Err(error);
         }
         let adjoint = [
@@ -195,24 +207,24 @@ impl PredictionCurvature {
                 continue;
             }
             for i in 0..3 {
-                f_x[i] += weight * self.f_x[channel][i];
+                f_x[i] += weight * prediction_x[channel][i];
                 for j in 0..3 {
-                    f_xx[i][j] += weight * self.f_xx[channel][i][j];
+                    f_xx[i][j] += weight * prediction_xx[channel][i][j];
                 }
                 for j in 0..9 {
-                    f_xl[i][j] += weight * self.f_xl[channel][i][j];
+                    f_xl[i][j] += weight * prediction_xl[channel][i][j];
                 }
-                f_xk[i] += weight * self.f_xk[channel][i];
+                f_xk[i] += weight * prediction_xk[channel][i];
             }
             for j in 0..9 {
-                f_l[j] += weight * self.f_l[channel][j];
-                f_lk[j] += weight * self.f_lk[channel][j];
+                f_l[j] += weight * prediction_l[channel][j];
+                f_lk[j] += weight * prediction_lk[channel][j];
                 for m in 0..9 {
-                    f_ll[j][m] += weight * self.f_ll[channel][j][m];
+                    f_ll[j][m] += weight * prediction_ll[channel][j][m];
                 }
             }
-            f_k += weight * self.f_k[channel];
-            f_kk += weight * self.f_kk[channel];
+            f_k += weight * prediction_k[channel];
+            f_kk += weight * prediction_kk[channel];
         }
         let finite = f_x
             .iter()
@@ -228,7 +240,7 @@ impl PredictionCurvature {
             return Err(CurvatureError::NonFinite);
         }
         Ok(SampleCurvature {
-            prediction: self,
+            data,
             f_x,
             f_l,
             f_k,
@@ -247,16 +259,16 @@ impl SampleCurvature {
         &self,
         scratch: &mut CurvatureScratch,
     ) -> Result<(), CurvatureError> {
-        if let Some(error) = self.prediction.data.error {
+        if let Some(error) = self.data.error {
             return Err(error);
         }
-        scratch.prepare(self.prediction.data.active.len());
+        scratch.prepare(self.data.active.len());
         Ok(())
     }
 
     /// Buffer indices [`Self::add_hvp`] reads and writes.
     pub(crate) fn touched(&self) -> impl Iterator<Item = usize> + '_ {
-        let data = &self.prediction.data;
+        let data = &self.data;
         data.x_map
             .exposure
             .iter()
@@ -285,7 +297,7 @@ impl SampleCurvature {
         out: &mut [f64],
         scratch: &mut CurvatureScratch,
     ) -> Result<(), CurvatureError> {
-        let data = &self.prediction.data;
+        let data = &self.data;
         if direction.len() < data.total || out.len() < data.total {
             return Err(CurvatureError::Length);
         }
