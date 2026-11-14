@@ -322,23 +322,27 @@ impl ComponentDefinition {
             }
             let family = &self.families[block.family];
             let coefficients = response_coefficients(block, theta);
-            let active = active_looks(
-                block,
-                family,
-                theta,
-                &block.problem,
-                &block.tags,
-                &coefficients,
-            );
             let delta = Delta6::new(core::array::from_fn(|index| {
                 theta[self.bodies[block.body].delta[index]]
             }))
             .ok()?;
             let body = &self.bodies[block.body];
+            let builder =
+                ActiveLookBuilder::new(family, theta, &block.problem, &block.tags, &coefficients);
             let mut jac = Jac::default();
             let mut mapped: Vec<Mapped> = Vec::new();
-            for sample in block.problem.samples.iter().skip(local_start) {
+            // The canonical samples are contiguous per image, but `start` may resume
+            // inside a realization and a return to an earlier image regenerates it.
+            let mut active_position = block.problem.samples[local_start].image as usize;
+            let mut current = builder.build(active_position);
+            for sample in &block.problem.samples[local_start..] {
                 let position = sample.image as usize;
+                if position != active_position {
+                    // Drop the previous image's template before evaluating the next.
+                    drop(current);
+                    current = builder.build(position);
+                    active_position = position;
+                }
                 let tag = &block.tags[position];
                 let nuisance = [
                     theta[block.image[position][0]],
@@ -366,7 +370,7 @@ impl ComponentDefinition {
                         _ => {}
                     }
                 }
-                let active = &active[position];
+                let active = &current;
                 let a0 = tag.image.transform;
                 let transform = a0.mul(&delta.transform());
                 let context = ImageCtx {
@@ -1560,18 +1564,28 @@ impl ComponentProblem {
                             .map_or(0.0, |joint| theta[joint])
                     })
                     .collect();
-                let recipe_looks = active_looks(
-                    block,
+                let body = &self.bodies[block.body];
+                let mut recipe_jac = Jac::default();
+                let Some(first) = recipe.samples.first() else {
+                    continue;
+                };
+                let builder = ActiveLookBuilder::new(
                     family,
                     theta,
                     recipe,
                     &block.recipe_tags,
                     &recipe_coefficients,
                 );
-                let body = &self.bodies[block.body];
-                let mut recipe_jac = Jac::default();
+                let mut active_position = first.image as usize;
+                let mut current = builder.build(active_position);
                 for sample in &recipe.samples {
                     let position = sample.image as usize;
+                    if position != active_position {
+                        // Drop the previous image's template before evaluating the next.
+                        drop(current);
+                        current = builder.build(position);
+                        active_position = position;
+                    }
                     let tag = &block.recipe_tags[position];
                     let nuisance = block.recipe_nuisances[position];
                     let xi = body
@@ -1595,7 +1609,7 @@ impl ComponentProblem {
                             _ => {}
                         }
                     }
-                    let active = &recipe_looks[position];
+                    let active = &current;
                     let a0 = tag.image.transform;
                     let context = ImageCtx {
                         transform: a0.mul(&delta.transform()),
@@ -2052,67 +2066,80 @@ struct ActiveLook {
     tone_clamp: [ToneClamp; TONE_COEFS],
 }
 
-fn active_looks(
-    block: &RealizationBlock,
-    family: &FamilyBlock,
-    theta: &[f64],
-    problem: &Problem,
-    tags: &[HierImage],
-    coefficients: &[f64],
-) -> Vec<ActiveLook> {
-    let mut local = vec![0.0_f64; family.layout.total];
-    for (position, &coord) in family.look_coords.iter().enumerate() {
-        local[coord] = theta[family.start + position];
-    }
-    let base = family.layout.look(&local);
-    let firmware = firmware_offsets(block, family, theta);
-    tags.iter()
-        .enumerate()
-        .map(|(position, tag)| {
-            let offset = firmware
-                .iter()
-                .find(|(id, _)| *id == tag.firmware)
-                .map_or([0.0; 2], |(_, value)| *value);
-            let mut look = firmware_look(&base, offset);
-            let mut delta = Delta::default();
-            for term in &problem.terms[position] {
-                if let Some(layer) = term.component.layer() {
-                    let value = coefficients.get(term.index).copied().unwrap_or(0.0);
-                    delta.add(layer, term.feature, value * term.phi);
-                }
-            }
-            let tone_clamp = match look.tone.betas() {
-                Some(beta)
-                    if problem.terms[position].iter().any(|term| {
-                        term.component == looklab_model::realization::ResponseComponent::Tone
-                            && term.feature > 0
-                    }) =>
-                {
-                    crate::problem::response_tone_clamp(
-                        core::array::from_fn(|k| beta[k]),
-                        &problem.terms[position],
-                        coefficients,
-                    )
-                }
-                _ => [ToneClamp::Interior; TONE_COEFS],
-            };
-            let slopes = tone_slopes(&look);
-            look = delta.apply(&look).unwrap_or(look);
-            ActiveLook {
-                look,
-                slopes,
-                tone_clamp,
-            }
-        })
-        .collect()
+/// Per-realization preparation for evaluated Looks: the family base Look and the
+/// firmware offsets are built once, and [`Self::build`] realizes one image at a time.
+/// Callers keep only the template of the current image, so the workspace does not
+/// scale with the number of images.
+struct ActiveLookBuilder<'a> {
+    problem: &'a Problem,
+    tags: &'a [HierImage],
+    coefficients: &'a [f64],
+    base: Look,
+    firmware: Vec<(FirmwareId, [f64; 2])>,
 }
 
-fn firmware_offsets(
-    block: &RealizationBlock,
-    family: &FamilyBlock,
-    theta: &[f64],
-) -> Vec<(FirmwareId, [f64; 2])> {
-    let _ = block;
+impl<'a> ActiveLookBuilder<'a> {
+    fn new(
+        family: &FamilyBlock,
+        theta: &[f64],
+        problem: &'a Problem,
+        tags: &'a [HierImage],
+        coefficients: &'a [f64],
+    ) -> Self {
+        let mut local = vec![0.0_f64; family.layout.total];
+        for (position, &coord) in family.look_coords.iter().enumerate() {
+            local[coord] = theta[family.start + position];
+        }
+        Self {
+            problem,
+            tags,
+            coefficients,
+            base: family.layout.look(&local),
+            firmware: firmware_offsets(family, theta),
+        }
+    }
+
+    fn build(&self, position: usize) -> ActiveLook {
+        let tag = &self.tags[position];
+        let offset = self
+            .firmware
+            .iter()
+            .find(|(id, _)| *id == tag.firmware)
+            .map_or([0.0; 2], |(_, value)| *value);
+        let mut look = firmware_look(&self.base, offset);
+        let mut delta = Delta::default();
+        for term in &self.problem.terms[position] {
+            if let Some(layer) = term.component.layer() {
+                let value = self.coefficients.get(term.index).copied().unwrap_or(0.0);
+                delta.add(layer, term.feature, value * term.phi);
+            }
+        }
+        let tone_clamp = match look.tone.betas() {
+            Some(beta)
+                if self.problem.terms[position].iter().any(|term| {
+                    term.component == looklab_model::realization::ResponseComponent::Tone
+                        && term.feature > 0
+                }) =>
+            {
+                crate::problem::response_tone_clamp(
+                    core::array::from_fn(|k| beta[k]),
+                    &self.problem.terms[position],
+                    self.coefficients,
+                )
+            }
+            _ => [ToneClamp::Interior; TONE_COEFS],
+        };
+        let slopes = tone_slopes(&look);
+        look = delta.apply(&look).unwrap_or(look);
+        ActiveLook {
+            look,
+            slopes,
+            tone_clamp,
+        }
+    }
+}
+
+fn firmware_offsets(family: &FamilyBlock, theta: &[f64]) -> Vec<(FirmwareId, [f64; 2])> {
     family
         .firmware
         .iter()
