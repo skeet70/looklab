@@ -288,7 +288,7 @@ impl FrozenRows {
             &self.theta,
             &self.sigma,
             start,
-            &|| curvature,
+            curvature,
             &mut |mapped, penalty_gn, row| visitor(row.into_evaluated(mapped, penalty_gn)),
         )
     }
@@ -305,7 +305,7 @@ impl ComponentDefinition {
         theta: &[f64],
         sigma: &[f64],
         start: usize,
-        curvature: &dyn Fn() -> bool,
+        curvature: bool,
         visitor: &mut F,
     ) -> Option<()>
     where
@@ -338,7 +338,6 @@ impl ComponentDefinition {
             let mut jac = Jac::default();
             let mut mapped: Vec<Mapped> = Vec::new();
             for sample in block.problem.samples.iter().skip(local_start) {
-                let curvature = curvature();
                 let position = sample.image as usize;
                 let tag = &block.tags[position];
                 let nuisance = [
@@ -1204,7 +1203,7 @@ impl ComponentProblem {
 
     pub(super) fn objective(&self, theta: &[f64]) -> Option<f64> {
         let skip_recipe = self.recipe_unmoved(theta);
-        self.sweep_inner(theta, false, &|| false, skip_recipe, &mut |_, _| {})
+        self.sweep_inner(theta, false, skip_recipe, &mut |_, _| {})
             .map(|sweep| sweep.cost)
     }
 
@@ -1238,7 +1237,6 @@ impl ComponentProblem {
         let frozen = self.freeze_rows(theta);
         let raw_len = frozen.raw_len();
         let mut cache = row_cache::RowCache::new(cache_bytes, frozen.sample_count());
-        let wants_curvature = std::cell::Cell::new(cache.wants_more());
         let images: Vec<Vec<usize>> = self
             .realizations
             .iter()
@@ -1253,18 +1251,12 @@ impl ComponentProblem {
         let mut groups = row_groups::GroupAccumulator::new(&self.families, self.dim);
         let mut assembly_curvature_rows = 0;
         let sweep = self
-            .sweep_with_rows(
-                theta,
-                false,
-                &|| wants_curvature.get(),
-                &mut |row, curvature| {
-                    groups.push(&row);
-                    accumulator.push(&row, false);
-                    assembly_curvature_rows += usize::from(curvature.is_some());
-                    cache.push(row, curvature);
-                    wants_curvature.set(cache.wants_more());
-                },
-            )
+            .sweep_with_rows(theta, false, &mut |row, curvature| {
+                groups.push(&row);
+                accumulator.push(&row, false);
+                assembly_curvature_rows += usize::from(curvature.is_some());
+                cache.push(row, curvature);
+            })
             .ok_or(SolveFailure::Nonfinite)?;
         let Sweep {
             cost,
@@ -1323,42 +1315,36 @@ impl ComponentProblem {
     #[cfg(all(test, feature = "synth"))]
     fn sweep(&self, theta: &[f64], rows_wanted: bool, skip_recipe: bool) -> Option<Sweep> {
         if !rows_wanted {
-            return self.sweep_inner(theta, false, &|| false, skip_recipe, &mut |_, _| {});
+            return self.sweep_inner(theta, false, skip_recipe, &mut |_, _| {});
         }
         let mut rows: Vec<JointRow> = Vec::new();
         let mut row_curvatures: Vec<RowCurvature> = Vec::new();
-        let mut sweep =
-            self.sweep_with_rows(theta, skip_recipe, &|| true, &mut |row, curvature| {
-                rows.push(row);
-                if let Some(curvature) = curvature {
-                    row_curvatures.push(curvature);
-                }
-            })?;
+        let mut sweep = self.sweep_with_rows(theta, skip_recipe, &mut |row, curvature| {
+            rows.push(row);
+            if let Some(curvature) = curvature {
+                row_curvatures.push(curvature);
+            }
+        })?;
         sweep.rows = rows;
         sweep.row_curvatures = row_curvatures;
         Some(sweep)
     }
 
-    /// Summary sweep for the streaming passes: identical accumulation order to
-    /// [`Self::linearize_at`], but every evaluated row is moved to `visitor`
-    /// instead of being retained in the returned [`Sweep`]. Rows, `pairs` and the
-    /// operator summary are always retained; `curvature` only decides whether each
-    /// sample's analytic curvature payload is also computed and forwarded.
+    /// Validates every analytic row before a GN certificate can admit the state.
+    /// Cache retention decisions cannot bypass this admission check.
     pub(super) fn sweep_with_rows(
         &self,
         theta: &[f64],
         skip_recipe: bool,
-        curvature: &dyn Fn() -> bool,
         visitor: &mut dyn FnMut(JointRow, Option<RowCurvature>),
     ) -> Option<Sweep> {
-        self.sweep_inner(theta, true, curvature, skip_recipe, visitor)
+        self.sweep_inner(theta, true, skip_recipe, visitor)
     }
 
     fn sweep_inner(
         &self,
         theta: &[f64],
         rows_wanted: bool,
-        curvature: &dyn Fn() -> bool,
         skip_recipe: bool,
         visitor: &mut dyn FnMut(JointRow, Option<RowCurvature>),
     ) -> Option<Sweep> {
@@ -1509,7 +1495,7 @@ impl ComponentProblem {
             theta,
             &self.sigma,
             0,
-            &|| rows_wanted && curvature(),
+            rows_wanted,
             &mut |mapped, penalty_gn, row| {
                 let weight = row.sample_weight;
                 let squared = row.squared;
@@ -2245,11 +2231,86 @@ mod tests {
     use super::*;
     use crate::synth::{MultiBodyConfig, multi_body};
 
+    #[test]
+    fn cache_budget_preserves_tone_response_boundary_admissibility() {
+        let schema = looklab_schema::validate_control_schema(include_str!(
+            "../../../../data/bodies/fujifilm-x-t5.yaml"
+        ))
+        .expect("schema");
+        let sim = looklab_schema::SimKey::new("classic_chrome").expect("sim");
+        let mut model =
+            looklab_model::realization::ControlResponseModel::zeroed(&schema, 1, &sim, 1)
+                .expect("model");
+        let index = model
+            .controls
+            .iter()
+            .position(|control| !control.values.is_empty())
+            .expect("control");
+        model.controls = vec![model.controls.swap_remove(index)];
+        model.controls[0].values.truncate(1);
+        model.controls[0].affects = vec![looklab_model::realization::Affect::Tone];
+        model.wb.controls.clear();
+        model.exposure.modes.clear();
+        model.exposure.steps.clear();
+        let (component, mut theta) = fixture_with_rows_and_model(4, Some(model));
+        let controlled = component
+            .realizations
+            .iter()
+            .position(|block| !block.response.is_empty())
+            .expect("controlled realization");
+        let boundary_start: usize = component
+            .realizations
+            .iter()
+            .take(controlled)
+            .map(|block| block.problem.samples.len())
+            .sum();
+        let budgets = [0, 1, 256 * 1024, DERIVATIVE_CACHE_BYTES];
+        for budget in budgets {
+            let valid = component
+                .linearize_with_cache(&theta, budget)
+                .expect("valid response state");
+            if budget == 256 * 1024 {
+                let stats = valid.derivative_stats().expect("cache stats");
+                assert!(stats.cached_rows > 0 && stats.cached_rows < boundary_start);
+            }
+        }
+        let block = &component.realizations[controlled];
+        let family = &component.families[block.family];
+        let term = block.problem.terms[0]
+            .iter()
+            .find(|term| {
+                term.component == looklab_model::realization::ResponseComponent::Tone
+                    && term.feature == TONE_COEFS as u32
+            })
+            .expect("tone response");
+        assert_eq!(term.phi, 1.0);
+        let beta = crate::layout::softplus(
+            theta[family.look_joint[family.layout.tone_beta.end - 1] as usize],
+        );
+        theta[block.response[term.index]] = -beta;
+        assert!(component.objective(&theta).is_some());
+        let reference = component.linearize_retained(&theta).is_ok();
+        for budget in budgets {
+            assert_eq!(
+                component.linearize_with_cache(&theta, budget).is_ok(),
+                reference,
+                "cache budget {budget} changed analytic admissibility"
+            );
+        }
+    }
+
     fn fixture() -> (ComponentProblem, Vec<f64>) {
         fixture_with_rows(4)
     }
 
     fn fixture_with_rows(samples_per_image: usize) -> (ComponentProblem, Vec<f64>) {
+        fixture_with_rows_and_model(samples_per_image, None)
+    }
+
+    fn fixture_with_rows_and_model(
+        samples_per_image: usize,
+        model: Option<looklab_model::realization::ControlResponseModel>,
+    ) -> (ComponentProblem, Vec<f64>) {
         let data = multi_body(&MultiBodyConfig {
             seed: 0x51e2_0021,
             bodies: 3,
@@ -2261,7 +2322,23 @@ mod tests {
             firmware: 1,
             ..MultiBodyConfig::default()
         });
-        let input = data.body_data();
+        let mut input = data.body_data();
+        if let Some(model) = model {
+            let control = &model.controls[0];
+            let realization = input
+                .bodies
+                .last_mut()
+                .expect("body")
+                .realizations
+                .last_mut()
+                .expect("realization");
+            for tag in &mut realization.images {
+                tag.image
+                    .settings
+                    .set(control.key.clone(), control.values[0].value.clone());
+            }
+            realization.model = Some(model);
+        }
         let state_indices = super::super::state_indices(&input.bodies);
         let mut body_states: Vec<BodyState> = input.bodies.iter().map(BodyState::initial).collect();
         for (index, synth) in data.bodies.iter().enumerate() {
@@ -2450,9 +2527,9 @@ mod tests {
                             .collect::<Vec<_>>())
                         .collect::<Vec<_>>(),
                 );
+                assert_eq!(before.assembly_curvature_rows, before.native_rows);
                 if budget <= 1 {
                     assert_eq!(before.cached_rows, 0);
-                    assert_eq!(before.assembly_curvature_rows, 0);
                 } else if budget == 256 * 1024 {
                     assert!(before.cached_rows > 0 && before.cached_rows < before.native_rows);
                 } else {
