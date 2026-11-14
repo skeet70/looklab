@@ -17,8 +17,8 @@ use looklab_model::realization::Delta;
 use looklab_schema::LookId;
 
 use crate::fit::{
-    self, JointGroup, JointModel, JointModelParts, JointRow, SolveFailure, look_penalty_entries,
-    residual_prior_entries, response_penalty_entries,
+    self, JointGroup, JointModel, JointModelParts, JointRow, JointRowPenalty, SolveFailure,
+    look_penalty_entries, residual_prior_entries, response_penalty_entries,
 };
 use crate::layout::Layout;
 use crate::predict::{ColumnMap, ImageCtx, Jac, ToneClamp, evaluate_sample};
@@ -1155,6 +1155,19 @@ impl ComponentProblem {
                     gradient[*joint as usize] += contribution * term + penalty_term;
                 }
                 if rows_wanted {
+                    let gn_present = penalty_gn.iter().flatten().any(|value| *value != 0.0);
+                    let penalty = gn_present.then(|| {
+                        let mut values = Vec::with_capacity(
+                            mapped.len() * DOMAIN_AXES + JointRowPenalty::MATRIX,
+                        );
+                        for (_, _, _, axis) in &mapped {
+                            values.extend_from_slice(axis);
+                        }
+                        for row in &penalty_gn {
+                            values.extend_from_slice(row);
+                        }
+                        JointRowPenalty::from_flat(values, false, true)
+                    });
                     rows.push(JointRow {
                         columns: mapped
                             .iter()
@@ -1165,15 +1178,8 @@ impl ComponentProblem {
                         weight: contribution,
                         robust_terms: mapped.iter().map(|(_, _, term, _)| *term).collect(),
                         robust,
-                        axis_terms: mapped.iter().map(|(_, _, _, axis)| *axis).collect(),
-                        penalty: [[0.0_f64; DOMAIN_AXES]; DOMAIN_AXES],
-                        penalty_gn,
-                        layers: Vec::new(),
-                        layer_weights: Vec::new(),
-                        layer_slopes: Vec::new(),
-                        motion: [0.0; 3],
-                        tint: [0.0; 4],
-                        second: Box::new([0.0; 81]),
+                        penalty,
+                        second: None,
                     });
                     if let Some(curvature) = curvature {
                         row_curvatures.push(RowCurvature {
@@ -1497,7 +1503,7 @@ impl ComponentProblem {
                 (family.layout.lambda.start, family.layout.lambda.end),
             ];
             let entries = look_penalty_entries(&family.layout, &family.lambdas);
-            let mut in_group: Vec<(usize, [f64; 3], [f64; DOMAIN_AXES])> = Vec::new();
+            let mut in_group: Vec<(usize, [f64; 3], usize)> = Vec::new();
             for (local_start, local_end) in layers {
                 let positions: Vec<usize> = family
                     .look_coords
@@ -1513,23 +1519,29 @@ impl ComponentProblem {
                 let width = positions.len();
                 let mut matrix = vec![0.0_f64; width * width];
                 for data in rows {
+                    let penalty = data.penalty.as_ref();
+                    let gn = penalty.and_then(|penalty| penalty.gn());
                     in_group.clear();
                     for (index, (joint, derivative)) in data.columns.iter().enumerate() {
                         let joint = *joint as usize;
                         if joint >= start && joint < start + width {
-                            in_group.push((joint - start, *derivative, data.axis_terms[index]));
+                            in_group.push((joint - start, *derivative, index));
                         }
                     }
                     for left in &in_group {
                         for right in &in_group {
                             let mut curvature = 0.0;
-                            for (axis, left_axis) in left.2.iter().enumerate() {
-                                if *left_axis == 0.0 {
-                                    continue;
-                                }
-                                for (other, right_axis) in right.2.iter().enumerate() {
-                                    curvature +=
-                                        data.penalty_gn[axis][other] * left_axis * right_axis;
+                            if let (Some(gn), Some(payload)) = (gn, penalty) {
+                                let left_axis = payload.axis(left.2);
+                                let right_axis = payload.axis(right.2);
+                                for (axis, left_axis) in left_axis.iter().enumerate() {
+                                    if *left_axis == 0.0 {
+                                        continue;
+                                    }
+                                    for (other, right_axis) in right_axis.iter().enumerate() {
+                                        curvature +=
+                                            gn[axis * DOMAIN_AXES + other] * left_axis * right_axis;
+                                    }
                                 }
                             }
                             // The eliminated image and border blocks are the Schur complement of
@@ -1587,6 +1599,8 @@ impl ComponentProblem {
             for (_, range) in &family.firmware {
                 let mut matrix = vec![0.0_f64; 4];
                 for data in rows {
+                    let penalty = data.penalty.as_ref();
+                    let gn = penalty.and_then(|penalty| penalty.gn());
                     for left in 0..2 {
                         let Some(a) = data
                             .columns
@@ -1604,13 +1618,17 @@ impl ComponentProblem {
                                 continue;
                             };
                             let mut curvature = 0.0;
-                            for (axis, left_axis) in data.axis_terms[a].iter().enumerate() {
-                                if *left_axis == 0.0 {
-                                    continue;
-                                }
-                                for (other, right_axis) in data.axis_terms[b].iter().enumerate() {
-                                    curvature +=
-                                        data.penalty_gn[axis][other] * left_axis * right_axis;
+                            if let (Some(gn), Some(payload)) = (gn, penalty) {
+                                let left_axis = payload.axis(a);
+                                let right_axis = payload.axis(b);
+                                for (axis, left_axis) in left_axis.iter().enumerate() {
+                                    if *left_axis == 0.0 {
+                                        continue;
+                                    }
+                                    for (other, right_axis) in right_axis.iter().enumerate() {
+                                        curvature +=
+                                            gn[axis * DOMAIN_AXES + other] * left_axis * right_axis;
+                                    }
                                 }
                             }
                             matrix[left * 2 + right] += data.weight
