@@ -307,7 +307,7 @@ impl FrozenRows {
     }
 
     /// Owned operator visitor restricted to the canonical native suffix starting
-    /// at global sample `start`.
+    /// at global sample `start`; the callback cannot stop the visit.
     #[allow(dead_code)]
     pub(super) fn visit_from(
         &self,
@@ -315,14 +315,27 @@ impl FrozenRows {
         curvature: bool,
         visitor: &mut dyn FnMut(EvaluatedRow),
     ) -> Option<()> {
+        self.try_visit_from(start, curvature, &mut |row| {
+            visitor(row);
+            Some(())
+        })
+    }
+
+    /// [`Self::visit_from`] with a fallible callback: the visit stops at the
+    /// first callback failure and does not regenerate later suffix rows.
+    #[allow(dead_code)]
+    pub(super) fn try_visit_from(
+        &self,
+        start: usize,
+        curvature: bool,
+        visitor: &mut dyn FnMut(EvaluatedRow) -> Option<()>,
+    ) -> Option<()> {
         self.definition.visit_native(
             &self.theta,
             &self.sigma,
             start,
             &|| curvature,
-            &mut |mapped, penalty_gn, row| {
-                visitor(row.into_evaluated(mapped, penalty_gn));
-            },
+            &mut |mapped, penalty_gn, row| visitor(row.into_evaluated(mapped, penalty_gn)),
         )
     }
 }
@@ -339,7 +352,7 @@ impl ComponentDefinition {
         sigma: &[f64],
         start: usize,
         curvature: &dyn Fn() -> bool,
-        visitor: &mut dyn FnMut(&[Mapped], &PenaltyGn, NativeRow),
+        visitor: &mut dyn FnMut(&[Mapped], &PenaltyGn, NativeRow) -> Option<()>,
     ) -> Option<()> {
         let mut base = 0usize;
         for block in &self.realizations {
@@ -582,7 +595,7 @@ impl ComponentDefinition {
                         penalty_gradient,
                         curvature: row_curvature,
                     },
-                );
+                )?;
             }
             base += count;
         }
@@ -1452,6 +1465,7 @@ impl ComponentProblem {
                     let (joint_row, row_curvature) = row.into_row(mapped, penalty_gn);
                     visitor(joint_row, row_curvature);
                 }
+                Some(())
             },
         )?;
 
