@@ -156,7 +156,7 @@ fn subsample_images(images: &[FitImage], limit: usize) -> Vec<FitImage> {
             )
             .unwrap_or_else(|_| unreachable!("a subset of a valid sample set is valid"));
             let mut out = image.clone();
-            out.samples = samples;
+            out.samples = samples.into();
             if let Some(trust) = out.sample_trust.as_mut() {
                 trust.truncate(n);
             }
@@ -17410,7 +17410,7 @@ mod look_only_domain_tests {
         let samples = looklab_samples::SampleSet::new(header, in_rgb, out_rgb, density, flags)
             .expect("fixture samples");
         let mut image = image.clone();
-        image.samples = samples;
+        image.samples = samples.into();
         let rows = vec![RowModel {
             group: 0,
             model: None,
@@ -17695,7 +17695,8 @@ mod look_only_domain_tests {
         }
         header.n = in_rgb.len() as u32;
         image.samples = looklab_samples::SampleSet::new(header, in_rgb, out_rgb, density, flags)
-            .expect("fixture samples");
+            .expect("fixture samples")
+            .into();
     }
 
     #[test]

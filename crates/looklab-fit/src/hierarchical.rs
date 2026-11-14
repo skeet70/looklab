@@ -3405,12 +3405,12 @@ pub fn firmware_images(
         });
     }
     let groups = firmware_groups(firmware);
-    Ok(images
-        .iter()
+    Ok(per_image
+        .into_iter()
         .enumerate()
-        .map(|(index, _)| crate::epoch::ImageProjection {
+        .map(|(index, samples)| crate::epoch::ImageProjection {
             group: groups[&firmware[index]],
-            samples: per_image[index].clone(),
+            samples,
         })
         .collect())
 }
@@ -6262,7 +6262,8 @@ mod feasibility_trial_tests {
             image.samples.density_w().to_vec(),
             image.samples.flags().to_vec(),
         )
-        .expect("shifted samples");
+        .expect("shifted samples")
+        .into();
     }
 
     fn append_black_rows(image: &mut FitImage, count: usize) {
@@ -6278,8 +6279,9 @@ mod feasibility_trial_tests {
             flags.push(SampleFlags::NONE);
         }
         header.n = in_rgb.len() as u32;
-        image.samples =
-            SampleSet::new(header, in_rgb, out_rgb, density, flags).expect("fixture samples");
+        image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags)
+            .expect("fixture samples")
+            .into();
     }
 
     fn fixture(black_rows: usize, recipe_black_rows: usize) -> (HierInput, FirmwareId) {
@@ -7052,8 +7054,9 @@ mod feasibility_trial_tests {
             flags.push(SampleFlags::NONE);
         }
         header.n = in_rgb.len() as u32;
-        image.samples =
-            SampleSet::new(header, in_rgb, out_rgb, density, flags).expect("bright samples");
+        image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags)
+            .expect("bright samples")
+            .into();
     }
 
     /// Native rows in mode 0 and bright near-white recipe rows in mode 1.

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use std::sync::Arc;
+
 use looklab_color::ucs::Ucs;
 use looklab_color::{Mat3, RgbSpace};
 use looklab_model::realization::{ControlResponseModel, ResponseParamId, Settings};
@@ -127,7 +129,7 @@ impl StageImageWeights {
 
 #[derive(Clone, Debug)]
 pub struct FitImage {
-    pub samples: SampleSet,
+    pub samples: Arc<SampleSet>,
     pub transform: Mat3,
     pub exposure_hint: f64,
     pub trust_weight: f64,
@@ -146,7 +148,7 @@ pub struct FitImage {
 impl FitImage {
     pub fn new(samples: SampleSet, transform: Mat3) -> Self {
         Self {
-            samples,
+            samples: Arc::new(samples),
             transform,
             exposure_hint: 0.0,
             trust_weight: 1.0,
