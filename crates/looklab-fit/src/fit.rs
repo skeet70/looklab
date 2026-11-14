@@ -145,26 +145,26 @@ pub(crate) fn residual_pass(
     rows: HessianRows,
 ) -> PassOutput {
     let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
-    let mut builder = residual_active.then(|| {
-        residual_rows::Builder::new(problem, params, active, neutral_only, intents, rows)
-    });
-    let mut sink = |index: usize, sample: ResidualSample| {
-        if let Some(builder) = builder.as_mut() {
-            builder.push(index, sample);
-        }
+    let mut builder = residual_active
+        .then(|| residual_rows::Builder::new(problem, params, active, neutral_only, intents, rows));
+    let mut pass = {
+        let mut sink = |index: usize, sample: ResidualSample| {
+            if let Some(builder) = builder.as_mut() {
+                builder.push(index, sample);
+            }
+        };
+        problem.pass_with_residual_sink(
+            params,
+            active,
+            blocks,
+            want_residuals,
+            want_per_image,
+            neutral_only,
+            intents,
+            matches!(rows, HessianRows::All),
+            &mut sink,
+        )
     };
-    let mut pass = problem.pass_with_residual_sink(
-        params,
-        active,
-        blocks,
-        want_residuals,
-        want_per_image,
-        neutral_only,
-        intents,
-        matches!(rows, HessianRows::All),
-        &mut sink,
-    );
-    drop(sink);
     if let Some(builder) = builder
         && !pass.infeasible
         && pass.cost.is_finite()
@@ -208,15 +208,7 @@ impl<'a> ResidualSamples<'a> {
                 }
                 true
             }
-            Self::Ordinary(source) => {
-                let mut keep_visiting = true;
-                let visited = source.visit_residual(&mut |sample| {
-                    if keep_visiting {
-                        keep_visiting = visitor(sample);
-                    }
-                });
-                visited.is_ok() && keep_visiting
-            }
+            Self::Ordinary(source) => source.visit_residual(visitor).is_ok(),
             Self::Residual(source) => source.visit(visitor),
         }
     }
@@ -224,7 +216,7 @@ impl<'a> ResidualSamples<'a> {
     /// Original residual data diagonal, borrowed from a source that retained it.
     fn diagonal(&self) -> Cow<'_, [f64]> {
         match self {
-            Self::Slice(samples) => Cow::Owned(residual_diagonal(samples)),
+            Self::Slice(samples) => Cow::Owned(residual_diagonal(*samples)),
             Self::Ordinary(source) if !source.diagonal().is_empty() => {
                 Cow::Borrowed(source.diagonal())
             }
@@ -3084,7 +3076,7 @@ fn run_inner(
         .iter()
         .map(|block| block_penalty(&problem, block))
         .collect();
-    let final_pass = problem.pass(
+    let final_pass = problem.pass_summary(
         &params,
         ActiveColumns::ALL,
         &mut blocks,
@@ -3094,11 +3086,6 @@ fn run_inner(
         IntentFilter::All,
     );
     evaluations += 1;
-    // The final summary pass retains no residual contraction; release its derivative
-    // cache before the uncertainty pass charges the same shared allowance.
-    if let Some(source) = &final_pass.residual_source {
-        source.release_cache();
-    }
     let uncertainty_columns = ActiveColumns {
         response: problem.terms.iter().any(|terms| !terms.is_empty()),
         ..ActiveColumns::ALL
@@ -19217,7 +19204,7 @@ mod residual_stream_tests {
             false,
             false,
             IntentFilter::NativeOnly,
-            true,
+            false,
             true,
         );
         assert!(!reference.infeasible, "retained reference is infeasible");
@@ -19240,6 +19227,22 @@ mod residual_stream_tests {
                 0.0
             };
         }
+        drop(reference);
+        drop(blocks);
+        let mut blocks = stage_residual_blocks(&problem);
+        let reference = problem.pass_with_retained_rows(
+            &params,
+            ActiveColumns::ALL,
+            &mut blocks,
+            false,
+            false,
+            false,
+            IntentFilter::NativeOnly,
+            true,
+            true,
+        );
+        assert!(!reference.infeasible && reference.cost.is_finite());
+        let reference_mask = ResidualMask::from_samples(&reference.residual_samples);
         let reference_diagonal = residual_diagonal(&reference.residual_samples);
         let theta = params.theta[residual_range].to_vec();
         let hessian_scale =
@@ -19295,9 +19298,10 @@ mod residual_stream_tests {
             candidate_mask.free(),
             "{label} support mask"
         );
+        let candidate_diagonal = candidate_residuals.diagonal();
         assert_eq!(
             bits(&f.reference_diagonal),
-            bits(&candidate_residuals.diagonal()),
+            bits(&*candidate_diagonal),
             "{label} residual diagonal"
         );
         let reference_gradient =
@@ -19332,7 +19336,12 @@ mod residual_stream_tests {
             1e-2,
             f.hessian_scale,
             StepLimit::WholeStep,
-            &candidate_mask,
+            &*candidate_mask,
+        );
+        assert!(
+            candidate_step.iter().all(|value| value.is_finite())
+                && candidate_step.iter().any(|value| *value != 0.0),
+            "{label} residual step must be finite and nonzero"
         );
         assert_eq!(
             bits(&reference_step),
@@ -19362,6 +19371,11 @@ mod residual_stream_tests {
             &mut candidate_product,
             f.hessian_scale,
             identity,
+        );
+        assert!(
+            candidate_product.iter().all(|value| value.is_finite())
+                && candidate_product.iter().any(|value| *value != 0.0),
+            "{label} residual product must be finite and nonzero"
         );
         assert_eq!(
             bits(&reference_product),
@@ -19394,7 +19408,7 @@ mod residual_stream_tests {
     #[test]
     fn residual_operators_match_retained_reference_across_cache_budgets() {
         for budget in BUDGETS {
-            let f = fixture(budget);
+            let mut f = fixture(budget);
             let ordinary = ordinary_pass(&f);
             compare_operators(&f, &ordinary, "ordinary source");
             drop(ordinary);
@@ -19403,6 +19417,9 @@ mod residual_stream_tests {
             // Regeneration after releasing the derivative cache is frozen to the
             // pass's own definition and parameters.
             ResidualSamples::from_pass(&streamed).release_cache();
+            for value in &mut f.params.theta {
+                *value += 0.01;
+            }
             let mut regenerated = vec![0.0_f64; RESIDUAL_COEFS];
             let complete = ResidualSamples::from_pass(&streamed).visit(&mut |sample| {
                 add_residual_diagonal(sample, &mut regenerated);

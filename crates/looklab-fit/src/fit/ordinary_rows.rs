@@ -394,20 +394,19 @@ impl OrdinaryRows {
 
     pub(super) fn visit_residual(
         &self,
-        visitor: &mut dyn FnMut(&ResidualSample),
+        visitor: &mut dyn FnMut(&ResidualSample) -> bool,
     ) -> Result<(), SolveFailure> {
         let cache = self.cache.borrow();
-        let mut missing = false;
         let start = if let Some(cache) = cache.as_ref() {
             let complete = cache.rows.try_visit(&mut |row| {
                 self.cached_visit();
                 match &row.residual {
                     Some(sample) => visitor(sample),
-                    None => missing = true,
+                    None => false,
                 }
-                !missing
             });
             if !complete {
+                self.failure(AnalyticFailure::Nonfinite);
                 return Err(SolveFailure::Nonfinite);
             }
             cache.rows.len()
@@ -419,8 +418,11 @@ impl OrdinaryRows {
                 .residual
                 .as_ref()
                 .ok_or(AnalyticFailure::MissingPrediction)?;
-            visitor(sample);
-            Ok(())
+            if visitor(sample) {
+                Ok(())
+            } else {
+                Err(AnalyticFailure::Nonfinite)
+            }
         })
         .map_err(|_| SolveFailure::Nonfinite)
     }

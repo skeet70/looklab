@@ -510,6 +510,7 @@ pub(crate) struct FrozenRow {
 enum PassSink<'a> {
     Rows(&'a mut dyn FnMut(FrozenRow)),
     Residual(&'a mut dyn FnMut(usize, ResidualSample)),
+    Summary,
 }
 
 /// Immutable per-pass row configuration shared by the live summary and the frozen source.
@@ -1458,6 +1459,33 @@ impl Problem {
         );
     }
 
+    /// Accumulates objective, gradients and block matrices without retaining projections.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pass_summary(
+        &self,
+        params: &Params,
+        active: ActiveColumns,
+        blocks: &mut [BlockAcc],
+        want_residuals: bool,
+        want_per_image: bool,
+        neutral_only: bool,
+        intents: IntentFilter,
+    ) -> PassOutput {
+        self.pass_inner(
+            params,
+            active,
+            blocks,
+            want_residuals,
+            want_per_image,
+            neutral_only,
+            intents,
+            false,
+            false,
+            CurvatureMode::GaussNewton,
+            Some(PassSink::Summary),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn pass(
         &self,
@@ -1511,6 +1539,23 @@ impl Problem {
                     HessianRows::Retained
                 },
                 CurvatureMode::GaussNewton,
+            );
+        }
+        if blocks.iter().any(|block| block.kind == BlockKind::Residual) {
+            return crate::fit::residual_pass(
+                self,
+                params,
+                active,
+                blocks,
+                want_residuals,
+                want_per_image,
+                neutral_only,
+                intents,
+                if all_rows {
+                    HessianRows::All
+                } else {
+                    HessianRows::Retained
+                },
             );
         }
         self.pass_inner(
@@ -1802,7 +1847,7 @@ impl Problem {
                 curvature,
                 curvature_payload: matches!(curvature, CurvatureMode::Analytic),
                 retain_rows,
-                want_residual: wants_residual_block,
+                want_residual: wants_residual_block && !matches!(sink, Some(PassSink::Summary)),
                 needs_jacobian,
                 all_rows,
                 neutral_only,
@@ -2006,6 +2051,7 @@ impl Problem {
                         callback(index, residual);
                     }
                 }
+                Some(PassSink::Summary) => {}
                 None => {
                     if let Some(row) = evaluated.row {
                         output.coupled_rows.push(row);
@@ -2108,13 +2154,18 @@ impl FrozenProblemRows {
         curvature_payload: bool,
         visitor: &mut dyn FnMut(FrozenRow) -> Option<()>,
     ) -> Option<()> {
-        self.try_visit_evaluated(samples, true, curvature_payload, &mut |sample_index, evaluated| {
-            visitor(FrozenRow {
-                sample_index,
-                row: evaluated.row?,
-                residual: evaluated.residual_sample,
-            })
-        })
+        self.try_visit_evaluated(
+            samples,
+            true,
+            curvature_payload,
+            &mut |sample_index, evaluated| {
+                visitor(FrozenRow {
+                    sample_index,
+                    row: evaluated.row?,
+                    residual: evaluated.residual_sample,
+                })
+            },
+        )
     }
 
     pub fn try_visit_residual_samples(
@@ -2350,15 +2401,18 @@ mod tests {
         );
         let step = 1e-6;
         let mut barrier = vec![0.0_f64; layout.residual.len()];
-        for sample in &pass.residual_samples {
-            for (m, node) in sample.nodes.iter().enumerate() {
-                let weight = sample.weights[m];
-                for channel in 0..3 {
-                    barrier[*node as usize * 3 + channel] +=
-                        weight * sample.penalty_gradient[channel];
+        assert!(
+            crate::fit::ResidualSamples::from_pass(&pass).visit(&mut |sample| {
+                for (m, node) in sample.nodes.iter().enumerate() {
+                    let weight = sample.weights[m];
+                    for channel in 0..3 {
+                        barrier[*node as usize * 3 + channel] +=
+                            weight * sample.penalty_gradient[channel];
+                    }
                 }
-            }
-        }
+                true
+            })
+        );
         let mut checked = 0usize;
         let mut skipped = 0usize;
         let mut tiny = 0usize;
@@ -2676,15 +2730,18 @@ mod tests {
                 .cost
         };
         let mut barrier = vec![0.0_f64; layout.residual.len()];
-        for sample in &pass.residual_samples {
-            for (m, node) in sample.nodes.iter().enumerate() {
-                let weight = sample.weights[m];
-                for channel in 0..3 {
-                    barrier[*node as usize * 3 + channel] +=
-                        weight * sample.penalty_gradient[channel];
+        assert!(
+            crate::fit::ResidualSamples::from_pass(&pass).visit(&mut |sample| {
+                for (m, node) in sample.nodes.iter().enumerate() {
+                    let weight = sample.weights[m];
+                    for channel in 0..3 {
+                        barrier[*node as usize * 3 + channel] +=
+                            weight * sample.penalty_gradient[channel];
+                    }
                 }
-            }
-        }
+                true
+            })
+        );
         let peak = barrier
             .iter()
             .fold(0.0_f64, |peak, value| peak.max(value.abs()));

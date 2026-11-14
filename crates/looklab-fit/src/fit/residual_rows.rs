@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Frozen residual projection source: a bounded prefix cache followed by direct
-//! regeneration. Sample identities stay in their original selection order, and a
-//! failed regeneration stops the visit instead of dropping records.
+//! Residual-only projections share the active fit's derivative allowance.
 
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
 
 use looklab_model::basis::RESIDUAL_COEFS;
 
@@ -13,12 +10,10 @@ use crate::layout::Params;
 use crate::problem::{
     ActiveColumns, FrozenProblemRows, HessianRows, IntentFilter, Problem, ResidualSample,
 };
-use crate::row_cache::{DerivativeBudget, HeapBytes, RowCache};
+use crate::row_cache::{HeapBytes, RowCache};
 
 use super::{ResidualMask, add_residual_diagonal, add_residual_support};
 
-/// `ResidualSample` is entirely inline; only the cache directory and its blocks
-/// own heap storage.
 impl HeapBytes for ResidualSample {
     fn heap_bytes(&self) -> usize {
         0
@@ -53,14 +48,13 @@ impl Builder {
         intents: IntentFilter,
         rows: HessianRows,
     ) -> Self {
-        // The same upper bound the streamed pass uses for its selected IDs.
         let capacity = if matches!(rows, HessianRows::All) {
             problem.samples.len()
         } else {
             problem.hessian.len()
         };
         let frozen = problem.freeze_residual_rows(params, active, neutral_only, intents, rows);
-        let budget: Arc<DerivativeBudget> = problem.cache_budget();
+        let budget = problem.cache_budget();
         Self {
             frozen,
             samples: Vec::with_capacity(capacity),
@@ -70,8 +64,6 @@ impl Builder {
         }
     }
 
-    /// Cache admission is prefix-only; once the cache seals, later samples are
-    /// regenerated on visit.
     pub(super) fn push(&mut self, sample_index: usize, sample: ResidualSample) {
         add_residual_diagonal(&sample, &mut self.diagonal);
         add_residual_support(&sample, &mut self.support);
@@ -91,6 +83,7 @@ impl Builder {
         drop(support);
         let stats = Stats {
             rows: samples.len(),
+            cache_budget: cache.budget(),
             ..Stats::default()
         };
         ResidualRows {
@@ -163,12 +156,12 @@ impl ResidualRows {
         start: usize,
         visitor: &mut dyn FnMut(&ResidualSample) -> bool,
     ) -> bool {
-        let success = self
-            .frozen
-            .try_visit_residual_samples(&self.samples[start..], &mut |_, sample| {
-                self.regenerated_visit();
-                if visitor(&sample) { Some(()) } else { None }
-            });
+        let success =
+            self.frozen
+                .try_visit_residual_samples(&self.samples[start..], &mut |_, sample| {
+                    self.regenerated_visit();
+                    if visitor(&sample) { Some(()) } else { None }
+                });
         if success.is_some() {
             true
         } else {
