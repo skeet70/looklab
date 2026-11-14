@@ -12,6 +12,9 @@ use super::{
     AnalyticFailure, JointRow, JointRowAccumulator, JointRowSource, ResidualMask, SolveFailure,
 };
 
+type AnalyticVisitor<'a> =
+    dyn FnMut(&[(u32, f64)], f64, &SampleCurvature) -> Result<(), AnalyticFailure> + 'a;
+
 #[derive(PartialEq)]
 pub(super) struct Binding {
     pub(super) joint_of: Vec<u32>,
@@ -429,11 +432,7 @@ impl OrdinaryRows {
 
     pub(super) fn visit_analytic(
         &self,
-        visitor: &mut dyn FnMut(
-            &[(u32, f64)],
-            f64,
-            &SampleCurvature,
-        ) -> Result<(), AnalyticFailure>,
+        visitor: &mut AnalyticVisitor<'_>,
     ) -> Result<(), AnalyticFailure> {
         let cache = self.cache.borrow();
         let mut error = None;

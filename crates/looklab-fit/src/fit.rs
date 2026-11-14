@@ -107,12 +107,14 @@ pub(crate) fn streamed_pass(
     if !pass.infeasible && pass.cost.is_finite() {
         let frozen = problem.freeze_rows(
             params,
-            active,
             blocks,
-            neutral_only,
-            intents,
-            rows,
-            curvature,
+            crate::problem::FrozenRowRequest {
+                active,
+                neutral_only,
+                intents,
+                rows,
+                curvature,
+            },
         );
         pass.source = Some(Rc::new(ordinary_rows::OrdinaryRows::new(
             frozen,
@@ -127,11 +129,7 @@ pub(crate) fn streamed_pass(
     pass
 }
 
-/// Plain Gauss-Newton pass that streams residual linearization samples into the
-/// residual-only bounded cache instead of retaining them on [`PassOutput`].
-///
-/// `blocks` must include the residual block for the cache to carry anything; the
-/// arguments otherwise match [`streamed_pass`] without the curvature mode.
+/// Keeps residual projections under the coupled fit's shared byte allowance.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn residual_pass(
     problem: &Problem,
@@ -174,20 +172,14 @@ pub(crate) fn residual_pass(
     pass
 }
 
-/// Borrowed residual linearization samples from whichever bounded source a pass
-/// retained. Retaining reference passes still expose their owned slice.
 pub(crate) enum ResidualSamples<'a> {
     /// A retaining pass's owned samples (raw reference entry points and tests).
     Slice(&'a [ResidualSample]),
-    /// The streamed ordinary-row cache.
     Ordinary(&'a ordinary_rows::OrdinaryRows),
-    /// The residual-only bounded cache.
     Residual(&'a residual_rows::ResidualRows),
 }
 
 impl<'a> ResidualSamples<'a> {
-    /// Dispatches on the source the pass attached. A residual-only source takes
-    /// precedence over an ordinary source; a retaining pass falls back to its slice.
     pub(crate) fn from_pass(pass: &'a PassOutput) -> Self {
         match (pass.residual_source.as_deref(), pass.source.as_deref()) {
             (Some(source), _) => Self::Residual(source),
@@ -196,8 +188,7 @@ impl<'a> ResidualSamples<'a> {
         }
     }
 
-    /// Visits the samples in their original order. Returns `false` on an evaluator
-    /// or visitor failure; a source-backed visit never returns a partial success.
+    /// Preserves selected order and stops on the first evaluator or visitor failure.
     pub(crate) fn visit(&self, visitor: &mut dyn FnMut(&ResidualSample) -> bool) -> bool {
         match self {
             Self::Slice(samples) => {
@@ -213,10 +204,10 @@ impl<'a> ResidualSamples<'a> {
         }
     }
 
-    /// Original residual data diagonal, borrowed from a source that retained it.
+    /// Gauss-Newton diagonal, including domain-penalty curvature.
     fn diagonal(&self) -> Cow<'_, [f64]> {
         match self {
-            Self::Slice(samples) => Cow::Owned(residual_diagonal(*samples)),
+            Self::Slice(samples) => Cow::Owned(residual_diagonal(samples)),
             Self::Ordinary(source) if !source.diagonal().is_empty() => {
                 Cow::Borrowed(source.diagonal())
             }
@@ -225,8 +216,7 @@ impl<'a> ResidualSamples<'a> {
         }
     }
 
-    /// Support mask derived from the original per-sample support, never from the
-    /// penalty-inclusive diagonal.
+    /// Support is independent of the penalty-inclusive diagonal.
     fn mask(self) -> Cow<'a, ResidualMask> {
         match self {
             Self::Slice(samples) => Cow::Owned(ResidualMask::from_samples(samples)),
@@ -238,8 +228,7 @@ impl<'a> ResidualSamples<'a> {
         }
     }
 
-    /// Releases residual-only derivative storage once its final contraction is
-    /// complete. Ordinary and retaining sources are left untouched.
+    /// Release after the final contraction; later visits regenerate the captured state.
     pub(crate) fn release_cache(&self) {
         if let Self::Residual(source) = self {
             source.release_cache();
@@ -9894,18 +9883,17 @@ impl<'a> JointModel<'a> {
     pub(crate) fn apply_undamped_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
         out.fill(0.0);
         self.apply_rows_with(v, out, with_second);
-        if self.residual_count > 0 {
-            if self
+        if self.residual_count > 0
+            && self
                 .apply_residual_data(
                     &v[self.residual_start..self.residual_start + self.residual_count],
                     &mut out[self.residual_start..self.residual_start + self.residual_count],
                     false,
                 )
                 .is_err()
-            {
-                out.fill(f64::NAN);
-                return;
-            }
+        {
+            out.fill(f64::NAN);
+            return;
         }
         for (index, slot) in out.iter_mut().enumerate() {
             *slot += self.fixed[index] * v[index];
@@ -9955,18 +9943,17 @@ impl<'a> JointModel<'a> {
     pub(crate) fn apply_positive(&self, v: &[f64], out: &mut [f64]) {
         out.fill(0.0);
         self.apply_rows_positive(v, out);
-        if self.residual_count > 0 {
-            if self
+        if self.residual_count > 0
+            && self
                 .apply_residual_data(
                     &v[self.residual_start..self.residual_start + self.residual_count],
                     &mut out[self.residual_start..self.residual_start + self.residual_count],
                     true,
                 )
                 .is_err()
-            {
-                out.fill(f64::NAN);
-                return;
-            }
+        {
+            out.fill(f64::NAN);
+            return;
         }
         for (index, slot) in out.iter_mut().enumerate() {
             *slot += self.fixed[index] * v[index];
@@ -19218,8 +19205,6 @@ mod residual_stream_tests {
             "synthetic fixture has no free residual coordinates"
         );
         let residual_range = problem.layout.residual.clone();
-        // Nonzero free residual directions keep the step, curvature and prior terms
-        // discriminating; pinned coordinates stay at their production value of zero.
         for (index, free) in reference_mask.free().iter().enumerate() {
             params.theta[residual_range.start + index] = if *free {
                 0.05 + 0.01 * (index % 7) as f64
@@ -19301,7 +19286,7 @@ mod residual_stream_tests {
         let candidate_diagonal = candidate_residuals.diagonal();
         assert_eq!(
             bits(&f.reference_diagonal),
-            bits(&*candidate_diagonal),
+            bits(&candidate_diagonal),
             "{label} residual diagonal"
         );
         let reference_gradient =
@@ -19336,7 +19321,7 @@ mod residual_stream_tests {
             1e-2,
             f.hessian_scale,
             StepLimit::WholeStep,
-            &*candidate_mask,
+            &candidate_mask,
         );
         assert!(
             candidate_step.iter().all(|value| value.is_finite())
@@ -19414,8 +19399,7 @@ mod residual_stream_tests {
             drop(ordinary);
             let streamed = residual_only_pass(&f);
             compare_operators(&f, &streamed, "residual source");
-            // Regeneration after releasing the derivative cache is frozen to the
-            // pass's own definition and parameters.
+            // Caller mutation must not change the captured linearization.
             ResidualSamples::from_pass(&streamed).release_cache();
             for value in &mut f.params.theta {
                 *value += 0.01;

@@ -107,6 +107,15 @@ pub(crate) enum HessianRows {
     All,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FrozenRowRequest {
+    pub active: ActiveColumns,
+    pub neutral_only: bool,
+    pub intents: IntentFilter,
+    pub rows: HessianRows,
+    pub curvature: CurvatureMode,
+}
+
 pub(crate) struct Sample {
     pub rgb: [f64; 3],
     pub target: crate::predict::Target,
@@ -2079,12 +2088,8 @@ impl Problem {
     pub fn freeze_rows(
         &self,
         params: &Params,
-        active: ActiveColumns,
         blocks: &[BlockAcc],
-        neutral_only: bool,
-        intents: IntentFilter,
-        rows: HessianRows,
-        curvature: CurvatureMode,
+        request: FrozenRowRequest,
     ) -> FrozenProblemRows {
         let total = self.layout.total;
         let mut retained_columns = vec![false; total];
@@ -2099,12 +2104,8 @@ impl Problem {
         FrozenProblemRows {
             definition: Arc::clone(&self.definition),
             params: params.clone(),
-            active,
+            request,
             retained_columns,
-            neutral_only,
-            intents,
-            rows,
-            curvature,
             want_residual: blocks.iter().any(|block| block.kind == BlockKind::Residual),
         }
     }
@@ -2120,12 +2121,14 @@ impl Problem {
         FrozenProblemRows {
             definition: Arc::clone(&self.definition),
             params: params.clone(),
-            active,
+            request: FrozenRowRequest {
+                active,
+                neutral_only,
+                intents,
+                rows,
+                curvature: CurvatureMode::GaussNewton,
+            },
             retained_columns: Vec::new(),
-            neutral_only,
-            intents,
-            rows,
-            curvature: CurvatureMode::GaussNewton,
             want_residual: true,
         }
     }
@@ -2136,12 +2139,8 @@ impl Problem {
 pub(crate) struct FrozenProblemRows {
     definition: Arc<ProblemDefinition>,
     params: Params,
-    active: ActiveColumns,
+    request: FrozenRowRequest,
     retained_columns: Vec<bool>,
-    neutral_only: bool,
-    intents: IntentFilter,
-    rows: HessianRows,
-    curvature: CurvatureMode,
     want_residual: bool,
 }
 
@@ -2198,16 +2197,16 @@ impl FrozenProblemRows {
             slope,
             clip_slope,
             RowConfig {
-                active: self.active,
+                active: self.request.active,
                 retained_columns: self.retained_columns.as_slice(),
-                curvature: self.curvature,
+                curvature: self.request.curvature,
                 curvature_payload,
                 retain_rows,
                 want_residual: self.want_residual,
                 needs_jacobian: true,
-                all_rows: matches!(self.rows, HessianRows::All),
-                neutral_only: self.neutral_only,
-                intents: self.intents,
+                all_rows: matches!(self.request.rows, HessianRows::All),
+                neutral_only: self.request.neutral_only,
+                intents: self.request.intents,
                 want_objective: false,
             },
         );
