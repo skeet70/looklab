@@ -22,7 +22,6 @@ use crate::basis;
 use crate::layout::Layout;
 use crate::predict::{ClipGeometry, ColumnMap, ImageCtx, ResponseTerm, Target, ToneClamp};
 
-/// Layout block starts, so a term's base parameter is `start[layer] + local`.
 struct LayerBases {
     tone_c0: u32,
     /// `tone_beta.start` in slot 0, then tint `a`/`b`, then `g`/`r`/`λ`, then
@@ -30,17 +29,10 @@ struct LayerBases {
     start: [u32; 9],
 }
 
-/// Span of one active term's extra response pairs in
-/// [`SampleData::response_pairs`].
-///
-/// `len` is a `u32`, not a narrow per-term count, so an arbitrary number of
-/// response controls may match one term. The span index stored in [`Active`]
-/// is a `u16` because there is one descriptor per active term and the active
-/// count is bounded by the basis constants.
 #[derive(Clone, Copy, Default)]
 struct ResponseSpan {
-    start: u32,
-    len: u32,
+    start: usize,
+    len: usize,
 }
 
 const LAYER_MASK: u8 = 0x0f;
@@ -50,18 +42,12 @@ const FLAVOR_TONE_C0: u8 = 1;
 const FLAVOR_TONE_BETA: u8 = 2;
 const FLAVOR_TINT_A: u8 = 3;
 const FLAVOR_TINT_B: u8 = 4;
+const NO_RESPONSE: u16 = u16::MAX;
 
-/// One active term, packed to 16 bytes.
+/// Layer-wide scalar state and response pairs live in [`SampleData`].
 ///
-/// Everything that repeats across terms lives in [`SampleData`]: layer bases,
-/// tone/tint slopes and second derivatives, and the pooled response pairs. The
-/// term keeps only its coefficient weight, logical `local`, the start of its
-/// `∂l/∂c` rows, its kind (layer and flavor) and its response span index.
-///
-/// `dx` is a `u16` because the per-sample row count is bounded by the basis
-/// constants (see [`push_active`]); `local` is a `u16` because the largest
-/// colour-layer coefficient count is `GRL_COEFS = 780`; `response` indexes the
-/// per-term [`ResponseSpan`] records, whose count is the active-term count.
+/// At most 479 derivative rows and 437 response descriptors fit in `u16`.
+/// Residual coefficient indices reach 14,738, beyond the 780 colour coefficients.
 #[repr(C)]
 struct Active {
     weight: f64,
@@ -70,9 +56,7 @@ struct Active {
     /// First row of the term's `∂l/∂c` span in [`SampleData::dx`]; the span's
     /// first layer and length follow from `kind`.
     dx: u16,
-    /// Index of the term's [`ResponseSpan`].
     response: u16,
-    /// `layer | flavor << FLAVOR_SHIFT`.
     kind: u8,
 }
 
@@ -84,7 +68,7 @@ impl Active {
             weight,
             local: local as u16,
             dx: 0,
-            response: 0,
+            response: NO_RESPONSE,
             kind: layer | (flavor << FLAVOR_SHIFT),
         }
     }
@@ -127,8 +111,11 @@ impl Active {
         pairs: &'a [(u32, f64)],
         responses: &[ResponseSpan],
     ) -> &'a [(u32, f64)] {
+        if self.response == NO_RESPONSE {
+            return &[];
+        }
         let span = responses[self.response as usize];
-        &pairs[span.start as usize..(span.start + span.len) as usize]
+        &pairs[span.start..span.start + span.len]
     }
 
     /// `(parameter, derivative)` pairs in accumulation order.
@@ -217,9 +204,8 @@ struct SampleData {
     active: Vec<Active>,
     /// Stored `∂l/∂c` rows of the active terms, indexed by [`Active::dx`].
     dx: Vec<[f64; 3]>,
-    /// Pooled extra `(parameter, derivative)` pairs, one run per active term.
+    /// Extra pairs and spans exist only for response-augmented terms.
     response_pairs: Vec<(u32, f64)>,
-    /// One span into [`Self::response_pairs`] per active term.
     responses: Vec<ResponseSpan>,
     bases: LayerBases,
     /// `dβ_k/dη_k` for the tone spline.
@@ -1413,7 +1399,7 @@ fn response_params(
     response_start: usize,
     pairs: &mut Vec<(u32, f64)>,
 ) -> ResponseSpan {
-    let start = pairs.len() as u32;
+    let start = pairs.len();
     let layer = active.layer();
     let local = active.local as u32;
     for term in terms {
@@ -1462,18 +1448,10 @@ fn response_params(
     }
     ResponseSpan {
         start,
-        len: pairs.len() as u32 - start,
+        len: pairs.len() - start,
     }
 }
 
-/// Append `term` with `rows` as its stored `∂l/∂c` rows.
-///
-/// `dx` stays a `u16`: the row count is at most `3 * tone_terms + tint_terms +
-/// colour_terms + residual_terms`, where `tone_terms <= 1 + TONE_COEFS = 21`,
-/// `tint_terms = 8`, `colour_terms = 3 * (4 + 4 * 4 * 3 + 4 * CORE_TERMS) = 216`
-/// and `residual_terms = 64 * 3 = 192`, so at most 479 rows. `responses` holds
-/// one record per active term, and the active count is at most `21 + 8 + 216 +
-/// 192 = 437`, so its index also stays a `u16`.
 fn push_active(
     active: &mut Vec<Active>,
     dx: &mut Vec<[f64; 3]>,
@@ -1483,9 +1461,11 @@ fn push_active(
     response: ResponseSpan,
 ) {
     term.dx = dx.len() as u16;
-    term.response = responses.len() as u16;
+    if response.len != 0 {
+        term.response = responses.len() as u16;
+        responses.push(response);
+    }
     dx.extend_from_slice(rows);
-    responses.push(response);
     active.push(term);
 }
 
@@ -1522,8 +1502,7 @@ fn layer_build(
         Vec::with_capacity(tone_terms + tint_terms + colour_terms + residual_terms);
     let mut dx_rows: Vec<[f64; 3]> =
         Vec::with_capacity(3 * tone_terms + tint_terms + colour_terms + residual_terms);
-    let mut responses: Vec<ResponseSpan> =
-        Vec::with_capacity(tone_terms + tint_terms + colour_terms + residual_terms);
+    let mut responses: Vec<ResponseSpan> = Vec::new();
     let mut response_pairs: Vec<(u32, f64)> = Vec::new();
     let mut bases = LayerBases {
         tone_c0: layout.tone_c0 as u32,
@@ -2076,7 +2055,7 @@ fn layer_build(
                 weight,
             );
             let response = ResponseSpan {
-                start: response_pairs.len() as u32,
+                start: response_pairs.len(),
                 len: 0,
             };
             push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
