@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use std::sync::Arc;
+
 use looklab_color::ucs::Ucs;
 use looklab_color::{Mat3, RgbSpace};
 use looklab_model::realization::{ControlResponseModel, ResponseParamId, Settings};
@@ -16,6 +18,8 @@ pub enum FitError {
     NoSamples,
     #[error("held-out model error has no evidence")]
     NoModelErrorEvidence,
+    #[error("held-out model error could not be estimated")]
+    ModelErrorFailed,
     #[error(
         "probe {}: non-finite covariance, sigma, bias or pre-clip value",
         .probe.as_str()
@@ -125,7 +129,7 @@ impl StageImageWeights {
 
 #[derive(Clone, Debug)]
 pub struct FitImage {
-    pub samples: SampleSet,
+    pub samples: Arc<SampleSet>,
     pub transform: Mat3,
     pub exposure_hint: f64,
     pub trust_weight: f64,
@@ -144,7 +148,7 @@ pub struct FitImage {
 impl FitImage {
     pub fn new(samples: SampleSet, transform: Mat3) -> Self {
         Self {
-            samples,
+            samples: Arc::new(samples),
             transform,
             exposure_hint: 0.0,
             trust_weight: 1.0,
@@ -529,6 +533,20 @@ pub struct FitState {
     /// Accepted-state objective samples from the final stage.
     #[serde(default)]
     pub plateau: PlateauHistory,
+}
+
+/// Opaque state the final refinement carries between visits and across resumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FinalStageState {
+    /// Trust radius of the analytic step model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_radius: Option<crate::TrustRadius>,
+    /// Trust radius of the positive step model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positive_trust_radius: Option<crate::TrustRadius>,
+    /// Gradient norm the relative inner tolerance is measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_reference: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

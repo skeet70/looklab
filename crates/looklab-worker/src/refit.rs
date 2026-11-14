@@ -29,7 +29,7 @@ pub struct StoredProbe {
     /// The pre-clip value was identified in the fit that published this version.
     #[serde(default)]
     pub pre_clip_identified: bool,
-    /// The four support tests as the fit decided them.
+    /// The support causes as the fit decided them.
     #[serde(default)]
     pub support: ProbeSupport,
 }

@@ -3,19 +3,13 @@
 
 use looklab_model::ProbeId;
 use looklab_trust::{
-    GateInput, GateReference, GatedUnion, ProbeEstimate, ProbePrediction, RootObservation,
-    SupportThresholds, TrustParams, VersionProbes, Violation, convert_exposure_gauge,
-    exposure_gauge_excluded, gate_release,
+    GateInput, GateReference, GatedUnion, ProbeEstimate, ProbeSupport, RootObservation,
+    TrustParams, VersionProbes, Violation, convert_exposure_gauge, exposure_gauge_excluded,
+    gate_release,
 };
 
-const THRESHOLDS: SupportThresholds = SupportThresholds {
-    sigma: 1.5,
-    sigma_exit: 1.65,
-    bias_fraction: 0.33,
-    bias_exit_factor: 1.1,
-    density_floor: 0.5,
-    min_clusters: 3,
-};
+/// Published post-clip σ enter threshold, used only to keep fixture flags consistent.
+const SUPPORT_SIGMA: f64 = 1.5;
 
 const PREVIOUS_FLOOR: f64 = 0.75;
 const PREVIOUS_CEILING: f64 = 2.0;
@@ -28,57 +22,58 @@ enum Cause {
     Density,
     Clusters,
     Bias,
+    Evidence,
+}
+
+fn supported_flags() -> ProbeSupport {
+    ProbeSupport {
+        sigma: true,
+        density: true,
+        clusters: true,
+        bias: true,
+        evidence: true,
+    }
 }
 
 fn probe(id: usize, jab: [f64; 3], sigma: f64) -> ProbeEstimate {
-    let prediction = ProbePrediction {
+    ProbeEstimate {
         id: ProbeId::new(format!("p{id}")),
         pre_clip: jab,
         sigma_pre_clip: sigma,
         post_clip: jab,
         sigma_post_clip: sigma,
         bias_de: 0.0,
-        density: 10.0,
-        clusters: 5,
+        support: ProbeSupport {
+            sigma: sigma <= SUPPORT_SIGMA,
+            ..supported_flags()
+        },
         pre_clip_identified: true,
-    };
-    ProbeEstimate::new(prediction, None, &THRESHOLDS)
+    }
 }
 
 fn with_sigma(probe: &ProbeEstimate, sigma: f64) -> ProbeEstimate {
-    let prediction = ProbePrediction {
-        id: probe.id.clone(),
-        pre_clip: probe.pre_clip,
-        sigma_pre_clip: probe.sigma_pre_clip,
-        post_clip: probe.post_clip,
-        sigma_post_clip: sigma,
-        bias_de: probe.bias_de,
-        density: 10.0,
-        clusters: 5,
-        pre_clip_identified: probe.pre_clip_identified,
-    };
-    ProbeEstimate::new(prediction, None, &THRESHOLDS)
+    let mut estimate = probe.clone();
+    estimate.sigma_post_clip = sigma;
+    estimate.support.sigma = sigma <= SUPPORT_SIGMA;
+    estimate
 }
 
 fn unsupported(probe: &ProbeEstimate, cause: Cause) -> ProbeEstimate {
-    let mut prediction = ProbePrediction {
-        id: probe.id.clone(),
-        pre_clip: probe.pre_clip,
-        sigma_pre_clip: probe.sigma_pre_clip,
-        post_clip: probe.post_clip,
-        sigma_post_clip: probe.sigma_post_clip,
-        bias_de: probe.bias_de,
-        density: 10.0,
-        clusters: 5,
-        pre_clip_identified: true,
-    };
+    let mut estimate = probe.clone();
     match cause {
-        Cause::Sigma => prediction.sigma_post_clip = 2.0,
-        Cause::Density => prediction.density = 0.0,
-        Cause::Clusters => prediction.clusters = 0,
-        Cause::Bias => prediction.bias_de = 1.0,
+        Cause::Sigma => {
+            estimate.sigma_post_clip = 2.0;
+            estimate.support.sigma = false;
+        }
+        Cause::Density => estimate.support.density = false,
+        Cause::Clusters => estimate.support.clusters = false,
+        Cause::Bias => {
+            estimate.bias_de = 1.0;
+            estimate.support.bias = false;
+        }
+        Cause::Evidence => estimate.support.evidence = false,
     }
-    ProbeEstimate::new(prediction, None, &THRESHOLDS)
+    estimate
 }
 
 fn observation(id: usize, jab: [f64; 3]) -> RootObservation {
@@ -98,7 +93,7 @@ fn gate_params() -> TrustParams {
         gate_over_bound_fraction: 0.02,
         gate_p95_ratio: 1.0,
         gate_support_margin: 0.1,
-        support_sigma_exit: THRESHOLDS.sigma_exit,
+        support_sigma_exit: 1.65,
         ..TrustParams::default()
     }
 }
@@ -392,6 +387,31 @@ fn a_sigma_jump_that_loses_support_fails() {
 }
 
 #[test]
+fn a_legacy_support_record_without_evidence_stays_supported() {
+    let mut value = serde_json::to_value(probe(50, [50.0, 0.0, 0.0], 0.2)).expect("probe json");
+    value["support"]
+        .as_object_mut()
+        .expect("support object")
+        .remove("evidence");
+    let legacy: ProbeEstimate = serde_json::from_value(value).expect("legacy probe");
+    assert!(legacy.support.evidence);
+    assert!(legacy.supported());
+
+    let mut input = baseline();
+    input.candidate.probes[50] = with_sigma(&input.candidate.probes[50], 2.8);
+    input.previous.probes[50] = legacy.clone();
+    input.anchor.probes[50] = legacy;
+    let report = gate_release(&TrustParams::default(), &input);
+
+    assert_eq!(report.supported_regressions, vec![ProbeId::new("p50")]);
+    assert!(report.coverage_changes.is_empty());
+    assert!(violations_contain(&report, |violation| matches!(
+        violation,
+        Violation::SupportedToUnsupported { probe, .. } if probe == &ProbeId::new("p50")
+    )));
+}
+
+#[test]
 fn a_probe_supported_only_in_the_anchor_still_fails_when_it_loses_support() {
     let mut input = baseline();
     input.previous.probes[50] = with_sigma(&input.previous.probes[50], 2.0);
@@ -449,48 +469,21 @@ fn sigma_jitter_at_the_support_threshold_passes() {
 }
 
 #[test]
-fn support_hysteresis_keeps_a_probe_through_the_exit_threshold() {
-    let previous = probe(50, [50.0, 0.0, 0.0], 1.4);
-    let prediction = ProbePrediction {
-        id: ProbeId::new("p50"),
-        pre_clip: [50.0, 0.0, 0.0],
-        sigma_pre_clip: 1.6,
-        post_clip: [50.0, 0.0, 0.0],
-        sigma_post_clip: 1.6,
-        bias_de: 0.0,
-        density: 10.0,
-        clusters: 5,
-        pre_clip_identified: true,
-    };
+fn an_evidence_only_support_loss_is_a_coverage_change() {
+    let mut input = baseline();
+    input.candidate.probes[50] = unsupported(&input.candidate.probes[50], Cause::Evidence);
+    let report = gate_release(&TrustParams::default(), &input);
 
-    let held = ProbeEstimate::new(prediction.clone(), Some(&previous), &THRESHOLDS);
-    let fresh = ProbeEstimate::new(prediction, None, &THRESHOLDS);
-    assert!(held.supported());
-    assert!(!fresh.supported());
-    assert!(!fresh.support.sigma);
-    assert!(fresh.support.density);
-}
-
-#[test]
-fn bias_hysteresis_holds_a_supported_probe_past_the_enter_threshold() {
-    let previous = probe(50, [50.0, 0.0, 0.0], 0.2);
-    let prediction = ProbePrediction {
-        id: ProbeId::new("p50"),
-        pre_clip: [50.0, 0.0, 0.0],
-        sigma_pre_clip: 0.2,
-        post_clip: [50.0, 0.0, 0.0],
-        sigma_post_clip: 0.2,
-        bias_de: 0.52,
-        density: 10.0,
-        clusters: 5,
-        pre_clip_identified: true,
-    };
-
-    let held = ProbeEstimate::new(prediction.clone(), Some(&previous), &THRESHOLDS);
-    let fresh = ProbeEstimate::new(prediction, None, &THRESHOLDS);
-    assert!(held.supported());
-    assert!(!fresh.supported());
-    assert!(fresh.support.sigma);
+    assert!(!input.candidate.probes[50].supported());
+    assert!(input.candidate.probes[50].support.sigma);
+    assert_eq!(report.coverage_changes, vec![ProbeId::new("p50")]);
+    assert!(report.supported_regressions.is_empty());
+    assert!(!violations_contain(&report, |violation| matches!(
+        violation,
+        Violation::SupportedToUnsupported { .. }
+    )));
+    assert!(report.drift_previous.pass);
+    assert!(report.passed, "{:?}", report.violations);
 }
 
 #[test]
@@ -524,7 +517,13 @@ fn a_bias_only_support_loss_is_a_coverage_change() {
 
 #[test]
 fn the_sticky_union_keeps_every_lost_probe_gated_until_re_anchor() {
-    for cause in [Cause::Sigma, Cause::Density, Cause::Clusters, Cause::Bias] {
+    for cause in [
+        Cause::Sigma,
+        Cause::Density,
+        Cause::Clusters,
+        Cause::Bias,
+        Cause::Evidence,
+    ] {
         let mut input = baseline();
         let supported = input.previous.probes[50].clone();
         let mut history = VersionProbes::default();

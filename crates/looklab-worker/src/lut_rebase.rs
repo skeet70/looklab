@@ -1707,6 +1707,7 @@ pub(crate) fn document_probes(document: &LookDocument) -> VersionProbes {
                     density: supported,
                     clusters: supported,
                     bias: supported,
+                    evidence: supported,
                 },
                 pre_clip_identified: render_feasible
                     && identified

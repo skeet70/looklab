@@ -37,9 +37,10 @@ use looklab_schema::{
     IdentityResolutionRef, ImageRef, LookId, MatchParams, MatchParamsFormat,
     MatchRealizationParams, MatchStage, MatchTransform, ModelReportId, ModelSubject,
     ModelVersionId, PendingGeneration, ProbeSetId, ProfileId, ProjectionUse,
-    PublishedSchemaSnapshot, PublishedTargetId, QualificationCapability, RealizationStatus,
-    RealizationVersion, SafetyCheck, ScopeKey, Sha256Hex, StandingRef, SubjectKey, TargetBasis,
-    TargetEligibility, TargetEligibilityStatus, TargetVersion, WbModeKey, WbModeOffset,
+    PublishedSchemaSnapshot, PublishedTargetId, QualificationCapability, RealizationRevisionId,
+    RealizationStatus, RealizationVersion, SafetyCheck, ScopeKey, Sha256Hex, StandingRef,
+    SubjectKey, TargetBasis, TargetEligibility, TargetEligibilityStatus, TargetVersion, WbModeKey,
+    WbModeOffset,
 };
 use looklab_server::admin::{self, ManifestArtifact};
 use looklab_server::model_store::{
@@ -66,7 +67,8 @@ use crate::db::{self, ImageOutcome};
 use crate::error::{Result, WorkerError};
 use crate::jobs::{JobId, JobKind, JobOwnership, JobPayload};
 use crate::model_assessment::diagnostics::{
-    CameraLocalDiagnostics, DIAGNOSTIC_FORMAT, DiagnosticBudget, DiagnosticProbe, DiagnosticSource,
+    CameraLocalDiagnostics, DIAGNOSTIC_FIT_FORMAT, DIAGNOSTIC_FORMAT, DiagnosticBudget,
+    DiagnosticProbe, DiagnosticSource,
 };
 use crate::pool::{EvidenceRole, EvidenceScope, LookPool, PoolImage};
 use crate::refit::{GaugeConvention, LOOK_ARTIFACT, RefitOutcome, ReleaseRecord, StoredProbe};
@@ -3266,6 +3268,105 @@ async fn fit_component(
     Ok((outcomes, touched))
 }
 
+/// Whether a stored diagnostic fingerprint matches the inputs of this fit.
+fn diagnostic_unchanged(stored: Option<&str>, computed: &str) -> bool {
+    stored == Some(computed)
+}
+
+/// Digest of a diagnostic fit's inputs, on top of the subject fingerprint.
+fn diagnostic_digest(
+    base: &str,
+    input: &str,
+    options: &str,
+    snapshot_version: u64,
+    transform: Option<&[u8]>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update(DIAGNOSTIC_FIT_FORMAT.as_bytes());
+    hasher.update(snapshot_version.to_le_bytes());
+    hasher.update(input.as_bytes());
+    hasher.update([0]);
+    hasher.update(options.as_bytes());
+    hasher.update([0]);
+    match transform {
+        Some(bytes) => {
+            hasher.update([1]);
+            hasher.update(Sha256::digest(bytes));
+        }
+        None => hasher.update([0]),
+    }
+    db::hex(&hasher.finalize())
+}
+
+/// Identity of a diagnostic fit's inputs. The subject fingerprint covers the
+/// experimental pool that shapes the stored record; the debug forms cover
+/// exactly what the deterministic fit consumes.
+#[allow(clippy::too_many_arguments)]
+fn diagnostic_fingerprint(
+    subject: &SubjectKey,
+    pool: &LookPool,
+    target: &FamilyTargetId,
+    input: &HierInput,
+    options: &HierOptions,
+    member: &ScopeMember,
+    transform: Option<&[u8]>,
+    snapshot_version: u64,
+) -> Result<String> {
+    let mut partitions = BTreeMap::new();
+    partitions.insert(
+        (member.body.clone(), member.realization.clone()),
+        partition_pool(pool, subject)?,
+    );
+    let base = subject_fingerprint(
+        subject,
+        std::slice::from_ref(pool),
+        &RootData::default(),
+        target,
+        &options.fit,
+        &partitions,
+        &FitQualification::default(),
+    )?;
+    Ok(diagnostic_digest(
+        &base,
+        &format!("{input:?}"),
+        &format!("{options:?}"),
+        snapshot_version,
+        transform,
+    ))
+}
+
+/// Fingerprint of the latest stored diagnostic for `subject`, when it has one.
+async fn stored_diagnostic_fingerprint(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    subject: &SubjectKey,
+) -> Result<Option<String>> {
+    let mut conn = db_pool.acquire().await?;
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM model_realization_revisions
+         WHERE subject_key = ? AND status = 'diagnostic'
+         ORDER BY version DESC LIMIT 1",
+    )
+    .bind(subject.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let Ok(id) = RealizationRevisionId::new(id) else {
+        return Ok(None);
+    };
+    let Some(revision) = model_store::realization_revision(&mut conn, &id).await? else {
+        return Ok(None);
+    };
+    drop(conn);
+    match crate::model_assessment::diagnostics::load(db_pool, config, &revision).await {
+        Ok(Some(diagnostics)) => Ok(diagnostics.fingerprint),
+        _ => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fit_diagnostic(
     db_pool: &SqlitePool,
@@ -3390,6 +3491,29 @@ async fn fit_diagnostic(
         Vec::new(),
         BodyPin::Free,
     );
+    // A body without a transform file is reported elsewhere; the diagnostic
+    // fingerprint must not turn it into a job failure.
+    let transform = TransformDir::new(&config.transforms)
+        .snapshot(&member.body)
+        .ok();
+    let fingerprint = diagnostic_fingerprint(
+        &subject,
+        &pool,
+        &target,
+        &input,
+        &options,
+        member,
+        transform.as_deref(),
+        snapshot_version,
+    )?;
+    if diagnostic_unchanged(
+        stored_diagnostic_fingerprint(db_pool, config, &subject)
+            .await?
+            .as_deref(),
+        &fingerprint,
+    ) {
+        return Ok(None);
+    }
     let fit = match fit_hierarchical(&input, &options) {
         Ok(fit) => fit,
         Err(looklab_fit::FitError::NoImages | looklab_fit::FitError::NoModelErrorEvidence) => {
@@ -3536,6 +3660,7 @@ async fn fit_diagnostic(
             sweeps: fit.diagnostics.outer_iterations,
             converged: fit.diagnostics.converged,
         },
+        fingerprint: Some(fingerprint),
     };
     let mut artifacts = vec![
         look_binding,
@@ -7144,7 +7269,7 @@ fn look_document(
     let mut sigma = Vec::with_capacity(count);
     let mut sigma_post = Vec::with_capacity(count);
     let mut pre_reliable = Vec::with_capacity(count);
-    let mut support = Vec::with_capacity(count);
+    let support = published_support(&family.look, &family.probes);
     let mut density = Vec::with_capacity(count);
     for probe in &family.probes.probes {
         for row in &probe.covariance {
@@ -7157,7 +7282,6 @@ fn look_document(
         sigma.push(probe.sigma_de);
         sigma_post.push(probe.post_sigma_de);
         pre_reliable.push(if probe.pre_clip_reliable { 1.0 } else { 0.0 });
-        support.push(if probe.supported { 1.0 } else { 0.0 });
         density.push(probe.density);
     }
     document = document.with_uncertainty(UncertaintyData {
@@ -7187,6 +7311,26 @@ fn probe_xyz() -> BTreeMap<ProbeId, looklab_color::Xyz> {
         .collect()
 }
 
+/// Published support bits. A probe outside the Look's renderable domain never publishes support.
+fn published_support(look: &Look, probes: &ProbeUncertainty) -> Vec<f64> {
+    let xyz = probe_xyz();
+    probes
+        .ids
+        .iter()
+        .zip(&probes.probes)
+        .map(|(id, probe)| {
+            let feasible = xyz
+                .get(id)
+                .is_some_and(|xyz| checked_appearance(look, *xyz).is_ok());
+            if feasible && probe.supported {
+                1.0
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 fn clear_family_support(family: &mut looklab_fit::hierarchical::FamilyParameters) {
     for probe in &mut family.probes.probes {
         probe.supported = false;
@@ -7194,6 +7338,7 @@ fn clear_family_support(family: &mut looklab_fit::hierarchical::FamilyParameters
         probe.supported_density = false;
         probe.supported_clusters = false;
         probe.supported_bias = false;
+        probe.supported_evidence = false;
     }
 }
 
@@ -7223,6 +7368,7 @@ fn stored_probes(look: &Look, probes: &ProbeUncertainty) -> Vec<StoredProbe> {
                         density: probe.supported_density,
                         clusters: probe.supported_clusters,
                         bias: probe.supported_bias,
+                        evidence: probe.supported_evidence,
                     }
                 } else {
                     TrustProbeSupport::default()
@@ -7273,6 +7419,7 @@ fn candidate_estimates(
                             density: probe.supported_density,
                             clusters: probe.supported_clusters,
                             bias: probe.supported_bias,
+                            evidence: probe.supported_evidence,
                         }
                     } else {
                         TrustProbeSupport::default()
@@ -9174,6 +9321,122 @@ mod tests {
         SubjectKey::for_family(&LookId::new("classic-chrome").expect("family"))
     }
 
+    fn all_supported_probes(look: &looklab_model::Look) -> ProbeUncertainty {
+        let ids = looklab_model::probes::v1();
+        ProbeUncertainty {
+            probes: ids
+                .probes
+                .iter()
+                .enumerate()
+                .map(|(index, probe)| looklab_fit::ProbeEstimate {
+                    id_hint: index,
+                    ucs: look.eval(probe.xyz),
+                    covariance: [[0.0; 3]; 3],
+                    sigma_de: 0.0,
+                    post_ucs: look.eval(probe.xyz),
+                    post_covariance: [[0.0; 3]; 3],
+                    post_sigma_de: 0.0,
+                    bias_de: 0.0,
+                    pre_clip_reliable: true,
+                    gamut_edge: false,
+                    density: 1.0,
+                    supported_sigma: true,
+                    supported_density: true,
+                    supported_clusters: true,
+                    supported_bias: true,
+                    supported_evidence: true,
+                    supported: true,
+                    support_withheld: false,
+                    clusters: 5,
+                })
+                .collect(),
+            ids: ids.probes.iter().map(|probe| probe.id.clone()).collect(),
+            supported_fraction: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_published_mask_requires_a_renderable_probe() {
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let mut probes = all_supported_probes(&look);
+        probes.ids[0] = looklab_model::ProbeId::new("not-a-v1-probe");
+        let bits = published_support(&look, &probes);
+        assert_eq!(
+            bits[0], 0.0,
+            "a probe with no v1 definition published support"
+        );
+        assert!(
+            bits[1..].contains(&1.0),
+            "no feasible probe published support"
+        );
+
+        probes.ids[0] = looklab_model::probes::v1().probes[0].id.clone();
+        probes.probes[0].supported = false;
+        assert_eq!(published_support(&look, &probes)[0], 0.0);
+    }
+
+    #[test]
+    fn a_published_mask_requires_the_evidence_cause() {
+        const MID_GRAY: usize = 30;
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let mut probes = all_supported_probes(&look);
+        probes.probes[MID_GRAY].supported_evidence = false;
+        probes.probes[MID_GRAY].supported = false;
+
+        let stored = stored_probes(&look, &probes);
+        let probe = &stored[MID_GRAY].support;
+        assert!(!probe.evidence);
+        assert!(!probe.supported(), "the mask ignored the evidence cause");
+        assert!(probe.sigma && probe.density && probe.clusters && probe.bias);
+        assert!(stored.iter().any(|probe| probe.support.supported()));
+
+        let candidate = candidate_estimates(&look, &probes, looklab_color::RgbSpace::Srgb);
+        let probe = &candidate.probes[MID_GRAY].support;
+        assert!(!probe.evidence);
+        assert!(!probe.supported(), "the mask ignored the evidence cause");
+        assert!(candidate.probes.iter().any(|probe| probe.supported()));
+    }
+
+    #[test]
+    fn diagnostic_fingerprint_gate_requires_an_identical_stored_value() {
+        assert!(diagnostic_unchanged(Some("abc"), "abc"));
+        assert!(!diagnostic_unchanged(Some("abc"), "abd"));
+        assert!(!diagnostic_unchanged(None, "abc"));
+    }
+
+    #[test]
+    fn diagnostic_digest_changes_with_every_input() {
+        let reference = diagnostic_digest("base", "input", "options", 7, Some(b"transform"));
+        assert_eq!(
+            reference,
+            diagnostic_digest("base", "input", "options", 7, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("other", "input", "options", 7, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "other", "options", 7, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "other", 7, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "options", 8, Some(b"transform"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "options", 7, Some(b"other"))
+        );
+        assert_ne!(
+            reference,
+            diagnostic_digest("base", "input", "options", 7, None)
+        );
+    }
+
     #[tokio::test]
     async fn no_data_pending_is_drained_and_a_new_arrival_queues_a_successor() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -9779,6 +10042,7 @@ epochs:
                         density: true,
                         clusters: true,
                         bias: true,
+                        evidence: true,
                     }
                 } else {
                     TrustProbeSupport::default()

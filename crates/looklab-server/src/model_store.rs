@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
-use crate::ids::JobId;
+use crate::ids::{JobId, LookVersionId};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -933,7 +933,7 @@ pub async fn reserve_family_version(
         "INSERT INTO look_versions (id, look, version, status, created_at)
          VALUES (?, ?, ?, 'provisional', ?)",
     )
-    .bind(format!("{family}-{}", version.get()))
+    .bind(LookVersionId::new().as_str())
     .bind(family.as_str())
     .bind(i64::from(version.get()))
     .bind(now)

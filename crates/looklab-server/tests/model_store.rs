@@ -3288,3 +3288,37 @@ async fn blob_references_include_model_artifacts_and_exclude_unreferenced_stagin
         .expect("view count");
     assert_eq!(count, 0, "unreferenced staging hash must be deletable");
 }
+
+#[tokio::test]
+async fn a_reserved_family_version_writes_and_reads_a_manifest() {
+    let (_dir, pool) = fixture().await;
+    let look = looklab_upload::LookSlug::new("classic-chrome").expect("look slug");
+    let family = looklab_schema::LookId::new("classic-chrome").expect("look id");
+    let mut conn = pool.acquire().await.expect("connection");
+    let target = model_store::reserve_family_version(&mut conn, &family, 0)
+        .await
+        .expect("reserve family version");
+    let artifacts = vec![looklab_server::admin::ManifestArtifact {
+        name: "look.looklab".to_owned(),
+        sha256: "0".repeat(64),
+    }];
+    let record = looklab_server::admin::write_version_manifest_conn(
+        &mut conn,
+        &look,
+        looklab_trust::VersionId::new(target.version.get()),
+        looklab_server::admin::VersionStatus::Published,
+        &artifacts,
+        &[],
+    )
+    .await
+    .expect("write version manifest");
+    assert_eq!(record.version, target.version.get());
+    let read = looklab_server::admin::manifest_record(
+        &pool,
+        &look,
+        looklab_trust::VersionId::new(target.version.get()),
+    )
+    .await
+    .expect("read version manifest");
+    assert_eq!(read.artifacts, artifacts);
+}

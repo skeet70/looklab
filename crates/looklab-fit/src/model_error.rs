@@ -464,6 +464,9 @@ pub fn estimate_model_error(
             .map(|group| group.images.clone())
             .collect()
     } else {
+        if image_units(images).len() < 2 {
+            return Err(crate::types::FitError::NoModelErrorEvidence);
+        }
         image_folds(images)
     };
     if folds.is_empty() {
@@ -647,7 +650,7 @@ pub fn estimate_model_error(
         }
     }
     if failed {
-        return Err(crate::types::FitError::NoModelErrorEvidence);
+        return Err(crate::types::FitError::ModelErrorFailed);
     }
     if let Some(units_by_cell) = single_body_units {
         for (indexed, units) in units_by_cell.iter().enumerate() {
@@ -1056,6 +1059,61 @@ mod review_tests {
     }
 
     #[test]
+    fn missing_held_out_evidence_unsupports_its_cell() {
+        let look = Look::colorimetric_spline().expect("look");
+        let options = FitOptions {
+            density_floor: 0.0,
+            ..FitOptions::default()
+        };
+        let mut field = ModelErrorField::empty();
+        field.evidence.fill(true);
+        let probe_set = looklab_model::probes::v1();
+        let input = LookInput::new(probe_set.probes[0].xyz);
+        let cell = post_index(&input, RgbSpace::Srgb);
+        field.evidence[cell] = false;
+
+        let mut estimates = probes();
+        apply_model_error(
+            &mut estimates,
+            &field,
+            &look,
+            &density(),
+            RgbSpace::Srgb,
+            &options,
+            0.03,
+            None,
+        );
+        let probe = &estimates.probes[0];
+        assert!(!probe.supported_evidence);
+        assert!(!probe.supported, "a cell without evidence is supported");
+        assert!(
+            probe.supported_sigma
+                && probe.supported_density
+                && probe.supported_clusters
+                && probe.supported_bias,
+            "the other causes should still pass"
+        );
+
+        field.evidence.fill(true);
+        let mut control = probes();
+        apply_model_error(
+            &mut control,
+            &field,
+            &look,
+            &density(),
+            RgbSpace::Srgb,
+            &options,
+            0.03,
+            None,
+        );
+        assert!(control.probes[0].supported_evidence);
+        assert!(
+            control.probes[0].supported,
+            "the same probe is supported once the cell has evidence"
+        );
+    }
+
+    #[test]
     fn large_body_variance_keeps_mean_uncertainty() {
         let body = |mean: f64| BodyRegion {
             mean: [mean, 0.0, 0.0],
@@ -1090,5 +1148,30 @@ mod review_tests {
         let field =
             estimate_model_error(&data.images, &[], None, &options, 0.03).expect("image folds");
         assert!(field.held_out_mean_rms.iter().any(|value| *value > 0.0));
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn a_failed_fold_is_not_reported_as_no_evidence() {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 4,
+            samples_per_image: 200,
+            ..crate::synth::SynthConfig::default()
+        });
+        let mut images = data.images;
+        for image in &mut images {
+            image.transform = looklab_color::linalg::Mat3([[f64::NAN; 3]; 3]);
+        }
+        let options = FitOptions {
+            max_samples_per_image: 200,
+            hessian_samples: 500,
+            max_sweeps: 64,
+            sweep_budget: 2_000_000.0,
+            ..FitOptions::default()
+        };
+        assert!(matches!(
+            estimate_model_error(&images, &[], None, &options, 0.03),
+            Err(crate::types::FitError::ModelErrorFailed)
+        ));
     }
 }

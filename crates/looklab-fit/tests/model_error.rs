@@ -460,7 +460,9 @@ fn retain_regions(image: &mut FitImage, keep: impl Fn(usize) -> bool) {
         .iter()
         .map(|index| image.samples.flags()[*index])
         .collect();
-    image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags).expect("samples");
+    image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags)
+        .expect("samples")
+        .into();
 }
 
 fn retain_single_cell(image: &mut FitImage, target: usize) -> Option<usize> {
@@ -497,7 +499,9 @@ fn retain_single_cell(image: &mut FitImage, target: usize) -> Option<usize> {
         .iter()
         .map(|index| image.samples.flags()[*index])
         .collect();
-    image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags).expect("samples");
+    image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags)
+        .expect("samples")
+        .into();
     Some(cell)
 }
 
@@ -591,7 +595,9 @@ fn inject_balanced_chroma(images: &mut [FitImage], value: f64) -> Option<usize> 
         let in_rgb = image.samples.in_rgb().to_vec();
         let density = image.samples.density_w().to_vec();
         let flags = image.samples.flags().to_vec();
-        image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags).expect("samples");
+        image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags)
+            .expect("samples")
+            .into();
     }
     Some(target)
 }
@@ -805,7 +811,9 @@ fn retain_one_sample_in_cell(images: &mut [FitImage], target: usize) -> bool {
             .iter()
             .map(|index| image.samples.flags()[*index])
             .collect();
-        image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags).expect("samples");
+        image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags)
+            .expect("samples")
+            .into();
     }
     kept
 }
@@ -994,7 +1002,7 @@ fn copy_with_group(image: &FitImage, group: RerenderGroupId) -> FitImage {
     )
     .expect("samples");
     let mut copy = image.clone();
-    copy.samples = samples;
+    copy.samples = samples.into();
     copy
 }
 

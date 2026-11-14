@@ -79,13 +79,15 @@ pub(crate) struct ResponseGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntentFilter {
     NativeOnly,
+    RecipeOnly,
     All,
 }
 
 impl IntentFilter {
-    fn includes(self, intent: ImageIntent) -> bool {
+    pub(crate) fn includes(self, intent: ImageIntent) -> bool {
         match self {
             Self::NativeOnly => intent == ImageIntent::Native,
+            Self::RecipeOnly => intent == ImageIntent::Recipe,
             Self::All => true,
         }
     }
@@ -162,6 +164,8 @@ pub(crate) struct Problem {
     pub response_groups: Vec<ResponseGroup>,
     /// Per-image clip when rows carry their own realization clip.
     pub row_clip: Option<Vec<f64>>,
+    /// Contributor variance is supplied by the caller and is not a free coordinate.
+    pub sigma_frozen: bool,
     /// Per-image constant firmware offset on `(T, log G)`.
     pub firmware: Vec<[f64; 2]>,
     pub terms: Vec<Vec<ResponseTerm>>,
@@ -202,6 +206,10 @@ pub(crate) struct BlockAcc {
     /// Gauss-Newton data curvature `Σ α JᵀJ`, without the Student-t rank-1 or barrier terms.
     /// GCV fits its data-RSS model on this matrix; `hessian` is the step curvature.
     pub gn_hessian: Vec<f64>,
+    /// Gauss-Newton data and penalty curvature without the Student-t rank-1 term. The joint
+    /// group preconditioner eliminates the image and border blocks against this metric, so its
+    /// principal blocks must carry this curvature rather than [`Self::hessian`].
+    pub spd_hessian: Vec<f64>,
     /// Full-data gradient.
     pub gradient: Vec<f64>,
     /// Gradient over the Hessian rows.
@@ -224,6 +232,7 @@ impl BlockAcc {
             image: None,
             hessian: vec![0.0; n * n],
             gn_hessian: vec![0.0; n * n],
+            spd_hessian: vec![0.0; n * n],
             gradient: vec![0.0; n],
             hessian_gradient: vec![0.0; n],
             full_diagonal: vec![0.0; n],
@@ -237,6 +246,7 @@ impl BlockAcc {
     pub fn reset(&mut self) {
         self.hessian.fill(0.0);
         self.gn_hessian.fill(0.0);
+        self.spd_hessian.fill(0.0);
         self.gradient.fill(0.0);
         self.hessian_gradient.fill(0.0);
         self.full_diagonal.fill(0.0);
@@ -285,6 +295,7 @@ fn bitwise_symmetric(hessian: &[f64], n: usize) -> bool {
 fn accumulate_block<const CANONICAL: bool>(
     hessian: &mut [f64],
     gn_hessian: &mut [f64],
+    spd_hessian: &mut [f64],
     gradient: &mut [f64],
     n: usize,
     buffer: &[(u32, [f64; 3], f64, [f64; DOMAIN_AXES])],
@@ -308,6 +319,9 @@ fn accumulate_block<const CANONICAL: bool>(
                     penalty_term += penalty[axis][other] * left_axis[axis] * right_axis[other];
                 }
             }
+            let spd = data + penalty_term;
+            // Keep the exact original accumulation order: `block.hessian` feeds the block
+            // steps, uncertainty and recorded bit-exact baselines.
             let weighted = data + robust * left_term * right_term + penalty_term;
             if CANONICAL {
                 let (row, column) = if left <= right {
@@ -317,12 +331,15 @@ fn accumulate_block<const CANONICAL: bool>(
                 };
                 hessian[row as usize * n + column as usize] += weighted;
                 gn_hessian[row as usize * n + column as usize] += data;
+                spd_hessian[row as usize * n + column as usize] += spd;
             } else {
                 hessian[*left as usize * n + *right as usize] += weighted;
                 gn_hessian[*left as usize * n + *right as usize] += data;
+                spd_hessian[*left as usize * n + *right as usize] += spd;
                 if right != left {
                     hessian[*right as usize * n + *left as usize] += weighted;
                     gn_hessian[*right as usize * n + *left as usize] += data;
+                    spd_hessian[*right as usize * n + *left as usize] += spd;
                 }
             }
         }
@@ -753,6 +770,7 @@ impl Problem {
             parameter_ids,
             response_groups,
             row_clip,
+            sigma_frozen: per_row_clip,
             firmware,
             terms,
             settings,
@@ -1423,6 +1441,7 @@ impl Problem {
                     accumulate_block::<true>(
                         &mut block.hessian,
                         &mut block.gn_hessian,
+                        &mut block.spd_hessian,
                         &mut block.hessian_gradient,
                         n,
                         &entry.columns,
@@ -1435,6 +1454,7 @@ impl Problem {
                     accumulate_block::<false>(
                         &mut block.hessian,
                         &mut block.gn_hessian,
+                        &mut block.spd_hessian,
                         &mut block.hessian_gradient,
                         n,
                         &entry.columns,
@@ -1476,6 +1496,7 @@ impl Problem {
                 let n = block.len();
                 mirror_triangle(&mut block.hessian, n);
                 mirror_triangle(&mut block.gn_hessian, n);
+                mirror_triangle(&mut block.spd_hessian, n);
             }
         }
         output

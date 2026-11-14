@@ -2074,17 +2074,19 @@ pub(crate) mod tests {
         Target::new(Ucs::new(55.0, 0.5, -0.3))
     }
 
-    #[test]
-    fn predict_only_rejects_an_outer_path_violation() {
-        let look = Look::new(
+    fn shoulder_look() -> Look {
+        Look::new(
             Tone::spline(136.425_760_286_722_24, [0.0; TONE_COEFS]).expect("constant tone"),
             Tint::zeros(),
             ColorLayer::zeros(),
             Residual::zeros(),
             ClipSettings::default_v1(),
         )
-        .expect("look");
-        let context = ImageCtx {
+        .expect("look")
+    }
+
+    fn fixture_context() -> ImageCtx {
+        ImageCtx {
             transform: Mat3::IDENTITY,
             a0: Mat3::IDENTITY,
             space: RgbSpace::Srgb,
@@ -2092,10 +2094,19 @@ pub(crate) mod tests {
             wb_r: 1.0,
             wb_b: 1.0,
             tone_clamp: [ToneClamp::Interior; TONE_COEFS],
-        };
+        }
+    }
+
+    #[test]
+    fn predict_only_rejects_an_outer_path_violation() {
+        let look = shoulder_look();
+        let context = fixture_context();
         let rgb = [2.8917183876037598, 3.0424540042877197, 3.313408136367798];
         let clip_k = 5.000_095e-3;
         let input = LookInput::new(Xyz::from_array(context.transform.mul_vec(rgb)));
+        // The former fixture state is a chromatic input whose clipped output is exactly
+        // the neutral. Under the shoulder semantics it is a feasible output-neutral
+        // crossing, not a domain violation.
         let values = look.layer_values(&input);
         let paths = look.chroma_paths(&input, &values);
         assert!(
@@ -2104,14 +2115,39 @@ pub(crate) mod tests {
         );
         assert!(
             domain_penalty::evaluate(&values, &paths).is_ok(),
-            "the fixture fails the shared domain penalty"
+            "the deep clip shoulder fails the shared domain penalty"
         );
         assert!(
-            outer_path_state(context.space, paths.ucs, clip_k).is_err(),
-            "the fixture outer path is feasible: {:?}",
+            outer_path_state(context.space, paths.ucs, clip_k).is_ok(),
+            "the deep clip shoulder left the outer path domain: {:?}",
             paths.ucs
         );
         let (_, _, penalty) = predict_only(&look, &context, rgb, clip_k, &Target::new(paths.ucs));
+        assert!(
+            penalty.is_some(),
+            "the deep clip shoulder must stay feasible"
+        );
+        // A lightness-layer offset over the shared output-lightness bound is still a
+        // domain violation: the pre-clip appearance leaves the inverse limit.
+        let mut lifted = look.clone();
+        for coefficient in &mut lifted.color.lambda.plane[S_COEFS - 4..] {
+            *coefficient = 150.0;
+        }
+        let values = lifted.layer_values(&input);
+        let paths = lifted.chroma_paths(&input, &values);
+        assert!(
+            domain_penalty::check_reference_tone(&values).is_ok(),
+            "the lifted fixture leaves the reference-tone bound before the lightness bound"
+        );
+        let violation = match outer_path_state(context.space, paths.ucs, clip_k) {
+            Ok(_) => panic!("the lifted output lightness must leave the outer path domain"),
+            Err(violation) => violation,
+        };
+        assert!(
+            matches!(violation.kind, DomainViolationKind::Lightness { .. }),
+            "the outer path violation is not the output-lightness bound: {violation:?}"
+        );
+        let (_, _, penalty) = predict_only(&lifted, &context, rgb, clip_k, &Target::new(paths.ucs));
         assert!(
             penalty.is_none(),
             "predict_only accepted an outer path the full evaluation rejects"

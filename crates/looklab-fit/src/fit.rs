@@ -21,11 +21,11 @@ use crate::problem::{
 use crate::solve::{factor_in_place, select_lambda, select_lambda_diagonal, solve_in_place};
 use crate::types::{
     CertificateOrigin, CertificateTermination, CertificateWork, ContributorId, ControlResponseFit,
-    Diagnostics, ExcludeReason, ExcludedImage, ExposureOffset, FitError, FitImage, FitOptions,
-    FitResult, FitState, FitStateGeneration, ImageIntent, ImageNuisances, Nats, PLATEAU_SAMPLES,
-    PlateauHistory, PlateauObjective, PreviousSupport, ProbeUncertainty, Realization, Result,
-    SampleEvaluations, StageLambdas, StationarityBounds, StationarityCertificate,
-    StationarityReport, Verdict,
+    Diagnostics, ExcludeReason, ExcludedImage, ExposureOffset, FinalStageState, FitError, FitImage,
+    FitOptions, FitResult, FitState, FitStateGeneration, ImageIntent, ImageNuisances, Nats,
+    PLATEAU_SAMPLES, PlateauHistory, PlateauObjective, PreviousSupport, ProbeUncertainty,
+    Realization, Result, SampleEvaluations, StageLambdas, StationarityBounds,
+    StationarityCertificate, StationarityReport, Verdict,
 };
 use crate::uncertainty;
 
@@ -156,7 +156,7 @@ fn subsample_images(images: &[FitImage], limit: usize) -> Vec<FitImage> {
             )
             .unwrap_or_else(|_| unreachable!("a subset of a valid sample set is valid"));
             let mut out = image.clone();
-            out.samples = samples;
+            out.samples = samples.into();
             if let Some(trust) = out.sample_trust.as_mut() {
                 trust.truncate(n);
             }
@@ -260,6 +260,38 @@ fn sync_checkpoint_params(state: &mut Option<FitState>, params: &Params) {
 
 pub(crate) fn fit_diag() -> bool {
     std::env::var_os("LOOKLAB_FIT_DIAG").is_some()
+}
+
+/// Diagnostic line for a conditional Look-only certificate; `label` names its source.
+fn print_look_certificate(label: &str, report: &StationarityReport) {
+    let (verdict, kind) = match report.certificate {
+        StationarityCertificate::CertifiedStationary { .. } => ("stationary", "upper"),
+        StationarityCertificate::CertifiedNonstationary { .. } => ("nonstationary", "lower"),
+        StationarityCertificate::Unresolved { .. } => ("unresolved", "none"),
+    };
+    let termination = match report.certificate {
+        StationarityCertificate::Unresolved { termination } => termination.label(),
+        _ => "resolved",
+    };
+    let (lower, upper) = report.bounds.map_or((f64::NAN, f64::NAN), |bounds| {
+        (bounds.lower.get(), bounds.upper.get())
+    });
+    let work = report.work.map_or_else(
+        || "none".to_string(),
+        |work| {
+            format!(
+                "iterations {} residual {:.3e} dim {} residual_coords {}",
+                work.iterations,
+                work.relative_residual.unwrap_or(f64::NAN),
+                work.dim,
+                work.residual_coordinates
+            )
+        },
+    );
+    eprintln!(
+        "lookfit certificate {label} verdict {verdict} kind {kind} termination {termination} lower {lower:.9e} upper {upper:.9e} origin {:?} work {work}",
+        report.origin
+    );
 }
 
 pub(crate) fn filter_spatial(
@@ -473,6 +505,102 @@ pub(crate) struct LookOnlyResult {
     /// Full solver state of the conditional block, for subject-bound resume.
     pub theta: Vec<f64>,
     pub lambdas: StageLambdas,
+    /// Final-refinement state, carried only when the visit certified.
+    pub final_state: Option<FinalStageState>,
+}
+
+/// Whether a Look-only solve computes its published probe uncertainty now or hands
+/// the inputs to the caller.
+pub(crate) enum ProbeRequest<'a> {
+    Compute,
+    Defer(&'a mut Option<DeferredProbes>),
+}
+
+/// Final state of a Look-only solve, retained to compute its probes once.
+pub(crate) struct DeferredProbes {
+    problem: Problem,
+    params: Params,
+    lambdas: StageLambdas,
+}
+
+impl DeferredProbes {
+    /// Probe uncertainty of the retained state, the same call the solve would have made.
+    pub(crate) fn compute(
+        &self,
+        previous: Option<&PreviousSupport>,
+        options: &FitOptions,
+    ) -> Result<ProbeUncertainty> {
+        look_only_probes(
+            &self.problem,
+            &self.params,
+            &self.lambdas,
+            previous,
+            options,
+        )
+        .map(|(probes, _, _)| probes)
+    }
+}
+
+/// Diagnostic: the conditional Look objective and its sample term at a supplied state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn diag_look_cost(
+    images: &[FitImage],
+    options: &FitOptions,
+    look: Option<&looklab_model::Look>,
+    clip_k: f64,
+    rows: &[RowModel<'_>],
+    theta: Option<&[f64]>,
+    initial_nuisances: Option<&[[f64; 3]]>,
+    lambdas: StageLambdas,
+    sigma: &[(ContributorId, f64)],
+) -> Result<(f64, f64)> {
+    let problem = Problem::new_with_rows(images, rows, options)?;
+    let params = seed_look_only_params(
+        &problem,
+        options,
+        look,
+        clip_k,
+        rows,
+        theta,
+        initial_nuisances,
+        sigma,
+    )?;
+    let active = ActiveColumns {
+        image: false,
+        mode: false,
+        wb: false,
+        clip: false,
+        response: false,
+    };
+    let kinds: Vec<BlockKind> = STAGES[4]
+        .blocks
+        .iter()
+        .copied()
+        .filter(|kind| !is_response_kind(*kind))
+        .filter(|kind| options.fit_residual || *kind != BlockKind::Residual)
+        .collect();
+    let mut blocks: Vec<BlockAcc> = kinds
+        .iter()
+        .map(|kind| make_block(&problem, *kind, active))
+        .collect();
+    let penalties: Vec<Vec<f64>> = blocks
+        .iter()
+        .map(|block| block_penalty(&problem, block))
+        .collect();
+    let pass = problem.pass(
+        &params,
+        active,
+        &mut blocks,
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+    );
+    let sample = pass.cost;
+    Ok((
+        sample + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options),
+        sample,
+    ))
 }
 
 /// Seed the conditional Look solve from a warm Look, the live row context and the frozen scales.
@@ -484,6 +612,7 @@ pub(crate) fn seed_look_only_params(
     clip_k: f64,
     rows: &[RowModel<'_>],
     initial_theta: Option<&[f64]>,
+    initial_nuisances: Option<&[[f64; 3]]>,
     sigma: &[(ContributorId, f64)],
 ) -> Result<Params> {
     let layout = problem.layout.clone();
@@ -514,9 +643,15 @@ pub(crate) fn seed_look_only_params(
     }
     for index in 0..problem.images.len() {
         let range = layout.image(index);
-        params.theta[range.start] = problem.images[index].exposure_hint.clamp(-8.0, 8.0);
-        params.theta[range.start + 1] = 0.0;
-        params.theta[range.start + 2] = 0.0;
+        if let Some(nuisances) = initial_nuisances.and_then(|values| values.get(index)) {
+            params.theta[range.start] = nuisances[0];
+            params.theta[range.start + 1] = nuisances[1];
+            params.theta[range.start + 2] = nuisances[2];
+        } else {
+            params.theta[range.start] = problem.images[index].exposure_hint.clamp(-8.0, 8.0);
+            params.theta[range.start + 1] = 0.0;
+            params.theta[range.start + 2] = 0.0;
+        }
     }
     params.theta[layout.clip] = crate::layout::zeta_from_clip(clip_k);
     seed_row_responses(problem, &mut params, rows);
@@ -528,39 +663,220 @@ pub(crate) fn seed_look_only_params(
     Ok(params)
 }
 
-/// Recertify a frozen conditional Look block after its row context is final.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn certify_look_rows(
-    images: &[FitImage],
-    options: &FitOptions,
-    initial: Option<&looklab_model::Look>,
+/// Rows a later block evaluates under the same frozen Look state.
+pub(crate) struct LookFeasibilityRows<'a, 'm> {
+    pub images: &'a [FitImage],
+    pub rows: &'a [RowModel<'m>],
+    pub clip_k: f64,
+}
+
+const LOOK_ONLY: ActiveColumns = ActiveColumns {
+    image: false,
+    mode: false,
+    wb: false,
+    clip: false,
+    response: false,
+};
+
+/// A built problem over [`LookFeasibilityRows`]. When the input carries recipe images its
+/// rows are a superset of the conditional solve's native rows.
+struct FeasibilityPool<'a, 'm> {
+    problem: Problem,
+    rows: &'a [RowModel<'m>],
     clip_k: f64,
+}
+
+impl<'a, 'm> FeasibilityPool<'a, 'm> {
+    fn new(rows: LookFeasibilityRows<'a, 'm>, options: &FitOptions) -> Result<Self> {
+        Ok(Self {
+            problem: Problem::new_with_rows(rows.images, rows.rows, options)?,
+            rows: rows.rows,
+            clip_k: rows.clip_k,
+        })
+    }
+
+    /// Whether `look` keeps the selected rows inside the evaluator domain. A pool that
+    /// cannot afford the pass is not verified, and an unverified trial is not kept.
+    fn feasible(
+        &self,
+        look: &looklab_model::Look,
+        options: &FitOptions,
+        sigma: &[(ContributorId, f64)],
+        budget: &mut FeasibilityBudget<'_>,
+        evaluations: &mut usize,
+        intents: IntentFilter,
+    ) -> Result<bool> {
+        let samples = self
+            .problem
+            .samples
+            .iter()
+            .filter(|sample| intents.includes(self.problem.images[sample.image as usize].intent))
+            .count();
+        if !budget.charge(samples) {
+            return Ok(false);
+        }
+        let params = seed_look_only_params(
+            &self.problem,
+            options,
+            Some(look),
+            self.clip_k,
+            self.rows,
+            None,
+            None,
+            sigma,
+        )?;
+        let mut blocks = vec![make_block(&self.problem, BlockKind::Tone, LOOK_ONLY)];
+        let pass = self.problem.pass(
+            &params,
+            LOOK_ONLY,
+            &mut blocks,
+            false,
+            false,
+            false,
+            intents,
+        );
+        *evaluations += 1;
+        Ok(!pass.infeasible)
+    }
+}
+
+/// Where a feasibility pass charges its sample work.
+enum FeasibilityBudget<'a> {
+    /// The staged solve's remaining sample budget.
+    Remaining(&'a mut f64),
+    /// The converge driver's spent counter against the total sweep budget.
+    Spent {
+        spent: &'a mut SampleEvaluations,
+        limit: f64,
+    },
+}
+
+impl FeasibilityBudget<'_> {
+    fn charge(&mut self, samples: usize) -> bool {
+        match self {
+            Self::Remaining(remaining) => {
+                if **remaining < samples as f64 {
+                    return false;
+                }
+                **remaining -= samples as f64;
+                true
+            }
+            Self::Spent { spent, limit } => {
+                if spent.get() as f64 + samples as f64 > *limit {
+                    return false;
+                }
+                **spent += samples;
+                true
+            }
+        }
+    }
+}
+
+/// Whether `look` keeps every row of `images`/`rows` inside the evaluator domain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn look_rows_feasible(
+    images: &[FitImage],
     rows: &[RowModel<'_>],
-    initial_theta: Option<&[f64]>,
-    lambdas: StageLambdas,
+    clip_k: f64,
+    look: &looklab_model::Look,
+    options: &FitOptions,
     sigma: &[(ContributorId, f64)],
-    evaluations: &mut usize,
     remaining: &mut f64,
-) -> Result<StationarityReport> {
-    let problem = Problem::new_with_rows(images, rows, options)?;
-    let mut params = seed_look_only_params(
-        &problem,
+    evaluations: &mut usize,
+) -> Result<bool> {
+    let pool = FeasibilityPool::new(
+        LookFeasibilityRows {
+            images,
+            rows,
+            clip_k,
+        },
         options,
-        initial,
-        clip_k,
-        rows,
-        initial_theta,
-        sigma,
     )?;
-    Ok(certify_look(
-        &problem,
-        &mut params,
+    pool.feasible(
+        look,
         options,
-        &lambdas,
+        sigma,
+        &mut FeasibilityBudget::Remaining(remaining),
         evaluations,
-        remaining,
-        true,
-    ))
+        IntentFilter::All,
+    )
+}
+
+/// Whether a trial state keeps every row a later block evaluates inside the evaluator
+/// domain. The native rows are checked by the trial pass; the recipe pool covers the rows
+/// the native-only solve does not move.
+#[allow(clippy::too_many_arguments)]
+fn trial_feasible(
+    problem: &Problem,
+    params: &Params,
+    active: ActiveColumns,
+    extra: Option<&FeasibilityPool<'_, '_>>,
+    options: &FitOptions,
+    sigma: &[(ContributorId, f64)],
+    budget: &mut FeasibilityBudget<'_>,
+    evaluations: &mut usize,
+) -> Result<bool> {
+    let samples = problem.samples.len();
+    if !budget.charge(samples) {
+        return Ok(false);
+    }
+    let mut blocks = vec![make_block(problem, BlockKind::Tone, active)];
+    let pass = problem.pass(
+        params,
+        active,
+        &mut blocks,
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+    );
+    *evaluations += 1;
+    if pass.infeasible {
+        return Ok(false);
+    }
+    match extra {
+        Some(extra) => extra.feasible(
+            &params.look(),
+            options,
+            sigma,
+            budget,
+            evaluations,
+            IntentFilter::RecipeOnly,
+        ),
+        None => Ok(true),
+    }
+}
+
+/// Zero the coordinates the data does not reach, keeping the pin only when every row a
+/// later block evaluates stays feasible.
+#[allow(clippy::too_many_arguments)]
+fn pin_residual_trial(
+    problem: &Problem,
+    params: &mut Params,
+    mask: &ResidualMask,
+    extra: Option<&FeasibilityPool<'_, '_>>,
+    options: &FitOptions,
+    sigma: &[(ContributorId, f64)],
+    budget: &mut FeasibilityBudget<'_>,
+    evaluations: &mut usize,
+) -> Result<bool> {
+    let before = params.clone();
+    mask.pin(&mut params.theta[problem.layout.residual.clone()]);
+    if trial_feasible(
+        problem,
+        params,
+        LOOK_ONLY,
+        extra,
+        options,
+        sigma,
+        budget,
+        evaluations,
+    )? {
+        Ok(true)
+    } else {
+        *params = before;
+        Ok(false)
+    }
 }
 
 /// Optimize only θ_L over rows that carry their own realization clip and control response.
@@ -571,13 +887,22 @@ pub(crate) fn run_look_only_rows(
     initial: Option<&looklab_model::Look>,
     clip_k: f64,
     rows: &[RowModel<'_>],
+    feasibility: Option<LookFeasibilityRows<'_, '_>>,
     previous: Option<&PreviousSupport>,
     initial_theta: Option<&[f64]>,
+    initial_nuisances: Option<&[[f64; 3]]>,
     initial_lambdas: Option<StageLambdas>,
+    initial_final_state: Option<FinalStageState>,
+    free_nuisances: bool,
     sigma: &[(ContributorId, f64)],
     remaining: &mut f64,
+    probes: ProbeRequest<'_>,
 ) -> Result<LookOnlyResult> {
     let problem = Problem::new_with_rows(images, rows, options)?;
+    let feasibility = match feasibility {
+        Some(rows) => Some(FeasibilityPool::new(rows, options)?),
+        None => None,
+    };
     let layout = problem.layout.clone();
     let mut params = seed_look_only_params(
         &problem,
@@ -586,19 +911,51 @@ pub(crate) fn run_look_only_rows(
         clip_k,
         rows,
         initial_theta,
+        initial_nuisances,
         sigma,
     )?;
     let active = ActiveColumns {
-        image: false,
+        image: free_nuisances,
         mode: false,
-        wb: false,
+        wb: free_nuisances,
         clip: false,
         response: false,
     };
     let mut lambdas = initial_lambdas.unwrap_or(options.initial_lambdas);
+    let warm = initial_theta.is_some() && initial_lambdas.is_some();
     let roles = prior_roles(&problem, &layout);
     let mut evaluations = 0usize;
-    for stage in &STAGES {
+    let mut converge_state = ConvergeState {
+        trust_radius: initial_final_state.and_then(|state| state.trust_radius),
+        positive_trust_radius: initial_final_state.and_then(|state| state.positive_trust_radius),
+        gradient_scale: initial_final_state.and_then(|state| state.gradient_reference),
+        ..ConvergeState::default()
+    };
+    let look_stage = Stage {
+        blocks: STAGES[4].blocks,
+        active,
+        neutral: false,
+        sweeps: 3,
+        gcv: false,
+        converge: true,
+    };
+    if fit_diag() {
+        eprintln!(
+            "lookfit start images {} samples {} budget_remaining {:.3e} theta {} sigma {} radius {} warm {}",
+            problem.images.len(),
+            problem.samples.len(),
+            *remaining,
+            params.theta.len(),
+            problem.contributors.len(),
+            converge_state
+                .trust_radius
+                .map_or(f64::NAN, |radius| radius.get()),
+            warm
+        );
+    }
+    let start_stage = if warm { 4 } else { 0 };
+    for stage_index in start_stage..STAGES.len() {
+        let stage = &STAGES[stage_index];
         let kinds: Vec<BlockKind> = stage
             .blocks
             .iter()
@@ -606,31 +963,102 @@ pub(crate) fn run_look_only_rows(
             .filter(|kind| !is_response_kind(*kind))
             .filter(|kind| options.fit_residual || *kind != BlockKind::Residual)
             .collect();
-        let mut blocks: Vec<BlockAcc> = kinds
-            .iter()
-            .map(|kind| make_block(&problem, *kind, active))
-            .collect();
+        let mut blocks: Vec<BlockAcc> = look_only_blocks(&problem, &kinds, active);
         let penalties: Vec<Vec<f64>> = blocks
             .iter()
             .map(|block| block_penalty(&problem, block))
             .collect();
-        let mut damping: f64 = 1e-3;
-        let mut previous: Option<(f64, Params)> = None;
-        let mut gcv_done = false;
-        let mut recent: Vec<f64> = Vec::new();
-        let mut stepped = false;
         let stage_sweeps = if stage.converge {
             options.max_sweeps.max(1)
         } else {
             stage.sweeps.min(options.max_sweeps.max(1))
         };
+        if stage.converge {
+            let mut sample_evaluations = SampleEvaluations::default();
+            let used = (options.sweep_budget - *remaining).max(0.0);
+            if used > 0.0 {
+                sample_evaluations += used as usize;
+            }
+            let mut operator_rows = 0usize;
+            for sweep_index in 0..stage_sweeps {
+                let before = sample_evaluations.get();
+                let outcome = converge_sweep(
+                    &layout,
+                    &problem,
+                    &problem,
+                    &look_stage,
+                    options,
+                    &mut params,
+                    &mut blocks,
+                    &penalties,
+                    &lambdas,
+                    &roles,
+                    &mut evaluations,
+                    &mut sample_evaluations,
+                    problem.samples.len(),
+                    stage_index,
+                    sweep_index,
+                    1e-3,
+                    &mut operator_rows,
+                    &mut converge_state,
+                    SigmaPolicy::Frozen,
+                    InfeasiblePolicy::Report,
+                    feasibility.as_ref(),
+                    sigma,
+                    "lookfit ",
+                )?;
+                let spent = sample_evaluations.get().saturating_sub(before);
+                *remaining = (*remaining - spent as f64).max(0.0);
+                match outcome {
+                    ConvergeOutcome::Continue => {}
+                    ConvergeOutcome::Stationary(report) | ConvergeOutcome::Converged(report) => {
+                        converge_state.certificate = Some(report);
+                        break;
+                    }
+                    ConvergeOutcome::Infeasible => {
+                        let samples = problem.samples.len();
+                        if *remaining >= samples as f64 {
+                            *remaining -= samples as f64;
+                        }
+                        let plain = problem.pass(
+                            &params,
+                            active,
+                            &mut Vec::new(),
+                            false,
+                            false,
+                            false,
+                            IntentFilter::NativeOnly,
+                        );
+                        evaluations += 1;
+                        if plain.infeasible {
+                            return Err(FitError::RowContext(
+                                "retained rows left the evaluator domain".to_string(),
+                            ));
+                        }
+                        break;
+                    }
+                    ConvergeOutcome::Budget
+                    | ConvergeOutcome::Stalled
+                    | ConvergeOutcome::Unresolved(_)
+                    | ConvergeOutcome::PlateauUnresolved(_) => break,
+                }
+            }
+            continue;
+        }
+        let mut damping: f64 = 1e-3;
+        let mut previous: Option<(f64, Params)> = None;
+        let mut gcv_done = false;
+        let mut recent: Vec<f64> = Vec::new();
+        let stage_sweeps = stage.sweeps.min(options.max_sweeps.max(1));
+        // The stage entry was validated by the previous stage's kept step, or is the
+        // seed whose typed error stands.
+        let entry = params.clone();
         for _ in 0..stage_sweeps {
-            stepped = false;
-            let samples = problem.samples.len() as f64;
-            if *remaining < samples {
+            let samples = problem.samples.len();
+            if *remaining < samples as f64 {
                 break;
             }
-            *remaining -= samples;
+            *remaining -= samples as f64;
             for block in &mut blocks {
                 block.reset();
             }
@@ -645,14 +1073,8 @@ pub(crate) fn run_look_only_rows(
             );
             evaluations += 1;
             if pass.infeasible {
-                if let Some((_, previous_params)) = &previous {
-                    params = previous_params.clone();
-                    damping = (damping * 10.0).min(1e6);
-                    if damping >= 1e6 {
-                        break;
-                    }
-                    continue;
-                }
+                // Every kept step is checked on all rows, so an infeasible entry state
+                // can only be the seed or a bug.
                 return Err(FitError::RowContext(
                     "retained rows left the evaluator domain".to_string(),
                 ));
@@ -741,58 +1163,104 @@ pub(crate) fn run_look_only_rows(
                 }
             }
             apply_step(&mut params, &step);
-            stepped = true;
             if let Some(mask) = &residual_mask {
                 mask.pin(&mut params.theta[layout.residual.clone()]);
             }
+            // A row constrains every block whatever its weight in one of them: keep the
+            // step only when every row a later block evaluates stays feasible.
+            let feasible = trial_feasible(
+                &problem,
+                &params,
+                active,
+                feasibility.as_ref(),
+                options,
+                sigma,
+                &mut FeasibilityBudget::Remaining(remaining),
+                &mut evaluations,
+            )?;
+            if !feasible {
+                params = previous
+                    .as_ref()
+                    .map_or_else(|| entry.clone(), |(_, before)| before.clone());
+                break;
+            }
             damping = (damping * 0.3).max(1e-6);
         }
-        // A stage ends on a step that no pass has evaluated, and the next stage starts
-        // without an accepted state to revert to. Validate the state the stage leaves
-        // behind on every retained row, and drop the step when it left the domain.
-        if stepped {
-            let samples = problem.samples.len() as f64;
-            if *remaining >= samples {
-                *remaining -= samples;
-                let pass = problem.pass(
-                    &params,
-                    active,
-                    &mut Vec::new(),
-                    false,
-                    false,
-                    false,
-                    IntentFilter::NativeOnly,
-                );
-                evaluations += 1;
-                if pass.infeasible
-                    && let Some((_, before)) = &previous
-                {
-                    params = before.clone();
-                }
-            }
-        }
     }
-    certify_look(
+    let certificate = certify_look(
         &problem,
         &mut params,
         options,
         &lambdas,
+        sigma,
+        active,
         &mut evaluations,
         remaining,
         false,
-    );
-    let (probes, density, output_space) =
-        look_only_probes(&problem, &params, &lambdas, previous, options)?;
+        feasibility.as_ref(),
+    )?;
+    // A state from a visit that did not certify is not a useful step scale for the next
+    // row context; hand back `None` so the next visit initializes from its own gradient.
+    let final_state =
+        certificate
+            .certificate
+            .is_certified_stationary()
+            .then_some(FinalStageState {
+                trust_radius: converge_state.trust_radius,
+                positive_trust_radius: converge_state.positive_trust_radius,
+                gradient_reference: converge_state.gradient_scale,
+            });
+    if fit_diag() {
+        print_look_certificate("final", &certificate);
+        eprintln!(
+            "lookfit end evaluations {} budget_remaining {:.3e} radius {} carried {}",
+            evaluations,
+            *remaining,
+            converge_state
+                .trust_radius
+                .map_or(f64::NAN, |radius| radius.get()),
+            final_state
+                .and_then(|state| state.trust_radius)
+                .map_or(f64::NAN, |radius| radius.get())
+        );
+    }
+    let look = params.look();
+    let theta = params.theta.clone();
+    let (probes, density, output_space) = match probes {
+        ProbeRequest::Compute => look_only_probes(&problem, &params, &lambdas, previous, options)?,
+        ProbeRequest::Defer(slot) => {
+            let density = crate::density::build(&problem, &params, options.density_floor);
+            let output_space = problem
+                .images
+                .first()
+                .map_or(looklab_color::RgbSpace::Srgb, |image| image.space);
+            *slot = Some(DeferredProbes {
+                problem,
+                params,
+                lambdas,
+            });
+            (
+                ProbeUncertainty {
+                    probes: Vec::new(),
+                    ids: Vec::new(),
+                    supported_fraction: 0.0,
+                },
+                density,
+                output_space,
+            )
+        }
+    };
     evaluations += 1;
     Ok(LookOnlyResult {
-        look: params.look(),
+        look,
         probes,
         density,
         clip_k,
         output_space,
         evaluations,
-        theta: params.theta,
+        theta,
         lambdas,
+        final_state,
     })
 }
 
@@ -863,15 +1331,19 @@ fn pinned_residual_blocks(mask: &ResidualMask, theta: &[f64], fail_closed: bool)
     fail_closed && mask.has_pinned_value(theta)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn certify_look(
     problem: &Problem,
     params: &mut Params,
     options: &FitOptions,
     lambdas: &StageLambdas,
+    sigma: &[(ContributorId, f64)],
+    active: ActiveColumns,
     evaluations: &mut usize,
     remaining: &mut f64,
     fail_closed_on_pin: bool,
-) -> StationarityReport {
+    feasibility: Option<&FeasibilityPool<'_, '_>>,
+) -> Result<StationarityReport> {
     let report =
         |certificate: StationarityCertificate, work: Option<CertificateWork>| StationarityReport {
             origin: CertificateOrigin::PostFitRecertification,
@@ -889,17 +1361,7 @@ fn certify_look(
         .filter(|kind| !is_response_kind(*kind))
         .filter(|kind| options.fit_residual || *kind != BlockKind::Residual)
         .collect();
-    let active = ActiveColumns {
-        image: false,
-        mode: false,
-        wb: false,
-        clip: false,
-        response: false,
-    };
-    let mut blocks: Vec<BlockAcc> = kinds
-        .iter()
-        .map(|kind| make_block(problem, *kind, active))
-        .collect();
+    let mut blocks: Vec<BlockAcc> = look_only_blocks(problem, &kinds, active);
     let penalties: Vec<Vec<f64>> = blocks
         .iter()
         .map(|block| block_penalty(problem, block))
@@ -908,12 +1370,12 @@ fn certify_look(
     let mut warm = None;
     for _ in 0..3 {
         if *remaining < samples as f64 {
-            return report(
+            return Ok(report(
                 StationarityCertificate::Unresolved {
                     termination: CertificateTermination::WorkLimit,
                 },
                 None,
-            );
+            ));
         }
         *remaining -= samples as f64;
         for block in &mut blocks {
@@ -932,12 +1394,12 @@ fn certify_look(
         );
         *evaluations += 1;
         if pass.infeasible || !pass.cost.is_finite() {
-            return report(
+            return Ok(report(
                 StationarityCertificate::Unresolved {
                     termination: CertificateTermination::InvalidObjective,
                 },
                 None,
-            );
+            ));
         }
         let data_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
         let mask = ResidualMask::from_samples(&pass.residual_samples);
@@ -948,17 +1410,33 @@ fn certify_look(
                 &params.theta[layout.residual.clone()],
                 fail_closed_on_pin,
             ) {
-                return report(
+                return Ok(report(
                     StationarityCertificate::Unresolved {
                         termination: CertificateTermination::PinViolation,
                     },
                     None,
-                );
+                ));
             }
-            mask.pin(&mut params.theta[layout.residual.clone()]);
+            if !pin_residual_trial(
+                problem,
+                params,
+                &mask,
+                feasibility,
+                options,
+                sigma,
+                &mut FeasibilityBudget::Remaining(remaining),
+                evaluations,
+            )? {
+                return Ok(report(
+                    StationarityCertificate::Unresolved {
+                        termination: CertificateTermination::InvalidObjective,
+                    },
+                    None,
+                ));
+            }
             continue;
         }
-        return stationarity_bound(
+        return Ok(stationarity_bound(
             &layout,
             problem,
             params,
@@ -972,14 +1450,14 @@ fn certify_look(
             &mut warm,
             &mask,
             CertificateOrigin::PostFitRecertification,
-        );
+        ));
     }
-    report(
+    Ok(report(
         StationarityCertificate::Unresolved {
             termination: CertificateTermination::WorkLimit,
         },
         None,
-    )
+    ))
 }
 
 pub(crate) struct ConditionedNuisances {
@@ -1871,7 +2349,6 @@ fn run_inner(
     let mut recent: Vec<f64> = Vec::new();
     let mut trust_radius = resume.and_then(|state| state.trust_radius);
     let mut positive_trust_radius = resume.and_then(|state| state.positive_trust_radius);
-    let mut final_scratch = FinalScratch::default();
     let start_stage = resume.map_or(0, |state| state.stage.min(STAGES.len()));
     for (stage_index, stage) in STAGES.iter().enumerate() {
         if stage_index < start_stage {
@@ -1905,7 +2382,7 @@ fn run_inner(
         let mut last_cost: Option<f64> = None;
         let mut gcv_done = false;
         let mut accepted_state = false;
-        let mut gradient_scale: Option<f64> = None;
+        let gradient_scale: Option<f64> = None;
         recent.clear();
         if resuming && let Some(state) = resume {
             let objective = plateau_objective(&problem, &params, &lambdas, stage_index, options);
@@ -1918,7 +2395,125 @@ fn run_inner(
                 start_sweep >= stage_sweeps
             );
         }
+        let mut converge_state: Option<ConvergeState> = None;
         for sweep_index in start_sweep..stage_sweeps {
+            if stage.converge {
+                let state = converge_state.get_or_insert_with(|| ConvergeState {
+                    recent: recent.clone(),
+                    accepted_state,
+                    certificate,
+                    trust_radius,
+                    positive_trust_radius,
+                    gradient_scale,
+                    cert_warm: cert_warm.clone(),
+                    ..ConvergeState::default()
+                });
+                let outcome = converge_sweep(
+                    &layout,
+                    &problem,
+                    stage_problem,
+                    stage,
+                    options,
+                    &mut params,
+                    &mut blocks,
+                    &penalties,
+                    &lambdas,
+                    &roles,
+                    &mut evaluations,
+                    &mut sample_evaluations,
+                    stage_problem.samples.len(),
+                    stage_index,
+                    sweep_index,
+                    damping,
+                    &mut operator_rows,
+                    state,
+                    SigmaPolicy::Live,
+                    InfeasiblePolicy::Proceed,
+                    None,
+                    &[],
+                    "",
+                )?;
+                match outcome {
+                    ConvergeOutcome::Continue => continue,
+                    ConvergeOutcome::Stationary(report) => {
+                        state.certificate = Some(report);
+                        state.accepted_state = true;
+                        continue;
+                    }
+                    ConvergeOutcome::Converged(report) => {
+                        state.certificate = Some(report);
+                        final_converged = true;
+                        break;
+                    }
+                    ConvergeOutcome::Infeasible => {
+                        unreachable!("the single-body policy proceeds past an infeasible pass")
+                    }
+                    ConvergeOutcome::Budget => {
+                        if fit_diag() {
+                            eprintln!(
+                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason budget damping {damping:.3e}"
+                            );
+                        }
+                        resume_state = Some(checkpoint_state(
+                            &problem,
+                            &params,
+                            lambdas,
+                            stage_index,
+                            sweep_index,
+                            damping,
+                            options,
+                            &state.recent,
+                            state.accepted_state,
+                        ));
+                        break;
+                    }
+                    ConvergeOutcome::PlateauUnresolved(report) => {
+                        state.certificate = Some(report);
+                        break;
+                    }
+                    ConvergeOutcome::Unresolved(report) => {
+                        state.certificate = Some(report);
+                        if fit_diag() {
+                            eprintln!(
+                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason certificate damping {damping:.3e} history {}",
+                                state.recent.len()
+                            );
+                        }
+                        resume_state = Some(checkpoint_state(
+                            &problem,
+                            &params,
+                            lambdas,
+                            stage_index,
+                            sweep_index,
+                            damping,
+                            options,
+                            &state.recent,
+                            state.accepted_state,
+                        ));
+                        break;
+                    }
+                    ConvergeOutcome::Stalled => {
+                        if fit_diag() {
+                            eprintln!(
+                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason joint damping {damping:.3e} history {}",
+                                state.recent.len()
+                            );
+                        }
+                        resume_state = Some(checkpoint_state(
+                            &problem,
+                            &params,
+                            lambdas,
+                            stage_index,
+                            sweep_index,
+                            damping,
+                            options,
+                            &state.recent,
+                            state.accepted_state,
+                        ));
+                        break;
+                    }
+                }
+            }
             let samples_per_pass = stage_problem.samples.len();
             if sample_evaluations.get() as f64 + 2.0 * samples_per_pass as f64
                 > options.sweep_budget
@@ -1945,64 +2540,20 @@ fn run_inner(
             for block in &mut blocks {
                 block.reset();
             }
-            let pass = if stage.converge {
-                let rows = if stage_problem.samples.len() <= FULL_ROW_LIMIT {
-                    crate::problem::HessianRows::All
-                } else {
-                    crate::problem::HessianRows::Retained
-                };
-                stage_problem.pass_with_analytic_rows(
-                    &params,
-                    stage.active,
-                    &mut blocks,
-                    false,
-                    false,
-                    stage.neutral,
-                    IntentFilter::NativeOnly,
-                    rows,
-                )
-            } else {
-                stage_problem.pass(
-                    &params,
-                    stage.active,
-                    &mut blocks,
-                    false,
-                    false,
-                    stage.neutral,
-                    IntentFilter::NativeOnly,
-                )
-            };
+            let pass = stage_problem.pass(
+                &params,
+                stage.active,
+                &mut blocks,
+                false,
+                false,
+                stage.neutral,
+                IntentFilter::NativeOnly,
+            );
             evaluations += 1;
-            if stage.converge {
-                operator_rows = pass.hessian_rows;
-            }
             let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
-            let residual_active = kinds.contains(&BlockKind::Residual);
-            let mask = if stage.converge && residual_active {
-                ResidualMask::from_samples(&pass.residual_samples)
-            } else {
-                ResidualMask::empty()
-            };
-            if stage.converge
-                && residual_active
-                && mask.has_pinned_value(&params.theta[layout.residual.clone()])
-            {
-                mask.pin(&mut params.theta[layout.residual.clone()]);
-                certificate = None;
-                accepted_state = true;
-                continue;
-            }
             let mut cost =
                 pass.cost + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options);
-            if stage.converge {
-                if accepted_state {
-                    recent.push(cost);
-                    if recent.len() > 5 {
-                        recent.remove(0);
-                    }
-                    accepted_state = false;
-                }
-            } else if last_cost.is_none_or(|previous| cost < previous) {
+            if last_cost.is_none_or(|previous| cost < previous) {
                 recent.push(cost);
                 if recent.len() > 5 {
                     recent.remove(0);
@@ -2011,22 +2562,6 @@ fn run_inner(
                 recent.clear();
             }
             last_cost = Some(cost);
-
-            if fit_diag() && stage.converge {
-                eprintln!(
-                    "fit stage {stage_index} sweep {sweep_index} cost {cost:.12e} history {} damping {damping:.3e} active {} hessian {} scale {hessian_scale:.6}",
-                    recent.len(),
-                    pass.active_samples,
-                    pass.hessian_rows
-                );
-                print_cost_breakdown(
-                    &problem, &params, &blocks, &penalties, &lambdas, options, &pass,
-                );
-                print_block_gradients(
-                    "current", &layout, &problem, &params, options, &blocks, &penalties, &lambdas,
-                    &roles,
-                );
-            }
 
             if stage.gcv && !gcv_done && options.run_gcv {
                 choose_lambdas(
@@ -2047,149 +2582,9 @@ fn run_inner(
             }
 
             if converged(&recent) {
-                if !stage.converge {
-                    break;
-                }
-                match conditional_sigma_state(&problem, &mut params, &pass, options) {
-                    SigmaState::Settled => {}
-                    SigmaState::Refresh => {
-                        certificate = None;
-                        accepted_state = true;
-                        continue;
-                    }
-                    SigmaState::Unresolved(termination) => {
-                        certificate = Some(StationarityReport {
-                            origin: CertificateOrigin::FinalStage,
-                            certificate: StationarityCertificate::Unresolved { termination },
-                            work: None,
-                            bounds: None,
-                        });
-                        break;
-                    }
-                }
-                let report = match certificate {
-                    Some(report) => report,
-                    None => stationarity_bound(
-                        &layout,
-                        &problem,
-                        &params,
-                        options,
-                        &blocks,
-                        &penalties,
-                        &lambdas,
-                        &roles,
-                        &pass,
-                        hessian_scale,
-                        &mut cert_warm,
-                        &mask,
-                        CertificateOrigin::FinalStage,
-                    ),
-                };
-                if fit_diag() {
-                    eprintln!(
-                        "fit stage {stage_index} sweep {sweep_index} plateau threshold {STATIONARY_DECREMENT_NATS:.3e}"
-                    );
-                    print_block_gradients(
-                        "plateau", &layout, &problem, &params, options, &blocks, &penalties,
-                        &lambdas, &roles,
-                    );
-                }
-                let stationary = report.certificate.is_certified_stationary();
-                certificate = Some(report);
-                if stationary {
-                    final_converged = true;
-                    break;
-                }
+                break;
             }
 
-            if stage.converge {
-                match final_stage_step(
-                    &layout,
-                    &problem,
-                    stage_problem,
-                    stage,
-                    options,
-                    &mut params,
-                    &blocks,
-                    &penalties,
-                    &lambdas,
-                    &roles,
-                    &pass,
-                    hessian_scale,
-                    cost,
-                    &mut trust_radius,
-                    &mut positive_trust_radius,
-                    &mut gradient_scale,
-                    &mut evaluations,
-                    &mut sample_evaluations,
-                    samples_per_pass,
-                    stage_index,
-                    sweep_index,
-                    recent.len(),
-                    &mut final_scratch,
-                    &mut cert_warm,
-                    &mask,
-                    residual_active,
-                ) {
-                    FinalOutcome::Accepted(trial) => {
-                        update_sigma(stage_problem, &mut params, &trial, options);
-                        certificate = None;
-                        accepted_state = true;
-                        continue;
-                    }
-                    FinalOutcome::Stationary(report) => {
-                        certificate = Some(report);
-                        accepted_state = true;
-                        continue;
-                    }
-                    FinalOutcome::SigmaRefresh => {
-                        certificate = None;
-                        accepted_state = true;
-                        continue;
-                    }
-                    FinalOutcome::Unresolved(report) => {
-                        certificate = Some(report);
-                        if fit_diag() {
-                            eprintln!(
-                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason certificate damping {damping:.3e} history {}",
-                                recent.len()
-                            );
-                        }
-                        resume_state = Some(checkpoint_state(
-                            &problem,
-                            &params,
-                            lambdas,
-                            stage_index,
-                            sweep_index,
-                            damping,
-                            options,
-                            &recent,
-                            accepted_state,
-                        ));
-                        break;
-                    }
-                    FinalOutcome::Budget | FinalOutcome::Stalled => {
-                        if fit_diag() {
-                            eprintln!(
-                                "fit checkpoint stage {stage_index} sweep {sweep_index} reason joint damping {damping:.3e} history {}",
-                                recent.len()
-                            );
-                        }
-                        resume_state = Some(checkpoint_state(
-                            &problem,
-                            &params,
-                            lambdas,
-                            stage_index,
-                            sweep_index,
-                            damping,
-                            options,
-                            &recent,
-                            accepted_state,
-                        ));
-                        break;
-                    }
-                }
-            }
             let step_params = params.clone();
             let mut step = vec![0.0_f64; layout.total];
             for (index, block) in blocks.iter().enumerate() {
@@ -2274,6 +2669,14 @@ fn run_inner(
             update_sigma(stage_problem, &mut params, &trial, options);
             certificate = None;
             accepted_state = true;
+        }
+        if let Some(state) = converge_state {
+            recent = state.recent;
+            accepted_state = state.accepted_state;
+            certificate = state.certificate;
+            trust_radius = state.trust_radius;
+            positive_trust_radius = state.positive_trust_radius;
+            cert_warm = state.cert_warm;
         }
         if resume_state.is_some() {
             break;
@@ -2633,6 +3036,15 @@ fn run_inner(
                 Vec::new(),
             ),
         };
+    let final_cost = final_pass.cost;
+    // The parent fit's block and pass scratch is complete. Release it before
+    // the held-out model-error fits so those fits do not share the peak with
+    // the finished parent pass.
+    drop(uncertainty_blocks);
+    drop(uncertainty_pass);
+    drop(blocks);
+    drop(penalties);
+    drop(final_pass);
     if want_uncertainty && (4..=64).contains(&native.len()) && !probe_result.probes.is_empty() {
         // The published σ includes the same body/image K-fold model-error term the
         // bootstrap path uses, so systematic basis misfit widens support probes.
@@ -2662,6 +3074,14 @@ fn run_inner(
                 }
                 probe_result.supported_fraction = 0.0;
             }
+            Err(FitError::ModelErrorFailed) => {
+                for probe in &mut probe_result.probes {
+                    probe.supported_evidence = false;
+                    probe.supported = false;
+                }
+                probe_result.supported_fraction = 0.0;
+                final_converged = false;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -2682,7 +3102,7 @@ fn run_inner(
         sweeps: 0,
         evaluations,
         sample_evaluations,
-        final_cost: final_pass.cost + prior_cost,
+        final_cost: final_cost + prior_cost,
         sigma_v: sigma_v.clone(),
         gcv: lambdas,
         hessian_samples: problem.hessian.len(),
@@ -2891,6 +3311,322 @@ fn stationary_outcome(
     )
 }
 
+/// Whether the conditional sigma root is part of the visited objective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SigmaPolicy {
+    /// Single-body fit: `log sigma` is a free coordinate refreshed at each linearization.
+    Live,
+    /// Conditional Look solve: the caller owns sigma and it stays fixed.
+    Frozen,
+}
+
+/// State the converge-stage driver carries between sweeps.
+#[derive(Default)]
+struct ConvergeState {
+    recent: Vec<f64>,
+    accepted_state: bool,
+    certificate: Option<StationarityReport>,
+    trust_radius: Option<crate::TrustRadius>,
+    positive_trust_radius: Option<crate::TrustRadius>,
+    gradient_scale: Option<f64>,
+    cert_warm: Option<Vec<f64>>,
+    scratch: FinalScratch,
+}
+
+/// What one converge sweep decided.
+enum ConvergeOutcome {
+    /// The sweep moved or pinned the state; run the next sweep.
+    Continue,
+    /// `final_stage_step` returned a certified stationary state.
+    Stationary(StationarityReport),
+    /// The plateau check certified stationarity.
+    Converged(StationarityReport),
+    /// The linearization left the evaluator domain before any step.
+    Infeasible,
+    /// The plateau check could not resolve the conditional sigma state.
+    PlateauUnresolved(StationarityReport),
+    Budget,
+    Stalled,
+    Unresolved(StationarityReport),
+}
+
+/// Whether an infeasible linearization stops the driver or proceeds to the step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InfeasiblePolicy {
+    /// Single-body fit: keep the original order and let the joint step return Stalled.
+    Proceed,
+    /// Conditional Look solve: report the infeasible pass to the caller.
+    Report,
+}
+
+/// One converge-stage sweep: analytic pass, residual mask, plateau certificate, joint step.
+#[allow(clippy::too_many_arguments)]
+fn converge_sweep(
+    layout: &Layout,
+    problem: &Problem,
+    stage_problem: &Problem,
+    stage: &Stage,
+    options: &FitOptions,
+    params: &mut Params,
+    blocks: &mut [BlockAcc],
+    penalties: &[Vec<f64>],
+    lambdas: &StageLambdas,
+    roles: &[Role],
+    evaluations: &mut usize,
+    sample_evaluations: &mut SampleEvaluations,
+    samples_per_pass: usize,
+    stage_index: usize,
+    sweep_index: usize,
+    damping: f64,
+    operator_rows: &mut usize,
+    state: &mut ConvergeState,
+    sigma: SigmaPolicy,
+    infeasible: InfeasiblePolicy,
+    feasibility: Option<&FeasibilityPool<'_, '_>>,
+    sigma_pairs: &[(ContributorId, f64)],
+    diag: &str,
+) -> Result<ConvergeOutcome> {
+    if sample_evaluations.get() as f64 + 2.0 * samples_per_pass as f64 > options.sweep_budget {
+        return Ok(ConvergeOutcome::Budget);
+    }
+    *sample_evaluations += samples_per_pass;
+    for block in blocks.iter_mut() {
+        block.reset();
+    }
+    let rows = if stage_problem.samples.len() <= FULL_ROW_LIMIT {
+        crate::problem::HessianRows::All
+    } else {
+        crate::problem::HessianRows::Retained
+    };
+    let pass = stage_problem.pass_with_analytic_rows(
+        params,
+        stage.active,
+        blocks,
+        false,
+        false,
+        stage.neutral,
+        IntentFilter::NativeOnly,
+        rows,
+    );
+    *evaluations += 1;
+    *operator_rows = pass.hessian_rows;
+    if pass.infeasible && infeasible == InfeasiblePolicy::Report {
+        return Ok(ConvergeOutcome::Infeasible);
+    }
+    let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
+    let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
+    let mask = if residual_active {
+        ResidualMask::from_samples(&pass.residual_samples)
+    } else {
+        ResidualMask::empty()
+    };
+    if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
+        if infeasible == InfeasiblePolicy::Report {
+            if !pin_residual_trial(
+                problem,
+                params,
+                &mask,
+                feasibility,
+                options,
+                sigma_pairs,
+                &mut FeasibilityBudget::Spent {
+                    spent: sample_evaluations,
+                    limit: options.sweep_budget,
+                },
+                evaluations,
+            )? {
+                return Ok(ConvergeOutcome::Stalled);
+            }
+        } else {
+            mask.pin(&mut params.theta[layout.residual.clone()]);
+        }
+        state.certificate = None;
+        state.accepted_state = true;
+        return Ok(ConvergeOutcome::Continue);
+    }
+    let cost = pass.cost + total_cost(problem, params, blocks, penalties, lambdas, options);
+    if state.accepted_state {
+        state.recent.push(cost);
+        if state.recent.len() > 5 {
+            state.recent.remove(0);
+        }
+        state.accepted_state = false;
+    }
+    if fit_diag() {
+        eprintln!(
+            "{diag}fit stage {stage_index} sweep {sweep_index} cost {cost:.12e} history {} damping {damping:.3e} active {} hessian {} scale {hessian_scale:.6}",
+            state.recent.len(),
+            pass.active_samples,
+            pass.hessian_rows
+        );
+        print_cost_breakdown(problem, params, blocks, penalties, lambdas, options, &pass);
+        print_block_gradients(
+            "current", layout, problem, params, options, blocks, penalties, lambdas, roles,
+        );
+    }
+    if converged(&state.recent) {
+        if sigma == SigmaPolicy::Live {
+            match conditional_sigma_state(problem, params, &pass, options) {
+                SigmaState::Settled => {}
+                SigmaState::Refresh => {
+                    state.certificate = None;
+                    state.accepted_state = true;
+                    return Ok(ConvergeOutcome::Continue);
+                }
+                SigmaState::Unresolved(termination) => {
+                    let report = StationarityReport {
+                        origin: CertificateOrigin::FinalStage,
+                        certificate: StationarityCertificate::Unresolved { termination },
+                        work: None,
+                        bounds: None,
+                    };
+                    state.certificate = Some(report);
+                    return Ok(ConvergeOutcome::PlateauUnresolved(report));
+                }
+            }
+        }
+        let report = match state.certificate {
+            Some(report) => report,
+            None => stationarity_bound(
+                layout,
+                problem,
+                params,
+                options,
+                blocks,
+                penalties,
+                lambdas,
+                roles,
+                &pass,
+                hessian_scale,
+                &mut state.cert_warm,
+                &mask,
+                CertificateOrigin::FinalStage,
+            ),
+        };
+        if fit_diag() {
+            eprintln!(
+                "{diag}fit stage {stage_index} sweep {sweep_index} plateau threshold {STATIONARY_DECREMENT_NATS:.3e}"
+            );
+            print_block_gradients(
+                "plateau", layout, problem, params, options, blocks, penalties, lambdas, roles,
+            );
+        }
+        let stationary = report.certificate.is_certified_stationary();
+        state.certificate = Some(report);
+        if stationary {
+            return Ok(ConvergeOutcome::Converged(report));
+        }
+    }
+    if fit_diag() && !diag.is_empty() {
+        eprintln!(
+            "{diag}joint attempt stage {stage_index} sweep {sweep_index} cost {cost:.12e} radius {} gradient_reference {}",
+            state.trust_radius.map_or(f64::NAN, |radius| radius.get()),
+            state.gradient_scale.unwrap_or(f64::NAN)
+        );
+    }
+    let recipe_before = feasibility.is_some().then(|| params.clone());
+    loop {
+        let outcome = final_stage_step(
+            layout,
+            problem,
+            stage_problem,
+            stage,
+            options,
+            params,
+            blocks,
+            penalties,
+            lambdas,
+            roles,
+            &pass,
+            hessian_scale,
+            cost,
+            &mut state.trust_radius,
+            &mut state.positive_trust_radius,
+            &mut state.gradient_scale,
+            evaluations,
+            sample_evaluations,
+            samples_per_pass,
+            stage_index,
+            sweep_index,
+            state.recent.len(),
+            &mut state.scratch,
+            &mut state.cert_warm,
+            &mask,
+            residual_active,
+        );
+        if fit_diag() && !diag.is_empty() {
+            let label = match &outcome {
+                FinalOutcome::Accepted(_) => "accepted",
+                FinalOutcome::Stationary(_) => "stationary",
+                FinalOutcome::SigmaRefresh => "sigma-refresh",
+                FinalOutcome::Unresolved(_) => "unresolved",
+                FinalOutcome::Budget => "budget",
+                FinalOutcome::Stalled => "stalled",
+            };
+            eprintln!(
+                "{diag}joint outcome {label} radius {} gradient_reference {}",
+                state.trust_radius.map_or(f64::NAN, |radius| radius.get()),
+                state.gradient_scale.unwrap_or(f64::NAN)
+            );
+        }
+        match outcome {
+            FinalOutcome::Accepted(trial) => {
+                if let (Some(before), Some(extra)) = (recipe_before.as_ref(), feasibility) {
+                    let feasible = extra.feasible(
+                        &params.look(),
+                        options,
+                        sigma_pairs,
+                        &mut FeasibilityBudget::Spent {
+                            spent: sample_evaluations,
+                            limit: options.sweep_budget,
+                        },
+                        evaluations,
+                        IntentFilter::RecipeOnly,
+                    )?;
+                    if !feasible {
+                        *params = before.clone();
+                        let next = state.trust_radius.and_then(|radius| radius.shrink(0.25));
+                        let next_positive = state
+                            .positive_trust_radius
+                            .and_then(|radius| radius.shrink(0.25));
+                        if next.is_none() && next_positive.is_none() {
+                            return Ok(ConvergeOutcome::Stalled);
+                        }
+                        if next.is_some() {
+                            state.trust_radius = next;
+                        }
+                        if next_positive.is_some() {
+                            state.positive_trust_radius = next_positive;
+                        }
+                        continue;
+                    }
+                }
+                if sigma == SigmaPolicy::Live {
+                    update_sigma(stage_problem, params, &trial, options);
+                }
+                state.certificate = None;
+                state.accepted_state = true;
+                return Ok(ConvergeOutcome::Continue);
+            }
+            FinalOutcome::Stationary(report) => {
+                state.certificate = Some(report);
+                state.accepted_state = true;
+                return Ok(ConvergeOutcome::Stationary(report));
+            }
+            FinalOutcome::SigmaRefresh => {
+                state.certificate = None;
+                state.accepted_state = true;
+                return Ok(ConvergeOutcome::Continue);
+            }
+            FinalOutcome::Unresolved(report) => {
+                state.certificate = Some(report);
+                return Ok(ConvergeOutcome::Unresolved(report));
+            }
+            FinalOutcome::Budget => return Ok(ConvergeOutcome::Budget),
+            FinalOutcome::Stalled => return Ok(ConvergeOutcome::Stalled),
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppliedStep {
     TrustRegion,
@@ -4030,6 +4766,546 @@ fn analytic_attempts(
         }
     }
     FinalOutcome::Stalled
+}
+
+/// One component joint trust-region attempt.
+#[derive(Debug)]
+pub(crate) enum ComponentStepOutcome {
+    Accepted {
+        theta: Vec<f64>,
+        step: &'static str,
+        iterations: usize,
+    },
+    Stationary(StationarityReport),
+    Stalled,
+    Budget,
+}
+
+struct StepCandidate {
+    step: AppliedStep,
+    cost: f64,
+    feasible: bool,
+    prediction: f64,
+    metric_norm: f64,
+    iterations: usize,
+}
+
+/// One joint step on a component linearization. The analytic and positive models,
+/// the Cauchy/box candidates and their ranking are the same ones the single-body
+/// final stage uses. `full` applies the exact analytic curvature and `evaluate`
+/// returns the penalized component cost and feasibility at a candidate.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn component_attempts(
+    model: &JointModel<'_>,
+    theta: &[f64],
+    cost: f64,
+    radius: &mut Option<crate::TrustRadius>,
+    positive_radius: &mut Option<crate::TrustRadius>,
+    gradient_scale: &mut Option<f64>,
+    cert_warm: &mut Option<Vec<f64>>,
+    evaluations: &mut usize,
+    remaining: &mut f64,
+    samples_per_pass: usize,
+    sweep_budget: f64,
+    // Undamped factorization of `model`, shared with the caller's certificate.
+    preconditioner: Option<&JointSolve>,
+    evaluate: &mut dyn FnMut(&[f64]) -> Option<(f64, bool)>,
+    full: &mut dyn FnMut(&[f64], &mut [f64]) -> bool,
+) -> ComponentStepOutcome {
+    use crate::trust_region::{TrustRegionError, TrustRegionTermination};
+
+    let dim = model.dim;
+    if theta.len() != dim {
+        return ComponentStepOutcome::Stalled;
+    }
+    let gradient: Vec<f64> = model.rhs.iter().map(|value| -*value).collect();
+    let mut diagonal = vec![0.0_f64; dim];
+    for index in 0..dim {
+        let value = model.fixed[index] + model.penalty_diagonal[index] + model.data_diagonal[index];
+        if !(value.is_finite() && value > 0.0) {
+            return ComponentStepOutcome::Stalled;
+        }
+        diagonal[index] = value;
+    }
+    let norm = model
+        .rhs
+        .iter()
+        .fold(0.0, |norm, value| libm::hypot(norm, *value));
+    let certificate = |warm: &mut Option<Vec<f64>>| {
+        let solve = preconditioner?;
+        let report = certified_bound(model, solve, warm, CertificateOrigin::FinalStage);
+        Some(report)
+    };
+    let stationary = |warm: &mut Option<Vec<f64>>| {
+        certificate(warm)
+            .filter(|report| report.certificate.is_certified_stationary())
+            .map_or(
+                ComponentStepOutcome::Stalled,
+                ComponentStepOutcome::Stationary,
+            )
+    };
+    if norm == 0.0 {
+        return stationary(cert_warm);
+    }
+    let reference = *gradient_scale.get_or_insert(norm.max(1e-300));
+    let tolerance = (0.02 * norm / reference).clamp(1e-3, 0.02);
+    let initial = gradient
+        .iter()
+        .zip(&diagonal)
+        .fold(0.0, |norm, (gradient, diagonal)| {
+            libm::hypot(norm, gradient / diagonal.sqrt())
+        });
+    if radius.is_none() {
+        *radius = crate::TrustRadius::checked(initial.max(1.0));
+    }
+    if positive_radius.is_none() {
+        *positive_radius = crate::TrustRadius::checked(initial.max(1.0));
+    }
+    let Some(preconditioner) = preconditioner else {
+        return ComponentStepOutcome::Stalled;
+    };
+    let mut solver = crate::trust_region::TrustRegionScratch::default();
+    let mut positive_solver = crate::trust_region::TrustRegionScratch::default();
+    let mut effective = vec![0.0_f64; dim];
+    let mut product = vec![0.0_f64; dim];
+    let mut cauchy_effective = vec![0.0_f64; dim];
+    let mut cauchy_product = vec![0.0_f64; dim];
+    let mut box_effective = vec![0.0_f64; dim];
+    let mut box_product = vec![0.0_f64; dim];
+    let mut positive_effective = vec![0.0_f64; dim];
+    let mut positive_product = vec![0.0_f64; dim];
+    let mut reduced = vec![0.0_f64; model.outer_count + model.residual_count];
+    let mut reduced_out = vec![0.0_f64; model.outer_count + model.residual_count];
+    let mut analytic_exhausted = false;
+    for _attempt in 1..=12 {
+        if *remaining < samples_per_pass as f64
+            || *evaluations as f64 + samples_per_pass as f64 > sweep_budget
+        {
+            return ComponentStepOutcome::Budget;
+        }
+        let Some(current_radius) = *radius else {
+            return ComponentStepOutcome::Stalled;
+        };
+        let positive_current_radius = *positive_radius;
+        let mut analytic_retryable = false;
+        let mut analytic: Option<StepCandidate> = None;
+        if !analytic_exhausted {
+            let solution = match crate::trust_region::solve(
+                &gradient,
+                &diagonal,
+                current_radius,
+                ANALYTIC_WORK_LIMIT,
+                tolerance,
+                |direction, out| {
+                    if full(direction, out) {
+                        Ok::<(), ()>(())
+                    } else {
+                        Err(())
+                    }
+                },
+                |residual, out| {
+                    preconditioner.precondition_full(
+                        model,
+                        residual,
+                        out,
+                        &mut reduced,
+                        &mut reduced_out,
+                    )
+                },
+                &mut solver,
+            ) {
+                Ok(solution) => Some(solution),
+                Err(failure) => {
+                    analytic_retryable = matches!(
+                        failure,
+                        TrustRegionError::WorkLimit { .. } | TrustRegionError::Breakdown
+                    );
+                    None
+                }
+            };
+            if let Some(solution) = solution {
+                if solution.termination == TrustRegionTermination::ZeroGradient {
+                    return stationary(cert_warm);
+                }
+                let largest = solution
+                    .step
+                    .iter()
+                    .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                let scale = if largest > STEP_RADIUS {
+                    STEP_RADIUS / largest
+                } else {
+                    1.0
+                };
+                for index in 0..dim {
+                    effective[index] = scale * solution.step[index];
+                }
+                let tr_zero = effective.iter().all(|value| *value == 0.0);
+                let tr_eligible = solution.termination != TrustRegionTermination::Stationary
+                    || solution.relative_residual <= tolerance;
+                let tr_prediction = if tr_zero || !tr_eligible {
+                    None
+                } else if full(&effective, &mut product) {
+                    crate::trust_region::predicted_decrease(&gradient, &effective, &product)
+                        .filter(|value| *value > 0.0)
+                } else {
+                    None
+                };
+                let cauchy = if full(&gradient, &mut cauchy_product) {
+                    crate::trust_region::CauchyRay::new(
+                        &gradient,
+                        &diagonal,
+                        STEP_RADIUS,
+                        &cauchy_product,
+                    )
+                } else {
+                    None
+                };
+                let mut cauchy_metric_norm = None;
+                let cauchy_prediction = cauchy
+                    .and_then(|ray| ray.step_length(current_radius))
+                    .and_then(|alpha| {
+                        for index in 0..dim {
+                            cauchy_effective[index] = -alpha * gradient[index];
+                        }
+                        let metric_norm = cauchy_effective
+                            .iter()
+                            .zip(&diagonal)
+                            .fold(0.0, |norm, (step, diagonal)| {
+                                libm::hypot(norm, step * diagonal.sqrt())
+                            });
+                        let largest = cauchy_effective
+                            .iter()
+                            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                        let slack = 1.0 + 8.0 * f64::EPSILON;
+                        if metric_norm.is_finite()
+                            && metric_norm <= current_radius.get() * slack
+                            && largest.is_finite()
+                            && largest <= STEP_RADIUS * slack
+                            && full(&cauchy_effective, &mut cauchy_product)
+                        {
+                            cauchy_metric_norm = Some(metric_norm);
+                            crate::trust_region::predicted_decrease(
+                                &gradient,
+                                &cauchy_effective,
+                                &cauchy_product,
+                            )
+                            .filter(|value| *value > 0.0)
+                        } else {
+                            None
+                        }
+                    });
+                let cauchy_wins = match (tr_prediction, cauchy_prediction) {
+                    (Some(tr), Some(cauchy)) => cauchy > tr,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                let ordinary = if cauchy_wins {
+                    Some(OrdinaryStep::Cauchy)
+                } else if tr_prediction.is_some() {
+                    Some(OrdinaryStep::TrustRegion)
+                } else {
+                    None
+                };
+                if let Some(ordinary) = ordinary {
+                    let mut box_prediction = None;
+                    let mut box_metric_norm = None;
+                    for index in 0..dim {
+                        box_effective[index] =
+                            solution.step[index].clamp(-STEP_RADIUS, STEP_RADIUS);
+                    }
+                    if box_effective != effective {
+                        let metric_norm = box_effective
+                            .iter()
+                            .zip(&diagonal)
+                            .fold(0.0, |norm, (step, diagonal)| {
+                                libm::hypot(norm, step * diagonal.sqrt())
+                            });
+                        let largest = box_effective
+                            .iter()
+                            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                        let slack = 1.0 + 8.0 * f64::EPSILON;
+                        if metric_norm.is_finite()
+                            && metric_norm <= current_radius.get() * slack
+                            && largest.is_finite()
+                            && largest <= STEP_RADIUS * slack
+                            && full(&box_effective, &mut box_product)
+                            && let Some(value) = crate::trust_region::predicted_decrease(
+                                &gradient,
+                                &box_effective,
+                                &box_product,
+                            )
+                            .filter(|value| *value > 0.0)
+                        {
+                            box_prediction = Some(value);
+                            box_metric_norm = Some(metric_norm);
+                        }
+                    }
+                    let ordinary_prediction = match ordinary {
+                        OrdinaryStep::TrustRegion => tr_prediction,
+                        OrdinaryStep::Cauchy => cauchy_prediction,
+                    };
+                    let box_ranked_first = box_prediction
+                        .zip(ordinary_prediction)
+                        .is_some_and(|(boxed, ordinary)| boxed > ordinary);
+                    let ordinary_effective = match ordinary {
+                        OrdinaryStep::TrustRegion => &effective,
+                        OrdinaryStep::Cauchy => &cauchy_effective,
+                    };
+                    let ordinary_params = shifted(theta, ordinary_effective);
+                    *evaluations += 1;
+                    *remaining -= samples_per_pass as f64;
+                    let Some((mut trial_cost, mut feasible)) = evaluate(&ordinary_params) else {
+                        return ComponentStepOutcome::Budget;
+                    };
+                    let mut selected = ordinary.into();
+                    let mut trial_theta = ordinary_params;
+                    if box_ranked_first {
+                        *evaluations += 1;
+                        *remaining -= samples_per_pass as f64;
+                        let box_params = shifted(theta, &box_effective);
+                        let Some((box_cost, box_feasible)) = evaluate(&box_params) else {
+                            return ComponentStepOutcome::Budget;
+                        };
+                        if guarded_selection(
+                            ordinary,
+                            box_ranked_first,
+                            cost - trial_cost,
+                            cost - box_cost,
+                        ) == AppliedStep::Box
+                        {
+                            selected = AppliedStep::Box;
+                            trial_theta = box_params;
+                            trial_cost = box_cost;
+                            feasible = box_feasible;
+                        }
+                    }
+                    let (prediction, metric_norm) = match selected {
+                        AppliedStep::TrustRegion => (tr_prediction.unwrap_or(f64::NAN), {
+                            effective
+                                .iter()
+                                .zip(&diagonal)
+                                .fold(0.0, |norm, (step, diagonal)| {
+                                    libm::hypot(norm, step * diagonal.sqrt())
+                                })
+                        }),
+                        AppliedStep::Cauchy => (
+                            cauchy_prediction.unwrap_or(f64::NAN),
+                            cauchy_metric_norm.unwrap_or(f64::NAN),
+                        ),
+                        AppliedStep::Box => (
+                            box_prediction.unwrap_or(f64::NAN),
+                            box_metric_norm.unwrap_or(f64::NAN),
+                        ),
+                        AppliedStep::Positive => unreachable!(),
+                    };
+                    analytic = Some(StepCandidate {
+                        step: selected,
+                        cost: trial_cost,
+                        feasible,
+                        iterations: solution.iterations,
+                        prediction,
+                        metric_norm,
+                    });
+                    let _ = trial_theta;
+                } else {
+                    analytic_exhausted = true;
+                }
+            }
+        }
+        let mut positive_retryable = false;
+        let mut positive: Option<StepCandidate> = None;
+        if let Some(current_radius) = positive_current_radius {
+            match crate::trust_region::solve(
+                &gradient,
+                &diagonal,
+                current_radius,
+                positive_work_limit(),
+                tolerance,
+                |direction, out| {
+                    model.apply_positive(direction, out);
+                    Ok::<(), ()>(())
+                },
+                |residual, out| {
+                    preconditioner.precondition_full(
+                        model,
+                        residual,
+                        out,
+                        &mut reduced,
+                        &mut reduced_out,
+                    )
+                },
+                &mut positive_solver,
+            ) {
+                Ok(solution) if solution.termination != TrustRegionTermination::ZeroGradient => {
+                    let largest = solution
+                        .step
+                        .iter()
+                        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+                    let scale = if largest > STEP_RADIUS {
+                        STEP_RADIUS / largest
+                    } else {
+                        1.0
+                    };
+                    for index in 0..dim {
+                        positive_effective[index] = scale * solution.step[index];
+                    }
+                    if positive_effective.iter().any(|value| *value != 0.0) {
+                        model.apply_positive(&positive_effective, &mut positive_product);
+                        if let Some(prediction) = crate::trust_region::predicted_decrease(
+                            &gradient,
+                            &positive_effective,
+                            &positive_product,
+                        )
+                        .filter(|value| *value > 0.0)
+                        {
+                            let metric_norm = positive_effective
+                                .iter()
+                                .zip(&diagonal)
+                                .fold(0.0, |norm, (step, diagonal)| {
+                                    libm::hypot(norm, step * diagonal.sqrt())
+                                });
+                            *evaluations += 1;
+                            *remaining -= samples_per_pass as f64;
+                            let params = shifted(theta, &positive_effective);
+                            if let Some((trial_cost, feasible)) = evaluate(&params) {
+                                positive = Some(StepCandidate {
+                                    step: AppliedStep::Positive,
+                                    cost: trial_cost,
+                                    feasible,
+                                    iterations: solution.iterations,
+                                    prediction,
+                                    metric_norm,
+                                });
+                            } else {
+                                return ComponentStepOutcome::Budget;
+                            }
+                        }
+                    }
+                }
+                Err(failure) => {
+                    positive_retryable = matches!(
+                        failure,
+                        TrustRegionError::WorkLimit { .. } | TrustRegionError::Breakdown
+                    );
+                }
+                _ => {}
+            }
+        }
+        if analytic.is_none() && positive.is_none() {
+            if !analytic_retryable && !positive_retryable {
+                return stationary(cert_warm);
+            }
+            let next_analytic = (*radius).and_then(|current| current.shrink(0.25));
+            let next_positive = (*positive_radius).and_then(|current| current.shrink(0.25));
+            if next_analytic.is_none() && next_positive.is_none() {
+                return ComponentStepOutcome::Stalled;
+            }
+            if next_analytic.is_some() {
+                *radius = next_analytic;
+            }
+            if next_positive.is_some() {
+                *positive_radius = next_positive;
+            }
+            continue;
+        }
+        let analytic_acceptable = analytic.as_ref().is_some_and(|candidate| {
+            candidate_passes(
+                cost,
+                candidate.cost,
+                candidate.prediction,
+                candidate.feasible,
+            )
+        });
+        let positive_acceptable = positive.as_ref().is_some_and(|candidate| {
+            candidate_passes(
+                cost,
+                candidate.cost,
+                candidate.prediction,
+                candidate.feasible,
+            )
+        });
+        let analytic_gain = analytic
+            .as_ref()
+            .map(|candidate| realized_ratio(cost, candidate.cost, candidate.prediction));
+        let positive_gain = positive
+            .as_ref()
+            .map(|candidate| realized_ratio(cost, candidate.cost, candidate.prediction));
+        let next_radius = match (*radius, analytic.as_ref()) {
+            (Some(current), Some(candidate)) => Some(adapt_trust_radius(
+                current,
+                analytic_gain.unwrap_or(f64::NAN),
+                candidate.metric_norm,
+                analytic_acceptable,
+            )),
+            (Some(current), None) => Some(adapt_trust_radius(current, f64::NAN, f64::NAN, false)),
+            (None, _) => None,
+        };
+        let next_positive_radius = match (*positive_radius, positive.as_ref()) {
+            (Some(current), Some(candidate)) => Some(adapt_trust_radius(
+                current,
+                positive_gain.unwrap_or(f64::NAN),
+                candidate.metric_norm,
+                positive_acceptable,
+            )),
+            (Some(current), None) => Some(adapt_trust_radius(current, f64::NAN, f64::NAN, false)),
+            (None, _) => None,
+        };
+        let analytic_realized = analytic.as_ref().map(|candidate| RealizedCandidate {
+            step: candidate.step,
+            cost: candidate.cost,
+            feasible: candidate.feasible,
+        });
+        let positive_realized = positive.as_ref().map(|candidate| RealizedCandidate {
+            step: candidate.step,
+            cost: candidate.cost,
+            feasible: candidate.feasible,
+        });
+        let applied = objective_pick(cost, analytic_realized, positive_realized)
+            .expect("one model produced a candidate");
+        *radius = next_radius;
+        *positive_radius = next_positive_radius;
+        let applied_candidate = match applied {
+            AppliedStep::Positive => positive.take().expect("positive candidate"),
+            _ => analytic.take().expect("analytic candidate"),
+        };
+        if candidate_passes(
+            cost,
+            applied_candidate.cost,
+            applied_candidate.prediction,
+            applied_candidate.feasible,
+        ) {
+            let step = match applied {
+                AppliedStep::Positive => &positive_effective,
+                AppliedStep::TrustRegion => &effective,
+                AppliedStep::Cauchy => &cauchy_effective,
+                AppliedStep::Box => &box_effective,
+            };
+            return ComponentStepOutcome::Accepted {
+                theta: shifted(theta, step),
+                step: applied.label(),
+                iterations: applied_candidate.iterations,
+            };
+        }
+        if applied_candidate.feasible
+            && applied_candidate.cost.is_finite()
+            && accepted(cost, applied_candidate.cost)
+        {
+            let outcome = stationary(cert_warm);
+            if matches!(outcome, ComponentStepOutcome::Stationary(_)) {
+                return outcome;
+            }
+        }
+    }
+    ComponentStepOutcome::Stalled
+}
+
+fn shifted(theta: &[f64], step: &[f64]) -> Vec<f64> {
+    theta
+        .iter()
+        .zip(step.iter())
+        .map(|(value, step)| value + step)
+        .collect()
 }
 
 /// Absolute coordinates and weights copied from a captured state, for diagnostic use only.
@@ -5581,23 +6857,32 @@ pub(crate) fn params_from_look(problem: &Problem, look: &looklab_model::Look) ->
     params
 }
 
-fn apply_look(problem: &Problem, params: &mut Params, look: &looklab_model::Look) {
-    let layout = look.layout();
+fn write_look_theta(layout: &Layout, look: &looklab_model::Look, theta: &mut [f64]) {
+    let look_layout = look.layout();
     let coef = look.coef_vector();
     if let looklab_model::Tone::Spline { c0, beta } = look.tone {
-        params.theta[problem.layout.tone_c0] = c0;
+        theta[layout.tone_c0] = c0;
         for (k, value) in beta.iter().enumerate() {
-            params.theta[problem.layout.tone_beta.start + k] =
-                crate::layout::softplus_inverse(*value);
+            theta[layout.tone_beta.start + k] = crate::layout::softplus_inverse(*value);
         }
     }
-    params.theta[problem.layout.tint_a.clone()].copy_from_slice(&coef[layout.tint_a.clone()]);
-    params.theta[problem.layout.tint_b.clone()].copy_from_slice(&coef[layout.tint_b.clone()]);
-    params.theta[problem.layout.g.clone()].copy_from_slice(&coef[layout.g.clone()]);
-    params.theta[problem.layout.r.clone()].copy_from_slice(&coef[layout.r.clone()]);
-    params.theta[problem.layout.lambda.clone()].copy_from_slice(&coef[layout.lambda.clone()]);
-    params.theta[problem.layout.residual.clone()].copy_from_slice(&coef[layout.residual.clone()]);
-    params.theta[problem.layout.clip] = crate::layout::zeta_from_clip(look.clip.k);
+    theta[layout.tint_a.clone()].copy_from_slice(&coef[look_layout.tint_a.clone()]);
+    theta[layout.tint_b.clone()].copy_from_slice(&coef[look_layout.tint_b.clone()]);
+    theta[layout.g.clone()].copy_from_slice(&coef[look_layout.g.clone()]);
+    theta[layout.r.clone()].copy_from_slice(&coef[look_layout.r.clone()]);
+    theta[layout.lambda.clone()].copy_from_slice(&coef[look_layout.lambda.clone()]);
+    theta[layout.residual.clone()].copy_from_slice(&coef[look_layout.residual.clone()]);
+    theta[layout.clip] = crate::layout::zeta_from_clip(look.clip.k);
+}
+
+pub(crate) fn look_theta(layout: &Layout, look: &looklab_model::Look) -> Vec<f64> {
+    let mut theta = vec![0.0_f64; layout.total];
+    write_look_theta(layout, look, &mut theta);
+    theta
+}
+
+fn apply_look(problem: &Problem, params: &mut Params, look: &looklab_model::Look) {
+    write_look_theta(&problem.layout, look, &mut params.theta);
 }
 
 pub(crate) fn seed_mode_params(
@@ -5922,6 +7207,31 @@ fn make_image_block(layout: &Layout, index: usize, active: ActiveColumns) -> Blo
     let mut block = BlockAcc::new(BlockKind::Nuisance, params, layout.total);
     block.image = Some(index);
     block
+}
+
+/// Look-only blocks with the same nuisance split `stage_blocks` applies.
+fn look_only_blocks(
+    problem: &Problem,
+    kinds: &[BlockKind],
+    active: ActiveColumns,
+) -> Vec<BlockAcc> {
+    let split = problem.images.len() > 64;
+    let mut blocks: Vec<BlockAcc> = kinds
+        .iter()
+        .map(|kind| {
+            if *kind == BlockKind::Tone && !split {
+                make_joint_tone_block(problem, active)
+            } else {
+                make_block(problem, *kind, active)
+            }
+        })
+        .collect();
+    if split && (active.image || active.wb) {
+        for index in 0..problem.images.len() {
+            blocks.push(make_image_block(&problem.layout, index, active));
+        }
+    }
+    blocks
 }
 
 /// Mode offsets and the clip parameter.
@@ -6310,7 +7620,7 @@ fn offset_from_default(problem: &Problem, id: &ResponseParamId) -> Option<i64> {
     Some(step - default)
 }
 
-fn block_penalty(problem: &Problem, block: &BlockAcc) -> Vec<f64> {
+pub(crate) fn block_penalty(problem: &Problem, block: &BlockAcc) -> Vec<f64> {
     match block.kind {
         BlockKind::Nuisance => vec![0.0; block.len() * block.len()],
         BlockKind::ResponseTone
@@ -6519,7 +7829,7 @@ fn set_lam(lambdas: &mut StageLambdas, kind: BlockKind, value: f64) {
 }
 
 /// Energy of the fixed identity prior over a block.
-fn identity_cost(layout: &Layout, block: &BlockAcc, theta: &[f64]) -> f64 {
+pub(crate) fn identity_cost(layout: &Layout, block: &BlockAcc, theta: &[f64]) -> f64 {
     let mut value = 0.0;
     for global in &block.params {
         let delta = theta[*global] - layout.identity_mean(*global);
@@ -6530,7 +7840,7 @@ fn identity_cost(layout: &Layout, block: &BlockAcc, theta: &[f64]) -> f64 {
     value
 }
 
-fn penalty_value(theta: &[f64], params: &[usize], penalty: &[f64]) -> f64 {
+pub(crate) fn penalty_value(theta: &[f64], params: &[usize], penalty: &[f64]) -> f64 {
     let n = params.len();
     let mut value = 0.0;
     // `penalty` holds 2P.
@@ -6967,7 +8277,7 @@ fn stationarity_bound(
 }
 
 /// Full stationarity interval for an already-built undamped solve of `model`.
-fn certified_bound(
+pub(crate) fn certified_bound(
     model: &JointModel<'_>,
     solve: &JointSolve,
     warm: &mut Option<Vec<f64>>,
@@ -7157,7 +8467,7 @@ const CERTIFICATE_TOLERANCE: f64 = 1e-10;
 
 /// Why a joint step was not returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SolveFailure {
+pub(crate) enum SolveFailure {
     /// The iteration limit or the stall detector stopped the solve.
     WorkLimit,
     /// The operator lost positive curvature.
@@ -7211,56 +8521,295 @@ fn penalty_pair(
     sum
 }
 
-struct JointRow {
-    columns: Vec<(u32, [f64; 3])>,
+pub(crate) struct JointRow {
+    pub(crate) columns: Vec<(u32, [f64; 3])>,
     /// Image slot of the row's image columns.
-    image: Option<u32>,
+    pub(crate) image: Option<u32>,
     /// Residual-grid columns `(local residual index, derivative, Jᵀr, ∂axis/∂θ)`.
-    residual_columns: Vec<(u32, [f64; 3], f64, [f64; DOMAIN_AXES])>,
-    weight: f64,
+    pub(crate) residual_columns: Vec<(u32, [f64; 3], f64, [f64; DOMAIN_AXES])>,
+    pub(crate) weight: f64,
     /// `Jᵀr` per column.
-    robust_terms: Vec<f64>,
+    pub(crate) robust_terms: Vec<f64>,
     /// `−2(ν+3)/q²` times the sample weight and the data scale.
-    robust: f64,
+    pub(crate) robust: f64,
     /// `∂axis/∂θ` per column.
-    axis_terms: Vec<[f64; DOMAIN_AXES]>,
+    pub(crate) axis_terms: Vec<[f64; DOMAIN_AXES]>,
     /// `weight * P` for the Hessian-vector product.
-    penalty: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
+    pub(crate) penalty: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
     /// `weight * P_gn` for the SPD preconditioner.
-    penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
+    pub(crate) penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
     /// Layer value each column moves, `None` when it mixes layers.
-    layers: Vec<Option<Layer>>,
+    pub(crate) layers: Vec<Option<Layer>>,
     /// `∂(t, n_a, n_b)/∂θ` in the first three slots and `∂layer/∂θ` of `layers` in
     /// the fourth.
-    layer_weights: Vec<[f64; 4]>,
+    pub(crate) layer_weights: Vec<[f64; 4]>,
     /// `∂²layer/∂θ²` of a tone column, `∂w_m/∂t` of a tint column, zero otherwise.
-    layer_slopes: Vec<f64>,
+    pub(crate) layer_slopes: Vec<f64>,
     /// `α w r·∂p/∂l_k` for `k = 0, 1, 2`, scaled.
-    motion: [f64; 3],
+    pub(crate) motion: [f64; 3],
     /// `Σ_m w''_m a_m`, `Σ_m w''_m b_m`, `Σ_m w'_m a_m`, `Σ_m w'_m b_m`.
-    tint: [f64; 4],
+    pub(crate) tint: [f64; 4],
     /// `α w Σ_c r_c ∂²p_c/∂l_k∂l_l`, scaled by `data_scale`.
-    second: Box<[f64; 81]>,
+    pub(crate) second: Box<[f64; 81]>,
 }
 
-struct JointGroup {
+pub(crate) struct JointGroup {
     /// First outer index of the group.
-    start: usize,
-    /// Sampled data curvature plus `λ·P` over the group's coordinates.
-    matrix: Vec<f64>,
+    pub(crate) start: usize,
+    /// Gauss-Newton data and penalty curvature plus `λ·P` over the group's coordinates,
+    /// without the Student-t rank-1 term the analytic operator adds separately.
+    pub(crate) matrix: Vec<f64>,
+}
+
+/// A joint linearization assembled outside the single-Look path.
+pub(crate) struct JointModelParts {
+    /// Per image: joint indices of exposure, `log w_R` and `log w_B`.
+    pub images: Vec<Vec<usize>>,
+    /// Global parameter of each joint coordinate.
+    pub globals: Vec<usize>,
+    /// Retained rows, columns already mapped to joint coordinates.
+    pub rows: Vec<JointRow>,
+    /// `-g` over the joint space, priors and penalties included.
+    pub rhs: Vec<f64>,
+    /// Prior curvature diagonal.
+    pub fixed: Vec<f64>,
+    /// Diagonal lower bound on the prior curvature.
+    pub floor: Vec<f64>,
+    /// `λ·P` curvature entries.
+    pub penalty: Vec<(u32, u32, f64)>,
+    /// `λ·P` diagonal, for the preconditioner's prior fallback.
+    pub penalty_diagonal: Vec<f64>,
+    /// Full-data curvature diagonal, for LM damping.
+    pub data_diagonal: Vec<f64>,
+    /// Preconditioner blocks over the outer coordinates.
+    pub groups: Vec<JointGroup>,
+    pub outer_count: usize,
+    pub border_count: usize,
+    pub image_width: usize,
+    pub robust: bool,
+    pub second: bool,
+}
+
+impl JointModelParts {
+    /// Builds the reduced linearization from rows whose columns are joint indices.
+    pub(crate) fn into_model<'a>(self) -> Result<JointModel<'a>, SolveFailure> {
+        let JointModelParts {
+            images,
+            globals,
+            rows,
+            rhs,
+            fixed,
+            floor,
+            penalty,
+            penalty_diagonal,
+            data_diagonal,
+            groups,
+            outer_count,
+            border_count,
+            image_width,
+            robust,
+            second,
+        } = self;
+        let dim = globals.len();
+        let image_total: usize = images.iter().map(Vec::len).sum();
+        if outer_count + border_count + image_total != dim {
+            {
+                eprintln!("into_model check failed");
+                return Err(SolveFailure::Nonfinite);
+            }
+        }
+        let mut seen = vec![false; dim];
+        for index in 0..outer_count + border_count {
+            seen[index] = true;
+        }
+        for globals_of_image in &images {
+            for &joint in globals_of_image {
+                if joint < outer_count + border_count || joint >= dim || seen[joint] {
+                    return Err(SolveFailure::Nonfinite);
+                }
+                seen[joint] = true;
+            }
+        }
+        if seen.iter().any(|value| !*value) {
+            return Err(SolveFailure::Nonfinite);
+        }
+        if fixed.len() != dim
+            || floor.len() != dim
+            || rhs.len() != dim
+            || data_diagonal.len() != dim
+            || penalty_diagonal.len() != dim
+            || images.iter().flatten().any(|index| *index >= dim)
+            || groups.iter().any(|group| {
+                group.start + (group.matrix.len() as f64).sqrt() as usize > outer_count
+            })
+        {
+            return Err(SolveFailure::Nonfinite);
+        }
+        if fixed
+            .iter()
+            .chain(floor.iter())
+            .chain(rhs.iter())
+            .chain(data_diagonal.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(SolveFailure::Nonfinite);
+        }
+        let mut joint_image = vec![u32::MAX; dim];
+        let mut joint_local = vec![0u32; dim];
+        for (slot, globals_of_image) in images.iter().enumerate() {
+            for (local, &global) in globals_of_image.iter().enumerate() {
+                joint_image[global] = slot as u32;
+                joint_local[global] = local as u32;
+            }
+        }
+        let mut image_outer: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * outer_count])
+            .collect();
+        let mut image_border: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len() * border_count])
+            .collect();
+        let mut image_data: Vec<Vec<f64>> = images
+            .iter()
+            .map(|globals_of_image| vec![0.0_f64; globals_of_image.len().pow(2)])
+            .collect();
+        let mut outer_border = vec![0.0_f64; outer_count * border_count];
+        let mut border_data = vec![0.0_f64; border_count * border_count];
+        let mut row_outer: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+        let mut row_border: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+        let mut row_image: Vec<(usize, [f64; 3], f64, [f64; DOMAIN_AXES])> = Vec::new();
+        for row in &rows {
+            row_outer.clear();
+            row_border.clear();
+            row_image.clear();
+            let mut slot = u32::MAX;
+            for (position, (joint, derivative)) in row.columns.iter().enumerate() {
+                let index = *joint as usize;
+                let robust_term = row.robust_terms[position];
+                let axis = row.axis_terms[position];
+                if index < outer_count {
+                    row_outer.push((index, *derivative, robust_term, axis));
+                } else if index < outer_count + border_count {
+                    row_border.push((index - outer_count, *derivative, robust_term, axis));
+                } else {
+                    slot = joint_image[index];
+                    row_image.push((joint_local[index] as usize, *derivative, robust_term, axis));
+                }
+            }
+            let weight = row.weight;
+            let robust = if robust { row.robust } else { 0.0 };
+            // These blocks are eliminated against `apply_rows`, so they must carry the row's
+            // own penalty curvature. `penalty_gn` is the SPD stand-in the positive model and the
+            // group preconditioner use; folding it in here would make the reduced operator
+            // something other than the Schur complement of the joint metric and can leave it
+            // indefinite.
+            let penalty = &row.penalty;
+            let pair = |left: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES]),
+                        right: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES])|
+             -> f64 {
+                let mut curvature = 0.0;
+                for (a, left) in left.3.iter().enumerate() {
+                    if *left == 0.0 {
+                        continue;
+                    }
+                    for (b, right) in right.3.iter().enumerate() {
+                        curvature += penalty[a][b] * left * right;
+                    }
+                }
+                weight * dot3(left.1, right.1) + robust * left.2 * right.2 + curvature
+            };
+            if slot != u32::MAX {
+                let slot = slot as usize;
+                let width = images[slot].len();
+                for left in &row_image {
+                    for right in &row_image {
+                        image_data[slot][left.0 * width + right.0] += pair(left, right);
+                    }
+                    for right in &row_outer {
+                        image_outer[slot][left.0 * outer_count + right.0] += pair(left, right);
+                    }
+                    for right in &row_border {
+                        image_border[slot][left.0 * border_count + right.0] += pair(left, right);
+                    }
+                }
+            }
+            for left in &row_outer {
+                for right in &row_border {
+                    outer_border[left.0 * border_count + right.0] += pair(left, right);
+                }
+            }
+            for left in &row_border {
+                for right in &row_border {
+                    border_data[left.0 * border_count + right.0] += pair(left, right);
+                }
+            }
+        }
+        for &(row, column, value) in &penalty {
+            let row = row as usize;
+            let column = column as usize;
+            let row_border = row >= outer_count && row < outer_count + border_count;
+            let column_border = column >= outer_count && column < outer_count + border_count;
+            if row_border && column_border {
+                border_data[(row - outer_count) * border_count + (column - outer_count)] += value;
+            } else if row < outer_count && column_border {
+                outer_border[row * border_count + (column - outer_count)] += value;
+            }
+        }
+        let image_range: Vec<(usize, usize)> = images
+            .iter()
+            .map(|globals_of_image| {
+                (
+                    globals_of_image.first().copied().unwrap_or(0),
+                    globals_of_image.len(),
+                )
+            })
+            .collect();
+        Ok(JointModel {
+            images,
+            globals,
+            rows,
+            rhs,
+            fixed,
+            floor,
+            penalty,
+            penalty_diagonal,
+            data_diagonal,
+            image_outer,
+            image_border,
+            image_data,
+            outer_border,
+            border_data,
+            image_range,
+            joint_image,
+            joint_local,
+            groups,
+            outer_count,
+            border_count,
+            residual_start: dim,
+            residual_count: 0,
+            residual_local_of: Vec::new(),
+            residual_data_scale: 1.0,
+            residual_samples: &[],
+            image_width,
+            dim,
+            robust,
+            second,
+        })
+    }
 }
 
 /// Frozen final-stage linearization: full-data penalized gradient and undamped joint
 /// curvature. Image blocks and the border are eliminated, so the solve runs over Look coefficients.
-struct JointModel<'a> {
+pub(crate) struct JointModel<'a> {
     /// Per image: global indices of exposure, `log w_R` and `log w_B`.
-    images: Vec<Vec<usize>>,
+    pub(crate) images: Vec<Vec<usize>>,
     /// Global parameter of each joint coordinate.
-    globals: Vec<usize>,
+    pub(crate) globals: Vec<usize>,
     /// Retained rows, columns already mapped to joint coordinates.
-    rows: Vec<JointRow>,
+    pub(crate) rows: Vec<JointRow>,
     /// `-g` over the joint space, priors and penalties included.
-    rhs: Vec<f64>,
+    pub(crate) rhs: Vec<f64>,
     /// Prior and identity curvature diagonal.
     fixed: Vec<f64>,
     /// Diagonal lower bound on the prior curvature: [`Self::fixed`] plus `2λ` for a
@@ -7290,8 +8839,8 @@ struct JointModel<'a> {
     joint_local: Vec<u32>,
     /// Preconditioner blocks over the outer coordinates.
     groups: Vec<JointGroup>,
-    outer_count: usize,
-    border_count: usize,
+    pub(crate) outer_count: usize,
+    pub(crate) border_count: usize,
     /// First joint index of the compact free residual block.
     residual_start: usize,
     /// Free residual coordinates in the joint vector, zero when the block is absent.
@@ -7303,12 +8852,12 @@ struct JointModel<'a> {
     /// Linearization samples of the residual data block.
     residual_samples: &'a [ResidualSample],
     /// Largest image block width, for scratch sizing.
-    image_width: usize,
-    dim: usize,
+    pub(crate) image_width: usize,
+    pub(crate) dim: usize,
     /// Whether the rows carry the Student-t robust-weight correction.
-    robust: bool,
+    pub(crate) robust: bool,
     /// Whether the rows carry the prediction's second derivative.
-    second: bool,
+    pub(crate) second: bool,
 }
 
 impl<'a> JointModel<'a> {
@@ -7456,9 +9005,16 @@ impl<'a> JointModel<'a> {
             }
             let width = locals.len();
             let mut matrix = vec![0.0_f64; width * width];
+            // A robust model's operator and eliminated blocks carry the rank-1 term, so its
+            // groups must too. The production metric is Gauss-Newton and uses the SPD block.
+            let group_hessian = if robust {
+                &block.hessian
+            } else {
+                &block.spd_hessian
+            };
             for (row, &left) in locals.iter().enumerate() {
                 for (column, &right) in locals.iter().enumerate() {
-                    matrix[row * width + column] = data_scale * block.hessian[left * n + right]
+                    matrix[row * width + column] = data_scale * group_hessian[left * n + right]
                         + lambda * penalties[index][left * n + right];
                 }
             }
@@ -7621,7 +9177,12 @@ impl<'a> JointModel<'a> {
             }
             let weight = row.weight;
             let robust = if robust { row.robust } else { 0.0 };
-            let penalty = &row.penalty_gn;
+            // These blocks are eliminated against `apply_rows`, so they must carry the row's
+            // own penalty curvature. `penalty_gn` is the SPD stand-in the positive model and the
+            // group preconditioner use; folding it in here would make the reduced operator
+            // something other than the Schur complement of the joint metric and can leave it
+            // indefinite.
+            let penalty = &row.penalty;
             let pair = |left: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES]),
                         right: &(usize, [f64; 3], f64, [f64; DOMAIN_AXES])|
              -> f64 {
@@ -7698,12 +9259,12 @@ impl<'a> JointModel<'a> {
 
     /// Retained-row curvature: GN, the Student-t correction when `self.robust`, the
     /// penalty, and the prediction's second derivative when `self.second`.
-    fn apply_rows(&self, v: &[f64], out: &mut [f64]) {
+    pub(crate) fn apply_rows(&self, v: &[f64], out: &mut [f64]) {
         self.apply_rows_with(v, out, true);
     }
 
     /// [`Self::apply_rows`] with the second-order term forced on or off.
-    fn apply_rows_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
+    pub(crate) fn apply_rows_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
         let second = self.second && with_second;
         for row in &self.rows {
             let mut projected = [0.0_f64; 3];
@@ -7834,12 +9395,12 @@ impl<'a> JointModel<'a> {
     }
 
     /// Undamped joint curvature: retained rows, the fixed diagonal and `λ·P`.
-    fn apply_undamped(&self, v: &[f64], out: &mut [f64]) {
+    pub(crate) fn apply_undamped(&self, v: &[f64], out: &mut [f64]) {
         self.apply_undamped_with(v, out, true);
     }
 
     /// [`Self::apply_undamped`] with the second-order term forced on or off.
-    fn apply_undamped_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
+    pub(crate) fn apply_undamped_with(&self, v: &[f64], out: &mut [f64], with_second: bool) {
         out.fill(0.0);
         self.apply_rows_with(v, out, with_second);
         if self.residual_count > 0 {
@@ -7873,7 +9434,7 @@ impl<'a> JointModel<'a> {
 
     /// Positive Gauss-Newton curvature: retained rows and residual data with `penalty_gn`,
     /// the fixed diagonal and `λ·P`.
-    fn apply_positive(&self, v: &[f64], out: &mut [f64]) {
+    pub(crate) fn apply_positive(&self, v: &[f64], out: &mut [f64]) {
         out.fill(0.0);
         self.apply_rows_positive(v, out);
         if self.residual_count > 0 {
@@ -8134,15 +9695,34 @@ impl<'a, 'b> AnalyticModel<'a, 'b> {
             for (global, _, term, _) in &row.residual_columns {
                 scratch.product[*global as usize] += radial * term;
             }
-            row.curvature
+            let curvature = row
+                .curvature
                 .as_ref()
-                .ok_or(AnalyticFailure::MissingPrediction)?
-                .add_hvp(
+                .ok_or(AnalyticFailure::MissingPrediction)?;
+            curvature
+                .add_hvp_unchecked(
                     &scratch.direction,
                     &mut scratch.product,
                     &mut scratch.prediction,
                 )
                 .map_err(AnalyticFailure::Prediction)?;
+            // Only this row's entries changed since the last check, so the whole
+            // product buffer does not need another scan.
+            let product = &scratch.product;
+            let finite = row
+                .columns
+                .iter()
+                .all(|(global, _)| product[*global as usize].is_finite())
+                && row
+                    .residual_columns
+                    .iter()
+                    .all(|(global, _, _, _)| product[*global as usize].is_finite())
+                && curvature.touched().all(|index| product[index].is_finite());
+            if !finite {
+                return Err(AnalyticFailure::Prediction(
+                    crate::predict::CurvatureError::NonFinite,
+                ));
+            }
         }
         for (local, global) in self.metric.globals.iter().enumerate() {
             out[local] += self.scale * scratch.product[*global];
@@ -8186,16 +9766,16 @@ fn split_scratch<'a>(buffer: &'a mut [f64], model: &JointModel<'_>) -> JointScra
 }
 
 /// Symmetric Jacobi scaling `D⁻¹ᐟ² A D⁻¹ᐟ²` before Cholesky, with `D = diag(A)`.
-fn scaled_factor(matrix: &[f64], width: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+/// Takes the matrix by value so the scaling happens in the caller's buffer.
+fn scaled_factor(mut factor: Vec<f64>, width: usize) -> Option<(Vec<f64>, Vec<f64>)> {
     let mut scale = vec![1.0_f64; width];
     for row in 0..width {
-        let diagonal = matrix[row * width + row];
+        let diagonal = factor[row * width + row];
         if !(diagonal.is_finite() && diagonal > 0.0) {
             return None;
         }
         scale[row] = libm::sqrt(diagonal);
     }
-    let mut factor = matrix.to_vec();
     for row in 0..width {
         for column in 0..width {
             factor[row * width + column] /= scale[row] * scale[column];
@@ -8255,7 +9835,7 @@ struct NoPreconditionerObserver;
 impl PreconditionerObserver for NoPreconditionerObserver {}
 
 /// The damped joint system with the per-image blocks and the border eliminated.
-struct JointSolve {
+pub(crate) struct JointSolve {
     image_factor: Vec<Vec<f64>>,
     border_factor: Vec<f64>,
     /// Eliminated outer/border coupling, `q × k`.
@@ -8275,7 +9855,7 @@ struct JointSolve {
 }
 
 impl JointSolve {
-    fn new(model: &JointModel<'_>, damping: f64) -> Result<Self, SolveFailure> {
+    pub(crate) fn new(model: &JointModel<'_>, damping: f64) -> Result<Self, SolveFailure> {
         Self::build_observed(
             model,
             damping,
@@ -8503,6 +10083,7 @@ impl JointSolve {
         }
 
         let mut groups = Vec::with_capacity(model.groups.len());
+        let mut correction = Vec::new();
         for group in &model.groups {
             let width = (group.matrix.len() as f64).sqrt() as usize;
             let start = group.start;
@@ -8514,8 +10095,8 @@ impl JointSolve {
                     model.fixed[joint] + damping * model.data_diagonal[joint].max(1e-12);
             }
             // Principal block of the reduced operator.
-            let unreduced = matrix.clone();
-            let mut correction = vec![0.0_f64; width * width];
+            correction.clear();
+            correction.resize(width * width, 0.0);
             for (index, globals_of_image) in model.images.iter().enumerate() {
                 let m = globals_of_image.len();
                 if m == 0 {
@@ -8560,12 +10141,18 @@ impl JointSolve {
                 *slot -= value;
             }
             let mut choice = PreconditionerChoice::Reduced;
-            let mut scaled = scaled_factor(&matrix, width);
+            let mut scaled = scaled_factor(matrix, width);
             if scaled.is_none() {
                 // A principal block of the Schur complement is positive definite only when
                 // the full reduced operator is.
                 choice = PreconditionerChoice::Block;
-                scaled = scaled_factor(&unreduced, width);
+                let mut unreduced = group.matrix.clone();
+                for row in 0..width {
+                    let joint = start + row;
+                    unreduced[row * width + row] +=
+                        model.fixed[joint] + damping * model.data_diagonal[joint].max(1e-12);
+                }
+                scaled = scaled_factor(unreduced, width);
             }
             if scaled.is_none() {
                 choice = PreconditionerChoice::Diagonal;
@@ -8580,7 +10167,7 @@ impl JointSolve {
                         + damping * model.data_diagonal[joint].max(1e-12);
                     diagonal[row * width + row] = total - schur_diagonal[joint].min(0.5 * total);
                 }
-                scaled = scaled_factor(&diagonal, width);
+                scaled = scaled_factor(diagonal, width);
             }
             if scaled.is_none() {
                 choice = PreconditionerChoice::Prior;
@@ -8590,7 +10177,7 @@ impl JointSolve {
                     prior[row * width + row] =
                         (model.fixed[joint] + model.penalty_diagonal[joint]).max(1e-12);
                 }
-                scaled = scaled_factor(&prior, width);
+                scaled = scaled_factor(prior, width);
             }
             let Some((factor, scale)) = scaled else {
                 return Err(SolveFailure::Factorization("preconditioner"));
@@ -8650,6 +10237,14 @@ impl JointSolve {
         let mut recorder = Recorder(Vec::new());
         let solve = Self::build_observed(model, damping, diagonal_fallback, &mut recorder)?;
         Ok((solve, recorder.0))
+    }
+
+    /// The branch each preconditioner group selected under the production fallback policy.
+    #[cfg(all(test, feature = "synth"))]
+    pub(crate) fn group_choices(
+        model: &JointModel<'_>,
+    ) -> Result<Vec<PreconditionerGroupChoice>, SolveFailure> {
+        Self::diagnostic(model, 0.0, PRODUCTION_DIAGONAL_FALLBACK).map(|(_, choices)| choices)
     }
 
     /// `[[S_yy, S_ys, S_yr], [S_sy, S_ss, S_sr], [S_ry, S_rs, S_rr]]` applied to `(v_outer, v_border, v_residual)`, images eliminated.
@@ -8834,7 +10429,7 @@ impl JointSolve {
         }
     }
 
-    fn precondition_full(
+    pub(crate) fn precondition_full(
         &self,
         model: &JointModel<'_>,
         residual: &[f64],
@@ -9774,6 +11369,114 @@ fn sigma_bracket(pairs: &[(f64, f64)], prior: (f64, f64), nu: f64) -> Option<(f6
     Some((low, high))
 }
 
+/// `2λ·P` entries over the Look coefficients for one family, in local layout indices.
+pub(crate) fn look_penalty_entries(
+    layout: &Layout,
+    lambdas: &StageLambdas,
+) -> Vec<(usize, usize, f64)> {
+    let mut entries = Vec::new();
+    let kinds = [
+        BlockKind::Tone,
+        BlockKind::Tint,
+        BlockKind::G,
+        BlockKind::R,
+        BlockKind::Lambda,
+    ];
+    for kind in kinds {
+        let penalty = penalty_for(kind);
+        let params: Vec<usize> = match kind {
+            BlockKind::Tone => {
+                let mut out = vec![layout.tone_c0];
+                out.extend(layout.tone_beta.clone());
+                out
+            }
+            BlockKind::Tint => {
+                let mut out: Vec<usize> = layout.tint_a.clone().collect();
+                out.extend(layout.tint_b.clone());
+                out
+            }
+            BlockKind::G => layout.g.clone().collect(),
+            BlockKind::R => layout.r.clone().collect(),
+            BlockKind::Lambda => layout.lambda.clone().collect(),
+            _ => unreachable!(),
+        };
+        let lambda = lam(lambdas, kind);
+        if lambda == 0.0 {
+            continue;
+        }
+        let n = params.len();
+        for row in 0..n {
+            for column in 0..n {
+                let value = 2.0 * lambda * penalty[row * n + column];
+                if value != 0.0 {
+                    entries.push((params[row], params[column], value));
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// `2λ·P` entries over one realization's response coefficients, in local response indices.
+pub(crate) fn response_penalty_entries(
+    problem: &Problem,
+    lambdas: &StageLambdas,
+) -> Vec<(usize, usize, f64)> {
+    let n = problem.parameter_ids.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let dense = response_penalty_all(problem, lambdas, n);
+    let mut entries = Vec::new();
+    for row in 0..n {
+        for column in 0..n {
+            let value = 2.0 * dense[row * n + column];
+            if value != 0.0 {
+                entries.push((row, column, value));
+            }
+        }
+    }
+    entries
+}
+
+/// Residual smoothness entries `2λ·P` over the free residual coordinates, and the diagonal
+/// of the same stencil. Free coordinates are local residual indices.
+pub(crate) fn residual_prior_entries(
+    free: &[bool],
+    ridge: f64,
+) -> (Vec<(usize, usize, f64)>, Vec<f64>) {
+    let diagonal = residual_penalty_diagonal();
+    let mut entries = Vec::new();
+    let mut free_diagonal = vec![0.0_f64; diagonal.len()];
+    for local in 0..RESIDUAL_COEFS {
+        if !free.get(local).copied().unwrap_or(false) {
+            continue;
+        }
+        free_diagonal[local] = ridge * diagonal[local];
+        entries.push((local, local, ridge * diagonal[local]));
+        let node = local / 3;
+        let channel = local % 3;
+        for axis in 0..3 {
+            let (before, after) = neighbours(node, axis);
+            for neighbour in [before, after].into_iter().flatten() {
+                let other = neighbour * 3 + channel;
+                if free.get(other).copied().unwrap_or(false) {
+                    entries.push((local, other, -ridge));
+                }
+            }
+        }
+    }
+    (entries, free_diagonal)
+}
+
+/// `λ·P` curvature over a Look coefficient.
+pub(crate) fn look_identity_diagonal(layout: &Layout, local: usize) -> (f64, f64) {
+    (
+        layout.identity_scale * kind_of(layout, local).map_or(0.0, identity_weight),
+        layout.identity_mean(local),
+    )
+}
+
 fn update_sigma(problem: &Problem, params: &mut Params, pass: &PassOutput, options: &FitOptions) {
     let nu = problem.nu;
     for index in 0..problem.contributors.len() {
@@ -9944,6 +11647,9 @@ fn conditional_sigma_state(
     pass: &PassOutput,
     options: &FitOptions,
 ) -> SigmaState {
+    if problem.sigma_frozen {
+        return SigmaState::Settled;
+    }
     let nu = problem.nu;
     let prior = options.sigma_prior;
     let bracket_width = 2.0 * SIGMA_RANGE / (1u64 << SIGMA_BRACKET_STEPS) as f64;
@@ -11032,6 +12738,85 @@ mod schur_tests {
                 "index {global}: {} vs {}",
                 dense[local],
                 step[*global]
+            );
+        }
+    }
+
+    /// One joint row with distinct exact and positive penalty curvature. The eliminated
+    /// image, border and outer blocks are reduced against `apply_rows`, so they must carry
+    /// the exact curvature; the positive stand-in would make the reduced operator something
+    /// other than the Schur complement of the joint metric.
+    #[test]
+    fn eliminated_blocks_carry_the_row_penalty_curvature() {
+        let mut exact = [[0.0_f64; DOMAIN_AXES]; DOMAIN_AXES];
+        let mut positive = [[0.0_f64; DOMAIN_AXES]; DOMAIN_AXES];
+        for axis in 0..DOMAIN_AXES {
+            exact[axis][axis] = 1.0 + axis as f64;
+            positive[axis][axis] = 3.0 * (1.0 + axis as f64);
+        }
+        let mut axes = [[0.0_f64; DOMAIN_AXES]; 3];
+        axes[0][0] = 0.5;
+        axes[1][1] = 0.4;
+        axes[2][3] = 0.6;
+        let derivatives = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let row = JointRow {
+            columns: vec![
+                (0, derivatives[0]),
+                (1, derivatives[1]),
+                (2, derivatives[2]),
+            ],
+            image: Some(0),
+            residual_columns: Vec::new(),
+            weight: 2.0,
+            robust_terms: vec![0.0; 3],
+            robust: 0.0,
+            axis_terms: axes.to_vec(),
+            penalty: exact,
+            penalty_gn: positive,
+            layers: vec![None; 3],
+            layer_weights: vec![[0.0; 4]; 3],
+            layer_slopes: vec![0.0; 3],
+            motion: [0.0; 3],
+            tint: [0.0; 4],
+            second: Box::new([0.0; 81]),
+        };
+        let parts = JointModelParts {
+            images: vec![vec![2]],
+            globals: vec![0, 1, 2],
+            rows: vec![row],
+            rhs: vec![0.0; 3],
+            fixed: vec![1.0; 3],
+            floor: vec![1.0; 3],
+            penalty: Vec::new(),
+            penalty_diagonal: vec![0.0; 3],
+            data_diagonal: vec![0.0; 3],
+            groups: Vec::new(),
+            outer_count: 1,
+            border_count: 1,
+            image_width: 1,
+            robust: false,
+            second: false,
+        };
+        let model = parts.into_model().expect("joint model");
+        let expected = |left: usize, right: usize| -> f64 {
+            let mut curvature = 0.0;
+            for (a, left_axis) in axes[left].iter().enumerate() {
+                for (b, right_axis) in axes[right].iter().enumerate() {
+                    curvature += exact[a][b] * left_axis * right_axis;
+                }
+            }
+            2.0 * dot3(derivatives[left], derivatives[right]) + curvature
+        };
+        for (label, value, wanted) in [
+            ("image data", model.image_data[0][0], expected(2, 2)),
+            ("image outer", model.image_outer[0][0], expected(2, 0)),
+            ("image border", model.image_border[0][0], expected(2, 1)),
+            ("outer border", model.outer_border[0], expected(0, 1)),
+            ("border data", model.border_data[0], expected(1, 1)),
+        ] {
+            assert!(
+                (value - wanted).abs() < 1e-12,
+                "{label}: {value} vs {wanted}"
             );
         }
     }
@@ -15372,6 +17157,29 @@ mod analytic_oracle_tests {
     }
 
     #[test]
+    fn joint_preconditioner_groups_use_the_gauss_newton_metric() {
+        for response in [false, true] {
+            let oracle = oracle(2, 8, true, response, None, SEED ^ 0x505 ^ response as u64);
+            let model = oracle.model();
+            let choices = JointSolve::group_choices(&model).expect("preconditioner factorization");
+            assert!(
+                !choices.is_empty(),
+                "the joint model has no preconditioner groups"
+            );
+            for choice in &choices {
+                assert_eq!(
+                    choice.choice,
+                    PreconditionerChoice::Reduced,
+                    "response {response}: group {}+{} fell back to {}",
+                    choice.start,
+                    choice.width,
+                    choice.choice.label()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn nonunit_data_scale_matches_a_reweighted_full_objective_gradient_fd() {
         let oracle = oracle(2, 8, true, false, Some(9), SEED ^ 0x404);
         assert!(
@@ -15602,7 +17410,7 @@ mod look_only_domain_tests {
         let samples = looklab_samples::SampleSet::new(header, in_rgb, out_rgb, density, flags)
             .expect("fixture samples");
         let mut image = image.clone();
-        image.samples = samples;
+        image.samples = samples.into();
         let rows = vec![RowModel {
             group: 0,
             model: None,
@@ -15669,11 +17477,67 @@ mod look_only_domain_tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
+            true,
             &[],
             &mut remaining,
+            ProbeRequest::Compute,
         )
         .expect("the look solve must reject the domain-exiting step instead of failing");
         assert_feasible(&images, &rows, &options, &result.theta);
+    }
+
+    #[test]
+    fn deferred_probes_match_the_computed_probes() {
+        let (images, rows, options) = fixture();
+        let mut remaining = f64::MAX;
+        let computed = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            &[],
+            &mut remaining,
+            ProbeRequest::Compute,
+        )
+        .expect("computed probes");
+        let mut remaining = f64::MAX;
+        let mut deferred = None;
+        let deferred_result = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            &[],
+            &mut remaining,
+            ProbeRequest::Defer(&mut deferred),
+        )
+        .expect("deferred probes");
+        let inputs = deferred.expect("deferred inputs");
+        let probes = inputs
+            .compute(None, &options)
+            .expect("deferred probe values");
+        assert_eq!(computed.probes, probes);
+        assert_eq!(computed.density, deferred_result.density);
+        assert_eq!(computed.output_space, deferred_result.output_space);
     }
 
     #[test]
@@ -15682,9 +17546,17 @@ mod look_only_domain_tests {
         let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
         let mut theta = initial_params(&problem, &options).theta;
         theta[problem.layout.tone_c0] += 1.0e6;
-        let seed =
-            seed_look_only_params(&problem, &options, None, CLIP_K, &rows, Some(&theta), &[])
-                .expect("seed params");
+        let seed = seed_look_only_params(
+            &problem,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            Some(&theta),
+            None,
+            &[],
+        )
+        .expect("seed params");
         let pass = problem.pass(
             &seed,
             frozen(),
@@ -15706,10 +17578,15 @@ mod look_only_domain_tests {
             CLIP_K,
             &rows,
             None,
+            None,
             Some(&theta),
             None,
+            None,
+            None,
+            true,
             &[],
             &mut remaining,
+            ProbeRequest::Compute,
         ) {
             Ok(_) => panic!("a state that is infeasible before any step must still fail"),
             Err(error) => error,
@@ -15718,6 +17595,209 @@ mod look_only_domain_tests {
             matches!(error, FitError::RowContext(_)),
             "unexpected error: {error:?}"
         );
+    }
+
+    #[test]
+    fn a_warm_visit_is_refinement_only() {
+        let (images, rows, options) = fixture();
+        let mut remaining = f64::MAX;
+        let cold = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &[],
+            &mut remaining,
+            ProbeRequest::Compute,
+        )
+        .expect("cold look solve");
+        let mut remaining = f64::MAX;
+        let warm = run_look_only_rows(
+            &images,
+            &options,
+            Some(&cold.look),
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            Some(&cold.theta),
+            None,
+            Some(cold.lambdas),
+            cold.final_state,
+            false,
+            &[],
+            &mut remaining,
+            ProbeRequest::Compute,
+        )
+        .expect("warm look solve");
+        assert!(
+            warm.evaluations < cold.evaluations,
+            "the warm visit ran the cold stages: warm {} cold {}",
+            warm.evaluations,
+            cold.evaluations
+        );
+    }
+
+    #[test]
+    fn a_free_nuisance_visit_moves_exposure_and_wb() {
+        let (images, rows, options) = fixture();
+        let initial = vec![[0.2_f64, 0.1, -0.1]];
+        let mut remaining = f64::MAX;
+        let result = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            Some(&initial),
+            None,
+            None,
+            true,
+            &[],
+            &mut remaining,
+            ProbeRequest::Compute,
+        )
+        .expect("free-nuisance look solve");
+        let layout = Problem::new_with_rows(&images, &rows, &options)
+            .expect("problem")
+            .layout;
+        let columns = layout.image(0);
+        let moved = (result.theta[columns.start] - initial[0][0]).abs()
+            + (result.theta[columns.start + 1] - initial[0][1]).abs()
+            + (result.theta[columns.start + 2] - initial[0][2]).abs();
+        assert!(moved > 1e-6, "the Look solve did not move the nuisances");
+    }
+
+    /// Append dark chromatic rows whose black target pulls the tone black point down; the
+    /// neutral stage's own passes skip them.
+    fn append_chromatic_rows(image: &mut FitImage, count: usize) {
+        let mut header = image.samples.header().clone();
+        let mut in_rgb = image.samples.in_rgb().to_vec();
+        let mut out_rgb = image.samples.out_rgb().to_vec();
+        let mut density = image.samples.density_w().to_vec();
+        let mut flags = image.samples.flags().to_vec();
+        for _ in 0..count {
+            in_rgb.push([2.0e-3, 1.0e-3, 1.0e-3]);
+            out_rgb.push([0.0, 0.0, 0.0]);
+            density.push(1.0);
+            flags.push(looklab_samples::SampleFlags::NONE);
+        }
+        header.n = in_rgb.len() as u32;
+        image.samples = looklab_samples::SampleSet::new(header, in_rgb, out_rgb, density, flags)
+            .expect("fixture samples")
+            .into();
+    }
+
+    #[test]
+    fn a_residual_pin_that_leaves_the_domain_is_dropped() {
+        let (images, rows, options) = fixture();
+        let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
+        let base = looklab_model::Look::colorimetric_spline().expect("colorimetric spline");
+        let outside = crate::hierarchical::firmware_look(&base, [-0.5, 0.0]);
+        let mut params = seed_look_only_params(
+            &problem,
+            &options,
+            Some(&outside),
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            &[],
+        )
+        .expect("seed params");
+        params.theta[problem.layout.residual.start] = 0.1;
+        let before = params.theta.clone();
+        let mask = ResidualMask::from_samples(&[]);
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        let feasible = pin_residual_trial(
+            &problem,
+            &mut params,
+            &mask,
+            None,
+            &options,
+            &[],
+            &mut FeasibilityBudget::Remaining(&mut remaining),
+            &mut evaluations,
+        )
+        .expect("pin trial");
+        assert!(!feasible, "the pinned state outside the domain is rejected");
+        assert_eq!(params.theta, before, "the rejected pin is not kept");
+    }
+
+    #[test]
+    fn a_residual_pin_that_stays_inside_the_domain_is_kept() {
+        let (images, rows, options) = fixture();
+        let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
+        let mut params =
+            seed_look_only_params(&problem, &options, None, CLIP_K, &rows, None, None, &[])
+                .expect("seed params");
+        params.theta[problem.layout.residual.start] = 1.0e-6;
+        let mask = ResidualMask::from_samples(&[]);
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        let feasible = pin_residual_trial(
+            &problem,
+            &mut params,
+            &mask,
+            None,
+            &options,
+            &[],
+            &mut FeasibilityBudget::Remaining(&mut remaining),
+            &mut evaluations,
+        )
+        .expect("pin trial");
+        assert!(feasible, "the pin inside the domain is kept");
+        assert_eq!(
+            params.theta[problem.layout.residual.start], 0.0,
+            "the accepted pin removed the residual coordinate"
+        );
+        assert!(evaluations > 0, "the pin trial ran a feasibility pass");
+    }
+
+    #[test]
+    fn a_neutral_stage_step_that_leaves_the_domain_on_a_chromatic_row_is_dropped() {
+        let (mut images, rows, options) = fixture();
+        append_chromatic_rows(&mut images[0], 24);
+        let problem = Problem::new_with_rows(&images, &rows, &options).expect("problem");
+        assert!(
+            problem
+                .samples
+                .iter()
+                .any(|sample| !sample.neutral && sample.target.ucs.j < 1e-6),
+            "the fixture must retain a chromatic black-target row"
+        );
+        let mut remaining = f64::MAX;
+        let result = run_look_only_rows(
+            &images,
+            &options,
+            None,
+            CLIP_K,
+            &rows,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            &[],
+            &mut remaining,
+            ProbeRequest::Compute,
+        )
+        .expect("the neutral stage must reject the domain-exiting step");
+        assert_feasible(&images, &rows, &options, &result.theta);
     }
 }
 
@@ -15934,6 +18014,198 @@ mod nuisance_curvature_tests {
             pass.image_cost.iter().any(|value| value.is_infinite()),
             "an unusable image must set its own cost to infinity: {:?}",
             pass.image_cost
+        );
+    }
+}
+
+#[cfg(all(test, feature = "synth"))]
+mod component_solve_tests {
+    use super::*;
+
+    fn row(
+        columns: Vec<(u32, [f64; 3])>,
+        image: Option<u32>,
+        weight: f64,
+        robust: f64,
+        penalty: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
+    ) -> JointRow {
+        let n = columns.len();
+        JointRow {
+            columns,
+            image,
+            residual_columns: Vec::new(),
+            weight,
+            robust_terms: (0..n).map(|index| 0.1 * (index as f64) - 0.05).collect(),
+            robust,
+            axis_terms: (0..n)
+                .map(|index| {
+                    let mut axis = [0.0; DOMAIN_AXES];
+                    axis[0] = 0.1 * (index as f64 + 1.0);
+                    axis
+                })
+                .collect(),
+            penalty,
+            penalty_gn: penalty,
+            layers: Vec::new(),
+            layer_weights: Vec::new(),
+            layer_slopes: Vec::new(),
+            motion: [0.0; 3],
+            tint: [0.0; 4],
+            second: Box::new([0.0; 81]),
+        }
+    }
+
+    fn small_model() -> JointModel<'static> {
+        let rows = vec![
+            row(
+                vec![
+                    (0, [1.0, 0.2, 0.0]),
+                    (4, [0.5, 0.0, 0.0]),
+                    (7, [0.3, 0.0, 0.0]),
+                    (8, [0.0, 0.4, 0.0]),
+                ],
+                Some(0),
+                1.5,
+                0.2,
+                {
+                    let mut penalty = [[0.0; DOMAIN_AXES]; DOMAIN_AXES];
+                    penalty[0][0] = 0.1;
+                    penalty
+                },
+            ),
+            row(
+                vec![
+                    (1, [0.0, 1.0, 0.0]),
+                    (5, [0.0, 0.6, 0.0]),
+                    (9, [0.2, 0.0, 0.0]),
+                    (10, [0.0, 0.0, 0.5]),
+                ],
+                Some(1),
+                1.2,
+                -0.1,
+                {
+                    let mut penalty = [[0.0; DOMAIN_AXES]; DOMAIN_AXES];
+                    penalty[1][1] = 0.2;
+                    penalty
+                },
+            ),
+            row(
+                vec![
+                    (2, [0.4, 0.0, 0.0]),
+                    (6, [0.1, 0.2, 0.0]),
+                    (4, [0.2, 0.0, 0.0]),
+                ],
+                None,
+                0.8,
+                0.05,
+                {
+                    let mut penalty = [[0.0; DOMAIN_AXES]; DOMAIN_AXES];
+                    penalty[2][2] = 0.15;
+                    penalty
+                },
+            ),
+            row(
+                vec![
+                    (3, [0.0, 0.0, 0.7]),
+                    (0, [0.1, 0.0, 0.0]),
+                    (5, [0.0, 0.3, 0.0]),
+                ],
+                None,
+                1.0,
+                0.0,
+                [[0.0; DOMAIN_AXES]; DOMAIN_AXES],
+            ),
+        ];
+        let dim = 11;
+        let fixed = vec![1.0_f64; dim];
+        let rhs = vec![1.0, -0.5, 0.2, 0.7, -0.3, 0.4, -0.6, 0.1, -0.2, 0.3, -0.4];
+        JointModelParts {
+            images: vec![vec![7, 8], vec![9, 10]],
+            globals: (0..dim).collect(),
+            rows,
+            rhs,
+            fixed: fixed.clone(),
+            floor: fixed,
+            penalty: vec![
+                (0, 1, 0.3),
+                (1, 0, 0.3),
+                (4, 5, 0.2),
+                (5, 4, 0.2),
+                (0, 4, 0.15),
+                (4, 0, 0.15),
+            ],
+            penalty_diagonal: {
+                let mut diagonal = vec![0.0; dim];
+                diagonal[0] = 1.3;
+                diagonal[1] = 1.3;
+                diagonal[4] = 1.2;
+                diagonal[5] = 1.2;
+                diagonal
+            },
+            data_diagonal: vec![1.0; dim],
+            groups: vec![
+                JointGroup {
+                    start: 0,
+                    matrix: vec![2.0, 0.1, 0.1, 2.0],
+                },
+                JointGroup {
+                    start: 2,
+                    matrix: vec![1.5, 0.0, 0.0, 1.5],
+                },
+            ],
+            outer_count: 4,
+            border_count: 3,
+            image_width: 2,
+            robust: false,
+            second: false,
+        }
+        .into_model()
+        .expect("small joint model")
+    }
+
+    #[test]
+    fn joint_solve_matches_a_dense_reference() {
+        let model = small_model();
+        let dim = model.dim;
+        let mut dense = vec![0.0_f64; dim * dim];
+        let mut column = vec![0.0_f64; dim];
+        for index in 0..dim {
+            let mut unit = vec![0.0_f64; dim];
+            unit[index] = 1.0;
+            model.apply_positive(&unit, &mut column);
+            for row in 0..dim {
+                dense[row * dim + index] = column[row];
+            }
+        }
+        let mut reference = dense.clone();
+        assert!(factor_in_place(&mut reference, dim));
+        let mut expected = model.rhs.clone();
+        solve_in_place(&reference, dim, &mut expected);
+        let solve = JointSolve::new(&model, 0.0).expect("factorization");
+        let solution = solve.solve(&model, 1e-12, None, None).expect("joint solve");
+        let scale = expected
+            .iter()
+            .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+        let error = solution
+            .delta
+            .iter()
+            .zip(&expected)
+            .fold(0.0_f64, |error, (actual, expected)| {
+                error.max((actual - expected).abs())
+            });
+        let mut residual = vec![0.0_f64; dim];
+        for row in 0..dim {
+            for column in 0..dim {
+                residual[row] += dense[row * dim + column] * solution.delta[column];
+            }
+            residual[row] -= model.rhs[row];
+        }
+        let residual_error = residual
+            .iter()
+            .fold(0.0_f64, |error, value| error.max(value.abs()));
+        assert!(
+            error <= 1e-8 * scale.max(1.0),
+            "joint solve error {error:.3e} residual {residual_error:.3e} scale {scale:.3e}"
         );
     }
 }
