@@ -445,6 +445,14 @@ pub(crate) struct PassOutput {
     pub infeasible: bool,
 }
 
+/// Marks a pass infeasible when an image's effective Look left the model domain.
+fn infeasible_pass(mut output: PassOutput) -> PassOutput {
+    output.infeasible = true;
+    output.cost = f64::INFINITY;
+    output.image_cost.fill(f64::INFINITY);
+    output
+}
+
 struct LikelihoodScale {
     nu_variance: f64,
     log_scale: f64,
@@ -987,9 +995,6 @@ impl Problem {
     ) -> PassOutput {
         let base = params.look();
         let slope = self.tone_slope(params);
-        let looks: Result<Vec<Cow<'_, Look>>> = (0..self.images.len())
-            .map(|index| self.effective_look(params, &base, index))
-            .collect();
         let clip_slope = params.clip_slope();
         let total = self.layout.total;
         let mut retained_columns = vec![false; if retain_rows { total } else { 0 }];
@@ -1047,15 +1052,25 @@ impl Problem {
             hessian_rows: 0,
             infeasible: false,
         };
-        let looks = match looks {
-            Ok(looks) => looks,
-            Err(_) => {
-                output.infeasible = true;
-                output.cost = f64::INFINITY;
-                output.image_cost.fill(f64::INFINITY);
-                return output;
+        // Admission: every image's effective Look must evaluate, including images
+        // with no selected sample. Validate in image order and drop each template
+        // immediately; the sample sweep then regenerates only the current image, so
+        // an image with selected samples is evaluated twice to keep this workspace
+        // bounded instead of retaining one Look per image.
+        for index in 0..self.images.len() {
+            if self.effective_look(params, &base, index).is_err() {
+                return infeasible_pass(output);
             }
+        }
+        let Some(first_image) = self.samples.first().map(|sample| sample.image as usize) else {
+            return output;
         };
+        let mut current_image = first_image;
+        let mut current_look: Cow<'_, Look> =
+            match self.effective_look(params, &base, first_image) {
+                Ok(look) => look,
+                Err(_) => return infeasible_pass(output),
+            };
         let mut jac = Jac::default();
         let contexts: Vec<(ImageCtx, ColumnMap)> = self
             .images
@@ -1102,7 +1117,16 @@ impl Problem {
             columns.second = false;
             columns.curvature =
                 retain_rows && is_hessian && matches!(curvature, CurvatureMode::Analytic);
-            let look: &Look = &looks[image];
+            if current_image != image {
+                // Free the previous image's template before evaluating the next.
+                drop(current_look);
+                current_look = match self.effective_look(params, &base, image) {
+                    Ok(look) => look,
+                    Err(_) => return infeasible_pass(output),
+                };
+                current_image = image;
+            }
+            let look: &Look = current_look.as_ref();
             let terms: &[ResponseTerm] = if active.response {
                 &self.terms[image]
             } else {
