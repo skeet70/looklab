@@ -2745,112 +2745,6 @@ fn certify_bodies(
     combine_body_certificates(reports)
 }
 
-/// Recertify every family against the finalized body, firmware and gauge state.
-#[allow(clippy::too_many_arguments)]
-fn certify_families(
-    input: &HierInput,
-    state_indices: &[Vec<usize>],
-    body_states: &[BodyState],
-    realization_states: &[RealizationState],
-    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
-    groups: &[Vec<usize>],
-    gauges: &[ComponentGauge],
-    sigma: &[f64],
-    contributors: &[ContributorId],
-    family_theta: &BTreeMap<LookId, Vec<f64>>,
-    family_lambdas: &BTreeMap<LookId, StageLambdas>,
-    family_results: &BTreeMap<LookId, fit::LookOnlyResult>,
-    options: &HierOptions,
-    evaluations: &mut usize,
-    remaining: &mut f64,
-) -> Result<BTreeMap<LookId, StationarityReport>> {
-    let mut reports = BTreeMap::new();
-    for family in &input.families {
-        let family_id = &family.target.family;
-        let Some(result) = family_results.get(family_id) else {
-            continue;
-        };
-        let designated_body = family_designated(&input.bodies, groups, gauges, family_id);
-        let pool = family_pool(
-            family_id,
-            None,
-            &input.bodies,
-            state_indices,
-            body_states,
-            realization_states,
-            false,
-            false,
-            designated_body.as_deref(),
-            firmware,
-        );
-        if pool.images.is_empty() {
-            continue;
-        }
-        let theta = family_theta.get(family_id).map(Vec::as_slice);
-        let nuisances = pool_nuisances(&pool, realization_states);
-        let lambdas = family_lambdas
-            .get(family_id)
-            .copied()
-            .unwrap_or(options.fit.initial_lambdas);
-        let report = match fit::certify_look_rows(
-            &pool.images,
-            &options.fit,
-            Some(&result.look),
-            pool.nominal_clip.unwrap_or(0.03),
-            &pool.rows,
-            theta,
-            Some(&nuisances),
-            lambdas,
-            &sigma_pairs(contributors, sigma),
-            evaluations,
-            remaining,
-        ) {
-            Ok(report) => report,
-            Err(_) => StationarityReport {
-                origin: CertificateOrigin::PostFitRecertification,
-                certificate: StationarityCertificate::Unresolved {
-                    termination: CertificateTermination::InvalidObjective,
-                },
-                work: None,
-                bounds: None,
-            },
-        };
-        reports.insert(family_id.clone(), report);
-    }
-    Ok(reports)
-}
-
-fn certified_reports(
-    reports: &BTreeMap<LookId, StationarityReport>,
-) -> (Option<StationarityReport>, bool) {
-    let certificate = reports
-        .values()
-        .copied()
-        .find(|report| !report.certificate.is_certified_stationary())
-        .or_else(|| reports.values().next().copied());
-    let certified = !reports.is_empty()
-        && reports
-            .values()
-            .all(|report| report.certificate.is_certified_stationary());
-    (certificate, certified)
-}
-
-/// Diagnostic line for a hierarchical family or body certificate.
-fn print_hier_certificate(scope: &str, family: Option<&LookId>, report: &StationarityReport) {
-    let (verdict, bound) = match report.certificate {
-        StationarityCertificate::CertifiedStationary { upper } => ("stationary", upper.get()),
-        StationarityCertificate::CertifiedNonstationary { lower } => ("nonstationary", lower.get()),
-        StationarityCertificate::Unresolved { termination } => {
-            eprintln!(
-                "hier {scope} {family:?} verdict unresolved termination {}",
-                termination.label()
-            );
-            return;
-        }
-    };
-    eprintln!("hier {scope} {family:?} verdict {verdict} bound {bound:.9e}");
-}
-
 #[allow(clippy::too_many_arguments)]
 fn diag_body_cost(
     input: &HierInput,
@@ -3209,6 +3103,7 @@ fn diag_exposure_shift(
     }
 }
 
+#[cfg(test)]
 fn apply_delta_gauge(states: &mut [BodyState], active: &[Vec<usize>]) {
     let total: f64 = active.iter().map(|indices| indices.len() as f64).sum();
     if total <= 0.0 {
@@ -3232,6 +3127,7 @@ fn apply_delta_gauge(states: &mut [BodyState], active: &[Vec<usize>]) {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_component_gauge(
     body_states: &mut [BodyState],
@@ -3378,6 +3274,7 @@ impl TrialContext<'_> {
     }
 
     /// Apply one component's delta recentre, all or nothing.
+    #[cfg(test)]
     fn apply_recentre(
         &self,
         body_states: &mut [BodyState],
@@ -4927,7 +4824,6 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
     }
 
     let mut outer_iterations = completed_outer;
-    let mut converged = false;
     let mut exhausted = false;
     let mut last_change = f64::INFINITY;
     let mut last_body_plateau = false;
@@ -5222,7 +5118,6 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         last_change = change;
         last_body_plateau = body_plateau;
         if change < 1e-5 && body_plateau && !exhausted {
-            converged = true;
             break;
         }
         if exhausted {
@@ -5230,9 +5125,6 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         }
     }
 
-    if outer_iterations == completed_outer {
-        converged = options.resume.as_ref().is_some_and(|state| state.converged);
-    }
     {
         let trial = TrialContext {
             input,
@@ -5250,9 +5142,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             remaining: &mut remaining,
             evaluations: &mut evaluations,
         };
-        if !trial.apply_pins(&mut body_states, &mut work)? {
-            converged = false;
-        }
+        trial.apply_pins(&mut body_states, &mut work)?;
     }
     let mut joint_reports = Vec::new();
     let mut joint_converged = true;
@@ -5319,19 +5209,17 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             // One factorization per linearization serves the plateau certificate,
             // the trust-region preconditioner and the convergence certificate.
             let solve = fit::JointSolve::new(&linear.model, 0.0).ok();
-            if plateau {
-                if let Some(solve) = &solve {
-                    let report = fit::certified_bound(
-                        &linear.model,
-                        solve,
-                        &mut cert_warm,
-                        CertificateOrigin::FinalStage,
-                    );
-                    if report.certificate.is_certified_stationary() {
-                        joint_reports.push(report);
-                        certified = true;
-                        break;
-                    }
+            if plateau && let Some(solve) = &solve {
+                let report = fit::certified_bound(
+                    &linear.model,
+                    solve,
+                    &mut cert_warm,
+                    CertificateOrigin::FinalStage,
+                );
+                if report.certificate.is_certified_stationary() {
+                    joint_reports.push(report);
+                    certified = true;
+                    break;
                 }
             }
             let theta = problem.theta().to_vec();
@@ -5441,15 +5329,15 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             }
         }
     }
-    converged = joint_converged;
+    let mut converged = joint_converged;
     let joint_certificate = if joint_reports.is_empty() {
         None
     } else {
         Some(combine_body_certificates(joint_reports.clone()))
     };
-    let mut native_body_certificate = joint_certificate;
-    let mut native_body_certified = joint_converged;
-    let family_certificate = joint_certificate.clone();
+    let native_body_certificate = joint_certificate;
+    let native_body_certified = joint_converged;
+    let family_certificate = joint_certificate;
     let certified_families = joint_converged;
     if crate::fit::fit_diag() && std::env::var_os("LOOKLAB_HIER_SHIFT").is_some() {
         diag_exposure_shift(
@@ -5638,13 +5526,7 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             evaluations: &mut evaluations,
         };
         let pinned = trial.apply_pins(&mut body_states, &mut work)?;
-        let mut recentred = true;
-        for component in 0..groups.len() {
-            if !gauges[component].anchored_delta {
-                let _ = (&trial, &mut work);
-            }
-        }
-        if !pinned || !recentred {
+        if !pinned {
             converged = false;
         }
     }

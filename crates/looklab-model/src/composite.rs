@@ -150,14 +150,26 @@ pub fn evaluate(
             .iter()
             .fold(0.0_f64, |largest, entry| largest.max(entry.abs()))
     };
-    let (chart, value, rows) =
+    let (chart, value, mut rows) =
         if norm_inf(xyz_departure.to_array()) <= norm_inf(xyz_post.to_array()) {
-            let (value, rows) = ucs_xyz_jacobian_departure(xyz_departure);
+            let (value, rows) = chart_at_departure(xyz_departure);
             (CompositeChart::WhiteRelative, value, rows)
         } else {
             let (value, rows) = ucs_xyz_jacobian(xyz_post);
             (CompositeChart::Absolute, value, rows)
         };
+    let zero_departure = xyz_departure.to_array().iter().all(|value| *value == 0.0);
+    if zero_departure
+        && channels.iter().all(|value| *value > 1.0 - k)
+        && clip_slope.iter().any(|value| *value != 0.0)
+        && rows.iter().flatten().any(|value| !value.is_finite())
+    {
+        // The direct shoulder departure underflowed even though a clip slope is
+        // representable. Its leading term is `-(k/2)·c'(x)` per channel; evaluate the
+        // chart at a normalized departure and rescale the chromatic rows by the
+        // `|d|^(-1/10)` law so the chain does not require the underflowed departure.
+        rows = shoulder_rows_from_slopes(output_space, clip_slope, k);
+    }
 
     // The inverse resolves no chroma when its reconstructed responses are equal, so such
     // an input is the neutral at the composition's resolution.
@@ -195,15 +207,12 @@ pub fn evaluate(
         };
         // The shoulder slope is about `2|d|/k` while the white-relative chart
         // Jacobian grows only as `|d|^(-1/10)`, so the chain is `O(|d|^(9/10))`.
-        // Below `|d|^2 = f64::MIN_POSITIVE` the chart's opponent square underflows
-        // and the product cannot be formed; the clipped output is exactly the
-        // neutral there, so the chain value is zero.
-        let departure_squared: f64 = xyz_departure
-            .to_array()
-            .iter()
-            .map(|value| value * value)
-            .sum();
-        if departure_squared < f64::MIN_POSITIVE {
+        // The chart evaluates a small nonzero opponent norm and its angular
+        // derivative with scaled arithmetic, so a representable departure keeps
+        // the ordinary first-order product. Only an exactly zero departure with
+        // every clip slope zero has the exact zero chain.
+        let zero_departure = xyz_departure.to_array().iter().all(|value| *value == 0.0);
+        if zero_departure && clip_slope.iter().all(|value| *value == 0.0) {
             CompositeDerivative::Finite {
                 jacobian: [[0.0; 3]; 3],
                 jacobian_k: [0.0; 3],
@@ -376,6 +385,65 @@ fn xyz_channels(space: RgbSpace, xyz: Xyz) -> [f64; 3] {
     [rgb.r, rgb.g, rgb.b]
 }
 
+/// White-relative chart value and Jacobian, with a scaled evaluation when the
+/// departure itself is subnormal.
+///
+/// The chart's chromatic rows scale as `|d|^(-1/10)`, so a subnormal departure has
+/// a finite derivative whose direct evaluation divides by a subnormal norm. Evaluate
+/// at a scaled departure that is still tiny and rescale the chromatic rows by
+/// `s^(1/10)`; the lightness row is constant in this limit.
+fn chart_at_departure(departure: WhiteRelativeXyz) -> (Ucs, [[f64; 3]; 3]) {
+    let norm = departure
+        .to_array()
+        .iter()
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    if norm > 0.0 && norm < f64::MIN_POSITIVE {
+        let scale = 1.0e-100 / norm;
+        let scaled = WhiteRelativeXyz::from_array(departure.to_array().map(|value| value * scale));
+        let (_, mut rows) = ucs_xyz_jacobian_departure(scaled);
+        let factor = libm::pow(scale, 0.1);
+        for row in &mut rows[1..] {
+            for value in row {
+                *value *= factor;
+            }
+        }
+        let (value, _) = ucs_xyz_jacobian_departure(departure);
+        (value, rows)
+    } else {
+        ucs_xyz_jacobian_departure(departure)
+    }
+}
+
+/// White-relative chart Jacobian at a shoulder departure that underflowed to zero.
+///
+/// The leading shoulder departure is `-(k/2)·c'(x)` per channel. Evaluate the chart at
+/// a normalized departure built from the clip slopes, then apply the `|d|^(-1/10)`
+/// chromatic scaling with the ratio formed before the underflowed magnitude.
+fn shoulder_rows_from_slopes(
+    output_space: RgbSpace,
+    clip_slope: [f64; 3],
+    k: f64,
+) -> [[f64; 3]; 3] {
+    let largest = clip_slope
+        .iter()
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    let unit = clip_slope.map(|value| value / largest);
+    let direction = output_space
+        .to_xyz_matrix()
+        .mul_vec(unit.map(|value| -value));
+    let target = 1.0e-100;
+    let scaled = WhiteRelativeXyz::from_array(direction.map(|value| value * target));
+    let (_, mut rows) = ucs_xyz_jacobian_departure(scaled);
+    let ratio = 0.5 * k * (largest / target);
+    let factor = libm::pow(ratio, -0.1);
+    for row in &mut rows[1..] {
+        for value in row {
+            *value *= factor;
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,20 +563,41 @@ mod tests {
     }
 
     #[test]
-    fn subnormal_shoulder_departures_are_exact_zero_crossings() {
-        // Rows 385 and 1767 of the LUT composed fit: the departure square underflows
-        // while the clip slopes stay nonzero, so the chart Jacobian is infinite.
-        for pre in [
-            Ucs::new(133.4836356714912, -15.181539588415443, 11.043298953486072),
-            Ucs::new(129.12601332573078, 7.202965504639878, -5.549527744514249),
+    fn subnormal_shoulder_departures_keep_the_finite_chain() {
+        // Rows 385 and 1767 of the LUT composed fit. The first two departures square
+        // to zero; the third keeps a subnormal square. The clip slopes stay
+        // representable, so the chart's scaled arithmetic must keep the nonzero
+        // first-order product instead of returning a zero matrix.
+        for (pre, k) in [
+            (
+                Ucs::new(133.4836356714912, -15.181539588415443, 11.043298953486072),
+                0.005,
+            ),
+            (
+                Ucs::new(129.12601332573078, 7.202965504639878, -5.549527744514249),
+                0.005,
+            ),
+            (
+                Ucs::new(133.4836356714912, -15.181539588415443, 11.043298953486072),
+                0.006,
+            ),
         ] {
-            let k = 0.005;
             let point = point(pre, RgbSpace::Srgb, k);
             assert!(point.channels.iter().all(|value| *value > 1.0 - k));
             assert!(
                 point.clip_slope.iter().any(|value| *value != 0.0),
                 "the fixture's clip slope fully underflowed: {:?}",
                 point.clip_slope
+            );
+            let departure = point.xyz_departure.to_array();
+            let squared: f64 = departure.iter().map(|value| value * value).sum();
+            assert!(
+                departure.iter().any(|value| *value != 0.0),
+                "the fixture's departure fully underflowed: {departure:?}"
+            );
+            assert!(
+                squared < f64::MIN_POSITIVE,
+                "the fixture is not in the subnormal-square regime: {squared:e}"
             );
             let (jacobian, jacobian_k, regularity) = finite(&point);
             assert!(
@@ -521,14 +610,56 @@ mod tests {
                 ),
                 "the shoulder is not the output-neutral crossing: {regularity:?}"
             );
-            assert!(jacobian.iter().flatten().all(|value| *value == 0.0));
-            assert!(jacobian_k.iter().all(|value| *value == 0.0));
+            assert!(
+                jacobian.iter().flatten().all(|value| value.is_finite()),
+                "the first-order chain is not finite: {jacobian:?}"
+            );
+            assert!(
+                jacobian.iter().flatten().any(|value| *value != 0.0),
+                "the nonzero departure lost the first-order chain: {jacobian:?}"
+            );
+            assert!(jacobian_k.iter().all(|value| value.is_finite()));
+            let expected = scaled_shoulder_reference(&point, RgbSpace::Srgb);
+            for (got, want) in jacobian.iter().flatten().zip(expected.iter().flatten()) {
+                let scale = got.abs().max(want.abs()).max(1e-300);
+                assert!(
+                    (got - want).abs() <= 1e-9 * scale,
+                    "the scaled chain differs: {got:e} vs {want:e}"
+                );
+            }
             for row in value_differences(pre, RgbSpace::Srgb, k, 1e-6) {
                 for value in row {
                     assert!(value.abs() <= 1e-12, "the value is not constant: {value:e}");
                 }
             }
         }
+    }
+
+    /// Chart-and-clip chain evaluated at a scaled departure, then rescaled by the
+    /// `|d|^(-1/10)` chromatic derivative law. This is an analytic reference, not a
+    /// finite difference of the rounded value.
+    fn scaled_shoulder_reference(point: &CompositePoint, space: RgbSpace) -> CompositeJacobian {
+        let norm = point
+            .xyz_departure
+            .to_array()
+            .iter()
+            .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+        assert!(norm > 0.0);
+        let scale = 1.0e-100 / norm;
+        let departure =
+            WhiteRelativeXyz::from_array(point.xyz_departure.to_array().map(|value| value * scale));
+        let (_, mut rows) = ucs_xyz_jacobian_departure(departure);
+        let factor = libm::pow(scale, 0.1);
+        for row in &mut rows[1..] {
+            for value in row {
+                *value *= factor;
+            }
+        }
+        let clip = space
+            .to_xyz_matrix()
+            .mul(&Mat3::diag(point.clip_slope))
+            .mul(&space.from_xyz_matrix());
+        Mat3(rows).mul(&clip).mul(&Mat3(point.preclip_jacobian)).0
     }
 
     #[test]
@@ -565,10 +696,18 @@ mod tests {
             .mul_vec(point.channels.map(|value| soft_clip_k_derivative(value, K)));
         let expected_k = rows.mul_vec(clip_k);
         for (got, want) in jacobian.iter().flatten().zip(expected.iter().flatten()) {
-            assert_eq!(got.to_bits(), want.to_bits(), "the chain changed: {got:e} vs {want:e}");
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "the chain changed: {got:e} vs {want:e}"
+            );
         }
         for (got, want) in jacobian_k.iter().zip(expected_k.iter()) {
-            assert_eq!(got.to_bits(), want.to_bits(), "the k chain changed: {got:e} vs {want:e}");
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "the k chain changed: {got:e} vs {want:e}"
+            );
         }
         assert!(
             jacobian.iter().flatten().any(|value| *value != 0.0),

@@ -2147,8 +2147,7 @@ pub(crate) mod tests {
             matches!(violation.kind, DomainViolationKind::Lightness { .. }),
             "the outer path violation is not the output-lightness bound: {violation:?}"
         );
-        let (_, _, penalty) =
-            predict_only(&lifted, &context, rgb, clip_k, &Target::new(paths.ucs));
+        let (_, _, penalty) = predict_only(&lifted, &context, rgb, clip_k, &Target::new(paths.ucs));
         assert!(
             penalty.is_none(),
             "predict_only accepted an outer path the full evaluation rejects"

@@ -663,53 +663,6 @@ pub(crate) fn seed_look_only_params(
     Ok(params)
 }
 
-/// Recertify a frozen conditional Look block after its row context is final.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn certify_look_rows(
-    images: &[FitImage],
-    options: &FitOptions,
-    initial: Option<&looklab_model::Look>,
-    clip_k: f64,
-    rows: &[RowModel<'_>],
-    initial_theta: Option<&[f64]>,
-    initial_nuisances: Option<&[[f64; 3]]>,
-    lambdas: StageLambdas,
-    sigma: &[(ContributorId, f64)],
-    evaluations: &mut usize,
-    remaining: &mut f64,
-) -> Result<StationarityReport> {
-    let problem = Problem::new_with_rows(images, rows, options)?;
-    let mut params = seed_look_only_params(
-        &problem,
-        options,
-        initial,
-        clip_k,
-        rows,
-        initial_theta,
-        initial_nuisances,
-        sigma,
-    )?;
-    let active = ActiveColumns {
-        image: true,
-        mode: false,
-        wb: true,
-        clip: false,
-        response: false,
-    };
-    certify_look(
-        &problem,
-        &mut params,
-        options,
-        &lambdas,
-        sigma,
-        active,
-        evaluations,
-        remaining,
-        true,
-        None,
-    )
-}
-
 /// Rows a later block evaluates under the same frozen Look state.
 pub(crate) struct LookFeasibilityRows<'a, 'm> {
     pub images: &'a [FitImage],
@@ -4811,7 +4764,6 @@ fn analytic_attempts(
 pub(crate) enum ComponentStepOutcome {
     Accepted {
         theta: Vec<f64>,
-        cost: f64,
         step: &'static str,
         iterations: usize,
     },
@@ -4834,6 +4786,7 @@ struct StepCandidate {
 /// final stage uses. `full` applies the exact analytic curvature and `evaluate`
 /// returns the penalized component cost and feasibility at a candidate.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn component_attempts(
     model: &JointModel<'_>,
     theta: &[f64],
@@ -5068,17 +5021,15 @@ pub(crate) fn component_attempts(
                             && largest.is_finite()
                             && largest <= STEP_RADIUS * slack
                             && full(&box_effective, &mut box_product)
-                        {
-                            if let Some(value) = crate::trust_region::predicted_decrease(
+                            && let Some(value) = crate::trust_region::predicted_decrease(
                                 &gradient,
                                 &box_effective,
                                 &box_product,
                             )
                             .filter(|value| *value > 0.0)
-                            {
-                                box_prediction = Some(value);
-                                box_metric_norm = Some(metric_norm);
-                            }
+                        {
+                            box_prediction = Some(value);
+                            box_metric_norm = Some(metric_norm);
                         }
                     }
                     let ordinary_prediction = match ordinary {
@@ -5323,7 +5274,6 @@ pub(crate) fn component_attempts(
             };
             return ComponentStepOutcome::Accepted {
                 theta: shifted(theta, step),
-                cost: applied_candidate.cost,
                 step: applied.label(),
                 iterations: applied_candidate.iterations,
             };

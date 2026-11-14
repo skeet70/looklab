@@ -103,10 +103,15 @@ impl Mul for Dual {
 impl Div for Dual {
     type Output = Self;
     fn div(self, other: Self) -> Self {
-        Self::new(
-            self.v / other.v,
-            (self.d * other.v - self.v * other.d) / (other.v * other.v),
-        )
+        let denominator = other.v * other.v;
+        let derivative = if denominator.is_normal() || other.v == 0.0 {
+            (self.d * other.v - self.v * other.d) / denominator
+        } else {
+            // The squared denominator underflowed or overflowed; divide by the
+            // value once and form the quotient derivative at that scale.
+            (self.d - (self.v / other.v) * other.d) / other.v
+        };
+        Self::new(self.v / other.v, derivative)
     }
 }
 
@@ -130,16 +135,39 @@ fn log1p(x: Dual) -> Dual {
 fn atan2_degrees(b: Dual, a: Dual) -> Dual {
     let scale = 180.0 / PI;
     let denominator = a.v * a.v + b.v * b.v;
-    let derivative = if denominator == 0.0 {
+    let derivative = if denominator.is_normal() {
+        (a.v * b.d - b.v * a.d) / denominator * scale
+    } else if a.v == 0.0 && b.v == 0.0 {
         if a.d == 0.0 && b.d == 0.0 {
             0.0
         } else {
             f64::NAN
         }
     } else {
-        (a.v * b.d - b.v * a.d) / denominator * scale
+        // The squared norm underflowed or overflowed. Normalize by the largest
+        // opponent value so the angular derivative stays finite for a small
+        // nonzero pair.
+        let magnitude = a.v.abs().max(b.v.abs());
+        let an = a.v / magnitude;
+        let bn = b.v / magnitude;
+        let normalized = an * an + bn * bn;
+        (an * b.d - bn * a.d) / normalized / magnitude * scale
     };
     Dual::new(libm::atan2(b.v, a.v) * scale, derivative)
+}
+
+/// `sqrt(a² + b²)` with its first derivative, scaled when the square underflows
+/// or overflows.
+fn opponent_norm(a: Dual, b: Dual) -> Dual {
+    let squared = a.v * a.v + b.v * b.v;
+    if squared.is_normal() || (a.v == 0.0 && b.v == 0.0) {
+        return (a * a + b * b).sqrt();
+    }
+    let magnitude = a.v.abs().max(b.v.abs());
+    let an = a.v / magnitude;
+    let bn = b.v / magnitude;
+    let normalized = libm::hypot(an, bn);
+    Dual::new(magnitude * normalized, (an * a.d + bn * b.d) / normalized)
 }
 
 /// Zero when the direction does not vary.
@@ -623,7 +651,7 @@ impl ReferenceCam16 {
 
         let j =
             (achromatic / Dual::constant(self.a_w)).pow_signed(self.j_exp) * Dual::constant(100.0);
-        let temporary = Dual::constant(self.p_scale) * e_t * (a * a + b * b).sqrt() / denominator;
+        let temporary = Dual::constant(self.p_scale) * e_t * opponent_norm(a, b) / denominator;
         let chroma = temporary.pow_signed(0.9)
             * (j * Dual::constant(0.01)).pow_signed(0.5)
             * Dual::constant(self.ta);

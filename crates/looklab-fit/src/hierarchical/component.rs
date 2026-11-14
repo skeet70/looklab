@@ -60,7 +60,6 @@ struct RealizationBlock {
     /// Recipe-only rows, evaluated for feasibility and never for cost.
     recipe: Option<Problem>,
     recipe_tags: Vec<HierImage>,
-    recipe_active: Vec<usize>,
     recipe_nuisances: Vec<[f64; 3]>,
     /// Active native images, parallel to `problem.images`.
     tags: Vec<HierImage>,
@@ -83,6 +82,7 @@ struct GaugePrior {
 
 impl GaugePrior {
     /// Value, gradient and curvature of `½ κ ‖Σ_c w_c Δ_c‖²`.
+    #[allow(clippy::type_complexity)]
     fn terms(&self, theta: &[f64]) -> (f64, Vec<(usize, f64)>, Vec<(usize, usize, f64)>) {
         let mut mean = [0.0_f64; 6];
         for (body, weight) in self.delta.iter().zip(&self.weights) {
@@ -145,7 +145,6 @@ struct Sweep {
     cost: f64,
     /// `(weight, squared residual)` per contributor, for the sigma profile.
     pairs: Vec<Vec<(f64, f64)>>,
-    evaluations: usize,
     rows: Vec<JointRow>,
     row_curvatures: Vec<RowCurvature>,
     rhs: Vec<f64>,
@@ -160,10 +159,8 @@ struct Sweep {
 pub(super) struct ComponentLinearization {
     pub(super) model: JointModel<'static>,
     pub(super) cost: f64,
-    pub(super) theta: Vec<f64>,
     /// `(weight, squared residual)` per contributor, for the sigma profile.
     pub(super) pairs: Vec<Vec<(f64, f64)>>,
-    pub(super) evaluations: usize,
     row_curvatures: Vec<RowCurvature>,
     pub(super) raw_len: usize,
 }
@@ -402,7 +399,6 @@ impl ComponentProblem {
                     problem,
                     recipe,
                     recipe_tags,
-                    recipe_active,
                     recipe_nuisances,
                     tags,
                     active,
@@ -757,7 +753,7 @@ impl ComponentProblem {
         theta: &[f64],
     ) -> Result<ComponentLinearization, SolveFailure> {
         self.sweep(theta, true, false)
-            .and_then(|sweep| self.assemble(theta, sweep))
+            .and_then(|sweep| self.assemble(sweep))
             .ok_or(SolveFailure::Nonfinite)
     }
 
@@ -775,7 +771,6 @@ impl ComponentProblem {
         let mut row_curvatures: Vec<RowCurvature> = Vec::new();
         let mut cost = 0.0;
         let mut pairs: Vec<Vec<(f64, f64)>> = vec![Vec::new(); self.contributors.len()];
-        let mut evaluations = 0usize;
         let mut gradient = vec![0.0_f64; self.dim];
 
         for family in &self.families {
@@ -786,8 +781,9 @@ impl ComponentProblem {
                 let _ = local;
                 fixed[joint] += weight;
                 floor[joint] += weight;
-                gradient[joint] += weight * (theta[joint] - mean);
-                cost += 0.5 * weight * (theta[joint] - mean).powi(2);
+                let delta = theta[joint] - mean;
+                gradient[joint] += weight * delta;
+                cost += 0.5 * weight * delta * delta;
             }
             for &(row, column, value) in &smoothness {
                 let row_joint = family.look_joint[row];
@@ -1187,7 +1183,6 @@ impl ComponentProblem {
                         });
                     }
                 }
-                evaluations += 1;
             }
             if skip_recipe {
                 // The accepted point's recipe rows were feasible and no recipe
@@ -1353,7 +1348,6 @@ impl ComponentProblem {
         Some(Sweep {
             cost,
             pairs,
-            evaluations,
             rows,
             row_curvatures,
             rhs,
@@ -1366,11 +1360,10 @@ impl ComponentProblem {
     }
 
     /// Assembles the joint linear model from one row-retaining sweep.
-    fn assemble(&self, theta: &[f64], sweep: Sweep) -> Option<ComponentLinearization> {
+    fn assemble(&self, sweep: Sweep) -> Option<ComponentLinearization> {
         let Sweep {
             cost,
             pairs,
-            evaluations,
             rows,
             row_curvatures,
             rhs,
@@ -1407,9 +1400,7 @@ impl ComponentProblem {
         Some(ComponentLinearization {
             model,
             cost,
-            theta: theta.to_vec(),
             pairs,
-            evaluations,
             row_curvatures,
             raw_len: self.raw_len,
         })
@@ -1638,6 +1629,7 @@ impl ComponentProblem {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn look_prior(family: &FamilyBlock) -> (Vec<(f64, f64)>, Vec<(usize, usize, f64)>) {
     let identity = family
         .look_coords
@@ -1724,7 +1716,7 @@ fn active_looks(
                     crate::problem::response_tone_clamp(
                         core::array::from_fn(|k| beta[k]),
                         &problem.terms[position],
-                        &coefficients,
+                        coefficients,
                     )
                 }
                 _ => [ToneClamp::Interior; TONE_COEFS],
@@ -2114,9 +2106,9 @@ mod tests {
             &mut full,
         );
         match outcome {
-            crate::fit::ComponentStepOutcome::Accepted { theta, cost, .. } => {
-                assert!(cost < initial_cost, "{cost} vs {initial_cost}");
+            crate::fit::ComponentStepOutcome::Accepted { theta, .. } => {
                 let next = component.linearize_at(&theta).expect("next linearization");
+                assert!(next.cost < initial_cost, "{} vs {initial_cost}", next.cost);
                 let solve = crate::fit::JointSolve::new(&next.model, 0.0).expect("factor");
                 let report = crate::fit::certified_bound(
                     &next.model,
@@ -2364,7 +2356,8 @@ mod cross_tests {
             for (position, &coord) in family.look_coords.iter().enumerate() {
                 if params.contains(&coord) {
                     let (weight, mean) = identity[position];
-                    actual += 0.5 * weight * (theta[family.start + position] - mean).powi(2);
+                    let delta = theta[family.start + position] - mean;
+                    actual += 0.5 * weight * delta * delta;
                 }
             }
             for &(row, column, value) in &smoothness {
@@ -2443,7 +2436,8 @@ mod cross_tests {
         let mut look_cost = 0.0;
         for (position, _) in family.look_coords.iter().enumerate() {
             let (weight, mean) = identity[position];
-            look_cost += 0.5 * weight * (theta[family.start + position] - mean).powi(2);
+            let delta = theta[family.start + position] - mean;
+            look_cost += 0.5 * weight * delta * delta;
         }
         for &(row, column, value) in &smoothness {
             look_cost += 0.5
