@@ -673,30 +673,66 @@ mod tests {
     }
 
     #[test]
-    fn shoulder_chain_preserves_rgb_direction_below_xyz_resolution() {
-        let minsubnormal = f64::from_bits(1);
-        for slope in [4.0e-321, 4.0 * minsubnormal] {
-            let (jacobian, jacobian_k, rows) = shoulder_chain_from_slopes(
-                RgbSpace::Srgb,
-                [0.0, 0.0, slope],
-                [0.0, 0.0, slope],
-                0.005,
-                Mat3::IDENTITY.0,
+    fn subnormal_shoulder_chain_matches_a_scaled_rgb_reference() {
+        let space = RgbSpace::Srgb;
+        let k = 0.005;
+        for (blue, zero_departure) in [(2.843, false), (2.857, true)] {
+            let pre = solve::ucs_of_xyz(space.rgb_linear_to_xyz(Rgb::new(3.2, 3.2, blue)));
+            let point = point(pre, space, k);
+            assert_eq!(point.clip_slope[0], 0.0);
+            assert_eq!(point.clip_slope[1], 0.0);
+            assert!(point.clip_slope[2] > 0.0 && point.clip_slope[2] < f64::MIN_POSITIVE);
+            assert_eq!(
+                point
+                    .xyz_departure
+                    .to_array()
+                    .iter()
+                    .all(|value| *value == 0.0),
+                zero_departure,
+                "the fixture missed its departure regime: {point:?}"
             );
-            assert!(
-                jacobian.iter().flatten().all(|value| value.is_finite()),
-                "the normalized chain is not finite: {jacobian:?}"
+
+            // Subnormal XYZ can lose RGB direction before normalization.
+            let scale = 1.0e-100 / point.clip_slope[2];
+            let slopes = point.clip_slope.map(|value| value * scale);
+            let departure = WhiteRelativeXyz::from_array(
+                space
+                    .to_xyz_matrix()
+                    .mul_vec(slopes.map(|value| -0.5 * k * value)),
             );
-            assert!(
-                jacobian.iter().flatten().any(|value| *value != 0.0),
-                "the normalized chain is zero: {jacobian:?}"
+            let (_, rows) = ucs_xyz_jacobian_departure(departure);
+            let clip = space
+                .to_xyz_matrix()
+                .mul(&Mat3::diag(slopes))
+                .mul(&space.from_xyz_matrix());
+            let mut expected = Mat3(rows).mul(&clip).mul(&Mat3(point.preclip_jacobian)).0;
+            let clip_k = space.to_xyz_matrix().mul_vec(
+                point
+                    .channels
+                    .map(|value| soft_clip_k_derivative(value, k) * scale),
             );
-            assert!(
-                jacobian[0][0].abs() > 0.0 && jacobian[1][0].abs() > 0.0,
-                "the blue-primary direction lost an RGB component: {jacobian:?}"
-            );
-            assert!(jacobian_k.iter().all(|value| value.is_finite()));
-            assert!(rows.iter().flatten().all(|value| value.is_finite()));
+            let mut expected_k = Mat3(rows).mul_vec(clip_k);
+            // Lightness is degree one; opponent appearance is degree 9/10 at white.
+            // At this departure higher-order corrections are below binary64 precision.
+            let chromatic_scale = libm::pow(scale, 0.9);
+            for row in 0..3 {
+                let divisor = if row == 0 { scale } else { chromatic_scale };
+                expected[row] = expected[row].map(|value| value / divisor);
+                expected_k[row] /= divisor;
+            }
+            let (actual, actual_k, _) = finite(&point);
+            for (got, want) in actual
+                .iter()
+                .flatten()
+                .chain(actual_k.iter())
+                .zip(expected.iter().flatten().chain(expected_k.iter()))
+            {
+                let tolerance = (want.abs() * 1.0e-9).max(4.0 * f64::from_bits(1));
+                assert!(
+                    got.is_finite() && (got - want).abs() <= tolerance,
+                    "the RGB-scaled shoulder chain differs at blue={blue}: {got:e} vs {want:e}"
+                );
+            }
         }
     }
 
