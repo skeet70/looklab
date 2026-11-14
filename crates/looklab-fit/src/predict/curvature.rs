@@ -22,46 +22,145 @@ use crate::basis;
 use crate::layout::Layout;
 use crate::predict::{ClipGeometry, ColumnMap, ImageCtx, ResponseTerm, Target, ToneClamp};
 
-/// Rows of `∂l/∂c` one active term moves, as a span of [`SampleData::dx`].
-///
-/// A colour-layer term stores its single row; the tone terms store the rows of
-/// the `(t, n_a, n_b)` triple. Layers outside the span are zero. [`push_active`]
-/// assigns the span when the term is appended.
-#[derive(Clone, Copy, Default)]
-struct DxSpan {
-    start: u32,
-    first: u8,
-    len: u8,
+/// Layout block starts, so a term's base parameter is `start[layer] + local`.
+struct LayerBases {
+    tone_c0: u32,
+    /// `tone_beta.start` in slot 0, then tint `a`/`b`, then `g`/`r`/`λ`, then
+    /// the three residual channels (all three share `residual.start`).
+    start: [u32; 9],
 }
 
-struct Active {
-    base_theta: u32,
-    beta_second: f64,
-    layer: u8,
-    local: u32,
-    weight: f64,
-    slope: f64,
-    dx: DxSpan,
-    /// The term's own `(parameter, derivative)` pair.
-    first_param: (u32, f64),
-    /// Further `(parameter, derivative)` pairs in construction order.
-    extra_params: Vec<(u32, f64)>,
-    /// Derivative of the tone/tint layer values `(t, n_a, n_b)` with respect to
-    /// this term's coefficient; zero for a term outside that triple.
-    spread: [f64; 3],
+/// Span of one active term's extra response pairs in
+/// [`SampleData::response_pairs`].
+///
+/// `len` is a `u32`, not a narrow per-term count, so an arbitrary number of
+/// response controls may match one term. The span index stored in [`Active`]
+/// is a `u16` because there is one descriptor per active term and the active
+/// count is bounded by the basis constants.
+#[derive(Clone, Copy, Default)]
+struct ResponseSpan {
+    start: u32,
+    len: u32,
 }
+
+const LAYER_MASK: u8 = 0x0f;
+const FLAVOR_SHIFT: u8 = 4;
+const FLAVOR_LAYER: u8 = 0;
+const FLAVOR_TONE_C0: u8 = 1;
+const FLAVOR_TONE_BETA: u8 = 2;
+const FLAVOR_TINT_A: u8 = 3;
+const FLAVOR_TINT_B: u8 = 4;
+
+/// One active term, packed to 16 bytes.
+///
+/// Everything that repeats across terms lives in [`SampleData`]: layer bases,
+/// tone/tint slopes and second derivatives, and the pooled response pairs. The
+/// term keeps only its coefficient weight, logical `local`, the start of its
+/// `∂l/∂c` rows, its kind (layer and flavor) and its response span index.
+///
+/// `dx` is a `u16` because the per-sample row count is bounded by the basis
+/// constants (see [`push_active`]); `local` is a `u16` because the largest
+/// colour-layer coefficient count is `GRL_COEFS = 780`; `response` indexes the
+/// per-term [`ResponseSpan`] records, whose count is the active-term count.
+#[repr(C)]
+struct Active {
+    weight: f64,
+    /// Logical coefficient index inside the term's layer.
+    local: u16,
+    /// First row of the term's `∂l/∂c` span in [`SampleData::dx`]; the span's
+    /// first layer and length follow from `kind`.
+    dx: u16,
+    /// Index of the term's [`ResponseSpan`].
+    response: u16,
+    /// `layer | flavor << FLAVOR_SHIFT`.
+    kind: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<Active>() == 16);
 
 impl Active {
+    fn new(layer: u8, flavor: u8, local: u32, weight: f64) -> Self {
+        Self {
+            weight,
+            local: local as u16,
+            dx: 0,
+            response: 0,
+            kind: layer | (flavor << FLAVOR_SHIFT),
+        }
+    }
+
+    fn flavor(&self) -> u8 {
+        self.kind >> FLAVOR_SHIFT
+    }
+
+    fn layer(&self) -> u8 {
+        self.kind & LAYER_MASK
+    }
+
+    fn is_tone(&self) -> bool {
+        matches!(self.flavor(), FLAVOR_TONE_C0 | FLAVOR_TONE_BETA)
+    }
+
+    /// Base parameter index of the term's own `(parameter, derivative)` pair.
+    fn base_theta(&self, bases: &LayerBases) -> u32 {
+        match self.flavor() {
+            FLAVOR_TONE_C0 => bases.tone_c0,
+            FLAVOR_TONE_BETA => bases.start[0] + self.local as u32 - 1,
+            FLAVOR_TINT_A => bases.start[1] + self.local as u32,
+            FLAVOR_TINT_B => bases.start[2] + self.local as u32,
+            _ => bases.start[self.layer() as usize] + self.local as u32,
+        }
+    }
+
+    /// The term's own `(parameter, derivative)` pair.
+    fn first_param(&self, bases: &LayerBases, tone_slope: &[f64; TONE_COEFS]) -> (u32, f64) {
+        let derivative = if self.flavor() == FLAVOR_TONE_BETA {
+            tone_slope[self.local as usize - 1]
+        } else {
+            1.0
+        };
+        (self.base_theta(bases), derivative)
+    }
+
+    fn extra_params<'a>(
+        &self,
+        pairs: &'a [(u32, f64)],
+        responses: &[ResponseSpan],
+    ) -> &'a [(u32, f64)] {
+        let span = responses[self.response as usize];
+        &pairs[span.start as usize..(span.start + span.len) as usize]
+    }
+
     /// `(parameter, derivative)` pairs in accumulation order.
-    fn params(&self) -> impl Iterator<Item = (u32, f64)> + '_ {
-        core::iter::once(self.first_param).chain(self.extra_params.iter().copied())
+    fn params<'a>(
+        &'a self,
+        bases: &'a LayerBases,
+        tone_slope: &'a [f64; TONE_COEFS],
+        pairs: &'a [(u32, f64)],
+        responses: &'a [ResponseSpan],
+    ) -> impl Iterator<Item = (u32, f64)> + 'a {
+        core::iter::once(self.first_param(bases, tone_slope))
+            .chain(self.extra_params(pairs, responses).iter().copied())
+    }
+
+    /// First stored row and row count of this term's `∂l/∂c` span.
+    ///
+    /// The tone terms store the `(t, n_a, n_b)` rows; every other term stores
+    /// exactly the row of its own layer.
+    fn dx_span(&self) -> (usize, usize) {
+        if self.is_tone() {
+            (0, 3)
+        } else {
+            (self.layer() as usize, 1)
+        }
     }
 
     /// Logical row of `∂l/∂c` for `layer`, zero outside the stored span.
     fn dx_row(&self, rows: &[[f64; 3]], layer: usize) -> [f64; 3] {
-        let offset = layer.wrapping_sub(self.dx.first as usize);
-        if offset < self.dx.len as usize {
-            rows[self.dx.start as usize + offset]
+        let (first, len) = self.dx_span();
+        let offset = layer.wrapping_sub(first);
+        if offset < len {
+            rows[self.dx as usize + offset]
         } else {
             [0.0; 3]
         }
@@ -69,18 +168,33 @@ impl Active {
 
     /// Mutable row for `layer`, which must be inside the stored span.
     fn dx_row_mut<'a>(&self, rows: &'a mut [[f64; 3]], layer: usize) -> &'a mut [f64; 3] {
-        let offset = layer - self.dx.first as usize;
-        &mut rows[self.dx.start as usize + offset]
+        let (first, _) = self.dx_span();
+        let offset = layer - first;
+        &mut rows[self.dx as usize + offset]
     }
 
     /// The layer values this term moves, each with the derivative of that layer
     /// value with respect to the term's coefficient.
-    fn moves(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
-        self.spread
-            .iter()
-            .copied()
+    fn moves(&self, na_slope: f64, nb_slope: f64) -> impl Iterator<Item = (usize, f64)> {
+        let spread = match self.flavor() {
+            FLAVOR_TONE_C0 | FLAVOR_TONE_BETA => [1.0, na_slope, nb_slope],
+            FLAVOR_TINT_A => [0.0, 1.0, 0.0],
+            FLAVOR_TINT_B => [0.0, 0.0, 1.0],
+            _ => [0.0; 3],
+        };
+        let layer = self.layer() as usize;
+        spread
+            .into_iter()
             .enumerate()
-            .chain((self.layer >= 3).then_some((self.layer as usize, 1.0)))
+            .chain((layer >= 3).then_some((layer, 1.0)))
+    }
+
+    /// `d(tint layer value)/d(coefficient)` for a tint term, zero otherwise.
+    fn tint_slope(&self, slopes: &[f64; TINT_COEFS]) -> f64 {
+        match self.flavor() {
+            FLAVOR_TINT_A | FLAVOR_TINT_B => slopes[self.local as usize],
+            _ => 0.0,
+        }
     }
 }
 
@@ -101,8 +215,22 @@ struct SampleData {
     l_x: [[f64; 3]; 9],
     l_xx: [[[f64; 3]; 3]; 9],
     active: Vec<Active>,
-    /// Stored `∂l/∂c` rows of the active terms, indexed by [`DxSpan`].
+    /// Stored `∂l/∂c` rows of the active terms, indexed by [`Active::dx`].
     dx: Vec<[f64; 3]>,
+    /// Pooled extra `(parameter, derivative)` pairs, one run per active term.
+    response_pairs: Vec<(u32, f64)>,
+    /// One span into [`Self::response_pairs`] per active term.
+    responses: Vec<ResponseSpan>,
+    bases: LayerBases,
+    /// `dβ_k/dη_k` for the tone spline.
+    tone_slope: [f64; TONE_COEFS],
+    /// `d²β_k/dη_k²` for the tone spline.
+    tone_second: [f64; TONE_COEFS],
+    /// `∂n_a/∂t` and `∂n_b/∂t` of the tone term's tint spread.
+    na_slope: f64,
+    nb_slope: f64,
+    /// `∂(tint layer value)/∂(tint coefficient)`, indexed by tint coefficient.
+    tint_slope: [f64; TINT_COEFS],
     tint_a_curv: f64,
     tint_b_curv: f64,
     x_map: XMap,
@@ -283,8 +411,16 @@ impl SampleCurvature {
                     .map(|index| *index as usize),
             )
             .chain(data.active.iter().flat_map(|active| {
-                core::iter::once(active.base_theta as usize)
-                    .chain(active.params().map(|(index, _)| index as usize))
+                core::iter::once(active.base_theta(&data.bases) as usize).chain(
+                    active
+                        .params(
+                            &data.bases,
+                            &data.tone_slope,
+                            &data.response_pairs,
+                            &data.responses,
+                        )
+                        .map(|(index, _)| index as usize),
+                )
             }))
             .chain(data.clip.iter().map(|(index, _, _)| *index as usize))
     }
@@ -351,7 +487,12 @@ impl SampleCurvature {
 
         for (slot, active) in data.active.iter().enumerate() {
             let mut value = 0.0;
-            for (theta, derivative) in active.params() {
+            for (theta, derivative) in active.params(
+                &data.bases,
+                &data.tone_slope,
+                &data.response_pairs,
+                &data.responses,
+            ) {
                 value += derivative * direction[theta as usize];
             }
             scratch.c_dir[slot] = value;
@@ -364,7 +505,7 @@ impl SampleCurvature {
             }
         }
         for (slot, active) in data.active.iter().enumerate() {
-            for (layer, factor) in active.moves() {
+            for (layer, factor) in active.moves(data.na_slope, data.nb_slope) {
                 l_dir[layer] += active.weight * factor * scratch.c_dir[slot];
             }
         }
@@ -437,10 +578,10 @@ impl SampleCurvature {
         let mut tint_a_dir = 0.0;
         let mut tint_b_dir = 0.0;
         for (slot, active) in data.active.iter().enumerate() {
-            match active.layer {
+            match active.layer() {
                 0 => t_dir += active.weight * scratch.c_dir[slot],
-                1 => tint_a_dir += active.slope * scratch.c_dir[slot],
-                2 => tint_b_dir += active.slope * scratch.c_dir[slot],
+                1 => tint_a_dir += active.tint_slope(&data.tint_slope) * scratch.c_dir[slot],
+                2 => tint_b_dir += active.tint_slope(&data.tint_slope) * scratch.c_dir[slot],
                 _ => {}
             }
         }
@@ -448,7 +589,7 @@ impl SampleCurvature {
         let b_curv = data.tint_b_curv * t_dir + tint_b_dir;
         for (slot, active) in data.active.iter().enumerate() {
             let mut value = 0.0;
-            for (layer, factor) in active.moves() {
+            for (layer, factor) in active.moves(data.na_slope, data.nb_slope) {
                 value += factor * p_l[layer];
             }
             value *= active.weight;
@@ -460,10 +601,10 @@ impl SampleCurvature {
                 }
             }
             value += dx_dot;
-            match active.layer {
+            match active.layer() {
                 0 => value += (self.f_l[1] * a_curv + self.f_l[2] * b_curv) * active.weight,
-                1 => value += self.f_l[1] * active.slope * t_dir,
-                2 => value += self.f_l[2] * active.slope * t_dir,
+                1 => value += self.f_l[1] * active.tint_slope(&data.tint_slope) * t_dir,
+                2 => value += self.f_l[2] * active.tint_slope(&data.tint_slope) * t_dir,
                 _ => {}
             }
             scratch.out_c[slot] = value;
@@ -485,7 +626,12 @@ impl SampleCurvature {
         }
         for (slot, active) in data.active.iter().enumerate() {
             let value = scratch.out_c[slot];
-            for (theta, derivative) in active.params() {
+            for (theta, derivative) in active.params(
+                &data.bases,
+                &data.tone_slope,
+                &data.response_pairs,
+                &data.responses,
+            ) {
                 out[theta as usize] += derivative * value;
             }
         }
@@ -539,15 +685,19 @@ impl SampleCurvature {
         }
 
         for active in &data.active {
-            if active.beta_second == 0.0 {
+            if active.flavor() != FLAVOR_TONE_BETA {
+                continue;
+            }
+            let second = data.tone_second[active.local as usize - 1];
+            if second == 0.0 {
                 continue;
             }
             let mut g_c = 0.0;
-            for (layer, factor) in active.moves() {
+            for (layer, factor) in active.moves(data.na_slope, data.nb_slope) {
                 g_c += factor * self.f_l[layer];
             }
-            let theta = active.base_theta as usize;
-            out[theta] += g_c * active.weight * active.beta_second * direction[theta];
+            let theta = active.base_theta(&data.bases) as usize;
+            out[theta] += g_c * active.weight * second * direction[theta];
         }
         for (theta, _, second) in &data.clip {
             out[*theta as usize] += self.f_k * second * v_k;
@@ -1245,41 +1395,56 @@ struct LayerBuild {
     l_xx: [[[f64; 3]; 3]; 9],
     active: Vec<Active>,
     dx: Vec<[f64; 3]>,
+    response_pairs: Vec<(u32, f64)>,
+    responses: Vec<ResponseSpan>,
+    bases: LayerBases,
+    tone_slope: [f64; TONE_COEFS],
+    tone_second: [f64; TONE_COEFS],
+    na_slope: f64,
+    nb_slope: f64,
+    tint_slope: [f64; TINT_COEFS],
     tint_a_curv: f64,
     tint_b_curv: f64,
 }
 
-fn response_params(active: &mut Active, terms: &[ResponseTerm], response_start: usize) {
+fn response_params(
+    active: &Active,
+    terms: &[ResponseTerm],
+    response_start: usize,
+    pairs: &mut Vec<(u32, f64)>,
+) -> ResponseSpan {
+    let start = pairs.len() as u32;
+    let layer = active.layer();
+    let local = active.local as u32;
     for term in terms {
         let derivative = match term.component {
             ResponseComponent::Tone => {
-                if active.layer == 0 && active.local == term.feature {
+                if active.is_tone() && local == term.feature {
                     Some(term.phi)
                 } else {
                     None
                 }
             }
             ResponseComponent::Tint => {
-                let (layer, local) = if term.feature < TINT_COEFS as u32 {
+                let (term_layer, term_local) = if term.feature < TINT_COEFS as u32 {
                     (1u8, term.feature)
                 } else {
                     (2u8, term.feature - TINT_COEFS as u32)
                 };
-                if active.layer == layer && active.local == local {
+                if layer == term_layer && local == term_local {
                     Some(term.phi)
                 } else {
                     None
                 }
             }
             ResponseComponent::Chroma | ResponseComponent::Hue | ResponseComponent::Lightness => {
-                let (layer, kind) = match term.component {
+                let (term_layer, kind) = match term.component {
                     ResponseComponent::Chroma => (3u8, LayerKind::Chroma),
                     ResponseComponent::Hue => (4u8, LayerKind::Hue),
                     _ => (5u8, LayerKind::Lightness),
                 };
-                if active.layer == layer {
-                    let coefficient =
-                        feature_coefficient(kind, term.feature, active.local as usize);
+                if layer == term_layer {
+                    let coefficient = feature_coefficient(kind, term.feature, local as usize);
                     if coefficient != 0.0 {
                         Some(term.phi * coefficient)
                     } else {
@@ -1292,27 +1457,35 @@ fn response_params(active: &mut Active, terms: &[ResponseTerm], response_start: 
             ResponseComponent::WbR | ResponseComponent::WbB => None,
         };
         if let Some(derivative) = derivative {
-            active
-                .extra_params
-                .push((response_start as u32 + term.index as u32, derivative));
+            pairs.push((response_start as u32 + term.index as u32, derivative));
         }
+    }
+    ResponseSpan {
+        start,
+        len: pairs.len() as u32 - start,
     }
 }
 
-/// Append `term` with `rows` as its stored `∂l/∂c` rows, starting at `first`.
+/// Append `term` with `rows` as its stored `∂l/∂c` rows.
+///
+/// `dx` stays a `u16`: the row count is at most `3 * tone_terms + tint_terms +
+/// colour_terms + residual_terms`, where `tone_terms <= 1 + TONE_COEFS = 21`,
+/// `tint_terms = 8`, `colour_terms = 3 * (4 + 4 * 4 * 3 + 4 * CORE_TERMS) = 216`
+/// and `residual_terms = 64 * 3 = 192`, so at most 479 rows. `responses` holds
+/// one record per active term, and the active count is at most `21 + 8 + 216 +
+/// 192 = 437`, so its index also stays a `u16`.
 fn push_active(
     active: &mut Vec<Active>,
     dx: &mut Vec<[f64; 3]>,
+    responses: &mut Vec<ResponseSpan>,
     mut term: Active,
-    first: usize,
     rows: &[[f64; 3]],
+    response: ResponseSpan,
 ) {
-    term.dx = DxSpan {
-        start: dx.len() as u32,
-        first: first as u8,
-        len: rows.len() as u8,
-    };
+    term.dx = dx.len() as u16;
+    term.response = responses.len() as u16;
     dx.extend_from_slice(rows);
+    responses.push(response);
     active.push(term);
 }
 
@@ -1349,6 +1522,29 @@ fn layer_build(
         Vec::with_capacity(tone_terms + tint_terms + colour_terms + residual_terms);
     let mut dx_rows: Vec<[f64; 3]> =
         Vec::with_capacity(3 * tone_terms + tint_terms + colour_terms + residual_terms);
+    let mut responses: Vec<ResponseSpan> =
+        Vec::with_capacity(tone_terms + tint_terms + colour_terms + residual_terms);
+    let mut response_pairs: Vec<(u32, f64)> = Vec::new();
+    let mut bases = LayerBases {
+        tone_c0: layout.tone_c0 as u32,
+        start: [0; 9],
+    };
+    bases.start[0] = layout.tone_beta.start as u32;
+    bases.start[1] = layout.tint_a.start as u32;
+    bases.start[2] = layout.tint_b.start as u32;
+    bases.start[3] = layout.g.start as u32;
+    bases.start[4] = layout.r.start as u32;
+    bases.start[5] = layout.lambda.start as u32;
+    bases.start[6] = layout.residual.start as u32;
+    bases.start[7] = layout.residual.start as u32;
+    bases.start[8] = layout.residual.start as u32;
+    let mut tone_slope = [0.0_f64; TONE_COEFS];
+    let mut tone_second = [0.0_f64; TONE_COEFS];
+    for k in 0..TONE_COEFS {
+        tone_slope[k] = beta_slope[k];
+        tone_second[k] = beta_slope[k] * (1.0 - beta_slope[k]);
+    }
+    let mut tint_slope = [0.0_f64; TINT_COEFS];
 
     let (tint_idx, tint_w, tint_d) = basis::tint_values(values.t);
     let (_, _, _, tint_dd) = tint_weights_second(values.t);
@@ -1397,20 +1593,9 @@ fn layer_build(
                 rows[2][axis] += tint_b[index] * tint_dd[m] * x.t_x[axis];
             }
         }
-        let mut c0 = Active {
-            base_theta: layout.tone_c0 as u32,
-            beta_second: 0.0,
-            layer: 0,
-            local: 0,
-            weight: input.tone_weights[0],
-            slope: 0.0,
-            dx: DxSpan::default(),
-            first_param: (layout.tone_c0 as u32, 1.0),
-            extra_params: Vec::new(),
-            spread: [1.0, na_slope, nb_slope],
-        };
-        response_params(&mut c0, terms, layout.response.start);
-        push_active(&mut active, &mut dx_rows, c0, 0, &rows);
+        let c0 = Active::new(0, FLAVOR_TONE_C0, 0, input.tone_weights[0]);
+        let response = response_params(&c0, terms, layout.response.start, &mut response_pairs);
+        push_active(&mut active, &mut dx_rows, &mut responses, c0, &rows, response);
 
         let d1 = basis::tone_basis_derivative(input.s_lookup);
         for k in 0..TONE_COEFS {
@@ -1436,20 +1621,9 @@ fn layer_build(
                         tint_b[index] * (tint_dd[m] * t_c * x.t_x[axis] + tint_d[m] * s_xc[axis]);
                 }
             }
-            let mut term = Active {
-                base_theta: (layout.tone_beta.start + k) as u32,
-                beta_second: beta_slope[k] * (1.0 - beta_slope[k]),
-                layer: 0,
-                local: (k + 1) as u32,
-                weight,
-                slope: 0.0,
-                dx: DxSpan::default(),
-                first_param: ((layout.tone_beta.start + k) as u32, beta_slope[k]),
-                extra_params: Vec::new(),
-                spread: [1.0, na_slope, nb_slope],
-            };
-            response_params(&mut term, terms, layout.response.start);
-            push_active(&mut active, &mut dx_rows, term, 0, &rows);
+            let term = Active::new(0, FLAVOR_TONE_BETA, (k + 1) as u32, weight);
+            let response = response_params(&term, terms, layout.response.start, &mut response_pairs);
+            push_active(&mut active, &mut dx_rows, &mut responses, term, &rows, response);
         }
     }
 
@@ -1459,35 +1633,14 @@ fn layer_build(
         for axis in 0..3 {
             row[axis] = tint_d[m] * x.t_x[axis];
         }
-        let mut term = Active {
-            base_theta: (layout.tint_a.start + index) as u32,
-            beta_second: 0.0,
-            layer: 1,
-            local: index as u32,
-            weight: tint_w[m],
-            slope: tint_d[m],
-            dx: DxSpan::default(),
-            first_param: ((layout.tint_a.start + index) as u32, 1.0),
-            extra_params: Vec::new(),
-            spread: [0.0, 1.0, 0.0],
-        };
-        response_params(&mut term, terms, layout.response.start);
-        push_active(&mut active, &mut dx_rows, term, 1, &[row]);
+        tint_slope[index] = tint_d[m];
+        let term = Active::new(1, FLAVOR_TINT_A, index as u32, tint_w[m]);
+        let response = response_params(&term, terms, layout.response.start, &mut response_pairs);
+        push_active(&mut active, &mut dx_rows, &mut responses, term, &[row], response);
 
-        let mut term = Active {
-            base_theta: (layout.tint_b.start + index) as u32,
-            beta_second: 0.0,
-            layer: 2,
-            local: index as u32,
-            weight: tint_w[m],
-            slope: tint_d[m],
-            dx: DxSpan::default(),
-            first_param: ((layout.tint_b.start + index) as u32, 1.0),
-            extra_params: Vec::new(),
-            spread: [0.0, 0.0, 1.0],
-        };
-        response_params(&mut term, terms, layout.response.start);
-        push_active(&mut active, &mut dx_rows, term, 2, &[row]);
+        let term = Active::new(2, FLAVOR_TINT_B, index as u32, tint_w[m]);
+        let response = response_params(&term, terms, layout.response.start, &mut response_pairs);
+        push_active(&mut active, &mut dx_rows, &mut responses, term, &[row], response);
     }
 
     let (s_idx, s_w, s_d, s_dd) = basis::s_values_second(input.s_lookup);
@@ -1523,20 +1676,10 @@ fn layer_build(
                     l_xx[layer as usize][i][j] += coefficient * dxx[i][j];
                 }
             }
-            let mut term = Active {
-                base_theta: (range.start + local) as u32,
-                beta_second: 0.0,
-                layer,
-                local: local as u32,
-                weight,
-                slope: 0.0,
-                dx: DxSpan::default(),
-                first_param: ((range.start + local) as u32, 1.0),
-                extra_params: Vec::new(),
-                spread: [0.0; 3],
-            };
-            response_params(&mut term, terms, layout.response.start);
-            push_active(&mut active, &mut dx_rows, term, layer as usize, &[dx]);
+            let term = Active::new(layer, FLAVOR_LAYER, local as u32, weight);
+            let response =
+                response_params(&term, terms, layout.response.start, &mut response_pairs);
+            push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
         }
         for h in 0..4 {
             for s in 0..4 {
@@ -1587,20 +1730,14 @@ fn layer_build(
                             l_xx[layer as usize][i][j] += coefficient * dxx[i][j];
                         }
                     }
-                    let mut term = Active {
-                        base_theta: (range.start + local) as u32,
-                        beta_second: 0.0,
-                        layer,
-                        local: local as u32,
-                        weight,
-                        slope: 0.0,
-                        dx: DxSpan::default(),
-                        first_param: ((range.start + local) as u32, 1.0),
-                        extra_params: Vec::new(),
-                        spread: [0.0; 3],
-                    };
-                    response_params(&mut term, terms, layout.response.start);
-                    push_active(&mut active, &mut dx_rows, term, layer as usize, &[dx]);
+                    let term = Active::new(layer, FLAVOR_LAYER, local as u32, weight);
+                    let response = response_params(
+                        &term,
+                        terms,
+                        layout.response.start,
+                        &mut response_pairs,
+                    );
+                    push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
                 }
             }
         }
@@ -1650,20 +1787,10 @@ fn layer_build(
                         l_xx[layer as usize][i][j] += coefficient * dxx[i][j];
                     }
                 }
-                let mut term = Active {
-                    base_theta: (range.start + local) as u32,
-                    beta_second: 0.0,
-                    layer,
-                    local: local as u32,
-                    weight,
-                    slope: 0.0,
-                    dx: DxSpan::default(),
-                    first_param: ((range.start + local) as u32, 1.0),
-                    extra_params: Vec::new(),
-                    spread: [0.0; 3],
-                };
-                response_params(&mut term, terms, layout.response.start);
-                push_active(&mut active, &mut dx_rows, term, layer as usize, &[dx]);
+                let term = Active::new(layer, FLAVOR_LAYER, local as u32, weight);
+                let response =
+                    response_params(&term, terms, layout.response.start, &mut response_pairs);
+                push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
             }
         }
     }
@@ -1731,7 +1858,7 @@ fn layer_build(
             }
             if let Some(entry) = active
                 .iter_mut()
-                .find(|entry| entry.layer == layer && entry.local == local as u32)
+                .find(|entry| entry.layer() == layer && entry.local as u32 == local as u32)
             {
                 entry.weight = a_value * s_w[s];
                 let row = entry.dx_row_mut(&mut dx_rows, layer as usize);
@@ -1800,7 +1927,7 @@ fn layer_build(
                     }
                     if let Some(entry) = active
                         .iter_mut()
-                        .find(|entry| entry.layer == layer && entry.local == local as u32)
+                        .find(|entry| entry.layer() == layer && entry.local as u32 == local as u32)
                     {
                         entry.weight = w * basis;
                         let row = entry.dx_row_mut(&mut dx_rows, layer as usize);
@@ -1864,7 +1991,7 @@ fn layer_build(
                 }
                 if let Some(entry) = active
                     .iter_mut()
-                    .find(|entry| entry.layer == layer && entry.local == local as u32)
+                    .find(|entry| entry.layer() == layer && entry.local as u32 == local as u32)
                 {
                     entry.weight = near * basis;
                     let row = entry.dx_row_mut(&mut dx_rows, layer as usize);
@@ -1942,19 +2069,17 @@ fn layer_build(
                     l_xx[layer][i][j] += coefficient * dxx[i][j];
                 }
             }
-            let term = Active {
-                base_theta: (layout.residual.start + node * 3 + channel) as u32,
-                beta_second: 0.0,
-                layer: layer as u8,
-                local: (node * 3 + channel) as u32,
+            let term = Active::new(
+                layer as u8,
+                FLAVOR_LAYER,
+                (node * 3 + channel) as u32,
                 weight,
-                slope: 0.0,
-                dx: DxSpan::default(),
-                first_param: ((layout.residual.start + node * 3 + channel) as u32, 1.0),
-                extra_params: Vec::new(),
-                spread: [0.0; 3],
+            );
+            let response = ResponseSpan {
+                start: response_pairs.len() as u32,
+                len: 0,
             };
-            push_active(&mut active, &mut dx_rows, term, layer, &[dx]);
+            push_active(&mut active, &mut dx_rows, &mut responses, term, &[dx], response);
         }
     }
 
@@ -1972,6 +2097,14 @@ fn layer_build(
         l_xx,
         active,
         dx: dx_rows,
+        response_pairs,
+        responses,
+        bases,
+        tone_slope,
+        tone_second,
+        na_slope,
+        nb_slope,
+        tint_slope,
         tint_a_curv,
         tint_b_curv,
     })
@@ -2153,6 +2286,17 @@ pub(crate) fn failed(error: CurvatureError) -> PredictionCurvature {
             l_xx: [[[0.0; 3]; 3]; 9],
             active: Vec::new(),
             dx: Vec::new(),
+            response_pairs: Vec::new(),
+            responses: Vec::new(),
+            bases: LayerBases {
+                tone_c0: 0,
+                start: [0; 9],
+            },
+            tone_slope: [0.0; TONE_COEFS],
+            tone_second: [0.0; TONE_COEFS],
+            na_slope: 0.0,
+            nb_slope: 0.0,
+            tint_slope: [0.0; TINT_COEFS],
             tint_a_curv: 0.0,
             tint_b_curv: 0.0,
             x_map: XMap {
@@ -2516,6 +2660,14 @@ fn build_inner(
             l_xx: layer.l_xx,
             active: layer.active,
             dx: layer.dx,
+            response_pairs: layer.response_pairs,
+            responses: layer.responses,
+            bases: layer.bases,
+            tone_slope: layer.tone_slope,
+            tone_second: layer.tone_second,
+            na_slope: layer.na_slope,
+            nb_slope: layer.nb_slope,
+            tint_slope: layer.tint_slope,
             tint_a_curv: layer.tint_a_curv,
             tint_b_curv: layer.tint_b_curv,
             x_map,
