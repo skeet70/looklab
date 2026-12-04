@@ -25,19 +25,20 @@ pub use bounty::{
     BountyTarget, BountyVerification, ColourCondition, ConditionWeight, ConditionalCellMoment,
     DeclaredCondition, EpochOrdinal, JointResidualCovariance, ModelVersions, REACHABILITY_DELTA_E,
     Reachability, ReachabilityClaim, ReachabilityPoint, ReachabilityWitness, RecipeKey,
-    RecipeLeaderboard, RecipePrediction, RecipeScore, RecipeSource, RegionConditionScope,
-    RegionResidual, RegionUncertainty, RegionalSigma, ResidualObservation, VerifiedRecipe,
-    analyze_conditional_cells, analyze_residuals, leaderboards, parse_scoring_metric,
-    rank_bounties, reachability_from_witness, region_uncertainties, resolution_status,
-    resolve_bounty, score_recipe, scoring_metric_name, unreachable_from_bound,
+    RecipeLeaderboard, RecipePrediction, RecipeScore, RecipeScoreStatus, RecipeSource,
+    RegionConditionScope, RegionResidual, RegionUncertainty, RegionalSigma, ResidualObservation,
+    UnassessedRecipeReason, VerifiedRecipe, analyze_conditional_cells, analyze_residuals,
+    leaderboards, parse_scoring_metric, rank_bounties, reachability_from_witness,
+    region_uncertainties, resolution_status, resolve_bounty, score_recipe, scoring_metric_name,
+    unreachable_from_bound,
 };
 pub use error::{Result, TrustError};
 pub use evidence::{EvidenceGrid, coverage_gain, evidence};
 pub use gates::{
-    DriftGateReport, GateInput, GateReference, GateReport, GatedProbe, GatedUnion,
+    DriftGateReport, GateInput, GateKind, GateReference, GateReport, GatedProbe, GatedUnion,
     IDENTIFIED_CLIP_DERIVATIVE, ProbeEstimate, ProbeSupport, RootGateReport, RootObservation,
     VersionProbes, VersionRole, Violation, convert_exposure_gauge, exposure_gauge_excluded,
-    gate_release,
+    gate_reanchor, gate_release,
 };
 pub use ids::{
     ArtifactHash, ContributionId, CredentialId, EffectiveContributorId, ImageRef, SerialLink,

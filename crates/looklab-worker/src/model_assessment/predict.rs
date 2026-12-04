@@ -4,11 +4,13 @@
 use looklab_color::ucs::{Ucs, delta_e_ucs};
 use looklab_color::{Mat3, Rgb, RgbSpace, Xyz};
 use looklab_model::realization::{
-    ControlResponseModel, ControlValue, Realization, Settings, realize,
+    ControlResponseModel, ControlValue, ExposureInput, Realization, Settings, realize,
 };
 use looklab_model::{Look, LookInput};
 use looklab_samples::{OutputSpace, SampleSet};
-use looklab_schema::{ExposureModeKey, FirmwareId, MatchParams, MatchRealizationParams, WbModeKey};
+use looklab_schema::{
+    ControlSchema, ExposureModeKey, FirmwareId, MatchParams, MatchRealizationParams, WbModeKey,
+};
 
 use crate::assessment::median;
 
@@ -73,8 +75,16 @@ impl ExactModel {
         self.crm.is_some()
     }
 
+    pub(crate) fn unsupported_at_reference(&self) -> Vec<looklab_schema::ControlKey> {
+        self.crm
+            .as_ref()
+            .map(|crm| crm.support.unsupported_at_reference())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn match_model_with_transform(
         &self,
+        schema: &ControlSchema,
         covariance: Option<looklab_match::ControlCovariance>,
         transform: Mat3,
     ) -> Result<looklab_match::MatchModel, String> {
@@ -85,6 +95,7 @@ impl ExactModel {
         let mut params = self.params.clone();
         params.transform.camera_to_xyz = transform.0;
         let model = looklab_match::MatchModel::new(
+            schema,
             self.look.clone(),
             crm,
             transform,
@@ -116,11 +127,12 @@ impl ExactModel {
             look = looklab_fit::firmware_look(&look, offset);
         }
         look.clip.k = self.clip_k;
-        let mut realization = match &self.crm {
-            Some(crm) => realize(&look, crm, settings).map_err(|error| error.to_string())?,
+        let mut realization = match self.crm.as_ref() {
+            Some(crm) => realize(&look, Some(crm), settings, ExposureInput::CapturedRaw)
+                .map_err(|error| error.to_string())?,
             None => Realization {
                 look,
-                wb_gain: [1.0, 1.0, 1.0],
+                wb_gain: [1.0; 3],
                 exposure_ev: 0.0,
             },
         };

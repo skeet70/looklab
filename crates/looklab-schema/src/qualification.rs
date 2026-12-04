@@ -568,12 +568,39 @@ closed_enum!(
         RuleReinterpretation => "rule_reinterpretation",
         ModelSourceChange => "model_source_change",
         StandingReinterpretation => "standing_reinterpretation",
+        StandingRevocation => "standing_revocation",
         CohortReinterpretation => "cohort_reinterpretation",
         GaugeReinterpretation => "gauge_reinterpretation",
         RootWeightingChange => "root_weighting_change",
         Superseded => "superseded",
     }
 );
+
+impl InvalidationReason {
+    /// Lost evidence or rights withdraw the assertions built on them. The other reasons
+    /// reinterpret our own inputs: they fence new commits and queue recomputation while
+    /// published versions stay served.
+    pub const fn withdraws(self) -> bool {
+        match self {
+            Self::Withdrawal
+            | Self::Exclusion
+            | Self::IdentityMerge
+            | Self::RootRevocation
+            | Self::EvidenceLoss
+            | Self::StandingRevocation => true,
+            Self::TransformReinterpretation
+            | Self::ProfileReinterpretation
+            | Self::SchemaReinterpretation
+            | Self::RuleReinterpretation
+            | Self::ModelSourceChange
+            | Self::StandingReinterpretation
+            | Self::CohortReinterpretation
+            | Self::GaugeReinterpretation
+            | Self::RootWeightingChange
+            | Self::Superseded => false,
+        }
+    }
+}
 
 closed_enum!(
     /// What a report or realization revision depends on.

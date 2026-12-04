@@ -157,7 +157,7 @@ impl ScaleFitter {
             let mut hessian = vec![vec![0.0_f64; size]; size];
             let mut gradient = vec![0.0_f64; size];
             for render in observed {
-                let realization = candidate.realize(settings)?;
+                let realization = candidate.realize_captured(settings)?;
                 let space = output_space(render.samples.header().output_space);
                 let n = render.samples.n();
                 let stride = (n / options.max_samples.max(1)).max(1);
@@ -402,7 +402,7 @@ pub fn select_verification_samples(
     candidates: &[SampleSet],
     count: usize,
 ) -> Result<Vec<usize>> {
-    let realization = model.realize(settings)?;
+    let realization = model.realize_captured(settings)?;
     let mut ranked: Vec<(f64, usize)> = Vec::with_capacity(candidates.len());
     for (index, samples) in candidates.iter().enumerate() {
         let n = samples.n();

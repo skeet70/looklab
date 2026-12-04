@@ -6,20 +6,22 @@ use std::collections::HashSet;
 use looklab_color::RgbSpace;
 use looklab_export::card::{CardMeta, CardOptions, write_card};
 use looklab_export::{
-    CubeFile, Lut3d, LutLookOptions, approximation_publishable, checked_appearance,
-    import_lut_look, lut_data_from_cube, read_cube,
+    CubeFile, Lut3d, LutLookOptions, checked_appearance, import_lut_look, lut_data_from_cube,
+    read_cube,
 };
 use looklab_fit::post_clip;
 use looklab_model::file::{
     BaseReference, BaseStatus, DeclaredEncoding, LookVersion, LutData, LutDefinition, LutEmulation,
     Provenance, RootProvenance,
 };
-use looklab_model::{LookDocument, LookIdentity, LookKind, ProbeCovariance, WbPolicy, probes};
+use looklab_model::{
+    LookDocument, LookIdentity, LookKind, ProbeCovariance, Target, WbPolicy, probes,
+};
 use looklab_publish::{
     ArtifactEntry, ArtifactHash, ArtifactName, BodyUse, PREVIEW_LUT_ARTIFACT, PreviewBaseline,
     ProvenanceSummary, RELEASE_ARTIFACT, SOURCE_CUBE_ARTIFACT, SOURCE_LUT_ARTIFACT,
     SourceLutPreview, SourceLutPreviewContext, VersionLookShape, bake_lut_preview,
-    bake_preview_lut, look_shape_names,
+    look_shape_names,
 };
 use looklab_schema::DependencyGeneration;
 use looklab_server::admin::{self, ManifestArtifact};
@@ -36,7 +38,9 @@ use crate::config::WorkerConfig;
 use crate::db::{self, LookVersionStatus};
 use crate::error::{Result, WorkerError};
 use crate::jobs::JobOwnership;
-use crate::refit::{GaugeConvention, LOOK_ARTIFACT, ReleaseRecord, StoredProbe};
+use crate::refit::{
+    GaugeConvention, HeldOutRefit, LOOK_ARTIFACT, ReleaseRecord, ReleaseTarget, StoredProbe,
+};
 
 /// Records a published version's base or native camera rendering.
 pub async fn record_lut_pin(
@@ -300,12 +304,12 @@ async fn rebase_one(
     let Some(anchor_document) = anchor_document else {
         return Ok(RebaseOutcome::Blocked);
     };
-    let anchor_probes = document_probes(&anchor_document);
+    let anchor_probes = evaluable_probes(&anchor_document);
     let previous_probes = match load_optional_document(pool, config, &work.look, previous).await? {
-        Some(document) => document_probes(&document),
+        Some(document) => evaluable_probes(&document),
         None => anchor_probes.clone(),
     };
-    let mut gated = GatedUnion::at_anchor(&anchor_probes);
+    let mut gated = GatedUnion::at_anchor(&document_probes(&anchor_document));
     for version in versions.iter().filter(|version| {
         version.version > anchor
             && version.version <= previous
@@ -366,27 +370,6 @@ async fn rebase_one(
             ..LutLookOptions::default()
         },
     )?;
-    if !imported.converged {
-        let report = serde_json::json!({
-            "converged": false,
-            "reason": "the rebased LUT fit did not converge",
-        })
-        .to_string();
-        return hold_failed_candidate(
-            pool,
-            ownership,
-            &work.look,
-            work.version,
-            next,
-            &target.look,
-            target.version,
-            &target_state,
-            family,
-            &report,
-            now,
-        )
-        .await;
-    }
     let mut document = imported.document;
     if !document.is_matchable() {
         return Ok(RebaseOutcome::Blocked);
@@ -395,9 +378,10 @@ async fn rebase_one(
     let candidate_probes = document_probes(&document);
     let mut published_gated = gated.clone();
     published_gated.include(&candidate_probes);
+    let anchor_probes = anchor_probes.unwrap_or_else(|| candidate_probes.clone());
     let gate_input = GateInput {
         candidate: candidate_probes.clone(),
-        previous: previous_probes,
+        previous: previous_probes.unwrap_or_else(|| anchor_probes.clone()),
         anchor: anchor_probes,
         root_observations: Vec::new(),
         gated_since_anchor: gated,
@@ -457,13 +441,16 @@ async fn rebase_one(
         gauge: 1.0,
         gauge_convention: GaugeConvention::Relative,
         anchor,
-        clip_k: document.look.clip.k,
+        clip_k: document.file.output_clip.k,
         output_space: RgbSpace::Srgb,
         probes: release_probes,
         gated_since_anchor: published_gated,
-        converged: true,
+        converged: false,
         gate: Some(report),
         approximation_p95: None,
+        target: ReleaseTarget::LutComposition,
+        held_out_refit: HeldOutRefit::Unflagged,
+        gauge_designation: None,
         provenance,
         created_at: now,
     };
@@ -482,7 +469,7 @@ async fn rebase_one(
         crate::lut_import::put_artifact(
             config,
             PREVIEW_LUT_ARTIFACT,
-            &bake_preview_lut(&document),
+            &crate::lut_import::preview_lut(&document)?,
         )?,
         crate::lut_import::put_artifact(config, RELEASE_ARTIFACT, &serde_json::to_vec(&release)?)?,
     ];
@@ -602,9 +589,8 @@ async fn rebase_source_only(
     let text = std::str::from_utf8(&source)
         .map_err(|_| WorkerError::Data("the source LUT is not text".to_owned()))?;
     let cube = read_cube(text).map_err(|error| WorkerError::Data(error.to_string()))?;
-    let record = lut_data_from_cube(&cube)
-        .map_err(|error| WorkerError::Data(error.to_string()))?
-        .record();
+    let lut = lut_data_from_cube(&cube).map_err(|error| WorkerError::Data(error.to_string()))?;
+    let record = lut.record();
 
     let target_base = look_reference(&target.look, target.version)?;
     if !exact && descriptor.preview.baseline.approximation() == Some(&target_base) {
@@ -665,36 +651,10 @@ async fn rebase_source_only(
             Err(_) => break 'fit,
         };
         let now = now_unix();
-        if !imported.converged {
-            if exact {
-                let report = serde_json::json!({
-                    "converged": false,
-                    "reason": "the first fitted LUT representation did not converge",
-                })
-                .to_string();
-                db::insert_gate_failure(pool, work.look.as_str(), next, &report, now).await?;
-                return Ok(RebaseOutcome::Held);
-            }
-            break 'fit;
-        }
-        if !approximation_publishable(&imported.approximation) {
-            if exact {
-                let report = serde_json::json!({
-                    "converged": true,
-                    "reason": "the first fitted LUT representation exceeds the LUT publication accuracy gate",
-                })
-                .to_string();
-                db::insert_gate_failure(pool, work.look.as_str(), next, &report, now).await?;
-                return Ok(RebaseOutcome::Held);
-            }
-            break 'fit;
-        }
-        let approximation_p95 = imported.approximation.p95;
         let mut document = imported.document;
         if !document.is_matchable() {
             if exact {
                 let report = serde_json::json!({
-                    "converged": true,
                     "reason": "the first fitted LUT representation is not matchable",
                 })
                 .to_string();
@@ -711,7 +671,6 @@ async fn rebase_source_only(
         {
             if exact {
                 let report = serde_json::json!({
-                    "converged": true,
                     "reason": "the first fitted LUT representation has no supported probes",
                 })
                 .to_string();
@@ -745,7 +704,7 @@ async fn rebase_source_only(
             gauge: 1.0,
             gauge_convention: GaugeConvention::Relative,
             anchor: next,
-            clip_k: document.look.clip.k,
+            clip_k: document.file.output_clip.k,
             output_space: RgbSpace::Srgb,
             probes: candidate_probes
                 .probes
@@ -760,9 +719,12 @@ async fn rebase_source_only(
                 })
                 .collect(),
             gated_since_anchor: GatedUnion::at_anchor(&candidate_probes),
-            converged: true,
+            converged: false,
             gate: None,
-            approximation_p95: Some(approximation_p95),
+            approximation_p95: None,
+            target: ReleaseTarget::LutComposition,
+            held_out_refit: HeldOutRefit::Unflagged,
+            gauge_designation: None,
             provenance,
             created_at: now,
         };
@@ -781,7 +743,7 @@ async fn rebase_source_only(
             crate::lut_import::put_artifact(
                 config,
                 PREVIEW_LUT_ARTIFACT,
-                &bake_preview_lut(&document),
+                &crate::lut_import::preview_lut(&document)?,
             )?,
             crate::lut_import::put_artifact(
                 config,
@@ -827,13 +789,13 @@ async fn rebase_source_only(
     }
 
     let preview = bake_lut_preview(
-        &cube.lut,
+        &lut,
         &descriptor.encoding,
         descriptor.output,
-        &record,
         &target_base,
         Some(&target.document),
-    )?;
+    )
+    .map_err(|error| WorkerError::Data(error.to_string()))?;
     let identity = LookIdentity::new(
         work.look.as_str(),
         &format!("{next}.0.0"),
@@ -1640,6 +1602,12 @@ fn cube_from_lut(lut: &LutData) -> Result<CubeFile> {
     })
 }
 
+/// Probes of a version whose target evaluates; a LUT pending its base has no prediction
+/// to drift against.
+fn evaluable_probes(document: &LookDocument) -> Option<VersionProbes> {
+    document.target().is_ok().then(|| document_probes(document))
+}
+
 pub(crate) fn document_probes(document: &LookDocument) -> VersionProbes {
     let uncertainty = &document.uncertainty;
     let support = uncertainty.support.as_ref().map(|values| &values.values);
@@ -1656,26 +1624,29 @@ pub(crate) fn document_probes(document: &LookDocument) -> VersionProbes {
         .probe_pre_reliable
         .as_ref()
         .map(|values| &values.values);
+    let target = document.target().ok();
     let probes = probes::v1()
         .probes
         .into_iter()
         .enumerate()
         .map(|(index, probe)| {
-            let render_feasible = checked_appearance(&document.look, probe.xyz).is_ok();
-            let (pre_clip, post_clip) = if render_feasible {
-                (
-                    document.look.eval(probe.xyz).to_array(),
-                    post_clip(
-                        &document.look,
-                        probe.xyz,
-                        RgbSpace::Srgb,
-                        document.look.clip.k,
-                    )
-                    .to_array(),
-                )
-            } else {
-                ([f64::NAN; 3], [f64::NAN; 3])
+            let evaluated = match &target {
+                Some(Target::Layered(look)) => {
+                    checked_appearance(look, probe.xyz).is_ok().then(|| {
+                        (
+                            look.eval(probe.xyz).to_array(),
+                            post_clip(look, probe.xyz, RgbSpace::Srgb, look.clip.k).to_array(),
+                        )
+                    })
+                }
+                Some(composition @ Target::Composition(_)) => composition
+                    .appearance(probe.xyz)
+                    .ok()
+                    .map(|appearance| (appearance.to_array(), appearance.to_array())),
+                None => None,
             };
+            let render_feasible = evaluated.is_some();
+            let (pre_clip, post_clip) = evaluated.unwrap_or(([f64::NAN; 3], [f64::NAN; 3]));
             let sigma_post_clip = if render_feasible {
                 sigma_post
                     .and_then(|values| values.get(index).copied())

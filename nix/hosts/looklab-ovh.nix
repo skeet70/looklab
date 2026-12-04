@@ -95,6 +95,13 @@
   };
   users.users.root.openssh.authorizedKeys.keyFiles = [ ../keys/root.pub ];
 
+  # The worker logs fit progress at INFO; keep the journal bounded.
+  services.journald.settings.Journal = {
+    SystemMaxUse = "256M";
+    SystemMaxFileSize = "32M";
+    MaxRetentionSec = "14day";
+  };
+
   networking.firewall.enable = true;
   networking.firewall.allowedTCPPorts = [ 22 ];
 

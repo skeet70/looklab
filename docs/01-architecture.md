@@ -42,7 +42,7 @@ One common model/evaluator/fitter serves all bodies. A native-family target has 
 
 Camera-realization revisions are scoped by `(body, epoch, native_sim)` and pin exact target, input-transform and native/recipe parameter/CRM artifacts. Separate their attempts, histories and current selections from family-target revisions ([03 §1](03-data-model.md#1-entities)). New target versions schedule dependent realization work; they do not retarget old models through a latest-version lookup.
 
-Eligible evidence on any supported body may seed one provisional family target under existing resource/trust/gauge policy. Its explicit seed cohort can continue improving that source-limited target. Additional experimental bodies consume pinned references and remain outside qualified shared fitting until admission. Isolation precedes graph construction, weighting and contributor-noise estimation; it also covers gauges, warm starts and reputation state ([05 §8](05-trust-and-integrity.md#8-release-gates-and-rollback)).
+Eligible evidence on any supported body may seed one provisional family target under existing resource/trust/gauge policy. Its explicit seed cohort can continue improving that source-limited target. Additional experimental bodies consume pinned references and remain outside qualified shared fitting until admission. Isolation precedes graph construction, weighting and contributor-noise estimation; it also covers gauges and reputation state ([05 §8](05-trust-and-integrity.md#8-release-gates-and-rollback)).
 
 Keep preparation, numerical validity, empirical qualification, publication and rooted trust independent. Versioned scoped reports and queryable dependencies drive automatic assessment, promotion, invalidation and wanted shots through the existing SQLite jobs and publication-generation mechanism. Append-only arrivals queue successors without starving valid snapshots; invalidated inputs and concurrent selected-predecessor changes fence selection. Do not add another scheduler or per-camera qualification code.
 
@@ -107,7 +107,7 @@ Nothing in the core depends on `server`/`web`. Core crates (everything except `s
 | Transcendental math | `libm` | Required in core crates for native/WASM bit-identity ([02 §8](02-color-pipeline.md)) |
 | Small linear algebra | `nalgebra` | 3×3 and fixed-size math |
 | Large/sparse solves | `faer` | Fitting only. **Not** in the Look evaluation path (runtime-dispatched SIMD changes summation order) |
-| Optimization | hand-rolled LM on `faer` | Robust losses, warm starts |
+| Optimization | hand-rolled LM on `faer` | Robust losses, warm starts within a fit |
 | RAW decode | `rawler` (dnglab) | LGPL-2.1, isolated in `looklab-raw`. wasm32 needs the `uuid` `js` feature and getrandom's `wasm_js` backend; the reduced decode path spawns no rayon threads |
 | JPEG decode | `zune-jpeg` | Must expose ICC/EXIF |
 | HEIF (later) | TBD | Keep the decode trait ready |

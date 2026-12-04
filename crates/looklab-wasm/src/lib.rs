@@ -35,8 +35,8 @@ pub use manual::{
     manual_withdraw_request,
 };
 pub use match_api::{
-    MatchInputs, MatchRequest, SimInputs, SimSources, VerifyRequestMessage, decode_match_reply,
-    decode_verify_reply, run_match, run_verify,
+    MatchInputs, MatchRequest, RecipePin, SimInputs, SimSources, VerifyRequestMessage,
+    decode_match_reply, decode_verify_reply, run_match, run_verify,
 };
 pub use match_api::{encode_match_request, encode_verify_request};
 pub use pairing::{

@@ -197,6 +197,7 @@ impl From<crate::admin::AdminError> for ApiError {
             | E::UnknownVersion
             | E::UnknownProposal
             | E::UnknownLook
+            | E::UnknownBody
             | E::NoActiveRecord(_) => ErrorCode::NotFound,
             E::NotAuthorized => ErrorCode::Forbidden,
             E::Trust(T::NotAuthorized { .. } | T::ScopeNotWithinIssuer) => ErrorCode::Forbidden,
@@ -220,6 +221,8 @@ impl From<crate::admin::AdminError> for ApiError {
             | E::EmptyManifest
             | E::InvalidArtifact(_)
             | E::InvalidProposal(_)
+            | E::NotDefaultExposureMode(_)
+            | E::UnknownWbMode
             | E::CyclicBaseDependency => ErrorCode::MalformedEnvelope,
         };
         Self::new(code)

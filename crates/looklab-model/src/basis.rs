@@ -378,6 +378,44 @@ pub fn outer_weight(c: f64) -> (f64, f64) {
     (w, slope)
 }
 
+/// Residual taper `ρ = 1 - (1 - t)³` with `t = (a² + b²) / C0²`, `ρ = 1` for `t ≥ 1`, at the
+/// residual coordinates `(a, b)`. `ρ(0, 0) = 0` exactly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidualTaper {
+    pub value: f64,
+    pub gradient: [f64; 2],
+    pub hessian: [[f64; 2]; 2],
+}
+
+impl ResidualTaper {
+    /// `ρ = 1`: the `looklab-look/2` grid.
+    pub const NONE: Self = Self {
+        value: 1.0,
+        gradient: [0.0; 2],
+        hessian: [[0.0; 2]; 2],
+    };
+
+    pub fn at(a: f64, b: f64) -> Self {
+        let scale = 1.0 / (NEUTRAL_JOIN_C * NEUTRAL_JOIN_C);
+        let t = (a * a + b * b) * scale;
+        if t >= 1.0 {
+            return Self::NONE;
+        }
+        let remainder = 1.0 - t;
+        let first = 6.0 * scale * remainder * remainder;
+        let second = -24.0 * scale * scale * remainder;
+        let cross = second * a * b;
+        Self {
+            value: 1.0 - remainder * remainder * remainder,
+            gradient: [first * a, first * b],
+            hessian: [
+                [first + second * a * a, cross],
+                [cross, first + second * b * b],
+            ],
+        }
+    }
+}
+
 /// Cubic B-spline weights on the `s` axis; the knot span is held at the ends,
 /// so a coordinate outside the domain extrapolates the end cubic piece.
 pub(crate) fn s_weights(s: f64) -> ([usize; 4], [f64; 4]) {

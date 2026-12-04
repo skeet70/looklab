@@ -199,7 +199,7 @@ fn lut_version_artifacts(
     )
     .expect("lut");
     let document =
-        LookDocument::from_lut_definition(identity, Look::colorimetric(), definition, lut)
+        LookDocument::from_composition(identity, definition, lut, None, Look::colorimetric().clip)
             .expect("document");
     let look_bytes = document.encode().expect("look bytes");
     let release = serde_json::json!({
@@ -209,7 +209,7 @@ fn lut_version_artifacts(
         "clip_k": 1.0,
         "probes": [],
         "gated_since_anchor": {"probes": []},
-        "converged": true,
+        "target": "lut_composition",
         "gate": {},
         "provenance": {"anchor_version": format!("{anchor}.0.0")},
         "created_at": 0,
@@ -276,7 +276,7 @@ fn unpinned_display_version_artifacts(
     )
     .expect("lut");
     let document =
-        LookDocument::from_lut_definition(identity, Look::colorimetric(), definition, lut)
+        LookDocument::from_composition(identity, definition, lut, None, Look::colorimetric().clip)
             .expect("document");
     let look_bytes = document.encode().expect("look bytes");
     let release = serde_json::json!({
@@ -286,7 +286,7 @@ fn unpinned_display_version_artifacts(
         "clip_k": 1.0,
         "probes": [],
         "gated_since_anchor": {"probes": []},
-        "converged": true,
+        "target": "lut_composition",
         "gate": {},
         "provenance": {"anchor_version": format!("{anchor}.0.0")},
         "created_at": 0,
@@ -3436,4 +3436,107 @@ async fn an_operator_lut_admission_refuses_a_link_with_an_open_proposal() {
         .await
         .expect("staging");
     assert_eq!(staged, 1);
+}
+
+#[tokio::test]
+async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let moderator = credential(db, "new", "[\"moderator\"]", 0.5).await;
+    let outsider = credential(db, "new", "[]", 0.5).await;
+    let bodies = looklab_server::body_schema::Bodies::load(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bodies"),
+        &fixture.blobs.join("no-community"),
+    )
+    .expect("bodies");
+    let contribution = add_contribution(db, &moderator, "fujifilm/x-t4", "library", None).await;
+    sqlx::query(
+        "INSERT INTO contribution_images
+         (id, contribution_id, samples_hash, n_samples, meta, status)
+         VALUES (?, ?, x'00', 1, ?, 'accepted')",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(contribution.as_str())
+    .bind(r#"{"look":{"white_balance":{"raw":3840,"value":"Custom"}}}"#)
+    .execute(db)
+    .await
+    .expect("image");
+    let reference = |exposure: &str, wb: &str| admin::GaugeReference {
+        body: body("fujifilm/x-t4"),
+        exposure_mode: looklab_schema::ExposureModeKey::new(exposure).expect("exposure key"),
+        wb_mode: looklab_schema::WbModeKey::new(wb).expect("wb key"),
+    };
+    let reason = "Custom WB is set from a neutral target";
+
+    let error = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&outsider),
+        &reference("dr100", "Custom"),
+        reason,
+    )
+    .await
+    .expect_err("outsider");
+    assert!(matches!(error, AdminError::NotAuthorized));
+    let error = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr200", "Custom"),
+        reason,
+    )
+    .await
+    .expect_err("non-default exposure mode");
+    assert!(matches!(
+        &error,
+        AdminError::NotDefaultExposureMode(Some(mode)) if mode.as_str() == "dr100"
+    ));
+    let error = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr100", "Daylight"),
+        reason,
+    )
+    .await
+    .expect_err("WB mode without images");
+    assert!(matches!(error, AdminError::UnknownWbMode));
+    let audited: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(db)
+        .await
+        .expect("audit count");
+    assert_eq!(audited, 0);
+
+    let record = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr100", "Custom"),
+        reason,
+    )
+    .await
+    .expect("designation");
+    let (kind, payload): (String, String) =
+        sqlx::query_as("SELECT type, payload FROM audit_log ORDER BY seq DESC LIMIT 1")
+            .fetch_one(db)
+            .await
+            .expect("audit row");
+    assert_eq!(kind, "gauge_designation");
+    let payload: serde_json::Value = serde_json::from_str(&payload).expect("payload");
+    assert_eq!(payload["body"], "fujifilm/x-t4");
+    assert_eq!(payload["exposure_mode"], "dr100");
+    assert_eq!(payload["wb_mode"], "Custom");
+    assert_eq!(payload["reason"], reason);
+    let mut conn = db.acquire().await.expect("connection");
+    assert_eq!(
+        admin::gauge_designations(&mut conn)
+            .await
+            .expect("designations"),
+        vec![record]
+    );
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'nightly_refit'")
+        .fetch_one(db)
+        .await
+        .expect("jobs");
+    assert_eq!(queued, 1);
 }

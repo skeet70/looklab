@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The declared downstream of the insertion point, and its inverse.
 
-use looklab_color::cam16::Chroma;
 use looklab_color::ucs::{Ucs, UcsSpace, ucs_to_jmh};
 use looklab_color::{RgbSpace, Xyz};
 use looklab_model::clip::output_encode_clip;
-use looklab_model::domain_penalty::{DomainViolation, PublishedInverse, check_published_inverse};
-use looklab_model::solve;
-use looklab_model::{Look, LookInput};
+pub use looklab_model::composition::{RenderableAppearance, checked_appearance, ucs_to_xyz};
+use looklab_model::{Target, solve};
 use looklab_schema::{
     Downstream, GamutClip, InterfaceProfile, OutputTransform, Primaries, TransferFunction,
 };
@@ -15,50 +13,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::bake::ShaperParams;
 use crate::error::{ExportError, Result};
-
-/// CAM16-UCS `J'a'b'` to XYZ under the reference viewing conditions.
-pub fn ucs_to_xyz(ucs: Ucs) -> Xyz {
-    let jmh = ucs_to_jmh(ucs, UcsSpace::Ucs);
-    solve::reference_model().cam16_to_xyz(jmh.j, Chroma::M(jmh.m), jmh.h)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RenderableAppearance {
-    Interior(PublishedInverse),
-    NeutralBlack,
-}
-
-impl RenderableAppearance {
-    pub fn appearance(&self) -> Ucs {
-        match self {
-            Self::Interior(inverse) => inverse.appearance,
-            Self::NeutralBlack => Ucs::new(0.0, 0.0, 0.0),
-        }
-    }
-}
-
-impl TryFrom<Ucs> for RenderableAppearance {
-    type Error = DomainViolation;
-
-    fn try_from(appearance: Ucs) -> core::result::Result<Self, Self::Error> {
-        if appearance.j == 0.0 && appearance.a == 0.0 && appearance.b == 0.0 {
-            Ok(Self::NeutralBlack)
-        } else {
-            check_published_inverse(appearance).map(Self::Interior)
-        }
-    }
-}
-
-/// Published pre-clip appearance, including the neutral-black rendering boundary.
-pub fn checked_appearance(
-    look: &Look,
-    xyz: Xyz,
-) -> core::result::Result<RenderableAppearance, DomainViolation> {
-    let input = LookInput::new(xyz);
-    let values = look.layer_values(&input);
-    let paths = look.chroma_paths(&input, &values);
-    RenderableAppearance::try_from(paths.published())
-}
 
 /// The primaries the firmware's output transform writes into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,18 +198,18 @@ impl DownstreamModel {
         chroma_at(base, start + band * libm::tanh((m - start) / band))
     }
 
-    /// The output codes that reproduce `look` at `xyz`.
-    pub fn target(&self, look: &Look, xyz: Xyz) -> TargetOutput {
-        let ucs = look.eval(xyz);
+    /// The output codes that reproduce `target` at `xyz`.
+    pub fn target(&self, target: &Target<'_>, xyz: Xyz) -> TargetOutput {
+        let ucs = target.eval(xyz);
         let clipped = self.hard_clip && !in_gamut(ucs, self.space);
         let ucs = if self.hard_clip {
             self.gamut_map(ucs)
         } else {
             ucs
         };
-        let ucs = match self.space.rgb_space() {
-            Some(space) => output_encode_clip(ucs, space, look.clip.k),
-            None => ucs,
+        let ucs = match (self.space.rgb_space(), target.layers()) {
+            (Some(space), Some(look)) => output_encode_clip(ucs, space, look.clip.k),
+            _ => ucs,
         };
         let codes = self.encode(self.space.linear_from_xyz(ucs_to_xyz(ucs)));
         TargetOutput {

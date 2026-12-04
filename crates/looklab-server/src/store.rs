@@ -1454,7 +1454,7 @@ async fn scoped_uses(
                     ELSE 0 END) AS selection
          FROM model_dependencies d
          JOIN model_reports r ON r.id = d.owner_id
-         LEFT JOIN model_current_projections p
+         LEFT JOIN model_effective_projections p
                 ON p.subject_key = r.subject_key
                AND p.capability = r.capability
                AND p.applicability = 'current'

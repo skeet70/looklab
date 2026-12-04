@@ -161,7 +161,7 @@ fn run_match(fixture: &Fixture) -> Output {
         .arg(&fixture.target)
         .arg("--bundle")
         .arg(&fixture.dir)
-        .args(["--seed", "7", "--realization-version", "1"])
+        .args(["--realization-version", "1"])
         .output()
         .expect("run")
 }
@@ -185,8 +185,7 @@ fn matching_a_legacy_bundle_requires_a_positive_realization_version() {
             .arg("--look")
             .arg(&fixture.target)
             .arg("--bundle")
-            .arg(&fixture.dir)
-            .args(["--seed", "7"]);
+            .arg(&fixture.dir);
         if let Some(version) = version {
             command.args(["--realization-version", version]);
         }
@@ -221,7 +220,7 @@ fn a_published_bundle_ranks_every_sim_and_picks_the_matching_one() {
         .arg(&fixture.dir)
         .arg("--permalink")
         .arg("match.permalink")
-        .args(["--seed", "7", "--realization-version", "1"])
+        .args(["--realization-version", "1"])
         .output()
         .expect("run");
     let elapsed = started.elapsed();
@@ -357,7 +356,7 @@ fn verify_replays_the_pinned_bundle_beside_its_permalink() {
         .arg(&fixture.dir)
         .arg("--permalink")
         .arg(&permalink)
-        .args(["--seed", "7", "--realization-version", "1"])
+        .args(["--realization-version", "1"])
         .output()
         .expect("run");
     let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
@@ -390,7 +389,7 @@ fn verify_rejects_a_pinned_source_that_no_longer_matches_the_bundle() {
         .arg(&fixture.dir)
         .arg("--permalink")
         .arg(&permalink_path)
-        .args(["--seed", "7", "--realization-version", "1"])
+        .args(["--realization-version", "1"])
         .output()
         .expect("run");
     assert!(output.status.success(), "match failed");

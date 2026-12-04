@@ -7,6 +7,7 @@
 
 pub mod compare;
 pub mod html;
+pub mod split;
 pub mod summary;
 pub mod svg;
 
@@ -22,6 +23,7 @@ pub use compare::{
     look_diagnostics,
 };
 pub use html::{ReportSource, comparison_page, look_page};
+pub use split::PriorDrivenSplit;
 pub use summary::{HueRegion, summary_line};
 pub use svg::{
     DELTA_E_BANDS, DELTA_E_FILLS, SERIES_A_COLOR, SERIES_B_COLOR, delta_e_histogram_svg, grl_svg,

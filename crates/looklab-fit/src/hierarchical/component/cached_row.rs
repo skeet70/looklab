@@ -13,7 +13,9 @@ impl HeapBytes for CachedRow {
         self.row.heap_bytes()
             + self.curvature.as_ref().map_or(0, |curvature| {
                 curvature.curvature.heap_bytes()
-                    + (curvature.raw_to_joint.capacity() + curvature.firmware_raw.capacity())
+                    + (curvature.raw_to_joint.capacity()
+                        + curvature.firmware_raw.capacity()
+                        + curvature.negated_raw.capacity())
                         * core::mem::size_of::<(u32, u32)>()
             })
     }

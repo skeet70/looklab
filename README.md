@@ -14,9 +14,13 @@ Run builds through `nix develop` from a checkout. The development shell uses two
 
 Cargo serializes competing builds with its existing locks. Wait rather than creating per-agent or per-task build directories. The shell refuses inherited roots outside those two locations, and refuses non-empty local `target/` or `target-ui/` storage in a linked checkout, including symlinks to non-shared storage. Unset stale `CARGO_TARGET_DIR` and `LOOKLAB_UI_TARGET_DIR` overrides before re-entering. An exceptional isolated build requires `LOOKLAB_ISOLATED_BUILD_OWNER` naming its cleanup owner; the owner retires that storage when the task ends. These guards do not delete anything.
 
+Source-view ancestry checks protect marked views and active or configured build lanes. An unrelated, unlocked `source.lock` file does not reserve its neighboring directories.
+
 The integration owner runs the workspace-wide gates once after combining changes. Delegated tasks run targeted crate or test checks for their slice and hand off their results. Keep one build owner per shared root; redundant Cargo commands queue behind the same locks. Use the checked-in profiles rather than per-agent profile overrides.
 
 Native dev and test builds keep line-table debug information for source-line backtraces rather than full type and variable information. For a debugging session that needs locals or types, use Cargo's `CARGO_PROFILE_DEV_DEBUG=full` or `CARGO_PROFILE_TEST_DEBUG=full` override. Return to the checked-in defaults afterward; do not make full debug output a per-agent build default.
+
+The development shell and release packages read `rust-toolchain.toml`. Keep its compiler at or above the workspace's `rust-version`; a compiler upgrade may also require updating the `rust-overlay` lock input.
 
 After merging or abandoning an agent task, stop its builds and services, remove any isolated build caches it created, and remove its clean worktree with `git worktree remove <path>`. Preserve uncommitted, untracked and unmerged work. The integration owner is responsible for this cleanup.
 

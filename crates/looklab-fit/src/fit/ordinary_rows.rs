@@ -42,22 +42,37 @@ impl Binding {
     }
 }
 
-struct CachedRow {
-    joint: Option<JointRow>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CachePayload {
+    Metric,
+    Analytic,
+}
+
+struct AnalyticPayload {
     robust: f64,
     terms: Vec<(u32, f64)>,
-    curvature: Option<SampleCurvature>,
+    curvature: SampleCurvature,
+}
+
+impl HeapBytes for AnalyticPayload {
+    fn heap_bytes(&self) -> usize {
+        self.terms.capacity() * core::mem::size_of::<(u32, f64)>() + self.curvature.heap_bytes()
+    }
+}
+
+struct CachedRow {
+    joint: Option<JointRow>,
+    analytic: Option<AnalyticPayload>,
     residual: Option<ResidualSample>,
 }
 
 impl HeapBytes for CachedRow {
     fn heap_bytes(&self) -> usize {
         self.joint.as_ref().map_or(0, JointRow::heap_bytes)
-            + self.terms.capacity() * core::mem::size_of::<(u32, f64)>()
             + self
-                .curvature
+                .analytic
                 .as_ref()
-                .map_or(0, SampleCurvature::heap_bytes)
+                .map_or(0, AnalyticPayload::heap_bytes)
     }
 }
 
@@ -80,6 +95,7 @@ struct ImageRows {
 
 struct BoundCache {
     binding: Rc<Binding>,
+    payload: CachePayload,
     rows: RowCache<CachedRow>,
     images: Vec<ImageRows>,
 }
@@ -207,54 +223,94 @@ impl OrdinaryRows {
         }
     }
 
+    /// A supplied accumulator consumes each projected row once; promotion supplies none.
+    fn fill(
+        &self,
+        binding: &Rc<Binding>,
+        payload: CachePayload,
+        accumulator: Option<&mut JointRowAccumulator>,
+        robust: bool,
+    ) -> Result<(BoundCache, usize), SolveFailure> {
+        let retain_analytic = payload == CachePayload::Analytic;
+        let mut rows = RowCache::with_budget(Arc::clone(&self.budget), self.samples.len());
+        let mut images: Vec<ImageRows> =
+            (0..binding.images).map(|_| ImageRows::default()).collect();
+        let mut accumulator = accumulator;
+        let mut joint_rows = 0;
+        let mut ordinal = 0;
+        self.regenerate(&self.samples, true, &mut |mut row| {
+            let joint = binding.project(&row.row);
+            let image = joint.as_ref().and_then(|row| row.image);
+            if let Some(joint) = &joint {
+                joint_rows += 1;
+                if let Some(accumulator) = accumulator.as_deref_mut() {
+                    accumulator.push(joint, robust);
+                }
+            }
+            let analytic = if retain_analytic {
+                let curvature = row.row.curvature.take();
+                curvature.map(|curvature| AnalyticPayload {
+                    robust: row.row.robust,
+                    terms: robust_entries(&row.row),
+                    curvature,
+                })
+            } else {
+                None
+            };
+            rows.push(CachedRow {
+                joint,
+                analytic,
+                residual: row.residual,
+            });
+            if let Some(image) = image {
+                let image = &mut images[image as usize];
+                if ordinal < rows.len() {
+                    image.cached.push(ordinal);
+                } else {
+                    image.regenerated.push(row.sample_index);
+                }
+            }
+            ordinal += 1;
+            Ok(())
+        })
+        .map_err(|_| SolveFailure::Nonfinite)?;
+        Ok((
+            BoundCache {
+                binding: Rc::clone(binding),
+                payload,
+                rows,
+                images,
+            },
+            joint_rows,
+        ))
+    }
+
+    /// Existing metric views address the replacement prefix. A failed refill leaves no cache.
+    fn promote(&self) -> Result<(), SolveFailure> {
+        let Some(old) = self.cache.borrow_mut().take() else {
+            return Ok(());
+        };
+        if old.payload == CachePayload::Analytic {
+            *self.cache.borrow_mut() = Some(old);
+            return Ok(());
+        }
+        let binding = Rc::clone(&old.binding);
+        drop(old);
+        let (cache, _) = self.fill(&binding, CachePayload::Analytic, None, false)?;
+        *self.cache.borrow_mut() = Some(cache);
+        Ok(())
+    }
+
     pub(super) fn bind(
         self: &Rc<Self>,
         binding: Rc<Binding>,
         accumulator: &mut JointRowAccumulator,
         robust: bool,
+        payload: CachePayload,
     ) -> Result<Rc<MetricRows>, SolveFailure> {
         if self.cache.borrow().is_none() {
-            let mut rows = RowCache::with_budget(Arc::clone(&self.budget), self.samples.len());
-            let mut images: Vec<ImageRows> =
-                (0..binding.images).map(|_| ImageRows::default()).collect();
-            let mut joint_rows = 0;
-            let mut ordinal = 0;
-            self.regenerate(&self.samples, true, &mut |mut row| {
-                let joint = binding.project(&row.row);
-                let image = joint.as_ref().and_then(|row| row.image);
-                if let Some(joint) = &joint {
-                    accumulator.push(joint, robust);
-                    joint_rows += 1;
-                }
-                let terms = if row.row.curvature.is_some() {
-                    robust_entries(&row.row)
-                } else {
-                    Vec::new()
-                };
-                rows.push(CachedRow {
-                    joint,
-                    robust: row.row.robust,
-                    terms,
-                    curvature: row.row.curvature.take(),
-                    residual: row.residual,
-                });
-                if let Some(image) = image {
-                    let image = &mut images[image as usize];
-                    if ordinal < rows.len() {
-                        image.cached.push(ordinal);
-                    } else {
-                        image.regenerated.push(row.sample_index);
-                    }
-                }
-                ordinal += 1;
-                Ok(())
-            })
-            .map_err(|_| SolveFailure::Nonfinite)?;
-            *self.cache.borrow_mut() = Some(BoundCache {
-                binding: Rc::clone(&binding),
-                rows,
-                images,
-            });
+            let (cache, joint_rows) = self.fill(&binding, payload, Some(accumulator), robust)?;
+            *self.cache.borrow_mut() = Some(cache);
             return Ok(Rc::new(MetricRows {
                 owner: Rc::clone(self),
                 binding,
@@ -262,6 +318,21 @@ impl OrdinaryRows {
                 rows: joint_rows,
                 images: None,
             }));
+        }
+        let compatible = self
+            .cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| *cache.binding == *binding);
+        if compatible
+            && payload == CachePayload::Analytic
+            && self
+                .cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|cache| cache.payload == CachePayload::Metric)
+        {
+            self.promote()?;
         }
         let compatible = self
             .cache
@@ -434,16 +505,26 @@ impl OrdinaryRows {
         &self,
         visitor: &mut AnalyticVisitor<'_>,
     ) -> Result<(), AnalyticFailure> {
+        if self
+            .cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.payload == CachePayload::Metric)
+        {
+            let _ = self.promote();
+        }
         let cache = self.cache.borrow();
         let mut error = None;
         let start = if let Some(cache) = cache.as_ref() {
             let complete = cache.rows.try_visit(&mut |row| {
                 self.cached_visit();
                 let result = row
-                    .curvature
+                    .analytic
                     .as_ref()
                     .ok_or(AnalyticFailure::MissingPrediction)
-                    .and_then(|curvature| visitor(&row.terms, row.robust, curvature));
+                    .and_then(|analytic| {
+                        visitor(&analytic.terms, analytic.robust, &analytic.curvature)
+                    });
                 if let Err(failure) = result {
                     error = Some(failure);
                     false

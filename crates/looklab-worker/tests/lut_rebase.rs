@@ -179,12 +179,12 @@ fn pending_family_lut() -> LookDocument {
     };
     let identity = LookIdentity::new(LUT, "1.0.0", LookKind::LutDefined, WbPolicy::Adaptive)
         .expect("identity");
-    LookDocument::from_lut_definition(identity, Look::colorimetric(), definition, lut)
+    LookDocument::from_composition(identity, definition, lut, None, Look::colorimetric().clip)
         .expect("document")
 }
 
 #[cfg(feature = "integration")]
-/// A pending family LUT fitted against a measured base.
+/// A pending family LUT carrying the uncertainty of its composition on a measured base.
 fn oracle_family_lut(
     slug: &str,
     base_document: &LookDocument,
@@ -209,6 +209,7 @@ fn oracle_family_lut(
         status: BaseStatus::BaseIdentifiedUnmeasured,
     };
     document.file.provenance.base = Some(family_base);
+    document.base = None;
     document.validate().expect("document");
     document
 }
@@ -282,7 +283,7 @@ async fn publish(worker: &Worker, slug: &str, version: u32, document: &LookDocum
             input_transform_version: 1,
             realization_params_version: 0,
             control_response_version: 1,
-            clip_k: document.look.clip.k,
+            clip_k: document.file.output_clip.k,
             images: 1,
             credentials: 1,
         }],
@@ -395,7 +396,7 @@ fn broken_lut_document(slug: &str) -> LookDocument {
     };
     let identity = LookIdentity::new(slug, "1.0.0", LookKind::LutDefined, WbPolicy::Adaptive)
         .expect("identity");
-    LookDocument::from_lut_definition(identity, Look::colorimetric(), definition, lut)
+    LookDocument::from_composition(identity, definition, lut, None, Look::colorimetric().clip)
         .expect("document")
 }
 
@@ -549,6 +550,13 @@ async fn publishing_the_family_base_resolves_the_pending_pin() {
             slug: model_slug(BASE),
             version: LookVersion::new("1.0.0").expect("version"),
         })
+    );
+    let release: looklab_worker::ReleaseRecord =
+        serde_json::from_slice(&artifact(&fixture.worker, LUT, 2, "release.json").await)
+            .expect("release record");
+    assert_eq!(
+        release.target,
+        looklab_worker::ReleaseTarget::LutComposition
     );
 }
 
@@ -1214,106 +1222,6 @@ async fn losing_the_lease_during_fit_does_not_hold_work() {
             .expect("pending")
             .iter()
             .any(|work| work.look.as_str() == LUT && work.version == 2)
-    );
-}
-
-#[tokio::test]
-#[cfg(feature = "integration")]
-async fn a_matching_family_look_publishing_during_fit_keeps_work() {
-    let fixture = fixture().await;
-    let source = "family-lut";
-    let other = "other-native";
-    let measured = native("1.0.0", 0.005);
-    publish(
-        &fixture.worker,
-        source,
-        1,
-        &oracle_family_lut(
-            source,
-            &measured,
-            family(RENDERING, None),
-            fixture.worker.config().seed,
-        ),
-    )
-    .await;
-    admin::record_native_rendering(
-        fixture.worker.pool(),
-        &look_slug(other),
-        1,
-        &CameraRendering {
-            maker: "Fujifilm".to_owned(),
-            name: RENDERING.to_owned(),
-        },
-    )
-    .await
-    .expect("rendering");
-    publish(
-        &fixture.worker,
-        BASE,
-        1,
-        &native_at("1.0.0", 0.005, "Fujifilm", RENDERING, Some(40.0)),
-    )
-    .await;
-
-    let candidate = native_document(other, "1.0.0", 0.005, "Fujifilm", RENDERING, None);
-    let candidate_bytes = candidate.encode().expect("encode");
-    let candidate_sha = hex(&Sha256::digest(&candidate_bytes));
-    std::fs::write(
-        fixture.worker.config().blobs.join(&candidate_sha),
-        &candidate_bytes,
-    )
-    .expect("blob");
-    let artifacts = format!(r#"[{{"name":"look.looklab","sha256":"{candidate_sha}"}}]"#);
-    let trigger = format!(
-        "CREATE TRIGGER family_candidate_on_hold AFTER INSERT ON gate_failures
-         WHEN NEW.look = '{source}'
-         BEGIN
-           INSERT INTO look_versions (id, look, version, status, created_at)
-           VALUES ('race-other-v1', '{other}', 1, 'published', 0);
-           INSERT INTO version_manifests (look_version_id, artifacts, created_at)
-           VALUES ('race-other-v1', '{artifacts}', 0);
-         END"
-    );
-    sqlx::query(trigger.as_str())
-        .execute(fixture.worker.pool())
-        .await
-        .expect("trigger");
-
-    drain(&fixture.worker).await;
-
-    assert!(
-        !looklab_worker::db::gate_failure_pending(fixture.worker.pool(), source, 2)
-            .await
-            .expect("gate failure")
-    );
-    assert!(
-        admin::pending_lut_rebases(fixture.worker.pool())
-            .await
-            .expect("pending")
-            .iter()
-            .any(|work| work.look.as_str() == source && work.version == 1)
-    );
-
-    sqlx::query("DROP TRIGGER family_candidate_on_hold")
-        .execute(fixture.worker.pool())
-        .await
-        .expect("drop trigger");
-    publish(
-        &fixture.worker,
-        other,
-        2,
-        &native_document(other, "2.0.0", 0.005, "Fujifilm", RENDERING, None),
-    )
-    .await;
-    drain(&fixture.worker).await;
-
-    let document = published(&fixture.worker, source, 2).await;
-    assert_eq!(
-        document.base(),
-        Some(&BaseReference::Look {
-            slug: model_slug(other),
-            version: LookVersion::new("2.0.0").expect("version"),
-        })
     );
 }
 

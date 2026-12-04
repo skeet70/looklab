@@ -139,7 +139,7 @@ impl JobKind {
             Self::Bounties => Some(Lane::Fit),
             // Evaluates fitted probes and can queue a refit.
             Self::ModelAssessment => Some(Lane::Fit),
-            // Rebuilds a LUT approximation with `import_lut_look`.
+            // Composes a LUT with its base uncertainty over the probe grid with `import_lut_look`.
             Self::LutRebase | Self::LutImport => Some(Lane::Fit),
             Self::Other(_) => None,
         }
@@ -416,6 +416,28 @@ pub async fn claim(
     now: i64,
     lane: Lane,
 ) -> Result<Option<ClaimedJob>> {
+    claim_scoped(pool, lease_seconds, now, ClaimScope::Lane(lane)).await
+}
+
+pub(crate) async fn claim_refit(
+    pool: &SqlitePool,
+    lease_seconds: i64,
+    now: i64,
+) -> Result<Option<ClaimedJob>> {
+    claim_scoped(pool, lease_seconds, now, ClaimScope::Refits).await
+}
+
+enum ClaimScope {
+    Lane(Lane),
+    Refits,
+}
+
+async fn claim_scoped(
+    pool: &SqlitePool,
+    lease_seconds: i64,
+    now: i64,
+    scope: ClaimScope,
+) -> Result<Option<ClaimedJob>> {
     let mut query =
         sqlx::QueryBuilder::<Sqlite>::new("UPDATE jobs SET status = 'running', locked_until = ");
     query.push_bind(now + lease_seconds);
@@ -442,13 +464,20 @@ pub async fn claim(
     );
     query.push_bind(now);
     query.push(")))");
-    if let Some(kinds) = lane.kinds() {
-        query.push(" AND candidate.kind IN (");
-        let mut separated = query.separated(", ");
-        for kind in kinds {
-            separated.push_bind(kind);
+    match scope {
+        ClaimScope::Lane(lane) => {
+            if let Some(kinds) = lane.kinds() {
+                query.push(" AND candidate.kind IN (");
+                let mut separated = query.separated(", ");
+                for kind in kinds {
+                    separated.push_bind(kind);
+                }
+                separated.push_unseparated(")");
+            }
         }
-        separated.push_unseparated(")");
+        ClaimScope::Refits => {
+            query.push(" AND candidate.kind IN ('nightly_refit', 'revert_refit')");
+        }
     }
     query.push(
         "
@@ -796,6 +825,52 @@ mod tests {
             .await
             .expect("database");
         (dir, pool)
+    }
+
+    #[tokio::test]
+    async fn refit_claim_leaves_queued_and_expired_unrelated_jobs_untouched() {
+        let (_dir, pool) = claim_fixture().await;
+        let queued = enqueue(&pool, &JobPayload::Bounties, 0)
+            .await
+            .expect("enqueue bounties");
+        let expired = enqueue(
+            &pool,
+            &JobPayload::ConsistencyScore {
+                contribution_id: ContributionId::new(),
+            },
+            0,
+        )
+        .await
+        .expect("enqueue consistency");
+        sqlx::query(
+            "UPDATE jobs SET status = 'running', attempts = 2, locked_until = 1 WHERE id = ?",
+        )
+        .bind(expired.as_str())
+        .execute(&pool)
+        .await
+        .expect("expire consistency lease");
+        let refit = enqueue(&pool, &JobPayload::NightlyRefit { bodies: vec![] }, 1)
+            .await
+            .expect("enqueue refit");
+
+        let claimed = claim_refit(&pool, 60, 100)
+            .await
+            .expect("claim")
+            .expect("ready refit");
+        assert_eq!(claimed.id, refit);
+        assert!(claim_refit(&pool, 60, 100).await.expect("claim").is_none());
+        for (id, expected) in [
+            (&queued, ("queued".to_owned(), 0_i64, None)),
+            (&expired, ("running".to_owned(), 2_i64, Some(1_i64))),
+        ] {
+            let actual: (String, i64, Option<i64>) =
+                sqlx::query_as("SELECT status, attempts, locked_until FROM jobs WHERE id = ?")
+                    .bind(id.as_str())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("unrelated job state");
+            assert_eq!(actual, expected);
+        }
     }
 
     #[tokio::test]

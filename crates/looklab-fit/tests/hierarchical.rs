@@ -13,13 +13,15 @@ use looklab_color::ucs::delta_e_ucs;
 use looklab_fit::bootstrap::{BootstrapOptions, published_uncertainty};
 use looklab_fit::hierarchical::{
     BodyData, BodyPin, BodyResume, BodyWarmStart, FamilyData, FamilyMode, FirmwareId, HierInput,
-    HierOptions, RealizationData, firmware_images, fit_hierarchical, fit_realizations,
+    HierLimitation, HierOptions, RealizationData, RealizationWarmStart, firmware_images,
+    fit_hierarchical, fit_realizations,
 };
 use looklab_fit::synth::{ControlSynthConfig, MultiBodyConfig, SynthConfig, multi_body};
-use looklab_fit::{ComponentGauge, ExposureOffset, ImageIntent, WbModeClass};
 use looklab_fit::{
-    FitError, FitOptions, ImageNuisances, SplitOptions, detect_split, project_images,
+    CertificateTermination, FitError, FitOptions, ImageNuisances, SplitOptions,
+    StationarityCertificate, detect_split, project_images,
 };
+use looklab_fit::{ComponentGauge, ExposureOffset, ImageIntent, WbModeClass};
 #[cfg(feature = "full-scale")]
 use looklab_fit::{PROJECTION_DIM, SampleProjection};
 use looklab_model::probes::v1 as probes_v1;
@@ -95,7 +97,7 @@ fn free_input(bodies: Vec<BodyData>) -> HierInput {
     HierInput {
         families: vec![FamilyData {
             target: target(0),
-            mode: FamilyMode::Fit { initial: None },
+            mode: FamilyMode::Fit,
             previous_support: None,
         }],
         bodies,
@@ -240,6 +242,209 @@ fn one_body_update_refits_exactly_its_dependent_looks() {
     assert_eq!(fit.refit_cascade(&[first]), vec![target(0)]);
     assert_eq!(fit.refit_cascade(&[last]), vec![target(1)]);
     assert_eq!(fit.refit_cascade(&[middle]), vec![target(0), target(1)]);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn concurrent_family_solves_reproduce_the_serial_fit_bit_for_bit() {
+    use looklab_fit::{FitThreads, HeldOutEvidence, ProbeEstimate};
+    use looklab_model::file::{LookDocument, LookIdentity, LookKind, WbPolicy};
+    use std::num::NonZeroUsize;
+
+    let data = multi_body(&MultiBodyConfig {
+        seed: 0x51e2_0031,
+        bodies: 2,
+        images_per_body: 6,
+        samples_per_image: 64,
+        look_families: 3,
+        firmware: 2,
+        firmware_shift: [0.02, 0.01],
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    });
+    let mut input = data.body_data();
+    // `multi_body` fills only the first and last family.
+    let targets: Vec<FamilyTargetId> = input.families.iter().map(|f| f.target.clone()).collect();
+    for body in &mut input.bodies {
+        let template = body.realizations[0].clone();
+        let images: Vec<_> = body.realizations.drain(..).flat_map(|r| r.images).collect();
+        body.realizations = targets
+            .iter()
+            .enumerate()
+            .map(|(slot, target)| RealizationData {
+                target: target.clone(),
+                images: images
+                    .iter()
+                    .skip(slot)
+                    .step_by(targets.len())
+                    .cloned()
+                    .collect(),
+                ..template.clone()
+            })
+            .collect();
+    }
+    let options = |threads| HierOptions {
+        fit: FitOptions {
+            max_samples_per_image: 64,
+            hessian_samples: 400,
+            max_sweeps: 2,
+            sweep_budget: f64::MAX,
+            ..fit_options()
+        },
+        outer_iterations: 1,
+        body_iterations: 1,
+        threads,
+        ..hier_options()
+    };
+    let identity = LookIdentity::new(
+        "synthetic",
+        "1.0.0",
+        LookKind::NativeFamily,
+        WbPolicy::Adaptive,
+    )
+    .expect("look identity");
+    let encode = |look: &Look| {
+        LookDocument::from_look(identity.clone(), look.clone())
+            .expect("look document")
+            .encode()
+            .expect("look bytes")
+    };
+    let probe_bits = |probe: &ProbeEstimate| {
+        probe
+            .ucs
+            .to_array()
+            .into_iter()
+            .chain(probe.covariance.into_iter().flatten())
+            .chain([probe.sigma_de])
+            .chain(probe.post_ucs.to_array())
+            .chain(probe.post_covariance.into_iter().flatten())
+            .chain([probe.post_sigma_de, probe.bias_de, probe.density])
+            .map(f64::to_bits)
+    };
+
+    let serial = fit_hierarchical(&input, &options(FitThreads::SERIAL)).expect("serial fit");
+    assert_eq!(serial.families.len(), 3);
+    for family in &serial.families {
+        assert!(!family.probes.probes.is_empty());
+        assert_ne!(family.held_out, HeldOutEvidence::Unavailable);
+    }
+    for threads in [2, 8].map(|n| FitThreads::new(NonZeroUsize::new(n).unwrap())) {
+        let concurrent = fit_hierarchical(&input, &options(threads)).expect("concurrent fit");
+        assert_eq!(serial.state.fingerprint, concurrent.state.fingerprint);
+        assert_eq!(serial.families.len(), concurrent.families.len());
+        for (serial, concurrent) in serial.families.iter().zip(&concurrent.families) {
+            assert_eq!(serial.target, concurrent.target);
+            assert_eq!(encode(&serial.look), encode(&concurrent.look));
+            assert_eq!(serial.held_out, concurrent.held_out);
+            assert_eq!(serial.probes, concurrent.probes);
+            assert_eq!(
+                serial.probes.supported_fraction.to_bits(),
+                concurrent.probes.supported_fraction.to_bits()
+            );
+            for (serial, concurrent) in serial.probes.probes.iter().zip(&concurrent.probes.probes) {
+                assert!(probe_bits(serial).eq(probe_bits(concurrent)));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn concurrent_joint_refinement_reproduces_the_serial_certificate_bit_for_bit() {
+    use looklab_fit::{
+        FitThreads, NativeEndpoint, NativeEndpointFamilyClip, certify_native_endpoint,
+    };
+    use looklab_model::clip::ClipSettings;
+    use std::num::NonZeroUsize;
+
+    let data = multi_body(&MultiBodyConfig {
+        seed: 0x51e2_0032,
+        bodies: 2,
+        images_per_body: 2,
+        samples_per_image: 32,
+        look_families: 1,
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    });
+    let mut input = data.body_data();
+    for body in &mut input.bodies {
+        body.warm = Some(BodyWarmStart {
+            delta: body.transform.delta(),
+            exposure: vec![ExposureOffset {
+                mode: body.default_mode,
+                offset: 0.0,
+            }],
+            wb: vec![(body.default_wb_mode, [0.0; 2])],
+        });
+    }
+    let options = |threads| HierOptions {
+        fit: FitOptions {
+            max_samples_per_image: 32,
+            hessian_samples: 400,
+            max_sweeps: 3,
+            sweep_budget: f64::MAX,
+            ..fit_options()
+        },
+        outer_iterations: 1,
+        body_iterations: 1,
+        threads,
+        ..hier_options()
+    };
+    let serial_options = options(FitThreads::SERIAL);
+    let concurrent_options = options(FitThreads::new(
+        NonZeroUsize::new(3).expect("three is nonzero"),
+    ));
+    let serial = fit_hierarchical(&input, &serial_options).expect("serial fit");
+    let concurrent = fit_hierarchical(&input, &concurrent_options).expect("concurrent fit");
+    assert_eq!(format!("{serial:?}"), format!("{concurrent:?}"));
+
+    // A saved fit with a short budget keeps the component layout the endpoint requires.
+    let endpoint_options = |threads| HierOptions {
+        fit: FitOptions {
+            max_samples_per_image: 32,
+            hessian_samples: 32,
+            max_sweeps: 1,
+            sweep_budget: 128.0,
+            ..fit_options()
+        },
+        outer_iterations: 1,
+        body_iterations: 1,
+        threads,
+        ..HierOptions::default()
+    };
+    let saved = fit_hierarchical(&input, &endpoint_options(FitThreads::SERIAL)).expect("saved fit");
+    let endpoint = NativeEndpoint {
+        state: saved.state.clone(),
+        family_clips: saved
+            .families
+            .iter()
+            .map(|family| NativeEndpointFamilyClip {
+                target: family.target.clone(),
+                clip: ClipSettings {
+                    k: family.clip_k,
+                    ..ClipSettings::default_v1()
+                },
+            })
+            .collect(),
+        residual_masks: Vec::new(),
+    };
+    let serial = certify_native_endpoint(&input, &endpoint_options(FitThreads::SERIAL), &endpoint)
+        .expect("serial certification");
+    let concurrent = certify_native_endpoint(
+        &input,
+        &endpoint_options(FitThreads::new(
+            NonZeroUsize::new(3).expect("three is nonzero"),
+        )),
+        &endpoint,
+    )
+    .expect("concurrent certification");
+    assert!(
+        serial.diagnostics.family_certificate.is_some(),
+        "joint certificate"
+    );
+    assert_eq!(format!("{serial:?}"), format!("{concurrent:?}"));
 }
 
 #[cfg(feature = "full-scale")]
@@ -627,8 +832,8 @@ fn firmware_projection_reports_a_retained_row_outside_the_inverse_domain() {
 fn a_silent_firmware_change_is_detected_through_the_projection_path() {
     let data = multi_body(&MultiBodyConfig {
         seed: 0x51e2_0002,
-        bodies: 2,
-        images_per_body: 12,
+        bodies: 1,
+        images_per_body: 24,
         samples_per_image: 300,
         look_families: 1,
         firmware: 2,
@@ -908,6 +1113,205 @@ fn recipe_images_do_not_move_the_published_look() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f64, f64::max);
     assert!(difference < 1e-9, "recipe moved the Look by {difference}");
+
+    let mut mixed = data.body_data();
+    let mut recipe = mixed.bodies[1].realizations[0].images[0].clone();
+    recipe.image.intent = ImageIntent::Recipe;
+    mixed.bodies[1].realizations[0].images.push(recipe);
+    let mixed_fit = fit_hierarchical(&mixed, &options).expect("mixed realization fit");
+    assert_eq!(
+        plain.family(&target(0)).expect("plain").look.coef_vector(),
+        mixed_fit
+            .family(&target(0))
+            .expect("mixed")
+            .look
+            .coef_vector()
+    );
+}
+
+#[test]
+fn an_infeasible_recipe_preserves_the_native_realization_result() {
+    let data = multi_body(&MultiBodyConfig {
+        seed: 0x51e2_0015,
+        bodies: 1,
+        images_per_body: 1,
+        samples_per_image: 32,
+        look_families: 1,
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    });
+    let mut input = pinned_input(&data);
+    let options = HierOptions {
+        fit: FitOptions {
+            max_samples_per_image: 32,
+            hessian_samples: 64,
+            max_sweeps: 3,
+            sweep_budget: 200_000.0,
+            ..fit_options()
+        },
+        body_iterations: 2,
+        ..HierOptions::default()
+    };
+    let plain = fit_realizations(&input, &options).expect("native realization fit");
+    let mut recipe = input.bodies[0].realizations[0].images[0].clone();
+    recipe.image.intent = ImageIntent::Recipe;
+    let warm = RealizationWarmStart {
+        clip_k: 0.03,
+        nuisances: vec![ImageNuisances {
+            exposure: 0.0,
+            wb_log_r: 1000.0,
+            wb_log_b: 0.0,
+            exposure_mode: recipe.image.exposure_mode,
+            contributor: recipe.image.contributor,
+            weight: 1.0,
+        }],
+        damping: 1e-3,
+        response: None,
+        coefficients: Vec::new(),
+    };
+    let body_id = input.bodies[0].id.clone();
+    input.bodies[0].realizations.push(RealizationData {
+        id: BodyRealizationId {
+            body: body_id.clone(),
+            epoch: ControlEpochId::new(2),
+            native_sim: SimKey::new("recipe").expect("recipe sim"),
+        },
+        target: target(0),
+        model: None,
+        images: vec![recipe],
+        warm: Some(warm),
+    });
+    let failed = fit_realizations(&input, &options).expect("recipe-stage result");
+    assert!(
+        failed
+            .diagnostics
+            .limitations
+            .contains(&HierLimitation::RecipeStageInfeasible)
+    );
+    assert!(!failed.numerically_publishable());
+    assert!(
+        failed
+            .realizations
+            .iter()
+            .all(|realization| !realization.recipe_fitted)
+    );
+    assert!(
+        failed
+            .state
+            .published_realizations
+            .iter()
+            .all(|realization| !realization.recipe_fitted)
+    );
+    assert_eq!(failed.body_warm(&body_id), plain.body_warm(&body_id),);
+    assert_eq!(
+        failed.families[0].look.coef_vector(),
+        plain.families[0].look.coef_vector(),
+    );
+}
+
+#[test]
+fn cross_family_recipe_edges_preserve_native_gauge_pins() {
+    let data = multi_body(&MultiBodyConfig {
+        seed: 0x51e2_0016,
+        bodies: 2,
+        images_per_body: 1,
+        samples_per_image: 32,
+        look_families: 1,
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    });
+    let mut input = pinned_input(&data);
+    let mut second_family = input.families[0].clone();
+    second_family.target = target(1);
+    input.families.push(second_family);
+    input.bodies[1].realizations[0].target = target(1);
+    for body in &mut input.bodies {
+        body.warm = Some(BodyWarmStart {
+            delta: Delta6::new([0.0; 6]).expect("identity delta"),
+            exposure: vec![ExposureOffset {
+                mode: body.default_mode,
+                offset: 0.02,
+            }],
+            wb: vec![(body.default_wb_mode, [0.0; 2])],
+        });
+    }
+    let options = HierOptions {
+        fit: FitOptions {
+            max_samples_per_image: 32,
+            hessian_samples: 64,
+            max_sweeps: 1,
+            sweep_budget: 64.0,
+            ..fit_options()
+        },
+        body_iterations: 1,
+        ..HierOptions::default()
+    };
+    let plain = fit_realizations(&input, &options).expect("native realization fit");
+    for body in &input.bodies {
+        let native = plain.body_warm(&body.id).expect("native body");
+        assert_eq!(native.exposure[0].offset, 0.0);
+    }
+    let mut recipe = input.bodies[1].realizations[0].images[0].clone();
+    recipe.image.intent = ImageIntent::Recipe;
+    let body_id = input.bodies[1].id.clone();
+    input.bodies[1].realizations.push(RealizationData {
+        id: BodyRealizationId {
+            body: body_id,
+            epoch: ControlEpochId::new(2),
+            native_sim: SimKey::new("recipe").expect("recipe sim"),
+        },
+        target: target(0),
+        model: None,
+        images: vec![recipe],
+        warm: None,
+    });
+    let treated = fit_realizations(&input, &options).expect("recipe realization fit");
+    for body in &input.bodies {
+        assert_eq!(plain.body_warm(&body.id), treated.body_warm(&body.id));
+    }
+}
+
+#[test]
+fn a_shared_family_checkpoint_resumes_with_canonical_probe_predictions() {
+    let data = multi_body(&MultiBodyConfig {
+        seed: 0x51e2_0017,
+        bodies: 2,
+        images_per_body: 1,
+        samples_per_image: 16,
+        look_families: 1,
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    });
+    let input = data.body_data();
+    let mut options = HierOptions {
+        fit: FitOptions {
+            max_samples_per_image: 16,
+            hessian_samples: 32,
+            max_sweeps: 1,
+            sweep_budget: 128.0,
+            ..fit_options()
+        },
+        outer_iterations: 1,
+        body_iterations: 1,
+        ..HierOptions::default()
+    };
+    let first = fit_hierarchical(&input, &options).expect("initial shared-family fit");
+    options.resume = Some(
+        serde_json::from_slice(
+            &serde_json::to_vec(&first.state).expect("checkpoint serialization"),
+        )
+        .expect("checkpoint deserialization"),
+    );
+    let resumed = fit_hierarchical(&input, &options).expect("resumed shared-family fit");
+    let expected: Vec<_> = probes_v1()
+        .probes
+        .into_iter()
+        .map(|probe| probe.id)
+        .collect();
+    assert_eq!(resumed.families[0].probes.ids, expected);
 }
 
 #[cfg(feature = "long-tests")]
@@ -1133,10 +1537,11 @@ fn pinned_input(data: &looklab_fit::synth::MultiBodyDataset) -> HierInput {
     input
 }
 
-fn with_realization(input: &HierInput, index: usize) -> HierInput {
+fn with_realization(input: &HierInput, target: &FamilyTargetId) -> HierInput {
     let mut out = input.clone();
     for body in &mut out.bodies {
-        body.realizations = vec![body.realizations[index].clone()];
+        body.realizations
+            .retain(|realization| &realization.target == target);
     }
     out
 }
@@ -1182,6 +1587,11 @@ fn pinned_realizations_keep_the_exact_target() {
         ..HierOptions::default()
     };
     let fit = fit_realizations(&input, &options).expect("pinned realization fit");
+    assert!(
+        fit.numerically_publishable(),
+        "cold pinned fit did not certify: {:?}",
+        fit.diagnostics
+    );
     for (family, look) in &data.truths {
         let pinned = fit
             .families
@@ -1204,7 +1614,7 @@ fn pinned_realizations_keep_the_exact_target() {
 fn shared_body_calibration_balances_every_realization() {
     let data = multi_body(&MultiBodyConfig {
         seed: 0x51e2_0021,
-        bodies: 2,
+        bodies: 4,
         images_per_body: 6,
         samples_per_image: 300,
         look_families: 2,
@@ -1213,24 +1623,27 @@ fn shared_body_calibration_balances_every_realization() {
         ..MultiBodyConfig::default()
     });
     let mut input = pinned_input(&data);
+    let family_count = input.families.len();
+    input
+        .bodies
+        .retain(|body| body.realizations.len() == family_count);
     let (family_one, look_one) = &data.truths[1];
     let corrupted = shifted(look_one);
     for family in &mut input.families {
         if &family.target.family == family_one {
-            family.mode = FamilyMode::Pinned(corrupted.clone());
+            family.mode = FamilyMode::Pinned(Box::new(corrupted.clone()));
         }
     }
     let options = HierOptions {
         fit: fit_options(),
-        outer_iterations: 3,
         body_iterations: 6,
         ..HierOptions::default()
     };
     let joint = fit_realizations(&input, &options).expect("joint pinned fit");
-    let first =
-        fit_realizations(&with_realization(&input, 0), &options).expect("first realization fit");
-    let second =
-        fit_realizations(&with_realization(&input, 1), &options).expect("second realization fit");
+    let first = fit_realizations(&with_realization(&input, &target(0)), &options)
+        .expect("first realization fit");
+    let second = fit_realizations(&with_realization(&input, &target(1)), &options)
+        .expect("second realization fit");
     let body = input.bodies[1].id.clone();
     let mode = input.bodies[1].default_mode;
     let joint = exposure_of(&joint, &body, mode);
@@ -1263,17 +1676,16 @@ fn a_nonstationary_body_certificate_blocks_numerical_publication() {
     let mut input = pinned_input(&data);
     let corrupted = shifted(&data.truths[0].1);
     for family in &mut input.families {
-        family.mode = FamilyMode::Pinned(corrupted.clone());
+        family.mode = FamilyMode::Pinned(Box::new(corrupted.clone()));
     }
     let options = HierOptions {
         fit: FitOptions {
             max_samples_per_image: 200,
             hessian_samples: 1200,
-            max_sweeps: 2,
+            max_sweeps: 1,
             sweep_budget: 200_000.0,
             ..fit_options()
         },
-        outer_iterations: 1,
         body_iterations: 1,
         ..HierOptions::default()
     };
@@ -1290,6 +1702,60 @@ fn a_nonstationary_body_certificate_blocks_numerical_publication() {
         !fit.numerically_publishable(),
         "a nonstationary body block was numerically publishable"
     );
+}
+
+#[test]
+fn a_pinned_fit_preserves_a_checkpoint_when_the_work_budget_runs_out() {
+    let data = multi_body(&MultiBodyConfig {
+        seed: 0x51e2_0022,
+        bodies: 1,
+        images_per_body: 2,
+        samples_per_image: 32,
+        look_families: 1,
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    });
+    let mut input = pinned_input(&data);
+    let mut options = HierOptions {
+        fit: FitOptions {
+            sweep_budget: 128.0,
+            ..fit_options()
+        },
+        ..HierOptions::default()
+    };
+    let unfinished = fit_realizations(&input, &options).expect("budget-limited fit");
+    assert!(!unfinished.numerically_publishable());
+    assert!(
+        unfinished
+            .diagnostics
+            .limitations
+            .contains(&HierLimitation::NotConverged)
+    );
+    assert_eq!(
+        unfinished
+            .diagnostics
+            .native_body_certificate
+            .expect("native body certificate")
+            .certificate,
+        StationarityCertificate::Unresolved {
+            termination: CertificateTermination::WorkLimit,
+        }
+    );
+    options.fit.sweep_budget = fit_options().sweep_budget;
+    options.resume = Some(unfinished.state);
+    let resumed = fit_realizations(&input, &options).expect("resume with the same evidence");
+    assert!(
+        resumed.numerically_publishable(),
+        "{:?}",
+        resumed.diagnostics
+    );
+
+    input.bodies[0].realizations[0].images[0].image.trust_weight *= 0.5;
+    assert!(matches!(
+        fit_realizations(&input, &options),
+        Err(FitError::ResumeMismatch)
+    ));
 }
 
 #[test]
@@ -1327,7 +1793,6 @@ fn fixed_body_pin_keeps_shared_calibration() {
     ] {
         let options = HierOptions {
             fit: fit_options(),
-            outer_iterations: 2,
             body_iterations: 4,
             body_pin: pin,
             ..HierOptions::default()

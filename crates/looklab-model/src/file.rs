@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `look.json` + `look.bin` in a `.looklab` zip (docs/03 §3). `look.bin` is
 //! `b"LKBN"`, a u32 array count, then name/len/little-endian-f64 arrays by name.
+//! A layer-less `lut_defined` Look pinned to a measured base Look embeds that
+//! base's archive as `base.looklab`.
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
@@ -15,15 +17,20 @@ use crate::basis::{
     S_KNOTS, TINT_COEFS, TINT_KNOTS, TONE_COEFS, TONE_KNOTS, VOLUME_COEFS,
 };
 use crate::clip::ClipSettings;
+use crate::composition::{Composition, CompositionError, Target};
 use crate::error::{ModelError, Result};
-use crate::look::{ColorLayer, GRL_COEFS, GrlComponent, Look, RESIDUAL_DOMAIN, Residual, Tint};
+use crate::look::{
+    ColorLayer, GRL_COEFS, GrlComponent, Look, RESIDUAL_DOMAIN, Residual, ResidualBasis, Tint,
+};
 use crate::tone::Tone;
 
-pub const FORMAT_ID: &str = "looklab-look/2";
+pub const FORMAT_ID: &str = "looklab-look/3";
 
 const BIN_MAGIC: &[u8; 4] = b"LKBN";
 const JSON_NAME: &str = "look.json";
 const BIN_NAME: &str = "look.bin";
+const BASE_NAME: &str = "base.looklab";
+const MAX_BASE_DEPTH: usize = 4;
 
 const MAX_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
@@ -36,8 +43,27 @@ const MAX_ARRAY_VALUES: usize = 1_000_000;
 pub enum FormatId {
     #[serde(rename = "looklab-look/1")]
     LookV1,
+    /// Λ's `C = 0` plane and the residual act on the neutral axis.
     #[serde(rename = "looklab-look/2")]
     LookV2,
+    /// T and N own the neutral axis: Λ's `C = 0` plane is zero and the residual is tapered.
+    #[serde(rename = "looklab-look/3")]
+    LookV3,
+}
+
+impl FormatId {
+    /// The format that stores `look`'s layers as they are.
+    fn of(look: &Look) -> Result<Self> {
+        if look.owns_neutral_axis() {
+            Ok(Self::LookV3)
+        } else if look.residual.basis == ResidualBasis::Grid {
+            Ok(Self::LookV2)
+        } else {
+            Err(ModelError::Invalid(
+                "a tapered residual with a Λ C = 0 plane has no format".to_string(),
+            ))
+        }
+    }
 }
 
 macro_rules! string_newtype {
@@ -1020,7 +1046,9 @@ pub struct LookFile {
     pub rendering: Option<CameraRendering>,
     pub viewing_conditions: ViewingConditionsRecord,
     pub probe_set: ProbeSetVersion,
-    pub layers: LayersRecord,
+    /// `None` for a `lut_defined` Look whose target is its LUT composition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<LayersRecord>,
     pub output_clip: ClipSettings,
     pub regularization: Regularization,
     pub uncertainty: UncertaintyRecord,
@@ -1030,13 +1058,13 @@ pub struct LookFile {
 impl LookFile {
     pub fn from_look(identity: LookIdentity, look: &Look) -> Result<Self> {
         Ok(Self {
-            format: FormatId::LookV2,
+            format: FormatId::of(look)?,
             look: identity,
             definition: None,
             rendering: None,
             viewing_conditions: ViewingConditionsRecord::reference(),
             probe_set: ProbeSetVersion::V1,
-            layers: LayersRecord::from_look(look),
+            layers: Some(LayersRecord::from_look(look)),
             output_clip: look.clip,
             regularization: Regularization::zeros(),
             uncertainty: UncertaintyRecord::default(),
@@ -1044,9 +1072,33 @@ impl LookFile {
         })
     }
 
+    /// The file of a `lut_defined` Look whose target is its composition.
+    pub fn composition(
+        identity: LookIdentity,
+        definition: LutDefinition,
+        output_clip: ClipSettings,
+    ) -> Self {
+        Self {
+            format: FormatId::LookV3,
+            look: identity,
+            rendering: None,
+            viewing_conditions: ViewingConditionsRecord::reference(),
+            probe_set: ProbeSetVersion::V1,
+            layers: None,
+            output_clip,
+            regularization: Regularization::zeros(),
+            uncertainty: UncertaintyRecord::default(),
+            provenance: Provenance {
+                base: definition.base().cloned(),
+                ..Provenance::empty()
+            },
+            definition: Some(definition),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         match self.format {
-            FormatId::LookV2 => {}
+            FormatId::LookV2 | FormatId::LookV3 => {}
             FormatId::LookV1 => {
                 return Err(ModelError::Format(
                     "looklab-look/1 is superseded by looklab-look/2; refit and republish"
@@ -1079,40 +1131,19 @@ impl LookFile {
             (LookKind::LutDefined, None) => {}
         }
         self.viewing_conditions.validate()?;
-        if self.layers.tone.knots != TONE_KNOTS || self.layers.tint.knots != TINT_KNOTS {
-            return Err(ModelError::Knots);
-        }
-        if self.layers.chroma.hue_knots != HUE_COEFS
-            || self.layers.chroma.s_knots != S_KNOTS[4..S_COEFS]
-            || self.layers.chroma.c_knots != C_COEFS
-            || self.layers.chroma.c_max != C_MAX
-            || self.layers.chroma.core_terms != CORE_TERMS
-            || self.layers.chroma.core_radius != NEUTRAL_JOIN_C
-        {
-            return Err(ModelError::Knots);
-        }
-        if self.layers.residual.grid != [RESIDUAL_GRID; 3]
-            || self.layers.residual.domain != ResidualDomainRecord::v1()
-        {
-            return Err(ModelError::Invalid("residual grid".to_string()));
+        match &self.layers {
+            Some(layers) => layers.validate()?,
+            None if self.look.kind == LookKind::NativeFamily => {
+                return Err(ModelError::Invalid(
+                    "native_family look has no layers".to_string(),
+                ));
+            }
+            None => {}
         }
         if !self.output_clip.validate() {
             return Err(ModelError::Invalid("clip k out of range".to_string()));
         }
         let reference = |value: &BinRef, name: &str| value.as_str() == name;
-        match (&self.layers.tone.kind, &self.layers.tone.coef_ref) {
-            (ToneKindRecord::Spline, Some(value)) if reference(value, "bin:T") => {}
-            (ToneKindRecord::Colorimetric, None) => {}
-            _ => return Err(ModelError::Invalid("tone coef_ref".to_string())),
-        }
-        if !reference(&self.layers.tint.coef_ref, "bin:N")
-            || !reference(&self.layers.chroma.coef_ref, "bin:G")
-            || !reference(&self.layers.hue.coef_ref, "bin:R")
-            || !reference(&self.layers.lightness.coef_ref, "bin:Lambda")
-            || !reference(&self.layers.residual.coef_ref, "bin:res")
-        {
-            return Err(ModelError::Invalid("layer coef_ref".to_string()));
-        }
         for (value, name, field) in [
             (
                 &self.uncertainty.probe_cov_ref,
@@ -1199,6 +1230,41 @@ impl LayersRecord {
                 coef_ref: BinRef::new("bin:res").expect("static bin reference"),
             },
         }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.tone.knots != TONE_KNOTS || self.tint.knots != TINT_KNOTS {
+            return Err(ModelError::Knots);
+        }
+        if self.chroma.hue_knots != HUE_COEFS
+            || self.chroma.s_knots != S_KNOTS[4..S_COEFS]
+            || self.chroma.c_knots != C_COEFS
+            || self.chroma.c_max != C_MAX
+            || self.chroma.core_terms != CORE_TERMS
+            || self.chroma.core_radius != NEUTRAL_JOIN_C
+        {
+            return Err(ModelError::Knots);
+        }
+        if self.residual.grid != [RESIDUAL_GRID; 3]
+            || self.residual.domain != ResidualDomainRecord::v1()
+        {
+            return Err(ModelError::Invalid("residual grid".to_string()));
+        }
+        let reference = |value: &BinRef, name: &str| value.as_str() == name;
+        match (&self.tone.kind, &self.tone.coef_ref) {
+            (ToneKindRecord::Spline, Some(value)) if reference(value, "bin:T") => {}
+            (ToneKindRecord::Colorimetric, None) => {}
+            _ => return Err(ModelError::Invalid("tone coef_ref".to_string())),
+        }
+        if !reference(&self.tint.coef_ref, "bin:N")
+            || !reference(&self.chroma.coef_ref, "bin:G")
+            || !reference(&self.hue.coef_ref, "bin:R")
+            || !reference(&self.lightness.coef_ref, "bin:Lambda")
+            || !reference(&self.residual.coef_ref, "bin:res")
+        {
+            return Err(ModelError::Invalid("layer coef_ref".to_string()));
+        }
+        Ok(())
     }
 }
 
@@ -1385,18 +1451,24 @@ impl UncertaintyData {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LookDocument {
     pub file: LookFile,
-    pub look: Look,
+    /// `None` for a `lut_defined` Look whose target is its LUT composition.
+    pub layers: Option<Look>,
     pub uncertainty: UncertaintyData,
     pub lut: Option<LutData>,
+    /// The pinned base Look a layer-less display-referred composition renders through.
+    pub base: Option<Box<LookDocument>>,
 }
 
 impl LookDocument {
-    pub fn new(file: LookFile, look: Look) -> Result<Self> {
+    /// `file.format` is set to the format that stores `look`.
+    pub fn new(mut file: LookFile, look: Look) -> Result<Self> {
+        file.format = FormatId::of(&look)?;
         Self {
             file,
-            look,
+            layers: Some(look),
             uncertainty: UncertaintyData::default(),
             lut: None,
+            base: None,
         }
         .validated()
     }
@@ -1408,7 +1480,22 @@ impl LookDocument {
 
     pub fn validate(&self) -> Result<()> {
         self.file.validate()?;
-        self.look.validate()?;
+        match (&self.layers, &self.file.layers) {
+            (Some(look), Some(_)) => {
+                look.validate()?;
+                if FormatId::of(look)? != self.file.format {
+                    return Err(ModelError::Invalid(
+                        "layers do not match the file format".to_string(),
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(ModelError::Invalid(
+                    "layers do not match the layer record".to_string(),
+                ));
+            }
+        }
         self.uncertainty
             .validate(self.file.probe_set.probe_count())?;
         match (&self.file.definition, &self.lut) {
@@ -1431,6 +1518,48 @@ impl LookDocument {
             }
             (None, None) => {}
         }
+        let embeds_base = self
+            .file
+            .definition
+            .as_ref()
+            .filter(|_| self.layers.is_none())
+            .and_then(|definition| match &definition.encoding {
+                DeclaredEncoding::DisplayReferred { base, status } if status.is_pinned() => {
+                    Some(base)
+                }
+                _ => None,
+            })
+            .and_then(|base| match base {
+                BaseReference::Look { slug, version }
+                    if !crate::baseline::is_neutral_baseline(base) =>
+                {
+                    Some((slug, version))
+                }
+                _ => None,
+            });
+        match (embeds_base, &self.base) {
+            (Some((slug, version)), Some(base)) => {
+                if base.file.look.slug.as_str() != slug.as_str()
+                    || base.file.look.version.as_str() != version.as_str()
+                {
+                    return Err(ModelError::Invalid(
+                        "embedded base does not match the pinned reference".to_string(),
+                    ));
+                }
+                base.validate()?;
+            }
+            (Some(_), None) => {
+                return Err(ModelError::Invalid(
+                    "the pinned base Look is not embedded".to_string(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(ModelError::Invalid(
+                    "embedded base without a pinned base Look".to_string(),
+                ));
+            }
+            (None, None) => {}
+        }
         Ok(())
     }
 
@@ -1439,27 +1568,42 @@ impl LookDocument {
         Self::new(file, look)
     }
 
-    pub fn from_lut_definition(
+    /// A `lut_defined` Look whose target is its composition. `base` is the pinned
+    /// measured base Look of a display-referred definition.
+    pub fn from_composition(
         identity: LookIdentity,
-        look: Look,
         definition: LutDefinition,
         lut: LutData,
+        base: Option<LookDocument>,
+        output_clip: ClipSettings,
     ) -> Result<Self> {
-        let mut file = LookFile::from_look(identity, &look)?;
-        file.provenance.base = definition.base().cloned();
-        file.definition = Some(definition);
         Self {
-            file,
-            look,
+            file: LookFile::composition(identity, definition, output_clip),
+            layers: None,
             uncertainty: UncertaintyData::default(),
             lut: Some(lut),
+            base: base.map(Box::new),
         }
         .validated()
     }
 
-    pub fn with_lut(mut self, lut: LutData) -> Result<Self> {
-        self.lut = Some(lut);
-        self.validated()
+    /// The function this document evaluates.
+    pub fn target(&self) -> core::result::Result<Target<'_>, CompositionError> {
+        if let Some(look) = &self.layers {
+            return Ok(Target::Layered(look));
+        }
+        let (Some(definition), Some(lut)) = (&self.file.definition, &self.lut) else {
+            return Err(CompositionError::Unsupported(
+                "layer-less Look without a LUT",
+            ));
+        };
+        Composition::new(
+            &definition.encoding,
+            definition.output,
+            lut,
+            self.base.as_deref(),
+        )
+        .map(Target::Composition)
     }
 
     /// The reason this document cannot be matched or baked.
@@ -1543,7 +1687,8 @@ impl LookDocument {
             return Err(ModelError::Invalid("uncertainty refs".to_string()));
         }
         let json = serde_json::to_vec_pretty(&self.file)?;
-        let bin = encode_bin(&self.look, &self.uncertainty, self.lut.as_ref())?;
+        let bin = encode_bin(self.layers.as_ref(), &self.uncertainty, self.lut.as_ref())?;
+        let base = self.base.as_deref().map(LookDocument::encode).transpose()?;
 
         let options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored)
@@ -1554,11 +1699,19 @@ impl LookDocument {
         writer.write_all(&json)?;
         writer.start_file(BIN_NAME, options)?;
         writer.write_all(&bin)?;
+        if let Some(base) = base {
+            writer.start_file(BASE_NAME, options)?;
+            writer.write_all(&base)?;
+        }
         let cursor = writer.finish()?;
         Ok(cursor.into_inner())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_nested(bytes, 0)
+    }
+
+    fn decode_nested(bytes: &[u8], depth: usize) -> Result<Self> {
         if bytes.len() > MAX_ARCHIVE_BYTES {
             return Err(ModelError::Invalid("looklab archive too large".to_string()));
         }
@@ -1601,12 +1754,45 @@ impl LookDocument {
             }
         };
         let uncertainty = uncertainty_from_arrays(&file, &mut arrays)?;
-        let look = look_from_arrays(&file, arrays)?;
+        let layers = match &file.layers {
+            Some(record) => Some(look_from_arrays(
+                record,
+                file.format,
+                file.output_clip,
+                arrays,
+            )?),
+            None => {
+                if let Some(array) = arrays.keys().next() {
+                    return Err(ModelError::UnknownCoefficient(array.name().to_string()));
+                }
+                None
+            }
+        };
+        let base = match archive.by_name(BASE_NAME) {
+            Ok(entry) => {
+                if depth >= MAX_BASE_DEPTH {
+                    return Err(ModelError::Invalid(
+                        "embedded bases nest too deeply".to_string(),
+                    ));
+                }
+                if entry.size() > MAX_ARCHIVE_BYTES as u64 {
+                    return Err(ModelError::Invalid("looklab entry too large".to_string()));
+                }
+                let mut nested = Vec::new();
+                entry
+                    .take(MAX_ARCHIVE_BYTES as u64 + 1)
+                    .read_to_end(&mut nested)?;
+                Some(Box::new(Self::decode_nested(&nested, depth + 1)?))
+            }
+            Err(zip::result::ZipError::FileNotFound) => None,
+            Err(error) => return Err(error.into()),
+        };
         Self {
             file,
-            look,
+            layers,
             uncertainty,
             lut,
+            base,
         }
         .validated()
     }
@@ -1693,11 +1879,11 @@ impl BinArray {
 }
 
 fn encode_bin(
-    look: &Look,
+    look: Option<&Look>,
     uncertainty: &UncertaintyData,
     lut: Option<&LutData>,
 ) -> Result<Vec<u8>> {
-    let mut arrays = look_into_arrays(look);
+    let mut arrays = look.map(look_into_arrays).unwrap_or_default();
     if let Some(data) = lut {
         arrays.insert(BinArray::Lut, data.values.clone());
     }
@@ -1962,7 +2148,12 @@ fn uncertainty_from_arrays(
     Ok(uncertainty)
 }
 
-fn look_from_arrays(file: &LookFile, mut arrays: BTreeMap<BinArray, Vec<f64>>) -> Result<Look> {
+fn look_from_arrays(
+    layers: &LayersRecord,
+    format: FormatId,
+    clip: ClipSettings,
+    mut arrays: BTreeMap<BinArray, Vec<f64>>,
+) -> Result<Look> {
     let take = |arrays: &mut BTreeMap<BinArray, Vec<f64>>, array: BinArray, expected: usize| {
         let values = arrays
             .remove(&array)
@@ -1977,7 +2168,7 @@ fn look_from_arrays(file: &LookFile, mut arrays: BTreeMap<BinArray, Vec<f64>>) -
         Ok(values)
     };
 
-    let tone = match file.layers.tone.kind {
+    let tone = match layers.tone.kind {
         ToneKindRecord::Colorimetric => {
             if arrays.contains_key(&BinArray::Tone) {
                 return Err(ModelError::UnknownCoefficient("T".to_string()));
@@ -2012,14 +2203,25 @@ fn look_from_arrays(file: &LookFile, mut arrays: BTreeMap<BinArray, Vec<f64>>) -
             .core
             .copy_from_slice(&values[S_COEFS + VOLUME_COEFS..]);
     }
+    let basis = match format {
+        FormatId::LookV3 => ResidualBasis::Tapered,
+        FormatId::LookV1 | FormatId::LookV2 => ResidualBasis::Grid,
+    };
     let residual = Residual {
         values: take(&mut arrays, BinArray::Residual, RESIDUAL_COEFS)?,
+        basis,
     };
     if let Some(array) = arrays.keys().next() {
         return Err(ModelError::UnknownCoefficient(array.name().to_string()));
     }
 
-    Look::new(tone, tint, color, residual, file.output_clip)
+    let look = Look::new(tone, tint, color, residual, clip)?;
+    if basis == ResidualBasis::Tapered && !look.owns_neutral_axis() {
+        return Err(ModelError::Invalid(
+            "looklab-look/3 Λ has a C = 0 plane".to_string(),
+        ));
+    }
+    Ok(look)
 }
 
 pub fn identity(slug: &str, version: &str) -> Result<LookIdentity> {

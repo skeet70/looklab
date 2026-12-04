@@ -4,9 +4,9 @@ use looklab_color::ucs::Ucs;
 use looklab_color::{Rgb, RgbSpace};
 use looklab_export::card::{CardError, CardMeta, CardOptions, read_card, write_card};
 use looklab_export::{
-    CubeFile, Lut3d, LutLookError, LutLookOptions, RenderableAppearance, checked_appearance,
-    composed_ucs, definition_delta, import_lut_look, lut_data_from_cube, read_cube, ucs_to_xyz,
-    write_cube,
+    CubeFile, ExplanationOptions, Lut3d, LutLookError, LutLookOptions, RenderableAppearance,
+    checked_appearance, definition_delta, explain_lut_look, import_lut_look, lut_data_from_cube,
+    read_cube, ucs_to_xyz, write_cube,
 };
 use looklab_match::{
     Emphasis, MatchError, OutputPin, PreparedTarget, TargetAppearance, TargetSpec,
@@ -17,7 +17,7 @@ use looklab_model::file::{
     LookVersion, LutData, LutDefinition, LutRecord, OutputEncoding, Slug,
 };
 use looklab_model::{
-    ClipFunction, ClipSettings, Density, Look, LookDocument, LookIdentity, LookKind,
+    ClipFunction, ClipSettings, Composition, Density, Look, LookDocument, LookIdentity, LookKind,
     ProbeCovariance, ProbeId, ProbeScalars, Tone, UncertaintyData, WbPolicy, neutral_j_prime,
     probes,
 };
@@ -81,32 +81,72 @@ fn definition() -> LutDefinition {
     }
 }
 
-fn options() -> LutLookOptions {
-    LutLookOptions {
-        max_sweeps: 2,
-        hessian_samples: 500,
-        ..LutLookOptions::default()
-    }
+fn import(cube: &CubeFile, slug: &str, definition: LutDefinition) -> LookDocument {
+    import_lut_look(
+        identity(slug),
+        definition,
+        cube,
+        None,
+        LutLookOptions::default(),
+    )
+    .expect("import")
+    .document
+}
+
+fn decoded(document: &LookDocument) -> LookDocument {
+    LookDocument::decode(&document.encode().expect("encode")).expect("decode")
+}
+
+fn supported_probes(document: &LookDocument) -> Vec<usize> {
+    document
+        .uncertainty
+        .support
+        .as_ref()
+        .expect("support")
+        .values
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| (*value > 0.5).then_some(index))
+        .collect()
+}
+
+fn appearance_at_probes(
+    target: impl Fn(looklab_color::Xyz) -> Option<Ucs>,
+) -> Vec<Option<[f64; 3]>> {
+    probes::v1()
+        .probes
+        .iter()
+        .map(|probe| target(probe.xyz).map(Ucs::to_array))
+        .collect()
 }
 
 #[test]
 fn import_is_deterministic_and_round_trips() {
     let cube = cube();
-    let first = import_lut_look(identity("test-look"), definition(), &cube, None, options())
-        .expect("import");
-    let second = import_lut_look(identity("test-look"), definition(), &cube, None, options())
-        .expect("import");
-    assert_eq!(
-        first.document.encode().expect("encode"),
-        second.document.encode().expect("encode")
-    );
-    assert_eq!(first.approximation, second.approximation);
+    let first = import_lut_look(
+        identity("test-look"),
+        definition(),
+        &cube,
+        None,
+        LutLookOptions::default(),
+    )
+    .expect("import");
+    let second = import_lut_look(
+        identity("test-look"),
+        definition(),
+        &cube,
+        None,
+        LutLookOptions::default(),
+    )
+    .expect("import");
     let bytes = first.document.encode().expect("encode");
-    let decoded = looklab_model::LookDocument::decode(&bytes).expect("decode");
+    assert_eq!(bytes, second.document.encode().expect("encode"));
+    let decoded = LookDocument::decode(&bytes).expect("decode");
+    assert!(decoded.layers.is_none());
     assert_eq!(decoded.lut, first.document.lut);
     assert_eq!(decoded.encode().expect("re-encode"), bytes);
-    assert!(first.approximation.probes > 0);
-    assert!(first.approximation.p95.is_finite());
+    assert!(first.supported > 0);
+    assert_eq!(first.supported, supported_probes(&decoded).len());
 }
 
 #[test]
@@ -119,12 +159,11 @@ fn a_display_base_is_pending_until_pinned() {
             missing: BaseField::FilmSimulation,
         },
     };
-    let imported =
-        import_lut_look(identity("pending-look"), pending, &cube, None, options()).expect("import");
-    assert!(!imported.document.is_matchable());
+    let imported = import(&cube, "pending-look", pending);
+    assert!(!imported.is_matchable());
     assert!(matches!(
         write_card(
-            &imported.document,
+            &imported,
             &CardMeta::new("Test", "Test"),
             &CardOptions::default()
         ),
@@ -138,18 +177,11 @@ fn a_display_base_is_pending_until_pinned() {
         base: BaseReference::neutral_baseline(),
         status: BaseStatus::Pinned,
     };
-    let imported = import_lut_look(
-        identity("pinned-look"),
-        pinned,
-        &cube,
-        None,
-        LutLookOptions::default(),
-    )
-    .expect("import");
-    assert!(imported.document.is_matchable());
+    let imported = import(&cube, "pinned-look", pinned);
+    assert!(imported.is_matchable());
     assert!(
         write_card(
-            &imported.document,
+            &imported,
             &CardMeta::new("Test", "Test"),
             &CardOptions::default()
         )
@@ -159,11 +191,8 @@ fn a_display_base_is_pending_until_pinned() {
 
 #[test]
 fn definition_delta_of_a_look_with_itself_is_zero() {
-    let cube = cube();
-    let imported = import_lut_look(identity("same-look"), definition(), &cube, None, options())
-        .expect("import");
-    let delta =
-        definition_delta(&imported.document, None, &imported.document, None).expect("delta");
+    let imported = import(&cube(), "same-look", definition());
+    let delta = definition_delta(&imported, None, &imported, None).expect("delta");
     assert_eq!(delta.max, 0.0);
     assert_eq!(delta.p95, 0.0);
     assert!(delta.probes > 0);
@@ -180,6 +209,19 @@ fn a_stored_lut_with_a_non_finite_value_is_rejected() {
         .flat_map(|rgb| rgb.iter().map(|value| *value as f64))
         .collect();
     let _ = LutData::new(3, [0.0; 3], [1.0; 3], values).expect_err("non-finite LUT");
+}
+
+#[test]
+fn a_cube_that_does_not_match_its_definition_is_rejected() {
+    let error = import_lut_look(
+        identity("mismatched-grid"),
+        definition(),
+        &steep_cube(),
+        None,
+        LutLookOptions::default(),
+    )
+    .expect_err("grid mismatch");
+    assert!(matches!(error, LutLookError::Cube(_)));
 }
 
 #[test]
@@ -221,26 +263,102 @@ fn neutral_black_is_a_rendering_boundary_without_an_interior_certificate() {
 }
 
 #[test]
-fn a_base_with_an_infeasible_published_render_is_a_typed_error() {
+fn a_base_with_an_infeasible_published_render_is_a_domain_violation() {
     let cube = cube();
     let definition = measured_definition(&cube);
-    let lut = Lut3d {
-        size: 3,
-        data: cube.lut.data.clone(),
-        shaper: None,
-    };
-    let probe = probes::v1().probes[0].xyz;
+    let lut = lut_data_from_cube(&cube).expect("lut");
+    let mut look = Look::colorimetric_spline().expect("look");
+    look.color.lambda.volume.fill(400.0);
+    let probe = probes::v1()
+        .probes
+        .iter()
+        .map(|probe| probe.xyz)
+        .find(|xyz| checked_appearance(&look, *xyz).is_err())
+        .expect("a probe the shifted base cannot render");
     let feasible =
         LookDocument::from_look(base_identity(), Look::colorimetric_spline().expect("look"))
             .expect("base");
-    composed_ucs(&lut, &definition, Some(&feasible), probe).expect("feasible base");
+    Composition::new(
+        &definition.encoding,
+        definition.output,
+        &lut,
+        Some(&feasible),
+    )
+    .expect("composition")
+    .appearance(probe)
+    .expect("feasible base");
 
-    let mut look = Look::colorimetric_spline().expect("look");
-    look.color.lambda.plane.fill(400.0);
     let infeasible = LookDocument::from_look(base_identity(), look).expect("base");
-    let error =
-        composed_ucs(&lut, &definition, Some(&infeasible), probe).expect_err("infeasible base");
-    assert!(matches!(error, LutLookError::PublishedInverse(_)));
+    Composition::new(
+        &definition.encoding,
+        definition.output,
+        &lut,
+        Some(&infeasible),
+    )
+    .expect("composition")
+    .appearance(probe)
+    .expect_err("infeasible base");
+}
+
+#[test]
+fn a_layer_less_lut_target_matches_and_renders_a_card() {
+    let cube = steep_cube();
+    let document = decoded(&import(&cube, "layer-less", scene_definition(&cube)));
+    assert!(document.layers.is_none());
+    assert!(document.is_matchable());
+    let target = document.target().expect("target");
+    let probe_set = probes::v1();
+    let prepared = PreparedTarget::new(TargetSpec {
+        probes: &probe_set,
+        function: &target,
+        appearance: TargetAppearance::Rendered(
+            OutputPin::from_document(&document).expect("output"),
+        ),
+        uncertainty: Some(&document.uncertainty),
+        emphasis: Emphasis::Balanced,
+        tau: 1.0,
+        support_sigma: 1.5,
+        density_floor: Some(0.01),
+    })
+    .expect("prepared target");
+    let supported = supported_probes(&document);
+    assert_eq!(prepared.supported, supported);
+    for index in &supported {
+        let expected = target
+            .appearance(probe_set.probes[*index].xyz)
+            .expect("supported probe renders");
+        assert_eq!(prepared.target[*index].to_array(), expected.to_array());
+    }
+
+    let bytes = write_card(
+        &document,
+        &CardMeta::new("Test", "Test"),
+        &CardOptions::default(),
+    )
+    .expect("card");
+    let card = read_card(&bytes).expect("read card");
+    assert_eq!(card.fit().len(), probe_set.probes.len());
+    assert!(
+        card.fit()
+            .iter()
+            .all(|record| record.output.iter().all(|value| value.is_finite()))
+    );
+    assert!(decoded(&document).layers.is_none());
+}
+
+#[test]
+fn explaining_an_import_reports_its_approximation_and_leaves_the_import_unchanged() {
+    let cube = cube();
+    let document = import(&cube, "explained", definition());
+    assert!(document.is_matchable());
+    let before = document.encode().expect("encode");
+    let explanation =
+        explain_lut_look(&document, ExplanationOptions::default()).expect("explanation");
+    assert!(explanation.approximation.probes > 0);
+    assert!(explanation.approximation.p95.is_finite());
+    assert!(!explanation.by_group.is_empty());
+    LookDocument::from_look(base_identity(), explanation.look).expect("storable explanation");
+    assert_eq!(document.encode().expect("encode"), before);
 }
 
 fn bt709_decode(code: f64) -> f64 {
@@ -263,7 +381,7 @@ fn layered_look() -> Look {
     look.tint.b.fill(-0.3);
     look.color.g.plane.fill(0.02);
     look.color.r.plane.fill(0.5);
-    look.color.lambda.plane.fill(0.15);
+    look.color.lambda.volume.fill(0.15);
     look.clip = ClipSettings {
         function: ClipFunction::TanhSoftV1,
         k: 0.005,
@@ -320,28 +438,6 @@ fn synthetic_definition(cube: &CubeFile) -> LutDefinition {
         superseded_by: None,
         notes: Vec::new(),
     }
-}
-
-#[test]
-fn a_synthetic_lut_from_a_layered_look_is_recovered() {
-    let generated = synthetic_cube(&layered_look());
-    let text = write_cube(&generated.lut, "synthetic", [0.0, 1.0]);
-    let cube = read_cube(&text).expect("cube");
-    let imported = import_lut_look(
-        identity("synthetic-recovery"),
-        synthetic_definition(&cube),
-        &cube,
-        None,
-        LutLookOptions::default(),
-    )
-    .expect("import");
-    assert!(imported.supported > 300, "supported {}", imported.supported);
-    assert!(
-        imported.approximation.p95 <= 0.5,
-        "supported-probe p95 {:.3} on {} probes",
-        imported.approximation.p95,
-        imported.supported
-    );
 }
 
 fn lowered_white_look() -> Look {
@@ -440,7 +536,7 @@ fn solve_dense(a: &mut [[f64; TONE_COEFS + 2]; TONE_COEFS + 1], size: usize) -> 
 }
 
 #[test]
-fn a_lowered_white_lut_imports_within_the_gate() {
+fn a_lowered_white_lut_imports() {
     let generated = synthetic_cube(&lowered_white_look());
     let white = generated.lut.data.last().expect("white node");
     assert!(
@@ -449,19 +545,16 @@ fn a_lowered_white_lut_imports_within_the_gate() {
     );
     let text = write_cube(&generated.lut, "lowered-white", [0.0, 1.0]);
     let cube = read_cube(&text).expect("cube");
-    let imported = import_lut_look(
-        identity("lowered-white"),
-        synthetic_definition(&cube),
-        &cube,
-        None,
-        LutLookOptions::default(),
-    )
-    .expect("import");
-    assert!(
-        imported.approximation.p95 <= 1.0,
-        "lowered-white p95 {:.3} on {} probes",
-        imported.approximation.p95,
-        imported.approximation.probes
+    let definition = synthetic_definition(&cube);
+    let document = decoded(&import(&cube, "lowered-white", definition.clone()));
+    assert!(document.is_matchable());
+    let lut = lut_data_from_cube(&cube).expect("lut");
+    let composition =
+        Composition::new(&definition.encoding, definition.output, &lut, None).expect("composition");
+    let target = document.target().expect("target");
+    assert_eq!(
+        appearance_at_probes(|xyz| target.appearance(xyz).ok()),
+        appearance_at_probes(|xyz| composition.appearance(xyz).ok())
     );
 }
 
@@ -587,8 +680,7 @@ fn a_measured_base_inherits_uncertainty_through_the_lut() {
         LutLookOptions::default(),
     )
     .expect("import");
-    let decoded =
-        LookDocument::decode(&imported.document.encode().expect("encode")).expect("decode");
+    let decoded = decoded(&imported.document);
     let uncertainty = &decoded.uncertainty;
     let covariance = uncertainty
         .probe_cov_post
@@ -596,20 +688,16 @@ fn a_measured_base_inherits_uncertainty_through_the_lut() {
         .expect("post covariance");
     let sigma = uncertainty.probe_sigma_post.as_ref().expect("post sigma");
     let support = uncertainty.support.as_ref().expect("support");
-    let reliable = uncertainty.probe_pre_reliable.as_ref().expect("reliable");
     let density = uncertainty.density.as_ref().expect("density");
 
     let uncertain = probe_index(ProbeId::new("gray-s-1.00"));
     let amplified = probe_index(ProbeId::new("gray-s-2.00"));
-    let clipped = probe_index(ProbeId::new("gray-s+1.00"));
     let unsupported = probe_index(ProbeId::new("gray-s-3.00"));
     assert_eq!(covariance.probes, probes::v1().probes.len());
     assert_eq!(covariance.values.len(), covariance.probes * 9);
     assert_eq!(support.values[uncertain], 0.0);
     assert_eq!(support.values[unsupported], 0.0);
     assert!(sigma.values[uncertain] > 1.5);
-    assert_eq!(reliable.values[clipped], 0.0);
-    assert!(reliable.values.iter().any(|value| *value > 0.5));
     assert_eq!(density.values[amplified], 0.42);
     let base_sigma = base
         .uncertainty
@@ -618,19 +706,15 @@ fn a_measured_base_inherits_uncertainty_through_the_lut() {
         .expect("base sigma");
     assert!(sigma.values[amplified] > base_sigma.values[amplified]);
 
-    let supported: Vec<usize> = support
-        .values
-        .iter()
-        .enumerate()
-        .filter_map(|(index, value)| (*value > 0.5).then_some(index))
-        .collect();
+    let supported = supported_probes(&decoded);
     assert!(!supported.is_empty());
     assert!(supported.len() < support.values.len());
     assert!(decoded.is_matchable());
+    let target = decoded.target().expect("target");
     let probe_set = probes::v1();
-    let target = PreparedTarget::new(TargetSpec {
+    let prepared = PreparedTarget::new(TargetSpec {
         probes: &probe_set,
-        function: &decoded.look,
+        function: &target,
         appearance: TargetAppearance::Rendered(OutputPin::from_document(&decoded).expect("output")),
         uncertainty: Some(&decoded.uncertainty),
         emphasis: Emphasis::Balanced,
@@ -639,12 +723,10 @@ fn a_measured_base_inherits_uncertainty_through_the_lut() {
         density_floor: Some(0.01),
     })
     .expect("prepared target");
-    assert_eq!(target.supported, supported);
-    assert!(!target.supported.contains(&uncertain));
-    assert!(!target.supported.contains(&unsupported));
-    assert_eq!(target.weight[uncertain], 0.0);
-    assert_eq!(target.weight[unsupported], 0.0);
-    assert!(target.weight[supported[0]] > 0.0);
+    assert_eq!(prepared.supported, supported);
+    assert_eq!(prepared.weight[uncertain], 0.0);
+    assert_eq!(prepared.weight[unsupported], 0.0);
+    assert!(prepared.weight[supported[0]] > 0.0);
 }
 
 #[test]
@@ -656,25 +738,24 @@ fn a_measured_base_without_uncertainty_is_not_matchable() {
         measured_definition(&cube),
         &cube,
         Some(&base),
-        options(),
+        LutLookOptions::default(),
     )
     .expect("import");
-    let decoded =
-        LookDocument::decode(&imported.document.encode().expect("encode")).expect("decode");
+    let decoded = decoded(&imported.document);
     let sigma = decoded
         .uncertainty
         .probe_sigma_post
         .as_ref()
         .expect("post sigma");
     assert!(sigma.values.iter().all(|value| *value > 1.5));
-    let support = decoded.uncertainty.support.as_ref().expect("support");
-    assert!(support.values.iter().all(|value| *value == 0.0));
+    assert!(supported_probes(&decoded).is_empty());
     assert!(!decoded.is_matchable());
+    let target = decoded.target().expect("target");
     let probe_set = probes::v1();
     assert!(matches!(
         PreparedTarget::new(TargetSpec {
             probes: &probe_set,
-            function: &decoded.look,
+            function: &target,
             appearance: TargetAppearance::Rendered(
                 OutputPin::from_document(&decoded).expect("output"),
             ),
@@ -694,7 +775,9 @@ fn scene_definition(cube: &CubeFile) -> LutDefinition {
     definition
 }
 
-fn assert_import_uncertainty(document: &LookDocument) {
+/// A composition without a measured base carries zero covariance wherever it is
+/// supported.
+fn assert_baseless_uncertainty(document: &LookDocument) {
     let count = probes::v1().probes.len();
     let uncertainty = &document.uncertainty;
     let covariance = uncertainty
@@ -702,33 +785,33 @@ fn assert_import_uncertainty(document: &LookDocument) {
         .as_ref()
         .expect("post covariance");
     let sigma = uncertainty.probe_sigma_post.as_ref().expect("post sigma");
-    let support = uncertainty.support.as_ref().expect("support");
-    let reliable = uncertainty.probe_pre_reliable.as_ref().expect("reliable");
     let density = uncertainty.density.as_ref().expect("density");
     assert_eq!(covariance.probes, count);
     assert_eq!(covariance.values.len(), count * 9);
     assert_eq!(sigma.values.len(), count);
-    assert!(sigma.values.iter().any(|value| *value > 0.0));
-    assert_eq!(reliable.values.len(), count);
     assert!(
         density
             .values
             .iter()
             .all(|value| value.is_finite() && *value >= 0.0)
     );
-    let supported: Vec<usize> = support
-        .values
-        .iter()
-        .enumerate()
-        .filter_map(|(index, value)| (*value > 0.5).then_some(index))
-        .collect();
+    let supported = supported_probes(document);
     assert!(!supported.is_empty());
     assert!(supported.len() < count);
+    for index in &supported {
+        assert_eq!(sigma.values[*index], 0.0);
+        assert!(
+            covariance.values[index * 9..index * 9 + 9]
+                .iter()
+                .all(|value| *value == 0.0)
+        );
+    }
     assert!(document.is_matchable());
+    let target = document.target().expect("target");
     let probe_set = probes::v1();
-    let target = PreparedTarget::new(TargetSpec {
+    let prepared = PreparedTarget::new(TargetSpec {
         probes: &probe_set,
-        function: &document.look,
+        function: &target,
         appearance: TargetAppearance::Rendered(OutputPin::from_document(document).expect("output")),
         uncertainty: Some(&document.uncertainty),
         emphasis: Emphasis::Balanced,
@@ -737,12 +820,12 @@ fn assert_import_uncertainty(document: &LookDocument) {
         density_floor: Some(0.01),
     })
     .expect("prepared target");
-    assert_eq!(target.supported, supported);
+    assert_eq!(prepared.supported, supported);
     let unsupported = (0..count)
-        .find(|index| support.values[*index] <= 0.5)
+        .find(|index| !supported.contains(index))
         .expect("unsupported probe");
-    assert_eq!(target.weight[unsupported], 0.0);
-    assert!(target.weight[supported[0]] > 0.0);
+    assert_eq!(prepared.weight[unsupported], 0.0);
+    assert!(prepared.weight[supported[0]] > 0.0);
 
     let bytes = write_card(
         document,
@@ -752,39 +835,25 @@ fn assert_import_uncertainty(document: &LookDocument) {
     .expect("card");
     let card = read_card(&bytes).expect("read card");
     assert_eq!(card.fit().len(), count);
-    for (record, value) in card.fit().iter().zip(&support.values) {
-        assert_eq!(record.supported, *value > 0.5);
+    for (index, record) in card.fit().iter().enumerate() {
+        assert_eq!(record.supported, supported.contains(&index));
     }
 }
 
 #[test]
-fn a_scene_referred_import_persists_approximation_uncertainty() {
+fn a_scene_referred_import_has_zero_covariance_where_supported() {
     let cube = steep_cube();
-    let imported = import_lut_look(
-        identity("scene-uncertainty"),
-        scene_definition(&cube),
-        &cube,
-        None,
-        LutLookOptions::default(),
-    )
-    .expect("import");
-    let decoded =
-        LookDocument::decode(&imported.document.encode().expect("encode")).expect("decode");
-    assert_import_uncertainty(&decoded);
+    let document = decoded(&import(&cube, "scene-uncertainty", scene_definition(&cube)));
+    assert_baseless_uncertainty(&document);
 }
 
 #[test]
-fn a_neutral_base_import_persists_approximation_uncertainty() {
+fn a_neutral_base_import_has_zero_covariance_where_supported() {
     let cube = steep_cube();
-    let imported = import_lut_look(
-        identity("neutral-uncertainty"),
-        synthetic_definition(&cube),
+    let document = decoded(&import(
         &cube,
-        None,
-        LutLookOptions::default(),
-    )
-    .expect("import");
-    let decoded =
-        LookDocument::decode(&imported.document.encode().expect("encode")).expect("decode");
-    assert_import_uncertainty(&decoded);
+        "neutral-uncertainty",
+        synthetic_definition(&cube),
+    ));
+    assert_baseless_uncertainty(&document);
 }

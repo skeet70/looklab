@@ -3,9 +3,9 @@
 
 use looklab_model::ProbeId;
 use looklab_trust::{
-    GateInput, GateReference, GatedUnion, ProbeEstimate, ProbeSupport, RootObservation,
+    GateInput, GateKind, GateReference, GatedUnion, ProbeEstimate, ProbeSupport, RootObservation,
     TrustParams, VersionProbes, Violation, convert_exposure_gauge, exposure_gauge_excluded,
-    gate_release,
+    gate_reanchor, gate_release,
 };
 
 /// Published post-clip σ enter threshold, used only to keep fixture flags consistent.
@@ -131,6 +131,30 @@ fn violations_contain(
     matcher: impl Fn(&Violation) -> bool,
 ) -> bool {
     report.violations.iter().any(matcher)
+}
+
+#[test]
+fn a_reanchor_release_may_move_every_unrooted_probe() {
+    let unrooted: Vec<usize> = (10..100).collect();
+    let input = with_shift(baseline(), &unrooted, 3.5);
+    assert!(!gate_release(&gate_params(), &input).passed);
+    let report = gate_reanchor(&gate_params(), &input);
+    assert_eq!(report.kind, GateKind::ReAnchor);
+    assert!(report.passed, "{:?}", report.violations);
+}
+
+#[test]
+fn a_reanchor_release_holds_when_root_data_regresses() {
+    let rooted: Vec<usize> = (0..10).collect();
+    let report = gate_reanchor(&gate_params(), &with_shift(baseline(), &rooted, 3.5));
+    assert!(!report.passed);
+    assert!(violations_contain(&report, |violation| matches!(
+        violation,
+        Violation::RootMedian {
+            reference: GateReference::Previous,
+            ..
+        }
+    )));
 }
 
 #[test]

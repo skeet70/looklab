@@ -14,9 +14,9 @@ use looklab_model::file::{
 use looklab_publish::RELEASE_ARTIFACT;
 use looklab_schema::{
     ArtifactBinding, ArtifactRole, DependencyGeneration, DependencyKind, DependencyRef,
-    DependencyTarget, EligibilitySnapshotId, FamilyTargetId, LookId, ManualCheckReview,
-    PublishedTargetId, Sha256Hex, SubjectKey, TargetBasis, TargetEligibility,
-    TargetEligibilityStatus, TargetVersion,
+    DependencyTarget, EligibilitySnapshotId, ExposureModeKey, FamilyTargetId, LookId,
+    ManualCheckReview, PublishedTargetId, Sha256Hex, SubjectKey, TargetBasis, TargetEligibility,
+    TargetEligibilityStatus, TargetVersion, WbModeKey,
 };
 use looklab_schema::{ModelSubject, TargetEligibilityReason};
 use looklab_trust::{
@@ -116,6 +116,12 @@ pub enum AdminError {
     Corrupt,
     #[error("the model subject changed during the action")]
     Conflict,
+    #[error("the body has no control schema")]
+    UnknownBody,
+    #[error("the exposure mode is not the body schema's default ({0:?})")]
+    NotDefaultExposureMode(Option<ExposureModeKey>),
+    #[error("the WB mode is neither a schema WB value nor a recorded WB mode of the body")]
+    UnknownWbMode,
     #[error("model store: {0}")]
     Model(#[from] crate::model_store::StoreError),
 }
@@ -301,7 +307,7 @@ pub(crate) fn grant_str(grant: Grant) -> &'static str {
 }
 
 /// An internal credential id or the literal `cli`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ActorId(String);
 
@@ -429,6 +435,7 @@ async fn update_tier(
     conn: &mut SqliteConnection,
     id: &CredentialId,
     state: &TrustState,
+    reason: looklab_schema::InvalidationReason,
 ) -> Result<(), AdminError> {
     let record = state
         .credential(trust_id(id)?)
@@ -438,7 +445,7 @@ async fn update_tier(
         .bind(id.as_str())
         .execute(&mut *conn)
         .await?;
-    crate::model_events::standing_changed(conn, id, now_unix()).await?;
+    crate::model_events::standing_changed(conn, id, reason, now_unix()).await?;
     Ok(())
 }
 
@@ -473,7 +480,13 @@ async fn update_tier_and_reputation(
         .bind(id.as_str())
         .execute(&mut *conn)
         .await?;
-    crate::model_events::standing_changed(conn, id, now_unix()).await?;
+    crate::model_events::standing_changed(
+        conn,
+        id,
+        looklab_schema::InvalidationReason::StandingReinterpretation,
+        now_unix(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -658,7 +671,15 @@ pub async fn revoke_grant(
             .execute(&mut *conn)
             .await?;
         match grant {
-            Grant::Seeder => update_tier(&mut conn, subject, &applied).await?,
+            Grant::Seeder => {
+                update_tier(
+                    &mut conn,
+                    subject,
+                    &applied,
+                    looklab_schema::InvalidationReason::StandingRevocation,
+                )
+                .await?
+            }
             Grant::Moderator | Grant::Admin => update_roles(&mut conn, subject, &applied).await?,
         }
         let (kind, payload) = audit::trust_event(&event)?;
@@ -850,7 +871,13 @@ pub async fn endorse(
         .bind(now)
         .execute(&mut *conn)
         .await?;
-        update_tier(&mut conn, subject, &applied).await?;
+        update_tier(
+            &mut conn,
+            subject,
+            &applied,
+            looklab_schema::InvalidationReason::StandingReinterpretation,
+        )
+        .await?;
         let (kind, payload) = audit::trust_event(&event)?;
         audit::insert(&mut conn, kind, &payload).await?;
         Ok(())
@@ -1925,14 +1952,10 @@ async fn dependency_closure(
             {
                 closure.incomplete = true;
             }
-            let revoked: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM model_revoked_dependencies WHERE kind = ? AND target = ?",
-            )
-            .bind(dependency.kind.as_str())
-            .bind(dependency.target.as_str())
-            .fetch_one(&mut *conn)
-            .await?;
-            if revoked > 0 {
+            if crate::model_store::revocation_reason(conn, &dependency)
+                .await?
+                .is_some_and(|reason| reason.withdraws())
+            {
                 closure.revoked = true;
             }
             match dependency.kind {
@@ -2312,17 +2335,6 @@ pub async fn revert(
         .bind(i64::from(target_version))
         .execute(&mut *conn)
         .await?;
-        sqlx::query(
-            "INSERT INTO release_body_params (look, version, body, stage, params, created_at)
-             SELECT look, ?, body, stage, params, ? FROM release_body_params
-             WHERE look = ? AND version = ?",
-        )
-        .bind(i64::from(version.get()))
-        .bind(now)
-        .bind(look.as_str())
-        .bind(i64::from(target_version))
-        .execute(&mut *conn)
-        .await?;
 
         let new_target = PublishedTargetId {
             look: family.clone(),
@@ -2617,6 +2629,213 @@ pub async fn reanchor(
     }
     .await;
     finish(&mut conn, result).await
+}
+
+/// The audit row that recorded a gauge designation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct GaugeDesignationId(i64);
+
+impl GaugeDesignationId {
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl core::fmt::Display for GaugeDesignationId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A component's gauge reference by mode keys: `ξ = 0` for `body` in `exposure_mode`,
+/// `ω = 1` for `body` in `wb_mode` ([docs/02 §2.1]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GaugeReference {
+    pub body: looklab_upload::BodyId,
+    pub exposure_mode: ExposureModeKey,
+    pub wb_mode: WbModeKey,
+}
+
+/// A moderator's designation of the gauge reference of the component containing
+/// `reference.body`. The latest designation naming a body of a component applies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GaugeDesignation {
+    pub id: GaugeDesignationId,
+    pub actor: ActorId,
+    pub reference: GaugeReference,
+    pub reason: String,
+    pub designated_at: i64,
+}
+
+#[derive(Deserialize)]
+struct GaugeDesignationPayload {
+    actor: ActorId,
+    body: looklab_upload::BodyId,
+    exposure_mode: ExposureModeKey,
+    wb_mode: WbModeKey,
+    reason: String,
+}
+
+/// Records a gauge designation and queues the refit that applies it. The exposure mode
+/// must be the body schema's default; the WB class must be a schema WB value or a
+/// physical WB mode of the body's contributions.
+pub async fn designate_gauge(
+    db: &SqlitePool,
+    bodies: &crate::body_schema::Bodies,
+    actor: Actor,
+    reference: &GaugeReference,
+    reason: &str,
+) -> Result<GaugeDesignation, AdminError> {
+    let reason = normalize_reason(reason)?;
+    let record = bodies.get(&reference.body).ok_or(AdminError::UnknownBody)?;
+    let default = record
+        .schema
+        .epochs
+        .iter()
+        .max_by_key(|epoch| epoch.id)
+        .and_then(looklab_schema::Epoch::default_exposure_mode);
+    if default != Some(&reference.exposure_mode) {
+        return Err(AdminError::NotDefaultExposureMode(default.cloned()));
+    }
+    let mut conn = begin_write(db).await?;
+    let result = async {
+        authorize_moderator(&mut conn, actor).await?;
+        if !body_wb_modes(&mut conn, &record.schema, &reference.body)
+            .await?
+            .contains(&reference.wb_mode)
+        {
+            return Err(AdminError::UnknownWbMode);
+        }
+        let actor = actor_text(actor)?;
+        let payload = json!({
+            "event": AuditKind::GaugeDesignation.as_str(),
+            "actor": actor,
+            "body": reference.body,
+            "exposure_mode": reference.exposure_mode,
+            "wb_mode": reference.wb_mode,
+            "reason": reason,
+        });
+        audit::insert(&mut conn, AuditKind::GaugeDesignation, &payload).await?;
+        let (seq, designated_at): (i64, i64) =
+            sqlx::query_as("SELECT seq, ts FROM audit_log WHERE seq = last_insert_rowid()")
+                .fetch_one(&mut *conn)
+                .await?;
+        enqueue_nightly_refit(&mut conn, designated_at).await?;
+        Ok(GaugeDesignation {
+            id: GaugeDesignationId(seq),
+            actor,
+            reference: reference.clone(),
+            reason: reason.clone(),
+            designated_at,
+        })
+    }
+    .await;
+    finish(&mut conn, result).await
+}
+
+async fn body_wb_modes(
+    conn: &mut SqliteConnection,
+    schema: &looklab_schema::ControlSchema,
+    body: &looklab_upload::BodyId,
+) -> Result<BTreeSet<WbModeKey>, AdminError> {
+    let mut modes = BTreeSet::new();
+    for control in schema.epochs.iter().flat_map(|epoch| &epoch.controls) {
+        if control.kind != looklab_schema::ControlType::Enum
+            || !control.affects.contains(&looklab_schema::Affects::Wb)
+        {
+            continue;
+        }
+        for value in control.values.iter().flatten() {
+            if let Ok(key) = WbModeKey::new(value.as_str()) {
+                modes.insert(key);
+            }
+        }
+    }
+    let physical: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT json_extract(i.meta, '$.look.white_balance.value')
+         FROM contribution_images i
+         JOIN contributions c ON c.id = i.contribution_id
+         WHERE c.body_id = ? AND c.status != 'withdrawn'
+           AND json_type(i.meta, '$.look.white_balance.value') = 'text'",
+    )
+    .bind(body.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    modes.extend(
+        physical
+            .into_iter()
+            .filter_map(|value| WbModeKey::new(value).ok()),
+    );
+    Ok(modes)
+}
+
+/// Oldest first.
+pub async fn gauge_designations(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<GaugeDesignation>, AdminError> {
+    let rows: Vec<(i64, String, i64)> =
+        sqlx::query_as("SELECT seq, payload, ts FROM audit_log WHERE type = ? ORDER BY seq")
+            .bind(AuditKind::GaugeDesignation.as_str())
+            .fetch_all(&mut *conn)
+            .await?;
+    rows.into_iter()
+        .map(|(seq, payload, designated_at)| {
+            let payload: GaugeDesignationPayload =
+                serde_json::from_str(&payload).map_err(|_| AdminError::Corrupt)?;
+            Ok(GaugeDesignation {
+                id: GaugeDesignationId(seq),
+                actor: payload.actor,
+                reference: GaugeReference {
+                    body: payload.body,
+                    exposure_mode: payload.exposure_mode,
+                    wb_mode: payload.wb_mode,
+                },
+                reason: payload.reason,
+                designated_at,
+            })
+        })
+        .collect()
+}
+
+/// Starts the family's anchor at the first release fitted under `designation` and
+/// logs it as a re-anchor by the designating moderator.
+pub async fn record_gauge_reanchor_conn(
+    conn: &mut SqliteConnection,
+    designation: GaugeDesignationId,
+    look: &LookSlug,
+    version: u32,
+    expected_anchor: Option<u32>,
+    now: i64,
+) -> Result<(), AdminError> {
+    let payload: Option<String> =
+        sqlx::query_scalar("SELECT payload FROM audit_log WHERE seq = ? AND type = ?")
+            .bind(designation.get())
+            .bind(AuditKind::GaugeDesignation.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+    let designated: GaugeDesignationPayload =
+        serde_json::from_str(&payload.ok_or(AdminError::Corrupt)?)
+            .map_err(|_| AdminError::Corrupt)?;
+    let family = LookId::new(look.as_str()).map_err(|_| AdminError::Corrupt)?;
+    let subject = SubjectKey::for_family(&family);
+    if !crate::model_store::set_subject_anchor(conn, &subject, expected_anchor, version, now)
+        .await?
+    {
+        return Err(AdminError::Conflict);
+    }
+    let payload = json!({
+        "event": AuditKind::ReAnchor.as_str(),
+        "actor": designated.actor,
+        "look": look,
+        "subject": subject,
+        "version": version,
+        "reason": designated.reason,
+        "gauge_designation": designation,
+    });
+    audit::insert(conn, AuditKind::ReAnchor, &payload).await?;
+    crate::store::request_publication(conn).await?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

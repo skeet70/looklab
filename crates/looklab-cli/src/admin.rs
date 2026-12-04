@@ -32,6 +32,8 @@ enum AdminCommand {
     List(ListArgs),
     /// Start a Look's cumulative anchor at a released version.
     ReAnchor(ReAnchorArgs),
+    /// Set the gauge reference of the component containing a body.
+    DesignateGauge(DesignateGaugeArgs),
     /// Admit a community LUT as an approved custom look.
     ImportLut(Box<ImportLutArgs>),
     /// Revert a Look to a published version and reject named contributions.
@@ -107,6 +109,28 @@ struct ReAnchorArgs {
     look: String,
     #[arg(long)]
     version: u32,
+    #[arg(long)]
+    reason: String,
+}
+
+#[derive(Debug, Args)]
+struct DesignateGaugeArgs {
+    #[arg(long)]
+    db: PathBuf,
+    /// The shipped `data/bodies` directory.
+    #[arg(long)]
+    bodies: PathBuf,
+    /// The server's community snapshot root; its active snapshot supplies the schema.
+    #[arg(long)]
+    snapshot_dir: PathBuf,
+    #[arg(long)]
+    body: String,
+    /// Must be the body schema's default exposure mode key.
+    #[arg(long)]
+    exposure_mode: String,
+    /// A schema WB value or a recorded physical WB mode key of the body, e.g. `Custom`.
+    #[arg(long)]
+    wb_mode: String,
     #[arg(long)]
     reason: String,
 }
@@ -345,6 +369,7 @@ async fn run_async(args: &AdminArgs) -> Result<()> {
         AdminCommand::Revoke(args) => revoke(args).await,
         AdminCommand::List(args) => list(args).await,
         AdminCommand::ReAnchor(args) => reanchor(args).await,
+        AdminCommand::DesignateGauge(args) => designate_gauge(args).await,
         AdminCommand::ImportLut(args) => import_lut(args).await,
         AdminCommand::Revert(args) => revert(args).await,
         AdminCommand::BlockIntake(args) => block_intake(args).await,
@@ -435,6 +460,39 @@ async fn reanchor(args: &ReAnchorArgs) -> Result<()> {
     println!(
         "anchored {} at version {} ({})",
         record.look, record.version, record.reason
+    );
+    Ok(())
+}
+
+async fn designate_gauge(args: &DesignateGaugeArgs) -> Result<()> {
+    let db = open(&args.db).await?;
+    let reference = looklab_server::admin::GaugeReference {
+        body: BodyId::new(&args.body).with_context(|| format!("{} is not a body id", args.body))?,
+        exposure_mode: looklab_schema::ExposureModeKey::new(&args.exposure_mode)
+            .with_context(|| format!("{} is not an exposure mode key", args.exposure_mode))?,
+        wb_mode: looklab_schema::WbModeKey::new(args.wb_mode.as_str())
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("{} is not a WB mode key", args.wb_mode))?,
+    };
+    let active = looklab_server::active_snapshot_identity(&db)
+        .await
+        .context("reading the active community snapshot")?;
+    let bodies = looklab_server::body_schema::Bodies::load_active(
+        &args.bodies,
+        &args.snapshot_dir,
+        active.map(|(version, _)| version),
+    )
+    .context("loading body schemas")?;
+    let record =
+        looklab_server::admin::designate_gauge(&db, &bodies, Actor::Cli, &reference, &args.reason)
+            .await?;
+    println!(
+        "designated {} {} {} as the gauge reference (audit {}, {})",
+        record.reference.body,
+        record.reference.exposure_mode,
+        record.reference.wb_mode.as_str(),
+        record.id,
+        record.reason
     );
     Ok(())
 }

@@ -3,9 +3,9 @@
 
 use looklab_color::RgbSpace;
 use looklab_color::Xyz;
-use looklab_model::basis::{RESIDUAL_COEFS, TINT_COEFS};
+use looklab_model::basis::TINT_COEFS;
 use looklab_model::solve::ucs_of_xyz;
-use looklab_model::{Look, Residual, Tint, output_encode_clip};
+use looklab_model::{Look, Tint, output_encode_clip};
 use proptest::prelude::*;
 
 fn full_look() -> Look {
@@ -14,9 +14,7 @@ fn full_look() -> Look {
         a: vec![0.5; TINT_COEFS],
         b: vec![-0.4; TINT_COEFS],
     };
-    look.residual = Residual {
-        values: vec![0.03; RESIDUAL_COEFS],
-    };
+    look.residual.values.fill(0.03);
     look
 }
 

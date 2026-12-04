@@ -12,11 +12,13 @@ pub mod gauge;
 pub mod hierarchical;
 mod layout;
 pub mod model_error;
+mod observation;
 mod outlier;
 mod predict;
 mod problem;
 mod row_cache;
 mod solve;
+mod student_t;
 mod trust_region;
 mod types;
 mod uncertainty;
@@ -25,25 +27,7 @@ mod uncertainty;
 pub mod synth;
 
 #[cfg(feature = "synth")]
-pub use fit::{
-    FixedLinearizationBoxSource, FixedLinearizationCandidate, FixedLinearizationDisposition,
-    FixedLinearizationInput, FixedLinearizationOperations, FixedLinearizationOrdinary,
-    FixedLinearizationPartial, FixedLinearizationReference, FixedLinearizationReport,
-    FixedLinearizationStatus, FixedLinearizationTrial, FixedLinearizationWinner,
-    PreconditionerChoice, PreconditionerGroupChoice, diagnose_fixed_linearization,
-};
-
-#[cfg(feature = "synth")]
-pub use fit::fallback_ab::{
-    FallbackArm, FallbackArmReport, FallbackArmStatus, FallbackComparison,
-    FallbackComparisonReport, diagnose_fallback_ab,
-};
-
-#[cfg(feature = "synth")]
-pub use trust_region::{
-    TrustRegionIterationProgress, TrustRegionRefresh, TrustRegionRefreshReason,
-    TrustRegionResidualProgress, TrustRegionTrace,
-};
+pub use fit::{PreconditionerChoice, PreconditionerGroupChoice};
 
 pub use bootstrap::{
     BOOTSTRAP_RESAMPLES, BootstrapOptions, Cov3, PublishedUncertainty, UncertaintyMethod,
@@ -60,11 +44,12 @@ pub use gauge::{
 pub use hierarchical::{
     BodyData, BodyGroup, BodyParameters, BodyPin, BodyResume, BodyWarmStart, FIRMWARE_PARAMETERS,
     FamilyData, FamilyFirmwareId, FamilyMode, FamilyParameters, FamilyResume, FirmwareId,
-    GaugeBinding, GaugeScope, HierDiagnostics, HierFingerprint, HierImage, HierInput,
-    HierLimitation, HierOptions, HierState, HierStateGeneration, HierarchicalFit, LookProvenance,
-    PinnedFamily, RealizationData, RealizationFit, RealizationParameters, RealizationResume,
-    RealizationWarmStart, firmware_images, firmware_look, firmware_probe_basis, fit_hierarchical,
-    fit_realizations,
+    FitThreads, GaugeBinding, GaugeScope, HeldOutEvidence, HierDiagnostics, HierFingerprint,
+    HierImage, HierInput, HierLimitation, HierOptions, HierState, HierStateGeneration,
+    HierarchicalFit, LookProvenance, NativeEndpoint, NativeEndpointFamilyClip,
+    NativeEndpointResidualMask, PinnedFamily, RealizationData, RealizationFit,
+    RealizationParameters, RealizationResume, RealizationWarmStart, certify_native_endpoint,
+    firmware_images, firmware_look, firmware_probe_basis, fit_hierarchical, fit_realizations,
 };
 pub use looklab_color::{Mat3, RgbSpace, Xyz};
 pub use looklab_model::realization::{
@@ -85,7 +70,7 @@ pub use types::{
     Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES, PlateauHistory, PlateauObjective,
     PreviousSupport, ProbeEstimate, ProbeUncertainty, Realization, Result, SampleEvaluations,
     StageImageWeights, StageLambdas, StationarityBounds, StationarityCertificate,
-    StationarityReport, Verdict,
+    StationarityReport, Verdict, WarmStartBlock,
 };
 pub use uncertainty::small_cluster_factor;
 

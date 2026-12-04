@@ -12,7 +12,7 @@ use looklab_model::composite::{self, CompositeChart, CompositeDerivative, Compos
 use looklab_model::domain_penalty::{
     self, DOMAIN_AXES, DomainViolation, DomainViolationKind, InversePath, PenaltyDerivatives,
 };
-use looklab_model::realization::{LayerKind, ResponseComponent, feature_coefficient};
+use looklab_model::realization::{LayerKind, ResponseComponent, feature_coefficient, tone_feature};
 use looklab_model::solve::{reference_model, ucs_of_xyz};
 use looklab_model::{GrlComponent, LayerValues, Look, LookInput, soft_clip};
 
@@ -25,21 +25,13 @@ pub(crate) use curvature::{
     CurvatureError, CurvatureScratch, PredictionCurvature, SampleCurvature,
 };
 
-/// How the layout clip coordinate maps to the physical clip `k`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ClipGeometry {
-    #[default]
-    Logistic,
-    Linear,
-}
-
-/// Pre-clamp sign of a realized tone beta.
+/// Whether a realized tone beta is clamped at zero. A pre-clamp value of exactly zero is
+/// interior: the derivative is the one on `β ≥ 0`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ToneClamp {
     #[default]
     Interior,
     Clamped,
-    Boundary,
 }
 
 pub(crate) struct ImageCtx {
@@ -55,6 +47,7 @@ pub(crate) struct ImageCtx {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct ResponseTerm {
     pub index: usize,
     pub phi: f64,
@@ -83,7 +76,6 @@ pub(crate) struct ColumnMap {
     pub second: bool,
     /// Build the complete analytic second-order operator.
     pub curvature: bool,
-    pub clip_geometry: ClipGeometry,
 }
 
 /// Layer value a column moves, in the order of [`Look::d_ucs_d_layer_values`].
@@ -262,6 +254,7 @@ impl EvalOutput {
 
 /// An observation in both fitting coordinate systems.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Target {
     pub ucs: Ucs,
     pub internal: [f64; 2],
@@ -776,12 +769,14 @@ fn residual_terms(
     out
 }
 
+/// `start` is the global index of the layer's model-local coefficient 0; Λ's plane is not
+/// a fitted coordinate and gets no columns.
 fn push_grl(jac: &mut Jac, start: usize, layer: Layer, input: &LookInput, d: [f64; 3]) {
     let weights = &input.grl;
     let outer = input.blend.w;
     let near = input.blend.core();
     let plane_weight = outer * weights.c_w[0] + near;
-    for s in 0..4 {
+    for s in (0..4).filter(|_| layer != Layer::Lambda) {
         let weight = plane_weight * weights.s_w[s];
         jac.push_layer(
             start + weights.s_idx[s],
@@ -832,7 +827,7 @@ fn push_look_columns(
     input: &LookInput,
     values: &LayerValues,
     d_layer: &[[f64; 9]; 3],
-    beta_slope: Option<&[f64; TONE_COEFS]>,
+    tone_clamp: Option<&[ToneClamp; TONE_COEFS]>,
 ) {
     let (tint_indices, tint_weights, tint_derivative) = basis::tint_values(values.t);
     let d_na = column(d_layer, 1);
@@ -845,22 +840,16 @@ fn push_look_columns(
     let tone_weights = |weight: f64| [weight, na_slope * weight, nb_slope * weight, 0.0];
     jac.push_layer(layout.tone_c0, d_t, Layer::Tone, tone_weights(1.0), 0.0);
     for k in 0..TONE_COEFS {
-        let (weight, curvature) = match beta_slope {
-            Some(slope) => {
-                let slope = slope[k];
-                (
-                    input.tone_weights[k + 1] * slope,
-                    input.tone_weights[k + 1] * slope * (1.0 - slope),
-                )
-            }
-            None => (input.tone_weights[k + 1], 0.0),
+        let weight = match tone_clamp {
+            Some(clamp) if clamp[k] != ToneClamp::Interior => 0.0,
+            _ => input.tone_weights[k + 1],
         };
         jac.push_layer(
             layout.tone_beta.start + k,
             scale(d_t, weight),
             Layer::Tone,
             tone_weights(weight),
-            curvature,
+            0.0,
         );
     }
     for m in 0..4 {
@@ -889,13 +878,14 @@ fn push_look_columns(
     );
     push_grl(
         jac,
-        layout.lambda.start,
+        layout.lambda_origin(),
         Layer::Lambda,
         input,
         column(d_layer, 5),
     );
+    let taper = look.residual_taper(input).value;
     for (m, node) in input.residual.indices.iter().enumerate() {
-        let weight = input.residual.weights[m];
+        let weight = taper * input.residual.weights[m];
         for channel in 0..3 {
             jac.push_layer(
                 layout.residual.start + node * 3 + channel,
@@ -921,8 +911,6 @@ pub(crate) fn evaluate_sample(
     columns: &ColumnMap,
     rgb: [f64; 3],
     clip_k: f64,
-    clip_slope: f64,
-    beta_slope: &[f64; TONE_COEFS],
     terms: &[ResponseTerm],
     target: &Target,
     jac: &mut Jac,
@@ -948,12 +936,6 @@ pub(crate) fn evaluate_sample(
     let w = paths.blend;
     let near = 1.0 - w;
     let space = image.space;
-    let mut active_beta = *beta_slope;
-    for (k, slope) in active_beta.iter_mut().enumerate() {
-        if image.tone_clamp[k] != ToneClamp::Interior {
-            *slope = 0.0;
-        }
-    }
 
     let lookup_slope = looklab_model::basis::exposure_lookup_derivative(input.s);
     let s_derivative = basis::s_values(input.s_lookup)
@@ -983,9 +965,15 @@ pub(crate) fn evaluate_sample(
         &hue_derivative,
         &c_derivative,
     );
-    let (residual_indices, residual_weights, [du, dv, dw]) =
+    let (residual_indices, grid_weights, [du, dv, dw]) =
         looklab_model::basis::residual_values(input.s_lookup, input.residual_a, input.residual_b);
-    let du = du.map(|value| value * lookup_slope);
+    let taper = look.residual_taper(&input);
+    let residual_weights = grid_weights.map(|weight| taper.value * weight);
+    let du = du.map(|value| taper.value * value * lookup_slope);
+    let dv: [f64; 64] =
+        core::array::from_fn(|m| taper.value * dv[m] + taper.gradient[0] * grid_weights[m]);
+    let dw: [f64; 64] =
+        core::array::from_fn(|m| taper.value * dw[m] + taper.gradient[1] * grid_weights[m]);
     let dres = residual_terms(look, &input, &du, &dv, &dw);
     let (na_slope, nb_slope) = look.d_tint_d_t(values.t);
 
@@ -1200,8 +1188,6 @@ pub(crate) fn evaluate_sample(
             columns,
             rgb,
             clip_k,
-            clip_slope,
-            beta_slope,
             terms,
             target,
             &penalty,
@@ -1332,7 +1318,7 @@ pub(crate) fn evaluate_sample(
         &input,
         &values,
         &d_layer_ucs_safe,
-        Some(&active_beta),
+        Some(&image.tone_clamp),
     );
     let mut jac_int = Jac {
         axis_l,
@@ -1346,7 +1332,7 @@ pub(crate) fn evaluate_sample(
             &input,
             &values,
             &d_layer_int,
-            Some(&active_beta),
+            Some(&image.tone_clamp),
         );
     }
     let wb_ucs = |component: usize| {
@@ -1553,7 +1539,7 @@ pub(crate) fn evaluate_sample(
         (None, None) => [0.0; 3],
     };
     for index in [columns.clip, columns.clip_extra].into_iter().flatten() {
-        jac.push_axis(index, scale(dk, clip_slope), [0.0; DOMAIN_AXES]);
+        jac.push_axis(index, dk, [0.0; DOMAIN_AXES]);
     }
 
     EvalOutput {
@@ -1607,14 +1593,16 @@ fn push_response_columns(
                 if look.tone.is_colorimetric() {
                     continue;
                 }
-                if term.feature != 0 && tone_clamp[term.feature as usize - 1] != ToneClamp::Interior
-                {
-                    continue;
-                }
-                let weight = if term.feature == 0 {
-                    1.0
-                } else {
-                    input.tone_weights[term.feature as usize]
+                let tone = tone_feature(term.feature);
+                let beta = tone
+                    .beta
+                    .filter(|beta| tone_clamp[*beta] == ToneClamp::Interior);
+                let weight = match (tone.beta, beta) {
+                    (None, _) => tone.c0,
+                    (Some(_), Some(beta)) if tone.c0 == 0.0 => input.tone_weights[beta + 1],
+                    (Some(_), Some(beta)) => tone.c0 + input.tone_weights[beta + 1],
+                    (Some(_), None) if tone.c0 == 0.0 => continue,
+                    (Some(_), None) => tone.c0,
                 };
                 let value = term.phi * weight;
                 delta[0] = value;
@@ -1846,7 +1834,7 @@ pub(crate) fn predict_only(
     rgb: [f64; 3],
     clip_k: f64,
     target: &Target,
-) -> (Ucs, [f64; 3], Option<PenaltyDerivatives>) {
+) -> Result<(Ucs, [f64; 3], PenaltyDerivatives), DomainViolation> {
     let exposure_scale = image.exposure_scale;
     let cam = [
         rgb[0] * image.wb_r * exposure_scale,
@@ -1856,21 +1844,14 @@ pub(crate) fn predict_only(
     let xyz = Xyz::from_array(image.transform.mul_vec(cam));
     let input = LookInput::new(xyz);
     let values = look.layer_values(&input);
-    if domain_penalty::check_reference_tone(&values).is_err() {
-        return (Ucs::new(0.0, 0.0, 0.0), [0.0; 3], None);
-    }
+    domain_penalty::check_reference_tone(&values)?;
     let paths = look.chroma_paths(&input, &values);
-    let penalty = match domain_penalty::evaluate(&values, &paths) {
-        Ok(penalty) => Some(penalty),
-        Err(_) => return (Ucs::new(0.0, 0.0, 0.0), [0.0; 3], None),
-    };
+    let penalty = domain_penalty::evaluate(&values, &paths)?;
     let w = paths.blend;
     let near = 1.0 - w;
     let space = image.space;
     let ucs_post = if w > 0.0 {
-        if outer_path_state(space, paths.ucs, clip_k).is_err() {
-            return (Ucs::new(0.0, 0.0, 0.0), [0.0; 3], None);
-        }
+        outer_path_state(space, paths.ucs, clip_k)?;
         let channels = output_channels(paths.ucs, space);
         let clipped = channels.map(|value| soft_clip(value, clip_k));
         Some(ucs_of_xyz(space.rgb_linear_to_xyz(Rgb::new(
@@ -1928,15 +1909,16 @@ pub(crate) fn predict_only(
         ],
         (None, None) => [0.0; 3],
     };
-    (prediction, residual, penalty)
+    Ok((prediction, residual, penalty))
 }
 
-/// Below 0.25 the pre-clip value is unidentifiable.
-pub(crate) fn clip_derivative_min(pre: Ucs, space: RgbSpace, clip_k: f64) -> f64 {
+/// Whether data can determine the pre-clip value (docs/02 §3.4): every pre-clip output
+/// channel lies strictly inside the encoding range, where a stored code is not censored, and
+/// its clip derivative is at least 0.25.
+pub(crate) fn pre_clip_identified(pre: Ucs, space: RgbSpace, clip_k: f64) -> bool {
     output_channels(pre, space)
         .iter()
-        .map(|value| clip_derivative(*value, clip_k))
-        .fold(1.0_f64, f64::min)
+        .all(|value| *value > 0.0 && *value < 1.0 && clip_derivative(*value, clip_k) >= 0.25)
 }
 
 /// Finite `Φ` derivative from [`composite::evaluate`], or `None` at its singular
@@ -2006,34 +1988,20 @@ pub(crate) fn clip_jacobian(pre: Ucs, space: RgbSpace, clip_k: f64) -> Mat3 {
 }
 
 /// Pre-clip `J'a'b'` of one probe and `dJ'a'b'/dθ`, for the sandwich estimator.
-pub(crate) fn evaluate_probe(
-    look: &Look,
-    layout: &Layout,
-    xyz: Xyz,
-    beta_slope: &[f64; TONE_COEFS],
-    jac: &mut Jac,
-) -> Ucs {
+pub(crate) fn evaluate_probe(look: &Look, layout: &Layout, xyz: Xyz, jac: &mut Jac) -> Ucs {
     jac.clear();
     let input = LookInput::new(xyz);
     let values = look.layer_values(&input);
     let pre = look.eval_from_layer_values(&input, &values);
     let d_layer = look.d_output_d_layer_values(&input, &values);
-    push_look_columns(
-        jac,
-        look,
-        layout,
-        &input,
-        &values,
-        &d_layer,
-        Some(beta_slope),
-    );
+    push_look_columns(jac, look, layout, &input, &values, &d_layer, None);
     pre
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::layout::{Params, softplus_slope};
+    use crate::layout::Params;
     use looklab_color::RgbSpace;
     use looklab_model::ClipSettings;
     use looklab_model::look::{ColorLayer, Residual, Tint};
@@ -2052,14 +2020,6 @@ pub(crate) mod tests {
             wb_b: libm::exp(nuisance[2]),
             tone_clamp: [ToneClamp::Interior; TONE_COEFS],
         }
-    }
-
-    fn slopes(params: &Params) -> [f64; TONE_COEFS] {
-        let mut slope = [0.0; TONE_COEFS];
-        for (k, value) in slope.iter_mut().enumerate() {
-            *value = softplus_slope(params.theta[params.layout.tone_beta.start + k]);
-        }
-        slope
     }
 
     fn perturb(params: &Params, direction: &[f64], epsilon: f64) -> Params {
@@ -2122,9 +2082,10 @@ pub(crate) mod tests {
             "the deep clip shoulder left the outer path domain: {:?}",
             paths.ucs
         );
-        let (_, _, penalty) = predict_only(&look, &context, rgb, clip_k, &Target::new(paths.ucs));
+        let (_, _, penalty) = predict_only(&look, &context, rgb, clip_k, &Target::new(paths.ucs))
+            .expect("the deep clip shoulder must stay feasible");
         assert!(
-            penalty.is_some(),
+            penalty.value.is_finite(),
             "the deep clip shoulder must stay feasible"
         );
         // A lightness-layer offset over the shared output-lightness bound is still a
@@ -2147,10 +2108,11 @@ pub(crate) mod tests {
             matches!(violation.kind, DomainViolationKind::Lightness { .. }),
             "the outer path violation is not the output-lightness bound: {violation:?}"
         );
-        let (_, _, penalty) = predict_only(&lifted, &context, rgb, clip_k, &Target::new(paths.ucs));
+        let error = predict_only(&lifted, &context, rgb, clip_k, &Target::new(paths.ucs))
+            .expect_err("predict_only accepted an outer path the full evaluation rejects");
         assert!(
-            penalty.is_none(),
-            "predict_only accepted an outer path the full evaluation rejects"
+            matches!(error.kind, DomainViolationKind::Lightness { .. }),
+            "predict_only dropped the typed outer-path violation: {error:?}"
         );
     }
 
@@ -2170,8 +2132,6 @@ pub(crate) mod tests {
             columns,
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(params),
             &[],
             &target(),
             &mut jac,
@@ -2206,7 +2166,6 @@ pub(crate) mod tests {
             delta: None,
             second: false,
             curvature: false,
-            clip_geometry: ClipGeometry::Logistic,
         };
         let rgb = [0.18, 0.18, 0.18];
         let mut jac = Jac::default();
@@ -2217,8 +2176,6 @@ pub(crate) mod tests {
             &columns,
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(&params),
             &[],
             &target(),
             &mut jac,
@@ -2257,8 +2214,6 @@ pub(crate) mod tests {
                     &ColumnMap::default(),
                     rgb,
                     plus.clip_k(),
-                    plus.clip_slope(),
-                    &slopes(&plus),
                     &[],
                     &target(),
                     &mut scratch,
@@ -2271,8 +2226,6 @@ pub(crate) mod tests {
                     &ColumnMap::default(),
                     rgb,
                     minus.clip_k(),
-                    minus.clip_slope(),
-                    &slopes(&minus),
                     &[],
                     &target(),
                     &mut scratch,
@@ -2339,7 +2292,6 @@ pub(crate) mod tests {
             delta: None,
             second: false,
             curvature: false,
-            clip_geometry: ClipGeometry::Logistic,
         };
         let mut jac = Jac::default();
         let evaluated = evaluate_sample(
@@ -2349,8 +2301,6 @@ pub(crate) mod tests {
             &columns,
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(&params),
             &[],
             &target(),
             &mut jac,
@@ -2405,8 +2355,6 @@ pub(crate) mod tests {
             &columns,
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(&params),
             &[],
             &target,
             &mut jac,
@@ -2447,8 +2395,6 @@ pub(crate) mod tests {
                     &columns,
                     rgb,
                     at.clip_k(),
-                    at.clip_slope(),
-                    &slopes(at),
                     &[],
                     &target,
                     &mut scratch,
@@ -2507,8 +2453,6 @@ pub(crate) mod tests {
                 &columns,
                 rgb,
                 at.clip_k(),
-                at.clip_slope(),
-                &slopes(at),
                 &[],
                 &target,
                 &mut scratch,
@@ -2724,8 +2668,6 @@ pub(crate) mod tests {
                 &columns,
                 rgb,
                 params.clip_k(),
-                params.clip_slope(),
-                &slopes(&params),
                 &[],
                 &target,
                 &mut jac,
@@ -2777,8 +2719,6 @@ pub(crate) mod tests {
                         &columns,
                         rgb,
                         at.clip_k(),
-                        at.clip_slope(),
-                        &slopes(at),
                         &[],
                         &target,
                         &mut scratch,
@@ -2984,7 +2924,7 @@ pub(crate) mod tests {
         for index in layout.tone_beta.clone() {
             params.theta[index] += 0.01 * (next() - 0.5);
         }
-        params.theta[layout.clip] = crate::layout::zeta_from_clip(0.05);
+        params.theta[layout.clip] = crate::layout::clip_coordinate(0.05);
         let columns = ColumnMap {
             image: Some(layout.image(0).start),
             mode: None,
@@ -2998,7 +2938,6 @@ pub(crate) mod tests {
             delta: None,
             second: false,
             curvature: false,
-            clip_geometry: ClipGeometry::Logistic,
         };
         let white = Xyz::new(0.950_455_927_051_671_6, 1.0, 1.089_057_750_759_878_4);
         let neutral_context = context(&params, Mat3::IDENTITY, RgbSpace::Srgb);
@@ -3026,8 +2965,6 @@ pub(crate) mod tests {
                 &columns,
                 rgb,
                 params.clip_k(),
-                params.clip_slope(),
-                &slopes(&params),
                 &[],
                 &target(),
                 &mut jac,
@@ -3092,8 +3029,6 @@ pub(crate) mod tests {
             &ColumnMap::default(),
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(&params),
             &[],
             &target(),
             &mut jac,
@@ -3144,22 +3079,10 @@ pub(crate) mod tests {
             );
         };
         check(layout.tone_c0, "tone c0");
-        let (node, weight) = out
-            .residual_indices
-            .iter()
-            .zip(out.residual_weights.iter())
-            .fold((0usize, 0.0_f64), |best, (node, weight)| {
-                if *weight > best.1 {
-                    (*node, *weight)
-                } else {
-                    best
-                }
-            });
         assert!(
-            weight > 1e-2,
-            "largest residual basis weight is too small: {weight:.3e}"
+            out.residual_weights.iter().all(|weight| *weight == 0.0),
+            "the residual acts on the neutral axis"
         );
-        check(layout.residual.start + node * 3, "residual J'");
         let mut second_jac = Jac::default();
         let with_second = evaluate_sample(
             &params.look(),
@@ -3171,8 +3094,6 @@ pub(crate) mod tests {
             },
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(&params),
             &[],
             &target(),
             &mut second_jac,
@@ -3233,8 +3154,6 @@ pub(crate) mod tests {
             &columns,
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(&params),
             &terms,
             &target(),
             &mut jac,
@@ -3303,8 +3222,6 @@ pub(crate) mod tests {
             &columns,
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(&params),
             &terms,
             &target(),
             &mut jac,
@@ -3325,8 +3242,6 @@ pub(crate) mod tests {
                 &ColumnMap::default(),
                 rgb,
                 params.clip_k(),
-                params.clip_slope(),
-                &slopes(&params),
                 &terms,
                 &target(),
                 &mut scratch,
@@ -3375,8 +3290,6 @@ pub(crate) mod tests {
             &columns,
             rgb,
             params.clip_k(),
-            params.clip_slope(),
-            &slopes(&params),
             &[],
             &target(),
             &mut jac,
@@ -3519,13 +3432,23 @@ pub(crate) mod tests {
         params.theta[image.start] = 0.0;
         params.theta[image.start + 1] = 0.0;
         params.theta[image.start + 2] = 0.0;
-        params.theta[layout.clip] = crate::layout::zeta_from_clip(clip_k);
+        params.theta[layout.clip] = crate::layout::clip_coordinate(clip_k);
         let rgb = [0.45, 0.30, 0.15];
         let input = LookInput::new(Xyz::from_array(rgb));
         let look = params.look();
         let values = look.layer_values(&input);
         let paths = look.chroma_paths(&input, &values);
-        let lambda_offset = input.grl.s_idx[0];
+        let grl = &input.grl;
+        let (_, lambda_offset) = (0..4)
+            .flat_map(|h| (0..4).flat_map(move |s| (1..4).map(move |c| (h, s, c))))
+            .map(|(h, s, c)| {
+                (
+                    grl.hue_w[h] * grl.s_w[s] * grl.c_w[c],
+                    (grl.hue_idx[h] * S_COEFS + grl.s_idx[s]) * 3 + grl.c_idx[c] - 1,
+                )
+            })
+            .max_by(|left, right| left.0.total_cmp(&right.0))
+            .expect("volume nodes");
         let mut one = params.clone();
         one.theta[layout.lambda.start + lambda_offset] = 1.0;
         let look_one = one.look();
@@ -3533,7 +3456,7 @@ pub(crate) mod tests {
         let lambda_weight = values_one.lambda - values.lambda;
         assert!(
             lambda_weight.abs() > 1e-9,
-            "the lambda plane weight is {lambda_weight}"
+            "the lambda volume weight is {lambda_weight}"
         );
         params.theta[layout.lambda.start + lambda_offset] =
             (target_j - paths.ucs.j) / lambda_weight;
@@ -3617,7 +3540,6 @@ pub(crate) mod tests {
             wb_r: Some(image.start + 1),
             wb_b: Some(image.start + 2),
             clip: Some(layout.clip),
-            clip_geometry: ClipGeometry::Logistic,
             ..ColumnMap::default()
         };
         let target = Target::new(Ucs::new(52.0, 4.0, -3.0));
@@ -3692,8 +3614,6 @@ pub(crate) mod tests {
                         &columns,
                         rgb,
                         params.clip_k(),
-                        params.clip_slope(),
-                        &slopes(params),
                         &[],
                         &target,
                         &mut jac,

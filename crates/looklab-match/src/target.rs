@@ -4,7 +4,7 @@ use looklab_color::Xyz;
 use looklab_color::ucs::Ucs;
 use looklab_model::domain_penalty::check_published_paths;
 use looklab_model::file::{LookDocument, UncertaintyData};
-use looklab_model::{Look, LookInput, ProbeGroup, ProbeSet};
+use looklab_model::{Look, LookInput, ProbeGroup, ProbeSet, Target};
 use serde::{Deserialize, Serialize};
 
 use crate::emphasis::Emphasis;
@@ -15,6 +15,10 @@ use crate::model::MatchModel;
 
 pub trait TargetFunction {
     fn predict(&self, xyz: Xyz) -> Ucs;
+
+    fn rendered(&self, xyz: Xyz, appearance: TargetAppearance) -> Ucs {
+        appearance.render(self.predict(xyz))
+    }
 
     fn look(&self) -> Option<&Look> {
         None
@@ -28,6 +32,24 @@ impl TargetFunction for Look {
 
     fn look(&self) -> Option<&Look> {
         Some(self)
+    }
+}
+
+/// A composition is scored as its LUT output, without the pin.
+impl TargetFunction for Target<'_> {
+    fn predict(&self, xyz: Xyz) -> Ucs {
+        self.eval(xyz)
+    }
+
+    fn rendered(&self, xyz: Xyz, appearance: TargetAppearance) -> Ucs {
+        match self {
+            Self::Layered(look) => appearance.render(look.eval(xyz)),
+            Self::Composition(_) => self.eval(xyz),
+        }
+    }
+
+    fn look(&self) -> Option<&Look> {
+        self.layers()
     }
 }
 
@@ -201,7 +223,7 @@ impl<'a> PreparedTarget<'a> {
             .probes
             .probes
             .iter()
-            .map(|probe| spec.appearance.render(spec.function.predict(probe.xyz)))
+            .map(|probe| spec.function.rendered(probe.xyz, spec.appearance))
             .collect();
 
         let mut support = TargetSupport::Published;
@@ -256,7 +278,7 @@ impl<'a> PreparedTarget<'a> {
     }
 
     pub fn predict(&self, xyz: Xyz) -> Ucs {
-        self.appearance.render(self.function.predict(xyz))
+        self.function.rendered(xyz, self.appearance)
     }
 
     pub fn output_context(

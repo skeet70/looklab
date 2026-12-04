@@ -32,6 +32,11 @@ pub enum MatchError {
         sims: usize,
         budget: usize,
     },
+    #[error("controls {controls:?} search more than {budget} assessed combinations together")]
+    SearchGroupTooLarge {
+        controls: Vec<String>,
+        budget: usize,
+    },
     #[error("no control-response model for sim {0}")]
     MissingModel(String),
     #[error("control-response model {0} has {1} values for control {2}")]

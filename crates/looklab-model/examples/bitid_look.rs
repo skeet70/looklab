@@ -5,7 +5,7 @@
 use looklab_color::ucs::Ucs;
 use looklab_color::{RgbSpace, Xyz};
 use looklab_model::composite::{CompositeDerivative, evaluate};
-use looklab_model::look::{ColorLayer, Look, Residual, Tint};
+use looklab_model::look::{ColorLayer, Look, Residual, ResidualBasis, Tint};
 use looklab_model::{ClipSettings, Tone};
 
 const SAMPLES: usize = 100_000;
@@ -78,6 +78,7 @@ fn random_look(rng: &mut SplitMix64) -> Look {
         values: (0..looklab_model::basis::RESIDUAL_COEFS)
             .map(|_| rng.range(-0.2, 0.2))
             .collect(),
+        basis: ResidualBasis::Grid,
     };
     Look::new(tone, tint, color, residual, ClipSettings::default_v1()).expect("zero clip k")
 }

@@ -640,10 +640,13 @@ pub async fn card(slug: &str, version: &str, purpose: CardUse) -> Result<Vec<u8>
         CardUse::Download => fetch_index().await?,
         CardUse::VerifyRenderTag => index().await?,
     };
+    let look = index
+        .looks
+        .iter()
+        .find(|look| look.slug.as_str() == slug)
+        .ok_or_else(|| format!("{slug} is not listed in the site index"))?;
     let summary = version_summary(&index, slug, version)?;
-    if purpose == CardUse::Download && (!summary.card_eligible || !summary.permits_new_outputs()) {
-        return Err("No firmware card is available for this version.".to_owned());
-    }
+    crate::selection::card_request_scope(look, summary, &index, purpose)?;
     let manifest = verified_manifest(slug, version, summary).await?;
     if look_shape(&manifest).map_err(|error| format!("{slug} {version}: {error}"))?
         == VersionLookShape::SourcePreview
@@ -730,7 +733,13 @@ pub async fn export_target(
         .iter()
         .find(|look| look.slug == *slug)
         .ok_or("This look is not in the published catalog.")?;
-    let (scope, blockers) = crate::selection::catalog_version_scope(look, version);
+    let (scope, blockers) = crate::selection::catalog_version_scope(look, version, &index);
+    if expected_manifest.is_none() && scope == SelectionScope::Unassessed {
+        return Err(blockers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "This version cannot be exported to an editing app.".to_owned()));
+    }
     Ok(ExportTarget {
         manifest_sha256: summary.manifest_sha256.clone(),
         bytes,
@@ -870,7 +879,8 @@ async fn load_version(
                 return Err("This version is a preview only and cannot be matched.".to_owned());
             }
             let probes = looklab_model::probes::v1();
-            let adapter = crate::diagnostics::DocumentLook::new(&document, &probes);
+            let adapter = crate::diagnostics::DocumentLook::new(&document, &probes)
+                .map_err(|error| format!("{slug} {version}: {error}"))?;
             let diagnostics = looklab_report::look_diagnostics(&adapter, &probes);
             VersionContent::Layered(Box::new(LayeredVersion {
                 document,
@@ -1231,6 +1241,7 @@ fn invalidation_reason_label(reason: looklab_schema::InvalidationReason) -> &'st
         InvalidationReason::RuleReinterpretation => "a rule changed",
         InvalidationReason::ModelSourceChange => "a model source changed",
         InvalidationReason::StandingReinterpretation => "contributor standing changed",
+        InvalidationReason::StandingRevocation => "a contributor's standing was revoked",
         InvalidationReason::CohortReinterpretation => "its evidence group changed",
         InvalidationReason::GaugeReinterpretation => "the exposure gauge changed",
         InvalidationReason::RootWeightingChange => "root weighting changed",

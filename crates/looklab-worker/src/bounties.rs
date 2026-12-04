@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use looklab_color::Xyz;
 use looklab_color::ucs::delta_e_ucs;
-use looklab_match::{ControlCovariance, MatchModel, realized_trace};
-use looklab_model::{Look, LookDocument, LookInput};
+use looklab_match::{
+    ControlCovariance, MatchModel, TargetAppearance, TargetFunction, realized_trace,
+};
+use looklab_model::{LookDocument, LookInput, Target};
 use looklab_schema::{
     ArtifactRole, BodyRealizationVersionId, DependencyGeneration, DependencyRef, LookId,
     ModelReport, ModelReportId, ModelSubject, ModelVersionId, ProjectionUse,
@@ -15,8 +17,9 @@ use looklab_schema::{
 use looklab_server::model_store;
 use looklab_trust::{
     AssessmentStatus, BountyStatus, BountyTarget, BountyVerification, EpochOrdinal, ModelVersions,
-    OutputContext, OutputPin, Reachability, RecipeKey, RecipePrediction, RecipeSource, Region,
-    ResidualObservation, SceneCell, ScoringMetric, Tier, TrustParams, VerifiedRecipe, VersionId,
+    OutputContext, OutputPin, Reachability, RecipeKey, RecipePrediction, RecipeScore,
+    RecipeScoreStatus, RecipeSource, Region, ResidualObservation, SceneCell, ScoringMetric, Tier,
+    TrustParams, UnassessedRecipeReason, VerifiedRecipe, VersionId,
 };
 use looklab_upload::{BodyId, LookSlug, SimKey};
 use sqlx::{Row, SqliteConnection, SqlitePool};
@@ -96,7 +99,9 @@ async fn prune_stale(
                 OR deferred_until IS NOT NULL
          ) OR image_id IN (
              SELECT id FROM contribution_images WHERE status = 'quarantined'
-         )",
+         )
+         UNION
+         SELECT DISTINCT body_id, target_look FROM recipe_scores WHERE status = 'unassessed'",
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -173,6 +178,13 @@ async fn analyze_target(
         return Ok(());
     };
     let version = target.version;
+    let function = match target.document.target() {
+        Ok(function) => function,
+        Err(error) => {
+            tracing::warn!(%error, "skipping bounty analysis: the target look cannot be evaluated");
+            return Ok(());
+        }
+    };
     if TransformDir::new(&config.transforms)
         .load_optional(body)?
         .is_none()
@@ -209,16 +221,10 @@ async fn analyze_target(
     let mut root_admissions: HashMap<looklab_server::ContributionId, bool> = HashMap::new();
     let mut dependencies = Vec::new();
     let mut sources = Vec::new();
+    let mut unassessed: HashSet<RecipeKey> = HashSet::new();
 
     for pool in &pools {
-        let Some(mut set) = source_set(db_pool, pool).await? else {
-            tracing::warn!(
-                %body,
-                realization = %pool.realization.native_sim,
-                "skipping recipe analysis: no selected source realization candidates"
-            );
-            continue;
-        };
+        let mut set = source_set(db_pool, pool).await?;
         dependencies.extend(pool.observation.dependencies.iter().cloned());
         for image in &pool.images {
             if image.contribution.intent != ContributionIntent::Recipe
@@ -230,11 +236,15 @@ async fn analyze_target(
             let Some(context) = image.physical.as_ref() else {
                 continue;
             };
-            let Some(source) =
-                select_source(db_pool, config, &mut set, pool, image, context).await?
-            else {
-                continue;
-            };
+            let source =
+                match select_source(db_pool, config, &mut set, pool, image, context).await? {
+                    SourceChoice::Selected(source) => *source,
+                    SourceChoice::NoFittedControlResponse => {
+                        unassessed.insert(recipe_key(&pool.resources.schema, look, image)?);
+                        continue;
+                    }
+                    SourceChoice::Unusable => continue,
+                };
             sources.push(source.pin.clone());
             let source_binding = RecipeSource {
                 realization: source.loaded.revision.id.clone(),
@@ -248,11 +258,11 @@ async fn analyze_target(
             let effective = image
                 .transform
                 .mul(&source.loaded.transform.delta().transform());
-            let model = match source
-                .loaded
-                .model
-                .match_model_with_transform(source.covariance.clone(), effective)
-            {
+            let model = match source.loaded.model.match_model_with_transform(
+                &pool.resources.schema,
+                source.covariance.clone(),
+                effective,
+            ) {
                 Ok(model) => model.with_modes(
                     Some(context.wb_mode.clone()),
                     Some(context.firmware.clone()),
@@ -271,8 +281,7 @@ async fn analyze_target(
             {
                 continue;
             }
-            let Some(measured) = measure_recipe(&target.document.look, &target.pin, &model, image)?
-            else {
+            let Some(measured) = measure_recipe(&function, &target.pin, &model, image)? else {
                 continue;
             };
             let key = (
@@ -368,9 +377,21 @@ async fn analyze_target(
     let residuals = looklab_trust::analyze_residuals(params, &observations, &[])?;
     let mut scores = Vec::with_capacity(groups.len());
     for ((key, _, _), (mut prediction, verifications, samples)) in groups {
+        unassessed.remove(&key);
         aggregate_prediction(&mut prediction, &samples);
         scores.push((key, prediction, verifications));
     }
+    let unassessed = unassessed
+        .into_iter()
+        .map(|key| {
+            RecipeScore::unassessed(
+                key,
+                ScoringMetric::RenderedPostClipV1,
+                VersionId::new(version),
+                UnassessedRecipeReason::NoFittedControlResponse,
+            )
+        })
+        .collect();
     commit_target(
         db_pool,
         ownership,
@@ -381,6 +402,7 @@ async fn analyze_target(
         &writes,
         &residuals,
         scores,
+        unassessed,
         &dependencies,
         &sources,
     )
@@ -478,6 +500,7 @@ async fn commit_target(
     writes: &[ObservationWrite],
     residuals: &[looklab_trust::RegionResidual],
     scores: Vec<(RecipeKey, RecipePrediction, Vec<VerifiedRecipe>)>,
+    unassessed: Vec<RecipeScore>,
     dependencies: &[DependencyGeneration],
     sources: &[SourcePin],
 ) -> Result<()> {
@@ -517,7 +540,7 @@ async fn commit_target(
     }
     write_residuals(&mut tx, look, body, residuals, now).await?;
     write_bounties(&mut tx, params, look, body, version, residuals, now).await?;
-    write_scores(&mut tx, scores, look, body, now).await?;
+    write_scores(&mut tx, scores, unassessed, look, body, now).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -579,7 +602,7 @@ struct RegionAccum {
 }
 
 fn measure_recipe(
-    target: &Look,
+    target: &Target<'_>,
     target_pin: &OutputPin,
     model: &MatchModel,
     image: &PoolImage,
@@ -589,7 +612,7 @@ fn measure_recipe(
         return Ok(None);
     }
     let space = output_space(image.samples.header().output_space);
-    let realization = match model.realize(&image.settings) {
+    let realization = match model.realize_captured(&image.settings) {
         Ok(realization) => realization,
         Err(error) => {
             tracing::warn!(
@@ -624,7 +647,7 @@ fn measure_recipe(
         let rgb = image.samples.in_rgb()[index].map(f64::from);
         let scene = model.scene_from_camera(rgb);
         let input = LookInput::new(scene);
-        let expected = target_pin.render(target.eval(scene));
+        let expected = target.rendered(scene, TargetAppearance::Rendered(*target_pin));
         let predicted = model.scored_ucs(metric, &realization, scene);
         let observed = observed_ucs(&image.samples, index, space);
         let predicted_de = delta_e_ucs(expected, predicted);
@@ -955,7 +978,7 @@ struct SourceSet {
     reports: HashMap<ModelReportId, Option<ModelReport>>,
 }
 
-async fn source_set(db_pool: &SqlitePool, pool: &LookPool) -> Result<Option<SourceSet>> {
+async fn source_set(db_pool: &SqlitePool, pool: &LookPool) -> Result<SourceSet> {
     let subject = ModelSubject::BodyRealization {
         realization: pool.realization.clone(),
     }
@@ -984,16 +1007,20 @@ async fn source_set(db_pool: &SqlitePool, pool: &LookPool) -> Result<Option<Sour
             }
         }
     }
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(SourceSet {
+    Ok(SourceSet {
         subject,
         candidates,
         loaded: HashMap::new(),
         covariance: HashMap::new(),
         reports: HashMap::new(),
-    }))
+    })
+}
+
+enum SourceChoice {
+    Selected(Box<SourceRealization>),
+    /// No candidate the image could use carries a control response fitted from evidence.
+    NoFittedControlResponse,
+    Unusable,
 }
 
 async fn select_source(
@@ -1003,8 +1030,9 @@ async fn select_source(
     pool: &LookPool,
     image: &PoolImage,
     context: &PhysicalContext,
-) -> Result<Option<SourceRealization>> {
+) -> Result<SourceChoice> {
     let space = output_space(image.samples.header().output_space);
+    let mut fitted = false;
     for index in 0..set.candidates.len() {
         let candidate = set.candidates[index].clone();
         if candidate.use_ == ProjectionUse::QualifiedMatch {
@@ -1038,6 +1066,10 @@ async fn select_source(
         let Some(loaded) = set.loaded.get(&candidate.version).cloned().flatten() else {
             continue;
         };
+        if !loaded.model.has_control_response() {
+            continue;
+        }
+        fitted = true;
         if loaded.release.output_space != space {
             continue;
         }
@@ -1114,7 +1146,7 @@ async fn select_source(
             set.covariance.insert(candidate.version.clone(), covariance);
         }
         let covariance = set.covariance.get(&candidate.version).cloned().flatten();
-        return Ok(Some(SourceRealization {
+        return Ok(SourceChoice::Selected(Box::new(SourceRealization {
             loaded,
             covariance,
             pin: SourcePin {
@@ -1125,9 +1157,13 @@ async fn select_source(
                 },
                 report: candidate.report,
             },
-        }));
+        })));
     }
-    Ok(None)
+    Ok(if fitted {
+        SourceChoice::Unusable
+    } else {
+        SourceChoice::NoFittedControlResponse
+    })
 }
 
 async fn write_residuals(
@@ -1452,11 +1488,12 @@ fn parse_tier(value: &str) -> Option<Tier> {
 async fn write_scores(
     conn: &mut SqliteConnection,
     groups: Vec<(RecipeKey, RecipePrediction, Vec<VerifiedRecipe>)>,
+    unassessed: Vec<RecipeScore>,
     look: &LookSlug,
     body: &BodyId,
     now: i64,
 ) -> Result<()> {
-    let mut scores = Vec::with_capacity(groups.len());
+    let mut scores = Vec::with_capacity(groups.len() + unassessed.len());
     for (key, prediction, verifications) in groups {
         scores.push(looklab_trust::score_recipe(
             key,
@@ -1464,6 +1501,7 @@ async fn write_scores(
             &verifications,
         )?);
     }
+    scores.extend(unassessed);
     let metric = looklab_trust::scoring_metric_name(ScoringMetric::RenderedPostClipV1);
     sqlx::query("DELETE FROM recipe_scores WHERE target_look = ? AND body_id = ? AND metric = ?")
         .bind(look.as_str())
@@ -1474,13 +1512,13 @@ async fn write_scores(
     for score in &scores {
         sqlx::query(
             "INSERT INTO recipe_scores (
-                 id, body_id, epoch, base_sim, settings, target_look, metric,
-                 predicted_de, predicted_sigma, measured_de, measured_sigma, raw_gap,
-                 signed_residual, n_verifications, input_transform_version,
+                 id, body_id, epoch, base_sim, settings, target_look, metric, status,
+                 status_reason, predicted_de, predicted_sigma, measured_de, measured_sigma,
+                 raw_gap, signed_residual, n_verifications, input_transform_version,
                  control_response_version, look_version, target_encoding, target_clip,
                  output_encoding, realization_clip, source_realization, source_body_state,
                  source_report, source_scope, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(score.recipe.body.as_str())
@@ -1489,6 +1527,14 @@ async fn write_scores(
         .bind(serde_json::to_string(&score.recipe.settings)?)
         .bind(score.recipe.target_look.as_str())
         .bind(looklab_trust::scoring_metric_name(score.metric))
+        .bind(match score.status {
+            RecipeScoreStatus::Assessed => "assessed",
+            RecipeScoreStatus::Unassessed(_) => "unassessed",
+        })
+        .bind(match score.status {
+            RecipeScoreStatus::Assessed => None,
+            RecipeScoreStatus::Unassessed(reason) => Some(reason.as_str()),
+        })
         .bind(score.predicted_de)
         .bind(score.predicted_sigma)
         .bind(score.measured_de)

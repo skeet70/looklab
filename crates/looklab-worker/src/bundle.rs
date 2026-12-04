@@ -184,7 +184,7 @@ pub(crate) async fn assemble_epoch(
     let mut params_version = None;
     let mut qualified = true;
     for native in &control_epoch.native_sims {
-        let selected = match select(pool, body, epoch, &native.key).await? {
+        let selected = match select(pool, body, epoch, &native.key, body_state_version).await? {
             Ok(selected) => selected,
             Err(reason) => {
                 excluded.push(BundleExclusion {
@@ -394,6 +394,7 @@ async fn select(
     body: &BodyId,
     epoch: u32,
     sim: &looklab_schema::SimKey,
+    body_state_version: BodyStateVersion,
 ) -> Result<std::result::Result<Selected, BundleExclusionReason>> {
     let subject = ModelSubject::BodyRealization {
         realization: BodyRealizationId {
@@ -414,29 +415,35 @@ async fn select(
         .flatten()
     });
     let mut revisions = model_store::realization_revisions(&mut conn, Some(&subject)).await?;
-    revisions.sort_by_key(|revision| revision.version);
     let had_revisions = !revisions.is_empty();
-    let qualified_position = match qualified {
+    revisions.sort_by_key(|revision| (revision.target.version, revision.version));
+    let compatible = || {
+        model_store::preferred_realization_revisions(&revisions).filter(|revision| {
+            revision.body_state_version == body_state_version
+                && revision.status == RealizationStatus::Candidate
+                && revision.safety.accepted()
+        })
+    };
+    let qualified = match qualified {
         Some(ModelVersionId::BodyRealization { realization }) => {
-            revisions.iter().position(|revision| {
-                RealizationRevisionId::for_version(&realization) == revision.id
-                    && revision.status == RealizationStatus::Candidate
-                    && revision.safety.accepted()
-            })
+            let id = RealizationRevisionId::for_version(&realization);
+            compatible().find(|revision| revision.id == id)
         }
         _ => None,
     };
-    if let Some(position) = qualified_position {
-        let revision = revisions.remove(position);
+    if let Some(revision) = qualified {
+        let version = revision.version;
+        let revision = revisions
+            .into_iter()
+            .find(|revision| revision.version == version)
+            .expect("selected revision");
         return Ok(Ok(Selected {
             revision,
             scope: SelectionScope::Qualified,
         }));
     }
-    for revision in revisions.into_iter().rev() {
-        if revision.status != RealizationStatus::Candidate || !revision.safety.accepted() {
-            continue;
-        }
+    let mut selected = None;
+    for revision in compatible().rev() {
         let published = PublishedTargetId::from(&revision.target);
         let eligible = model_store::target_eligibility(&mut conn, &published)
             .await?
@@ -444,6 +451,14 @@ async fn select(
         if !eligible {
             continue;
         }
+        selected = Some(revision.version);
+        break;
+    }
+    if let Some(version) = selected {
+        let revision = revisions
+            .into_iter()
+            .find(|revision| revision.version == version)
+            .expect("selected revision");
         return Ok(Ok(Selected {
             revision,
             scope: SelectionScope::Experimental,
@@ -454,4 +469,244 @@ async fn select(
     } else {
         BundleExclusionReason::NoPublishedRealization
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use looklab_schema::{
+        BodyRealizationVersionId, BodyStatePins, BodyStateRecord, BodyStateStage, CandidateSafety,
+        EligibilitySnapshotId, FamilyTargetId, LookId, SafetyCheck, SimKey, TargetBasis,
+        TargetEligibility, TargetVersion,
+    };
+    use looklab_server::model_store::RealizationStage;
+    use sqlx::SqliteConnection;
+
+    use super::*;
+
+    fn blob(config: &WorkerConfig, role: ArtifactRole, bytes: &[u8]) -> ArtifactBinding {
+        let sha256 = digest(bytes).expect("digest");
+        std::fs::write(config.blobs.join(sha256.to_hex()), bytes).expect("artifact");
+        ArtifactBinding { sha256, role }
+    }
+
+    async fn eligible_family(conn: &mut SqliteConnection, family: LookId) -> FamilyTargetId {
+        let target = FamilyTargetId {
+            family,
+            version: TargetVersion::new(1).expect("target version"),
+        };
+        sqlx::query(
+            "INSERT INTO look_versions (id, look, version, status, created_at)
+             VALUES (?, ?, ?, 'published', 0)",
+        )
+        .bind(target.family.as_str())
+        .bind(target.family.as_str())
+        .bind(i64::from(target.version.get()))
+        .execute(&mut *conn)
+        .await
+        .expect("family target");
+        model_store::record_target_eligibility(
+            conn,
+            &TargetEligibility {
+                id: EligibilitySnapshotId::from_digest([0; 32]),
+                target: PublishedTargetId::from(&target),
+                basis: TargetBasis::NativeFamily,
+                artifacts: Vec::new(),
+                base_pin: None,
+                support_uncertainty_source: None,
+                status: TargetEligibilityStatus::Eligible,
+                reasons: Vec::new(),
+                dependencies: Vec::new(),
+            },
+            0,
+        )
+        .await
+        .expect("target eligibility");
+        target
+    }
+
+    async fn pin_realization(
+        pool: &SqlitePool,
+        realization: &BodyRealizationId,
+        target: &FamilyTargetId,
+        body_state_version: BodyStateVersion,
+        artifacts: &[ArtifactBinding],
+        estimator: model_store::RealizationEstimator,
+    ) -> RealizationRevisionId {
+        let mut conn = pool.acquire().await.expect("connection");
+        let (_, version) =
+            model_store::reserve_realization_version(&mut conn, realization, target, 0)
+                .await
+                .expect("realization reservation");
+        model_store::insert_realization_revision(
+            &mut conn,
+            &model_store::NewRealizationRevision {
+                subject: realization,
+                version,
+                stage: RealizationStage::Recipe,
+                estimator,
+                target,
+                body_state_version,
+                input_transform_version: 1,
+                realization_params_version: 1,
+                control_response_version: 1,
+                clip_k: 1.0,
+                status: RealizationStatus::Candidate,
+                status_reason: None,
+                safety: CandidateSafety {
+                    numerical: SafetyCheck::Passed,
+                    release_gates: SafetyCheck::Passed,
+                },
+                artifacts,
+                dependencies: &[],
+            },
+            0,
+        )
+        .await
+        .expect("realization revision");
+        RealizationRevisionId::for_version(&BodyRealizationVersionId {
+            realization: realization.clone(),
+            version,
+            target: target.clone(),
+        })
+    }
+
+    #[tokio::test]
+    async fn bundle_publishes_only_realizations_pinned_to_its_exact_body_state() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config =
+            WorkerConfig::new(dir.path().join("looklab.sqlite3"), dir.path().join("blobs"));
+        std::fs::create_dir(&config.blobs).expect("blob dir");
+        let pool = looklab_server::open_database(&config.db)
+            .await
+            .expect("database");
+        let snapshot = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        let body = BodyId::new("fujifilm/x-t5").expect("body");
+        let epoch = ControlEpochId::new(1);
+        let realization = |native_sim| BodyRealizationId {
+            body: body.clone(),
+            epoch,
+            native_sim: SimKey::new(native_sim).expect("native sim"),
+        };
+        let classic = realization("classic_chrome");
+        let provia = realization("provia");
+        let old = BodyStateVersion::new(1).expect("old body state");
+        let current = BodyStateVersion::new(2).expect("current body state");
+        let pins = BodyStatePins {
+            profile: None,
+            input_transform: blob(&config, ArtifactRole::InputTransform, b"transform"),
+            body_params: blob(
+                &config,
+                ArtifactRole::BodyRealizationParams,
+                b"body parameters",
+            ),
+            gauge: blob(&config, ArtifactRole::Gauge, b"gauge"),
+        };
+        let artifacts = [
+            blob(&config, ArtifactRole::Look, b"look"),
+            blob(&config, ArtifactRole::ControlResponse, b"response"),
+            blob(
+                &config,
+                ArtifactRole::RealizationParams,
+                b"realization parameters",
+            ),
+        ];
+        let mut conn = pool.acquire().await.expect("connection");
+        for version in [old, current] {
+            model_store::insert_body_state(
+                &mut conn,
+                &BodyStateRecord {
+                    body: body.clone(),
+                    version,
+                    stage: BodyStateStage::Published,
+                    pins: pins.clone(),
+                    dependencies: Vec::new(),
+                },
+                &[],
+                0,
+            )
+            .await
+            .expect("body state");
+        }
+        let classic_target =
+            eligible_family(&mut conn, LookId::new("classic-chrome").expect("family")).await;
+        let provia_target =
+            eligible_family(&mut conn, LookId::new("provia").expect("family")).await;
+        drop(conn);
+        use model_store::RealizationEstimator::{ComponentJoint, Conditional};
+        pin_realization(
+            &pool,
+            &classic,
+            &classic_target,
+            old,
+            &artifacts,
+            ComponentJoint,
+        )
+        .await;
+        let provia_id = pin_realization(
+            &pool,
+            &provia,
+            &provia_target,
+            current,
+            &artifacts,
+            Conditional,
+        )
+        .await;
+
+        let record = async || {
+            let (id, _) =
+                record_epoch_revision(&pool, &config, 0, &snapshot, &body, epoch.get(), current)
+                    .await
+                    .expect("record bundle")
+                    .expect("publishable bundle");
+            let mut conn = pool.acquire().await.expect("connection");
+            model_store::bundle_revision(&mut conn, &id)
+                .await
+                .expect("read bundle")
+                .expect("stored bundle")
+                .revision
+        };
+        let partial = record().await;
+        assert_eq!(partial.body_state_version, current);
+        assert_eq!(partial.sims.len(), 1);
+        assert_eq!(partial.sims[0].native_sim, provia.native_sim);
+        assert_eq!(partial.sims[0].realization, provia_id);
+        assert!(partial.excluded.iter().any(|entry| {
+            entry.native_sim == classic.native_sim
+                && entry.reason == BundleExclusionReason::IncompatibleRevision
+        }));
+
+        let classic_id = pin_realization(
+            &pool,
+            &classic,
+            &classic_target,
+            current,
+            &artifacts,
+            ComponentJoint,
+        )
+        .await;
+        pin_realization(
+            &pool,
+            &classic,
+            &classic_target,
+            current,
+            &artifacts,
+            Conditional,
+        )
+        .await;
+        let complete = record().await;
+        assert_eq!(complete.body_state_version, current);
+        assert_eq!(complete.sims.len(), 2);
+        assert!(complete.sims.iter().any(|entry| {
+            entry.native_sim == classic.native_sim && entry.realization == classic_id
+        }));
+        assert!(complete.sims.iter().any(|entry| {
+            entry.native_sim == provia.native_sim && entry.realization == provia_id
+        }));
+        assert!(
+            !complete
+                .excluded
+                .iter()
+                .any(|entry| entry.native_sim == classic.native_sim)
+        );
+    }
 }

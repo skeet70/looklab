@@ -459,7 +459,12 @@ in
         # glibc keeps a finished job's freed heap in its arenas. The worker
         # returns it after each job when this is set: a one-family real-pool
         # drain (no fit ran) idled at 20 MB with it and 2,010 MB without.
-        Environment = [ "LOOKLAB_TRIM_AFTER_JOB=1" ];
+        # A fixed mmap threshold returns freed solver buffers to the kernel
+        # during a fit.
+        Environment = [
+          "LOOKLAB_TRIM_AFTER_JOB=1"
+          "GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072"
+        ];
         Restart = "on-failure";
         RestartSec = 5;
         KillSignal = "SIGTERM";
@@ -498,9 +503,13 @@ in
     services.caddy = mkIf cfg.caddy.enable {
       enable = true;
       email = cfg.caddy.acmeEmail;
-      virtualHosts.${cfg.hostname}.extraConfig = ''
-        reverse_proxy ${cfg.bind}
-      '';
+      logFormat = "output discard";
+      virtualHosts.${cfg.hostname} = {
+        logFormat = "output discard";
+        extraConfig = ''
+          reverse_proxy ${cfg.bind}
+        '';
+      };
     };
 
     systemd.services.looklab-litestream = mkIf cfg.litestream.enable {

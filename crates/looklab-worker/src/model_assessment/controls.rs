@@ -22,9 +22,7 @@ pub(crate) fn run(
     evidence: &Evidence,
     max_samples_per_image: usize,
 ) -> Result<(ProtocolAssessment, Vec<usize>), String> {
-    if !loaded.model.has_control_response() {
-        return Err("controls matching needs a fitted control response".to_owned());
-    }
+    let controls_fitted = loaded.model.has_control_response();
     let epoch_id = loaded.revision.subject.epoch.get();
     let epoch = evidence
         .pool
@@ -42,10 +40,15 @@ pub(crate) fn run(
     let mut assessed = Vec::new();
     let mut cells = BTreeSet::new();
     let mut evaluated = BTreeSet::new();
-    let default_settings = default_settings(epoch);
+    let default_settings = controls_fitted.then(|| default_settings(epoch));
     for image in &evidence.images {
         let pool_image = &evidence.pool.images[image.pool_index];
         if output_space(pool_image.samples.header().output_space) != space {
+            continue;
+        }
+        if !controls_fitted
+            && !crate::pool::defaults_match(epoch, &loaded.revision.target.family, &image.settings)
+        {
             continue;
         }
         let is_assessment = evidence.assessment_groups.contains(&image.group);
@@ -90,10 +93,13 @@ pub(crate) fn run(
             .filter_map(|(index, admitted)| (*admitted).then_some(index))
             .collect();
         let stride = admitted.len().div_ceil(max_samples_per_image.max(1));
-        let sample_indices: Vec<usize> = admitted.iter().copied().step_by(stride.max(1)).collect();
+        let recovery_settings = default_settings
+            .as_ref()
+            .filter(|settings| image.settings != **settings && recoveries.len() < 8);
+        let sample_indices = admitted.iter().copied().step_by(stride.max(1));
         let mut observed_samples = Vec::new();
         let mut predicted_samples = Vec::new();
-        for index in sample_indices.iter().copied() {
+        for index in sample_indices.clone() {
             let (predicted, input) = loaded.model.predict_camera(
                 &realization,
                 transform,
@@ -106,8 +112,10 @@ pub(crate) fn run(
             };
             cells.insert(cell.clone());
             evaluated.insert(image.pool_index);
-            observed_samples.push(observed);
-            predicted_samples.push(predicted);
+            if recovery_settings.is_some() {
+                observed_samples.push(observed);
+                predicted_samples.push(predicted);
+            }
             held_out.push(ObservedJpeg {
                 group: image.group.clone(),
                 settings: image.settings.clone(),
@@ -119,11 +127,13 @@ pub(crate) fn run(
                 source: EvidenceSource::Observed,
             });
         }
-        collect_claims(epoch, image, &mut claims);
-        if image.settings != default_settings
+        if controls_fitted {
+            collect_claims(epoch, image, &mut claims);
+        }
+        if let Some(default_settings) = recovery_settings
             && !observed_samples.is_empty()
-            && recoveries.len() < 8
         {
+            let sample_indices: Vec<usize> = sample_indices.collect();
             let recovered = recover_settings(
                 &loaded.model,
                 &image.context.firmware,
@@ -135,7 +145,7 @@ pub(crate) fn run(
                 space,
                 &evidence.pool.resources.schema,
                 epoch,
-                &default_settings,
+                default_settings,
             )?;
             let recovered_exposure = crate::pool::exposure_mode_key(
                 &evidence.pool.resources.schema,
@@ -202,11 +212,12 @@ pub(crate) fn run(
     assessed.sort();
     assessed.dedup();
     binding.scope.points = assessed;
-    binding.scope.defaults_assessed = binding
-        .scope
-        .points
-        .iter()
-        .any(|point| point.settings.is_empty());
+    binding.scope.defaults_assessed = !controls_fitted
+        || binding
+            .scope
+            .points
+            .iter()
+            .any(|point| point.settings.is_empty());
     binding.scope.colour_cells = cells.iter().cloned().collect();
     binding.scope.exposure_cells = Vec::new();
     Ok((

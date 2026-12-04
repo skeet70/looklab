@@ -587,7 +587,7 @@ fn ucs_response_derivatives_match_differences() {
             );
         }
         let step = 1e-6;
-        for axis in 0..3 {
+        for (axis, _) in direct.first[0].iter().enumerate() {
             let plus = if axis == 0 {
                 value(j_prime + step, chroma[0], chroma[1])
             } else if axis == 1 {

@@ -362,10 +362,7 @@ fn match_bytes() -> Vec<u8> {
         std::slice::from_ref(&body.model),
         &target,
         &plan,
-        &MatchOptions {
-            seed: 7,
-            ..MatchOptions::default()
-        },
+        &MatchOptions::default(),
     )
     .expect("match");
     serde_json::to_vec(

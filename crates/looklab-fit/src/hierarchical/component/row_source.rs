@@ -76,12 +76,70 @@ impl ComponentRowSource {
         raw_out: &mut [f64],
         scratch: &mut crate::predict::CurvatureScratch,
     ) -> bool {
-        self.visit_while(true, &mut |_, row| {
-            row.is_none_or(|row| {
+        let start = self.cache.len();
+        if !self.frozen.concurrent(self.frozen.sample_count() - start) {
+            return self
+                .visit_while(true, &mut |_, row| {
+                    row.is_none_or(|row| {
+                        add_curvature(row, direction, out, raw_direction, raw_out, scratch)
+                    })
+                })
+                .is_ok();
+        }
+        let mut stats = self.stats.get();
+        let cached_ok = self.cache.try_visit(&mut |row: &CachedRow| {
+            stats.cached_row_visits += 1;
+            row.curvature.as_ref().is_none_or(|row| {
                 add_curvature(row, direction, out, raw_direction, raw_out, scratch)
             })
-        })
-        .is_ok()
+        });
+        let raw_len = self.frozen.raw_len();
+        let result = if cached_ok {
+            self.frozen.try_map_from(
+                start,
+                true,
+                &|| {
+                    (
+                        vec![0.0_f64; raw_len],
+                        vec![0.0_f64; raw_len],
+                        crate::predict::CurvatureScratch::default(),
+                    )
+                },
+                &|(raw_direction, raw_out, scratch), evaluated| match &evaluated.curvature {
+                    Some(row) => {
+                        contract_curvature(row, direction, raw_direction, raw_out, scratch).then(
+                            || {
+                                row.raw_to_joint
+                                    .iter()
+                                    .chain(&row.firmware_raw)
+                                    .map(|(raw, joint)| (*joint, raw_out[*raw as usize]))
+                                    .chain(
+                                        row.negated_raw
+                                            .iter()
+                                            .map(|(raw, joint)| (*joint, -raw_out[*raw as usize])),
+                                    )
+                                    .collect::<Vec<_>>()
+                            },
+                        )
+                    }
+                    None => Some(Vec::new()),
+                },
+                &mut |terms| {
+                    stats.regenerated_curvature_rows += 1;
+                    for (joint, value) in terms {
+                        out[joint as usize] += value;
+                    }
+                    Some(())
+                },
+            )
+        } else {
+            None
+        };
+        if result.is_none() {
+            stats.failed_visits += 1;
+        }
+        self.stats.set(stats);
+        result.is_some()
     }
 
     pub(super) fn visit_full(
@@ -156,6 +214,27 @@ fn add_curvature(
     raw_out: &mut [f64],
     scratch: &mut crate::predict::CurvatureScratch,
 ) -> bool {
+    if !contract_curvature(row, direction, raw_direction, raw_out, scratch) {
+        return false;
+    }
+    for (raw, joint) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
+        out[*joint as usize] += raw_out[*raw as usize];
+    }
+    for (raw, joint) in &row.negated_raw {
+        out[*joint as usize] -= raw_out[*raw as usize];
+    }
+    true
+}
+
+/// Writes the row's raw curvature product into `raw_out` at its mapped raw indices; `false` when
+/// it fails or is not finite.
+fn contract_curvature(
+    row: &RowCurvature,
+    direction: &[f64],
+    raw_direction: &mut [f64],
+    raw_out: &mut [f64],
+    scratch: &mut crate::predict::CurvatureScratch,
+) -> bool {
     for index in row.curvature.touched() {
         raw_direction[index] = 0.0;
         raw_out[index] = 0.0;
@@ -170,6 +249,9 @@ fn add_curvature(
     for (raw, joint) in &row.firmware_raw {
         raw_direction[*raw as usize] += direction[*joint as usize];
     }
+    for (raw, joint) in &row.negated_raw {
+        raw_direction[*raw as usize] -= direction[*joint as usize];
+    }
     if row.curvature.prepare_scratch(scratch).is_err() {
         return false;
     }
@@ -180,20 +262,12 @@ fn add_curvature(
     {
         return false;
     }
-    let finite = row
-        .curvature
+    row.curvature
         .touched()
         .all(|index| raw_out[index].is_finite())
         && row
             .raw_to_joint
             .iter()
             .chain(&row.firmware_raw)
-            .all(|(raw, _)| raw_out[*raw as usize].is_finite());
-    if !finite {
-        return false;
-    }
-    for (raw, joint) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
-        out[*joint as usize] += raw_out[*raw as usize];
-    }
-    true
+            .all(|(raw, _)| raw_out[*raw as usize].is_finite())
 }

@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use looklab_fit::FitThreads;
+
 use crate::jobs::Lane;
 
 #[derive(Debug, Clone)]
@@ -30,6 +32,10 @@ pub struct WorkerConfig {
     pub max_consecutive_nonconverged: u32,
     /// Sample-evaluation budget; `None` uses the fitter's sweep limit.
     pub sweep_budget: Option<f64>,
+    /// Certify a saved native endpoint instead of optimizing a component.
+    pub native_endpoint: Option<PathBuf>,
+    /// Threads of one hierarchical fit.
+    pub fit_threads: FitThreads,
 }
 
 impl WorkerConfig {
@@ -51,6 +57,8 @@ impl WorkerConfig {
             max_samples_per_image: 10_000,
             max_consecutive_nonconverged: 3,
             sweep_budget: None,
+            native_endpoint: None,
+            fit_threads: FitThreads::available(),
         }
     }
 }

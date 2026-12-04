@@ -2,8 +2,6 @@
 
 use looklab_model::realization::Settings;
 use looklab_schema::{Affects, SimKey};
-use rand_chacha::ChaCha12Rng;
-use rand_chacha::rand_core::{RngCore, SeedableRng};
 use std::collections::BTreeSet;
 
 use crate::domain::AssessedDomain;
@@ -11,44 +9,42 @@ use crate::error::{MatchError, Result};
 use crate::linear::{LinearCache, ProbeSubset};
 use crate::metric::{OutputContext, ScoringMetric};
 use crate::model::MatchModel;
+use crate::search_space::SearchSpace;
 use crate::settings::Plan;
 use crate::target::PreparedTarget;
 
-pub const OPTIMIZER_VERSION: &str = "looklab-match/2";
+pub const OPTIMIZER_VERSION: &str = "looklab-match/3";
+
+/// The rendered-metric search before [`OPTIMIZER_VERSION`]. Its links still decode and rerun
+/// under the current search.
+pub const SUPERSEDED_OPTIMIZER_VERSION: &str = "looklab-match/2";
 
 pub const PRE_CLIP_OPTIMIZER_VERSION: &str = "looklab-match/1";
 
+/// Predicted median ΔE difference within which two settings are indistinguishable on the
+/// probes (P2.3).
+pub const EQUIVALENCE_TOLERANCE_DE: f64 = 0.5;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatchOptions {
-    pub seed: u64,
     pub beta: f64,
     pub probe_subset: usize,
-    pub beam: usize,
-    pub perturbation_rounds: usize,
-    pub relinearize_threshold: f64,
     pub max_relinearizations: usize,
     pub top_sims: usize,
-    pub full_rescore: usize,
+    /// Runner-up combinations per `affects` group rescored exactly.
+    pub alternatives: usize,
     pub top_results: usize,
-    pub coordinate_passes: usize,
-    pub warm_restarts: usize,
 }
 
 impl Default for MatchOptions {
     fn default() -> Self {
         Self {
-            seed: 0x5eed_1234,
             beta: 0.25,
             probe_subset: 500,
-            beam: 5,
-            perturbation_rounds: 3,
-            relinearize_threshold: 0.3,
-            max_relinearizations: 1,
+            max_relinearizations: 3,
             top_sims: 3,
-            full_rescore: 5,
+            alternatives: 2,
             top_results: 3,
-            coordinate_passes: 4,
-            warm_restarts: 2,
         }
     }
 }
@@ -80,15 +76,17 @@ pub struct RunStats {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MatchOutcome {
     pub results: Vec<Suggestion>,
+    /// Evaluated settings distinct from `results[0]` whose median ΔE lies within
+    /// [`EQUIVALENCE_TOLERANCE_DE`] of it, in objective order.
+    pub equivalent: Vec<Suggestion>,
     pub stats: RunStats,
 }
 
-struct Entry {
-    sim: usize,
-    settings: Settings,
-    linear_score: f64,
-}
-
+/// Searches each kept sim's [`SearchSpace`]: every assessed combination within an `affects`
+/// group on the linearized objective, coordinate descent between groups until none improves,
+/// an exact one- and two-control step descent on a coarse subset, then relinearization at the
+/// result until it is a fixed point. The results, each group's runners-up and the other sims'
+/// results are rescored exactly on every supported probe.
 pub fn optimize(
     models: &[MatchModel],
     target: &PreparedTarget<'_>,
@@ -125,250 +123,106 @@ pub fn optimize(
 
     let subset = target.subset(options.probe_subset);
     let coarse = coarse_subset(target, 64);
-    let restart_subset = coarse_subset(target, 48);
     let mut stats = RunStats {
         sims_considered: models.len(),
         supported_probes: target.supported.len(),
         probe_subset: subset.indices.len(),
         ..RunStats::default()
     };
+    let spaces: Vec<SearchSpace> = models
+        .iter()
+        .map(|model| SearchSpace::new(plan, model))
+        .collect();
 
     let mut pruned: Vec<(f64, usize)> = Vec::with_capacity(models.len());
     for (index, model) in models.iter().enumerate() {
-        let score = prune_sim(model, plan, target, &subset, &coarse, &mut stats)?;
+        let score = prune_sim(
+            model,
+            plan,
+            &spaces[index],
+            target,
+            &subset,
+            &coarse,
+            &mut stats,
+        )?;
         pruned.push((score, index));
     }
     pruned.sort_by(|left, right| left.0.total_cmp(&right.0));
     pruned.truncate(options.top_sims.max(1));
     stats.sims_kept = pruned.len();
 
-    let mut pool: Vec<Entry> = Vec::new();
-    let mut seeds: Vec<(usize, Settings)> = Vec::new();
-    let best_sim = pruned.first().map(|entry| entry.1);
+    let mut candidates: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut caches: Vec<Option<LinearCache>> = (0..models.len()).map(|_| None).collect();
-    for (position, (_score, index)) in pruned.into_iter().enumerate() {
-        let cache = LinearCache::new(
+    for (_score, index) in pruned {
+        let space = &spaces[index];
+        let groups = space.groups(plan)?;
+        let inflation = inflation_table(plan, &models[index]);
+        let mut values = value_indices(plan, &plan.default);
+        let mut cache = LinearCache::for_search(
             &models[index],
             plan,
             target,
             &plan.default,
             &subset,
             options.beta,
+            space,
         )?;
-        let mut start = plan.default.clone();
-        for control in plan.stage_controls() {
-            if affects(plan, control, Affects::Exposure) || affects(plan, control, Affects::Wb) {
-                sweep(
-                    &cache,
-                    plan,
-                    &mut start,
-                    control,
-                    &mut stats.linear_evaluations,
-                );
-            }
-        }
-        for start_point in [plan.default.clone(), start.clone()] {
-            let greedy = greedy_residual(&cache, plan, &start_point);
-            seeds.push((index, greedy.clone()));
-            let greedy_descended = descend(
+        let mut linearization = 0;
+        let runners_up = loop {
+            let descent = GroupDescent {
+                cache: &cache,
+                space,
+                inflation: &inflation,
+                groups: &groups,
+            };
+            let (found, mut runners_up) =
+                descent.run(&values, options.alternatives, &mut stats.linear_evaluations);
+            let (polished, neighbors) = exact_polish(
                 &cache,
                 plan,
-                &greedy,
-                options,
-                &mut stats.linear_evaluations,
-            );
-            stats.linear_evaluations += 1;
-            pool.push(Entry {
-                sim: index,
-                linear_score: cache.score(plan, &greedy_descended),
-                settings: greedy_descended.clone(),
-            });
-            seeds.push((index, greedy_descended));
-        }
-        let exact_start = if position == 0 {
-            exact_descend(
-                &cache,
-                plan,
+                space,
+                &groups,
                 target,
                 &coarse,
-                &start,
-                options,
-                &mut stats.exact_evaluations,
-            )?
-            .unwrap_or_else(|| start.clone())
-        } else {
-            start.clone()
-        };
-        seeds.push((index, exact_start.clone()));
-        let mut restart_rng = ChaCha12Rng::seed_from_u64(
-            options
-                .seed
-                .wrapping_add(0x51ed_2a6b_7c31_0001 ^ index as u64),
-        );
-        let restarts = if position == 0 {
-            options.warm_restarts
-        } else {
-            0
-        };
-        for _ in 0..restarts {
-            let random = random_settings(plan, &mut restart_rng);
-            let result = exact_descend(
-                &cache,
-                plan,
-                target,
-                &restart_subset,
-                &random,
-                options,
+                &found,
+                options.alternatives * groups.len(),
                 &mut stats.exact_evaluations,
             )?;
-            if let Some(result) = result {
-                seeds.push((index, result));
+            runners_up.extend(neighbors);
+            if polished != found {
+                push_unique(&mut candidates, index, found);
             }
-        }
-        let exact_cache = LinearCache::new(
-            &models[index],
-            plan,
-            target,
-            &exact_start,
-            &subset,
-            options.beta,
-        )?;
-        let exact_descended = descend(
-            &exact_cache,
-            plan,
-            &exact_start,
-            options,
-            &mut stats.linear_evaluations,
-        );
-        stats.linear_evaluations += 1;
-        pool.push(Entry {
-            sim: index,
-            linear_score: exact_cache.score(plan, &exact_descended),
-            settings: exact_descended,
-        });
-        let mut rng = ChaCha12Rng::seed_from_u64(
-            options
-                .seed
-                .wrapping_add((index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-        );
-        let mut beam = beam_descend(&cache, plan, &start, options, &mut stats.linear_evaluations);
-        let descended = descend(&cache, plan, &start, options, &mut stats.linear_evaluations);
-        let descended_score = {
-            stats.linear_evaluations += 1;
-            cache.score(plan, &descended)
+            let moved = polished != values;
+            values = polished;
+            if !moved || linearization == options.max_relinearizations {
+                break runners_up;
+            }
+            linearization += 1;
+            stats.relinearizations += 1;
+            cache =
+                cache.relinearized(plan, target, &settings_at(plan, &values), &subset, space)?;
         };
-        beam.push((descended_score, descended));
-        beam.sort_by(|left, right| left.0.total_cmp(&right.0));
-        beam.truncate(options.beam);
-        for (_, candidate) in &beam {
-            seeds.push((index, candidate.clone()));
-        }
-        for round in 0..options.perturbation_rounds {
-            let snapshot = beam.clone();
-            for (parent_score, parent) in &snapshot {
-                for attempt in 0..options.beam {
-                    let mutated = mutate(plan, parent, &mut rng, round, attempt);
-                    stats.linear_evaluations += 1;
-                    let candidate = cache.score(plan, &mutated);
-                    if candidate < *parent_score {
-                        beam.push((candidate, mutated));
-                    }
-                }
-            }
-            beam.sort_by(|left, right| left.0.total_cmp(&right.0));
-            beam.dedup_by(|left, right| left.1 == right.1);
-            beam.truncate(options.beam);
-        }
-        for (linear_score, settings) in beam {
-            pool.push(Entry {
-                sim: index,
-                settings,
-                linear_score,
-            });
+        push_unique(&mut candidates, index, values);
+        for runner_up in runners_up {
+            push_unique(&mut candidates, index, runner_up);
         }
         caches[index] = Some(cache);
     }
 
-    let mut relinearized: Vec<(usize, Settings)> = Vec::new();
-    for _ in 0..options.max_relinearizations {
-        let shortlist = shortlist(&pool, options.full_rescore);
-        let mut worst: Option<(f64, usize, Settings)> = None;
-        for entry in shortlist {
-            if Some(entry.sim) != best_sim {
-                continue;
-            }
-            let Some(cache) = caches[entry.sim].as_ref() else {
-                continue;
-            };
-            let exact = exact_score(cache, target, plan, &subset, &entry.settings, options.beta)?;
-            stats.exact_evaluations += 1;
-            if !exact.rankable {
-                continue;
-            }
-            let linear = cache.predicted_output(plan, &entry.settings);
-            let median =
-                median_prediction_difference(&linear, &cache.indices, &subset, &exact.predictions);
-            let exact_median = quantile(&exact.deltas, 0.5);
-            if exact_median <= 0.3 {
-                continue;
-            }
-            if median > options.relinearize_threshold
-                && !relinearized
-                    .iter()
-                    .any(|(sim, settings)| *sim == entry.sim && settings == &entry.settings)
-                && worst.as_ref().is_none_or(|(value, _, _)| median > *value)
-            {
-                worst = Some((median, entry.sim, entry.settings.clone()));
-            }
-        }
-        let Some((_, sim, settings)) = worst else {
-            break;
-        };
-        relinearized.push((sim, settings.clone()));
-        let cache = LinearCache::new(&models[sim], plan, target, &settings, &subset, options.beta)?;
-        let descended = descend(
-            &cache,
-            plan,
-            &settings,
-            options,
-            &mut stats.linear_evaluations,
-        );
-        stats.linear_evaluations += 1;
-        let score = cache.score(plan, &descended);
-        pool.push(Entry {
-            sim,
-            settings: descended,
-            linear_score: score,
-        });
-        caches[sim] = Some(cache);
-        stats.relinearizations += 1;
-    }
-
-    let mut candidates: Vec<(usize, Settings)> = shortlist(&pool, options.full_rescore)
-        .into_iter()
-        .map(|entry| (entry.sim, entry.settings.clone()))
-        .collect();
-    for seed in seeds {
-        if !candidates
-            .iter()
-            .any(|(sim, settings)| *sim == seed.0 && settings == &seed.1)
-        {
-            candidates.push(seed);
-        }
-    }
     let full = target.full_subset();
-    let mut scored: Vec<(f64, Suggestion)> = Vec::with_capacity(candidates.len());
-    for (sim, settings) in candidates {
+    let mut scored: Vec<Suggestion> = Vec::with_capacity(candidates.len());
+    for (sim, values) in candidates {
         let Some(cache) = caches[sim].as_ref() else {
             continue;
         };
+        let settings = settings_at(plan, &values);
         let exact = exact_score(cache, target, plan, &full, &settings, options.beta)?;
         stats.exact_evaluations += 1;
         if !exact.rankable {
             continue;
         }
         let output = target.optional_output_context(&models[sim], &settings)?;
-        let suggestion = Suggestion {
+        scored.push(Suggestion {
             sim: models[sim].sim().clone(),
             settings,
             objective: exact.objective,
@@ -378,21 +232,472 @@ pub fn optimize(
             sigma_band: exact.band(),
             metric: target.metric(),
             output,
-        };
-        scored.push((suggestion.objective, suggestion));
+        });
     }
-    if scored.is_empty() {
+    ranked_outcome(scored, options, stats)
+}
+
+fn ranked_outcome(
+    mut scored: Vec<Suggestion>,
+    options: &MatchOptions,
+    stats: RunStats,
+) -> Result<MatchOutcome> {
+    scored.sort_by(|left, right| left.objective.total_cmp(&right.objective));
+    let Some(best) = scored.first() else {
         return Err(MatchError::NoRankableCandidate);
-    }
-    scored.sort_by(|left, right| left.0.total_cmp(&right.0));
+    };
+    let equivalent = scored[1..]
+        .iter()
+        .filter(|suggestion| {
+            (suggestion.median_delta_e - best.median_delta_e).abs() <= EQUIVALENCE_TOLERANCE_DE
+        })
+        .cloned()
+        .collect();
     scored.truncate(options.top_results.max(1));
     Ok(MatchOutcome {
-        results: scored
-            .into_iter()
-            .map(|(_, suggestion)| suggestion)
-            .collect(),
+        results: scored,
+        equivalent,
         stats,
     })
+}
+
+/// Scores `settings` on `model` exactly on every supported probe.
+///
+/// # Errors
+/// A realization failure, or [`MatchError::NoRankableCandidate`] when the covariance
+/// objective is unavailable at `settings`.
+pub fn evaluate(
+    model: &MatchModel,
+    target: &PreparedTarget<'_>,
+    plan: &Plan,
+    settings: &Settings,
+    options: &MatchOptions,
+) -> Result<Suggestion> {
+    let full = target.full_subset();
+    let cache = LinearCache::new(model, plan, target, &plan.default, &full, options.beta)?;
+    let exact = exact_score(&cache, target, plan, &full, settings, options.beta)?;
+    if !exact.rankable {
+        return Err(MatchError::NoRankableCandidate);
+    }
+    Ok(Suggestion {
+        sim: model.sim().clone(),
+        settings: settings.clone(),
+        objective: exact.objective,
+        median_delta_e: quantile(&exact.deltas, 0.5),
+        p95_delta_e: quantile(&exact.deltas, 0.95),
+        max_delta_e: exact.deltas.last().copied().unwrap_or(0.0),
+        sigma_band: exact.band(),
+        metric: target.metric(),
+        output: target.optional_output_context(model, settings)?,
+    })
+}
+
+fn push_unique(candidates: &mut Vec<(usize, Vec<usize>)>, sim: usize, values: Vec<usize>) {
+    if !candidates
+        .iter()
+        .any(|(other, existing)| *other == sim && *existing == values)
+    {
+        candidates.push((sim, values));
+    }
+}
+
+fn value_indices(plan: &Plan, settings: &Settings) -> Vec<usize> {
+    (0..plan.domains.len())
+        .map(|control| plan.value_index(control, settings))
+        .collect()
+}
+
+fn settings_at(plan: &Plan, values: &[usize]) -> Settings {
+    let mut settings = plan.default.clone();
+    for (control, value) in values.iter().enumerate() {
+        plan.set(control, *value, &mut settings);
+    }
+    settings
+}
+
+/// `[control][value]` support variance multiplier, as [`LinearCache::score`] applies it.
+fn inflation_table(plan: &Plan, model: &MatchModel) -> Vec<Vec<f64>> {
+    let support = &model.crm.support;
+    plan.domains
+        .iter()
+        .map(|domain| match support.observed(&domain.key) {
+            Some(control) => domain
+                .values
+                .iter()
+                .map(|value| support.value_inflation(control, value))
+                .collect(),
+            None => vec![1.0; domain.values.len()],
+        })
+        .collect()
+}
+
+struct GroupDescent<'a> {
+    cache: &'a LinearCache,
+    space: &'a SearchSpace,
+    inflation: &'a [Vec<f64>],
+    groups: &'a [Vec<usize>],
+}
+
+/// One group's combinations ranked on the linearized objective, best first.
+struct GroupRanking {
+    current: f64,
+    ranked: Vec<(f64, Vec<usize>)>,
+}
+
+impl GroupDescent<'_> {
+    /// The settings where no group improves, and each group's best `alternatives`
+    /// combinations other than its chosen one there.
+    fn run(
+        &self,
+        start: &[usize],
+        alternatives: usize,
+        evaluations: &mut usize,
+    ) -> (Vec<usize>, Vec<Vec<usize>>) {
+        let mut values = start.to_vec();
+        let rankings = loop {
+            let mut improved = false;
+            let mut rankings = Vec::with_capacity(self.groups.len());
+            for group in self.groups {
+                let ranking = self.rank(group, &values, alternatives + 1, evaluations);
+                if let Some((score, combination)) = ranking.ranked.first()
+                    && score + 1e-12 < ranking.current
+                {
+                    for (member, value) in group.iter().zip(combination) {
+                        values[*member] = *value;
+                    }
+                    improved = true;
+                }
+                rankings.push(ranking);
+            }
+            if !improved {
+                break rankings;
+            }
+        };
+        let mut runners_up = Vec::new();
+        for (group, ranking) in self.groups.iter().zip(rankings) {
+            for (_, combination) in ranking
+                .ranked
+                .into_iter()
+                .filter(|(_, combination)| {
+                    group
+                        .iter()
+                        .zip(combination)
+                        .any(|(member, value)| values[*member] != *value)
+                })
+                .take(alternatives)
+            {
+                let mut alternative = values.clone();
+                for (member, value) in group.iter().zip(combination) {
+                    alternative[*member] = value;
+                }
+                runners_up.push(alternative);
+            }
+        }
+        (values, runners_up)
+    }
+
+    /// Scores every assessed combination of `group` with the other controls at `values`.
+    /// Each score is summed from per-value and per-pair probe sums of the members'
+    /// contributions.
+    fn rank(
+        &self,
+        group: &[usize],
+        values: &[usize],
+        keep: usize,
+        evaluations: &mut usize,
+    ) -> GroupRanking {
+        let cache = self.cache;
+        let probes = cache.weights.len();
+        let mut residual = vec![[0.0_f64; 3]; probes];
+        for (probe, slot) in residual.iter_mut().enumerate() {
+            for channel in 0..3 {
+                slot[channel] = cache.target[probe][channel] - cache.output[probe][channel];
+            }
+            for (control, value) in values.iter().enumerate() {
+                if group.contains(&control) {
+                    continue;
+                }
+                let contribution = cache.contributions[probe][control][*value];
+                for channel in 0..3 {
+                    slot[channel] -= contribution[channel];
+                }
+            }
+        }
+        let mut constant = 0.0_f64;
+        for (probe, slot) in residual.iter().enumerate() {
+            constant += cache.weights[probe] * dot(*slot, *slot);
+        }
+        let mut trace_rest = 0.0_f64;
+        let mut inflation_rest = 1.0_f64;
+        for (control, value) in values.iter().enumerate() {
+            if group.contains(&control) {
+                continue;
+            }
+            trace_rest += self.trace_sum(control, *value);
+            inflation_rest = inflation_rest.max(self.inflation[control][*value]);
+        }
+
+        let candidates: Vec<&[usize]> = group
+            .iter()
+            .map(|control| self.space.values(*control))
+            .collect();
+        let mut linear: Vec<Vec<f64>> = Vec::with_capacity(group.len());
+        let mut traces: Vec<Vec<f64>> = Vec::with_capacity(group.len());
+        for (member, control) in group.iter().enumerate() {
+            let mut row = Vec::with_capacity(candidates[member].len());
+            let mut trace_row = Vec::with_capacity(candidates[member].len());
+            for value in candidates[member] {
+                let mut sum = 0.0_f64;
+                for (probe, slot) in residual.iter().enumerate() {
+                    let contribution = cache.contributions[probe][*control][*value];
+                    sum += cache.weights[probe]
+                        * (dot(contribution, contribution) - 2.0 * dot(*slot, contribution));
+                }
+                row.push(sum);
+                trace_row.push(self.trace_sum(*control, *value));
+            }
+            linear.push(row);
+            traces.push(trace_row);
+        }
+        let mut pairs: Vec<(usize, usize, Vec<f64>)> = Vec::new();
+        for left in 0..group.len() {
+            for right in left + 1..group.len() {
+                let width = candidates[right].len();
+                let mut table = vec![0.0_f64; candidates[left].len() * width];
+                for (i, left_value) in candidates[left].iter().enumerate() {
+                    for (j, right_value) in candidates[right].iter().enumerate() {
+                        let mut sum = 0.0_f64;
+                        for probe in 0..probes {
+                            sum += cache.weights[probe]
+                                * dot(
+                                    cache.contributions[probe][group[left]][*left_value],
+                                    cache.contributions[probe][group[right]][*right_value],
+                                );
+                        }
+                        table[i * width + j] = 2.0 * sum;
+                    }
+                }
+                pairs.push((left, right, table));
+            }
+        }
+        let score = |positions: &[usize]| {
+            let mut total = constant;
+            let mut trace = trace_rest;
+            let mut inflation = inflation_rest;
+            for (member, position) in positions.iter().enumerate() {
+                total += linear[member][*position];
+                trace += traces[member][*position];
+                inflation =
+                    inflation.max(self.inflation[group[member]][candidates[member][*position]]);
+            }
+            for (left, right, table) in &pairs {
+                total += table[positions[*left] * candidates[*right].len() + positions[*right]];
+            }
+            total + cache.beta * inflation * trace
+        };
+
+        let current_positions: Vec<usize> = group
+            .iter()
+            .enumerate()
+            .map(|(member, control)| {
+                candidates[member]
+                    .iter()
+                    .position(|value| *value == values[*control])
+                    .unwrap_or(0)
+            })
+            .collect();
+        let current = score(&current_positions);
+        let mut ranked: Vec<(f64, Vec<usize>)> = Vec::with_capacity(keep + 1);
+        let mut positions = vec![0_usize; group.len()];
+        loop {
+            *evaluations += 1;
+            let value = score(&positions);
+            if ranked.len() < keep || ranked.last().is_some_and(|(worst, _)| value < *worst) {
+                let combination = positions
+                    .iter()
+                    .enumerate()
+                    .map(|(member, position)| candidates[member][*position])
+                    .collect();
+                let slot = ranked.partition_point(|(other, _)| *other <= value);
+                ranked.insert(slot, (value, combination));
+                ranked.truncate(keep);
+            }
+            let mut member = 0;
+            loop {
+                if member == group.len() {
+                    return GroupRanking { current, ranked };
+                }
+                positions[member] += 1;
+                if positions[member] < candidates[member].len() {
+                    break;
+                }
+                positions[member] = 0;
+                member += 1;
+            }
+        }
+    }
+
+    fn trace_sum(&self, control: usize, value: usize) -> f64 {
+        let cache = self.cache;
+        let mut sum = 0.0_f64;
+        for (probe, weight) in cache.covariance_weights.iter().enumerate() {
+            sum += weight * cache.covariance[probe][control][value];
+        }
+        sum
+    }
+}
+
+/// Best-improvement descent on the exact objective over moves of one or two members of a
+/// group by one position in their assessed values. Returns the end point and its `keep`
+/// best-scoring neighbors.
+#[expect(clippy::too_many_arguments)]
+fn exact_polish(
+    cache: &LinearCache,
+    plan: &Plan,
+    space: &SearchSpace,
+    groups: &[Vec<usize>],
+    target: &PreparedTarget<'_>,
+    subset: &ProbeSubset,
+    start: &[usize],
+    keep: usize,
+    evaluations: &mut usize,
+) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
+    let mut scratch = cache.scratch()?;
+    let mut current = start.to_vec();
+    *evaluations += 1;
+    let Some(mut current_score) =
+        exact_objective(cache, plan, target, subset, &current, &mut scratch)?
+    else {
+        return Ok((current, Vec::new()));
+    };
+    let step = |values: &mut Vec<usize>, control: usize, direction: isize| -> bool {
+        let candidates = space.values(control);
+        let Some(position) = candidates
+            .iter()
+            .position(|value| *value == values[control])
+        else {
+            return false;
+        };
+        match position.checked_add_signed(direction) {
+            Some(next) if next < candidates.len() => {
+                values[control] = candidates[next];
+                true
+            }
+            _ => false,
+        }
+    };
+    loop {
+        let mut moves: Vec<Vec<usize>> = Vec::new();
+        for group in groups {
+            for (slot, &first) in group.iter().enumerate() {
+                for first_direction in [-1, 1] {
+                    let mut single = current.clone();
+                    if !step(&mut single, first, first_direction) {
+                        continue;
+                    }
+                    for &second in &group[slot + 1..] {
+                        for second_direction in [-1, 1] {
+                            let mut pair = single.clone();
+                            if step(&mut pair, second, second_direction) {
+                                moves.push(pair);
+                            }
+                        }
+                    }
+                    moves.push(single);
+                }
+            }
+        }
+        let mut neighbors: Vec<(f64, Vec<usize>)> = Vec::with_capacity(moves.len());
+        for candidate in moves {
+            *evaluations += 1;
+            if let Some(score) =
+                exact_objective(cache, plan, target, subset, &candidate, &mut scratch)?
+            {
+                neighbors.push((score, candidate));
+            }
+        }
+        neighbors.sort_by(|left, right| left.0.total_cmp(&right.0));
+        match neighbors.first() {
+            Some((score, _)) if score + 1e-12 < current_score => {
+                let (score, candidate) = neighbors.swap_remove(0);
+                current_score = score;
+                current = candidate;
+            }
+            _ => {
+                neighbors.truncate(keep);
+                return Ok((
+                    current,
+                    neighbors.into_iter().map(|(_, values)| values).collect(),
+                ));
+            }
+        }
+    }
+}
+
+fn exact_objective(
+    cache: &LinearCache,
+    plan: &Plan,
+    target: &PreparedTarget<'_>,
+    subset: &ProbeSubset,
+    values: &[usize],
+    scratch: &mut crate::linear::RealizationScratch,
+) -> Result<Option<f64>> {
+    let settings = settings_at(plan, values);
+    if cache.model.groups.is_empty() {
+        let (gains, exposure) = cache.realize_into(plan, &settings, scratch)?;
+        let mut total = 0.0_f64;
+        for (slot, index) in subset.indices.iter().enumerate() {
+            let probe = &target.probes.probes[*index];
+            let pre = scratch
+                .look
+                .eval(cache.input_xyz(probe.xyz, gains, exposure));
+            let prediction = match cache.metric {
+                ScoringMetric::LegacyPreClipV1 => pre,
+                ScoringMetric::RenderedPostClipV1 => {
+                    cache.model.output_pin_for_look(&scratch.look).render(pre)
+                }
+            };
+            let expected = target.target[*index];
+            let delta = [
+                prediction.j - expected.j,
+                prediction.a - expected.a,
+                prediction.b - expected.b,
+            ];
+            total += subset.weights[slot]
+                * (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+        }
+        return Ok(Some(total));
+    }
+    let realization = cache.realization(plan, &settings)?;
+    let mut total = 0.0_f64;
+    for (slot, index) in subset.indices.iter().enumerate() {
+        let probe = &target.probes.probes[*index];
+        let prediction = cache.scored_ucs(&realization, probe.xyz);
+        let expected = target.target[*index];
+        let delta = [
+            prediction.j - expected.j,
+            prediction.a - expected.a,
+            prediction.b - expected.b,
+        ];
+        let squared = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+        let Some(trace) = crate::covariance::trace_with(
+            &cache.model,
+            &realization,
+            &settings,
+            cache.metric,
+            probe.xyz,
+        )?
+        else {
+            return Ok(None);
+        };
+        total +=
+            subset.weights[slot] * squared + cache.beta * subset.covariance_weights[slot] * trace;
+    }
+    Ok(Some(total))
+}
+
+fn dot(left: [f64; 3], right: [f64; 3]) -> f64 {
+    left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
 fn affects(plan: &Plan, control: usize, affect: Affects) -> bool {
@@ -431,7 +736,7 @@ pub fn optimize_scoped(
         exact_evaluations: evaluations,
         ..RunStats::default()
     };
-    let mut scored: Vec<(f64, Suggestion)> = Vec::with_capacity(evaluations);
+    let mut scored: Vec<Suggestion> = Vec::with_capacity(evaluations);
     for model in models {
         let Some(domain) = domains.get(model.sim()) else {
             continue;
@@ -444,7 +749,7 @@ pub fn optimize_scoped(
                 continue;
             }
             let output = target.optional_output_context(model, settings)?;
-            let suggestion = Suggestion {
+            scored.push(Suggestion {
                 sim: model.sim().clone(),
                 settings: settings.clone(),
                 objective: exact.objective,
@@ -454,22 +759,10 @@ pub fn optimize_scoped(
                 sigma_band: exact.band(),
                 metric: target.metric(),
                 output,
-            };
-            scored.push((suggestion.objective, suggestion));
+            });
         }
     }
-    if scored.is_empty() {
-        return Err(MatchError::NoRankableCandidate);
-    }
-    scored.sort_by(|left, right| left.0.total_cmp(&right.0));
-    scored.truncate(options.top_results.max(1));
-    Ok(MatchOutcome {
-        results: scored
-            .into_iter()
-            .map(|(_, suggestion)| suggestion)
-            .collect(),
-        stats,
-    })
+    ranked_outcome(scored, options, stats)
 }
 
 fn exact_probe_score(
@@ -497,10 +790,11 @@ fn exact_probe_score(
 }
 
 /// The prune stage of docs/04 §3 step 1: every sim at its defaults, with the
-/// best exposure and white-balance values found by 1-D sweeps on a coarse subset.
+/// best assessed exposure and white-balance values found by 1-D sweeps on a coarse subset.
 fn prune_sim(
     model: &MatchModel,
     plan: &Plan,
+    space: &SearchSpace,
     target: &PreparedTarget<'_>,
     subset: &ProbeSubset,
     coarse: &ProbeSubset,
@@ -514,7 +808,7 @@ fn prune_sim(
         let mut best_value = plan.value_index(control, &settings);
         stats.exact_evaluations += 1;
         let mut best_score = exact_probe_score(model, target, &settings, coarse)?;
-        for value in 0..plan.domains[control].values.len() {
+        for &value in space.values(control) {
             if value == best_value {
                 continue;
             }
@@ -530,187 +824,6 @@ fn prune_sim(
     }
     stats.exact_evaluations += 1;
     exact_probe_score(model, target, &settings, subset)
-}
-
-fn sweep(
-    cache: &LinearCache,
-    plan: &Plan,
-    settings: &mut Settings,
-    control: usize,
-    evaluations: &mut usize,
-) {
-    let current = plan.value_index(control, settings);
-    let mut best_value = current;
-    let mut best_score = {
-        *evaluations += 1;
-        cache.score(plan, settings)
-    };
-    for value in 0..plan.domains[control].values.len() {
-        if value == current {
-            continue;
-        }
-        let candidate = plan.candidate(settings, control, value);
-        *evaluations += 1;
-        let score = cache.score(plan, &candidate);
-        if score < best_score {
-            best_score = score;
-            best_value = value;
-        }
-    }
-    plan.set(control, best_value, settings);
-}
-
-fn random_settings(plan: &Plan, rng: &mut ChaCha12Rng) -> Settings {
-    let mut settings = plan.default.clone();
-    for control in plan.stage_controls() {
-        let size = plan.domains[control].values.len();
-        if size > 1 && !rng.next_u32().is_multiple_of(4) {
-            let value = (rng.next_u32() as usize) % size;
-            plan.set(control, value, &mut settings);
-        }
-    }
-    settings
-}
-
-fn greedy_residual(cache: &LinearCache, plan: &Plan, start: &Settings) -> Settings {
-    let mut current = start.clone();
-    let mut unlocked: Vec<usize> = plan.plan_controls.clone();
-    loop {
-        let predicted = cache.predicted_output(plan, &current);
-        let mut current_score = 0.0_f64;
-        for (probe, prediction) in predicted.iter().enumerate() {
-            let mut delta = [0.0_f64; 3];
-            for (channel, value) in delta.iter_mut().enumerate() {
-                *value = cache.target[probe][channel] - prediction[channel];
-            }
-            current_score += cache.weights[probe]
-                * (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
-        }
-        let mut best: Option<(f64, usize, usize)> = None;
-        for &control in &unlocked {
-            let current_value = plan.value_index(control, &current);
-            for value in 0..plan.domains[control].values.len() {
-                if value == current_value {
-                    continue;
-                }
-                let mut score = 0.0_f64;
-                for (probe, prediction) in predicted.iter().enumerate() {
-                    let old = cache.contributions[probe][control][current_value];
-                    let new = cache.contributions[probe][control][value];
-                    let mut delta = [0.0_f64; 3];
-                    for (channel, value) in delta.iter_mut().enumerate() {
-                        let updated = prediction[channel] - old[channel] + new[channel];
-                        *value = cache.target[probe][channel] - updated;
-                    }
-                    score += cache.weights[probe]
-                        * (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
-                }
-                if best.is_none_or(|(value, _, _)| score < value) {
-                    best = Some((score, control, value));
-                }
-            }
-        }
-        let Some((score, control, value)) = best else {
-            break;
-        };
-        if score + 1e-12 >= current_score {
-            break;
-        }
-        plan.set(control, value, &mut current);
-        unlocked.retain(|entry| *entry != control);
-        if unlocked.is_empty() {
-            break;
-        }
-    }
-    current
-}
-
-fn beam_descend(
-    cache: &LinearCache,
-    plan: &Plan,
-    start: &Settings,
-    options: &MatchOptions,
-    evaluations: &mut usize,
-) -> Vec<(f64, Settings)> {
-    let width = options.beam.max(1);
-    let mut beam = vec![(
-        {
-            *evaluations += 1;
-            cache.score(plan, start)
-        },
-        start.clone(),
-    )];
-    for stage in &plan.stages {
-        for _ in 0..options.coordinate_passes {
-            let mut progressed = false;
-            for &control in stage {
-                let mut next: Vec<(f64, Settings)> = Vec::new();
-                for (_, base) in &beam {
-                    for value in 0..plan.domains[control].values.len() {
-                        let candidate = plan.candidate(base, control, value);
-                        *evaluations += 1;
-                        next.push((cache.score(plan, &candidate), candidate));
-                    }
-                }
-                next.sort_by(|left, right| left.0.total_cmp(&right.0));
-                next.dedup_by(|left, right| left.1 == right.1);
-                next.truncate(width);
-                if next.first().map(|entry| entry.0) < beam.first().map(|entry| entry.0) {
-                    progressed = true;
-                }
-                beam = next;
-            }
-            if !progressed {
-                break;
-            }
-        }
-    }
-    beam
-}
-
-fn descend(
-    cache: &LinearCache,
-    plan: &Plan,
-    start: &Settings,
-    options: &MatchOptions,
-    evaluations: &mut usize,
-) -> Settings {
-    let mut current = start.clone();
-    let mut current_score = {
-        *evaluations += 1;
-        cache.score(plan, &current)
-    };
-    for stage in &plan.stages {
-        for _ in 0..options.coordinate_passes {
-            let mut improved = false;
-            for &control in stage {
-                let current_value = plan.value_index(control, &current);
-                let mut best_value = current_value;
-                let mut best_score = current_score;
-                for value in 0..plan.domains[control].values.len() {
-                    if value == current_value {
-                        continue;
-                    }
-                    let candidate = plan.candidate(&current, control, value);
-                    *evaluations += 1;
-                    let score = cache.score(plan, &candidate);
-                    if score + 1e-12 < best_score {
-                        best_score = score;
-                        best_value = value;
-                    }
-                }
-                if best_value != current_value {
-                    plan.set(control, best_value, &mut current);
-                    current_score = best_score;
-                    improved = true;
-                }
-            }
-            if !improved {
-                break;
-            }
-        }
-    }
-    current
 }
 
 fn coarse_subset(target: &PreparedTarget<'_>, count: usize) -> ProbeSubset {
@@ -736,201 +849,10 @@ fn coarse_subset(target: &PreparedTarget<'_>, count: usize) -> ProbeSubset {
     }
 }
 
-fn exact_objective(
-    cache: &LinearCache,
-    plan: &Plan,
-    target: &PreparedTarget<'_>,
-    subset: &ProbeSubset,
-    settings: &Settings,
-    beta: f64,
-    scratch: &mut crate::linear::RealizationScratch,
-) -> Result<Option<f64>> {
-    if cache.model.groups.is_empty() {
-        let (gains, exposure) = cache.realize_into(plan, settings, scratch)?;
-        let mut total = 0.0_f64;
-        for (slot, index) in subset.indices.iter().enumerate() {
-            let probe = &target.probes.probes[*index];
-            let input = cache.input_xyz(probe.xyz, gains, exposure);
-            let pre = scratch.look.eval(input);
-            let prediction = match cache.metric {
-                ScoringMetric::LegacyPreClipV1 => pre,
-                ScoringMetric::RenderedPostClipV1 => {
-                    cache.model.output_pin_for_look(&scratch.look).render(pre)
-                }
-            };
-            let expected = target.target[*index];
-            let delta = [
-                prediction.j - expected.j,
-                prediction.a - expected.a,
-                prediction.b - expected.b,
-            ];
-            total += subset.weights[slot]
-                * (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
-        }
-        return Ok(Some(total));
-    }
-    let realization = cache.realization(plan, settings)?;
-    let mut total = 0.0_f64;
-    for (slot, index) in subset.indices.iter().enumerate() {
-        let probe = &target.probes.probes[*index];
-        let prediction = cache
-            .model
-            .scored_ucs(cache.metric, &realization, probe.xyz);
-        let expected = target.target[*index];
-        let delta = [
-            prediction.j - expected.j,
-            prediction.a - expected.a,
-            prediction.b - expected.b,
-        ];
-        let squared = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
-        let trace = crate::covariance::trace_with(
-            &cache.model,
-            &realization,
-            settings,
-            cache.metric,
-            probe.xyz,
-        )?;
-        let Some(trace) = trace else {
-            return Ok(None);
-        };
-        total += subset.weights[slot] * squared + beta * subset.covariance_weights[slot] * trace;
-    }
-    Ok(Some(total))
-}
-
-fn exact_descend(
-    cache: &LinearCache,
-    plan: &Plan,
-    target: &PreparedTarget<'_>,
-    subset: &ProbeSubset,
-    start: &Settings,
-    options: &MatchOptions,
-    evaluations: &mut usize,
-) -> Result<Option<Settings>> {
-    let mut scratch = cache.scratch()?;
-    let mut current = start.clone();
-    let Some(mut current_score) = ({
-        *evaluations += 1;
-        exact_objective(
-            cache,
-            plan,
-            target,
-            subset,
-            &current,
-            options.beta,
-            &mut scratch,
-        )?
-    }) else {
-        return Ok(None);
-    };
-    for stage in &plan.stages {
-        for _ in 0..options.coordinate_passes.min(1) {
-            let mut improved = false;
-            for &control in stage {
-                let current_value = plan.value_index(control, &current);
-                let mut best_value = current_value;
-                let mut best_score = current_score;
-                for value in 0..plan.domains[control].values.len() {
-                    if value == current_value {
-                        continue;
-                    }
-                    let candidate = plan.candidate(&current, control, value);
-                    *evaluations += 1;
-                    let Some(score) = exact_objective(
-                        cache,
-                        plan,
-                        target,
-                        subset,
-                        &candidate,
-                        options.beta,
-                        &mut scratch,
-                    )?
-                    else {
-                        continue;
-                    };
-                    if score + 1e-12 < best_score {
-                        best_score = score;
-                        best_value = value;
-                    }
-                }
-                if best_value != current_value {
-                    plan.set(control, best_value, &mut current);
-                    current_score = best_score;
-                    improved = true;
-                }
-            }
-            if !improved {
-                break;
-            }
-        }
-    }
-    Ok(Some(current))
-}
-
-fn mutate(
-    plan: &Plan,
-    settings: &Settings,
-    rng: &mut ChaCha12Rng,
-    round: usize,
-    attempt: usize,
-) -> Settings {
-    let mut controls: Vec<usize> = plan
-        .stage_controls()
-        .filter(|control| plan.domains[*control].values.len() > 1)
-        .collect();
-    for index in (1..controls.len()).rev() {
-        let swap = (rng.next_u32() as usize) % (index + 1);
-        controls.swap(index, swap);
-    }
-    let count = 2 + ((rng.next_u32() as usize + round + attempt) % 2);
-    let mut out = settings.clone();
-    for &control in controls.iter().take(count.min(controls.len())) {
-        let current = plan.value_index(control, &out);
-        let size = plan.domains[control].values.len();
-        let magnitude = 1 + (rng.next_u32() as usize % 2);
-        let sign = if rng.next_u32() & 1 == 0 { 1 } else { -1 };
-        let target = current as isize + sign * magnitude as isize;
-        let target = target.clamp(0, size as isize - 1) as usize;
-        let target = if target == current {
-            if sign > 0 {
-                current.saturating_sub(magnitude)
-            } else {
-                (current + magnitude).min(size - 1)
-            }
-        } else {
-            target
-        };
-        plan.set(control, target, &mut out);
-    }
-    out
-}
-
-fn shortlist(pool: &[Entry], count: usize) -> Vec<&Entry> {
-    let mut sorted: Vec<&Entry> = pool.iter().collect();
-    sorted.sort_by(|left, right| left.linear_score.total_cmp(&right.linear_score));
-    let mut seen: Vec<(usize, &Settings)> = Vec::new();
-    let mut out = Vec::with_capacity(count);
-    for entry in sorted {
-        if seen
-            .iter()
-            .any(|(sim, settings)| *sim == entry.sim && *settings == &entry.settings)
-        {
-            continue;
-        }
-        seen.push((entry.sim, &entry.settings));
-        out.push(entry);
-        if out.len() == count {
-            break;
-        }
-    }
-    out
-}
-
 struct ExactScore {
     objective: f64,
     rankable: bool,
     deltas: Vec<f64>,
-    predictions: Vec<[f64; 3]>,
     traces: Vec<Option<f64>>,
 }
 
@@ -960,7 +882,6 @@ fn exact_score(
     let mut scratch = cache.scratch()?;
     let mut objective = 0.0_f64;
     let mut deltas = Vec::with_capacity(subset.indices.len());
-    let mut predictions = Vec::with_capacity(subset.indices.len());
     let mut traces = Vec::with_capacity(subset.indices.len());
     let use_scratch = cache.model.groups.is_empty();
     let realization = if use_scratch {
@@ -1011,7 +932,6 @@ fn exact_score(
             objective += beta * subset.covariance_weights[slot] * trace;
         }
         deltas.push(delta_e);
-        predictions.push(prediction.to_array());
         traces.push(trace);
     }
     deltas.sort_by(f64::total_cmp);
@@ -1020,33 +940,8 @@ fn exact_score(
         objective,
         rankable,
         deltas,
-        predictions,
         traces,
     })
-}
-
-fn median_prediction_difference(
-    linear: &[[f64; 3]],
-    retained: &[usize],
-    subset: &ProbeSubset,
-    exact: &[[f64; 3]],
-) -> f64 {
-    let mut differences: Vec<f64> = Vec::with_capacity(linear.len());
-    let mut position = 0;
-    for (slot, &index) in retained.iter().enumerate() {
-        while position < subset.indices.len() && subset.indices[position] != index {
-            position += 1;
-        }
-        if position >= subset.indices.len() || subset.indices[position] != index {
-            continue;
-        }
-        let a = linear[slot];
-        let b = exact[position];
-        let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-        differences.push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt());
-    }
-    differences.sort_by(f64::total_cmp);
-    quantile(&differences, 0.5)
 }
 
 pub(crate) fn quantile(sorted: &[f64], q: f64) -> f64 {

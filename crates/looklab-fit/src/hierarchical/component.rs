@@ -24,6 +24,7 @@ use crate::fit::{
     SolveFailure, look_penalty_entries, residual_prior_entries, response_penalty_entries,
 };
 use crate::layout::Layout;
+use crate::observation::SigmaSample;
 use crate::predict::{ColumnMap, ImageCtx, Jac, ToneClamp, evaluate_sample};
 use crate::problem::Problem;
 use crate::row_cache::{DERIVATIVE_CACHE_BYTES, DerivativeBudget, RowCache};
@@ -34,10 +35,13 @@ mod row_groups;
 mod row_source;
 
 use super::{
-    BodyData, BodyState, ComponentGauge, ExposureModeId, FamilyFirmwareId, FirmwareId, HierImage,
-    HierInput, HierOptions, RealizationState, WbModeClass, contributor_index, firmware_look,
-    tone_slopes,
+    BodyState, ComponentGauge, ExposureModeId, FamilyFirmwareId, FirmwareId, HierImage, HierInput,
+    HierOptions, RealizationState, WbModeClass, contributor_index, firmware_look,
 };
+
+/// Prior stiffness, relative to the coordinate's curvature scale, that holds a coordinate
+/// on its bound in the factorization the certificate and the preconditioner use.
+const HOLD_STIFFNESS: f64 = 1e12;
 
 struct FamilyBlock {
     id: LookId,
@@ -60,20 +64,26 @@ struct BodyBlock {
     active_images: usize,
 }
 
+struct BodyAnchor {
+    transform: looklab_body::InputTransform,
+    charts: Vec<looklab_body::ChartSession>,
+}
+
 struct RealizationBlock {
     body: usize,
     family: usize,
     state_index: usize,
     problem: Problem,
-    /// Recipe-only rows, evaluated for feasibility and never for cost.
-    recipe: Option<Problem>,
-    recipe_tags: Vec<HierImage>,
-    recipe_nuisances: Vec<[f64; 3]>,
     /// Active native images, parallel to `problem.images`.
     tags: Vec<HierImage>,
     active: Vec<usize>,
     clip: usize,
     response: Vec<usize>,
+    /// Per response coordinate, the joint `β_k` its tone feature moves. Such a coordinate
+    /// holds the realized increment `s = β_k + D`, box-bounded at `s ≥ 0` (docs/02 §4.1).
+    response_beta: Vec<Option<usize>>,
+    /// Control response the `response` coordinates parameterize.
+    template: Option<looklab_model::realization::ControlResponseModel>,
     image: Vec<[usize; 3]>,
     /// Global image slot of each active image in the reduced solve.
     image_slot: Vec<usize>,
@@ -125,7 +135,7 @@ pub(super) struct ComponentDefinition {
     bodies: Vec<BodyBlock>,
     /// Input body index of each component body.
     body_index: Vec<usize>,
-    body_data: Vec<BodyData>,
+    body_data: Vec<BodyAnchor>,
     realizations: Vec<RealizationBlock>,
     gauge: Option<GaugePrior>,
     contributors: Vec<super::ContributorId>,
@@ -136,17 +146,26 @@ pub(super) struct ComponentDefinition {
     /// Disjoint namespace for body and image columns handed to `evaluate_sample`.
     column_offset: usize,
     raw_len: usize,
-    /// Joint coordinates the recipe rows read; every other coordinate is an image nuisance.
-    recipe_slots: Vec<usize>,
+    /// Ascending joint indices of the free realization clip coordinates.
+    clip_joints: Vec<usize>,
+    /// Box bound of each joint coordinate: the realization clips and the family tone
+    /// increments.
+    joint_bounds: Vec<Option<crate::layout::Bound>>,
 }
 
 pub(super) struct ComponentProblem {
     definition: Arc<ComponentDefinition>,
     sigma: Vec<f64>,
     theta: Vec<f64>,
-    /// Set when the last sweep found every recipe row feasible at its `theta`.
-    recipe_checked: std::cell::Cell<bool>,
     cache_budget: std::sync::LazyLock<Arc<DerivativeBudget>>,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct FamilyEndpointState<'a> {
+    pub(super) id: &'a LookId,
+    pub(super) lambdas: StageLambdas,
+    pub(super) residual_free: &'a [bool],
+    pub(super) layout: crate::fit::endpoint::LayoutIdentity,
 }
 
 impl std::ops::Deref for ComponentProblem {
@@ -161,6 +180,8 @@ pub(super) struct RowCurvature {
     pub(super) curvature: crate::predict::SampleCurvature,
     pub(super) raw_to_joint: Vec<(u32, u32)>,
     pub(super) firmware_raw: Vec<(u32, u32)>,
+    /// `(raw D column, joint β_k)`: `D = s − β_k` for a response coordinate held as `s`.
+    pub(super) negated_raw: Vec<(u32, u32)>,
 }
 
 /// `(joint column, ∂p/∂θ, Jᵀr, ∂axis/∂θ)` of one retained column.
@@ -168,6 +189,11 @@ type Mapped = (u32, [f64; 3], f64, [f64; DOMAIN_AXES]);
 
 /// `weight · P_gn` of one sample.
 type PenaltyGn = [[f64; DOMAIN_AXES]; DOMAIN_AXES];
+
+/// Receives each retained row, its curvature and, from concurrent evaluation, its
+/// preconditioner-group contributions.
+type RowVisitor<'a> =
+    dyn FnMut(JointRow, Option<RowCurvature>, Option<row_groups::GroupContributions>) + 'a;
 
 /// Owned summary of one canonical native sample. The visit passes the borrowed
 /// mapped-column scratch and penalty Gauss-Newton matrix alongside it.
@@ -182,6 +208,8 @@ struct NativeRow {
     squared: f64,
     contributor: usize,
     variance: f64,
+    /// Slab term value and σ sample; `None` for a point observation.
+    slab: Option<(f64, crate::observation::SlabSigma)>,
     penalty_value: f64,
     penalty_gradient: [f64; DOMAIN_AXES],
     curvature: Option<RowCurvature>,
@@ -263,13 +291,8 @@ pub(super) struct FrozenRows {
 }
 
 impl FrozenRows {
-    /// Number of native samples; recipe feasibility rows are excluded.
     pub(super) fn sample_count(&self) -> usize {
-        self.definition
-            .realizations
-            .iter()
-            .map(|block| block.problem.samples.len())
-            .sum()
+        self.definition.sample_count()
     }
 
     /// Width of the raw per-sample derivative buffer.
@@ -277,34 +300,120 @@ impl FrozenRows {
         self.definition.raw_len
     }
 
-    /// Regenerates a canonical suffix and stops at the first callback failure.
+    /// Regenerates a canonical suffix and stops at the first callback failure. Concurrent
+    /// regeneration hands rows to `visitor` in the same order.
     pub(super) fn try_visit_from(
         &self,
         start: usize,
         curvature: bool,
         visitor: &mut dyn FnMut(EvaluatedRow) -> Option<()>,
     ) -> Option<()> {
-        self.definition.visit_native(
+        let definition = &*self.definition;
+        let rows = start..self.sample_count();
+        if self.concurrent(rows.len()) {
+            let produce = |range: core::ops::Range<usize>| {
+                let mut evaluated = Vec::with_capacity(range.len());
+                let complete = definition
+                    .visit_native(
+                        &self.theta,
+                        &self.sigma,
+                        range,
+                        curvature,
+                        &mut |m, p, r| {
+                            evaluated.push(r.into_evaluated(m, p));
+                            Some(())
+                        },
+                    )
+                    .is_some();
+                (evaluated, complete)
+            };
+            return super::concurrency::ordered_chunks(
+                definition.options.threads,
+                rows,
+                &produce,
+                &mut |(evaluated, complete)| {
+                    for row in evaluated {
+                        visitor(row)?;
+                    }
+                    complete.then_some(())
+                },
+            );
+        }
+        definition.visit_native(
             &self.theta,
             &self.sigma,
-            start,
+            rows,
             curvature,
             &mut |mapped, penalty_gn, row| visitor(row.into_evaluated(mapped, penalty_gn)),
+        )
+    }
+
+    /// Whether a regeneration of `rows` rows runs on worker threads.
+    pub(super) fn concurrent(&self, rows: usize) -> bool {
+        super::concurrency::concurrent_rows(self.definition.options.threads, rows)
+    }
+
+    /// Regenerates rows from `start` and maps each with `map` on worker threads, each chunk with
+    /// its own `scratch()`, then hands the results to `visitor` in row order. `map` returning
+    /// `None` fails the visit at that row. Callers check [`Self::concurrent`] first.
+    pub(super) fn try_map_from<S, T: Send>(
+        &self,
+        start: usize,
+        curvature: bool,
+        scratch: &(dyn Fn() -> S + Sync),
+        map: &(dyn Fn(&mut S, EvaluatedRow) -> Option<T> + Sync),
+        visitor: &mut dyn FnMut(T) -> Option<()>,
+    ) -> Option<()> {
+        let definition = &*self.definition;
+        let produce = |range: core::ops::Range<usize>| {
+            let mut state = scratch();
+            let mut mapped_rows = Vec::with_capacity(range.len());
+            let complete = definition
+                .visit_native(
+                    &self.theta,
+                    &self.sigma,
+                    range,
+                    curvature,
+                    &mut |m, p, r| {
+                        mapped_rows.push(map(&mut state, r.into_evaluated(m, p))?);
+                        Some(())
+                    },
+                )
+                .is_some();
+            (mapped_rows, complete)
+        };
+        super::concurrency::ordered_chunks(
+            definition.options.threads,
+            start..self.sample_count(),
+            &produce,
+            &mut |(mapped_rows, complete)| {
+                for value in mapped_rows {
+                    visitor(value)?;
+                }
+                complete.then_some(())
+            },
         )
     }
 }
 
 impl ComponentDefinition {
+    fn sample_count(&self) -> usize {
+        self.realizations
+            .iter()
+            .map(|block| block.problem.samples.len())
+            .sum()
+    }
+
     /// Core native evaluator: borrows the definition and the `theta`/`sigma`
     /// arrays, reuses one mapped-column scratch buffer, and hands each evaluated
-    /// sample to `visitor` without retaining a row. Rows before `start` are
-    /// skipped without regeneration; whole realizations that precede `start` are
-    /// skipped before any look or image context is built.
+    /// sample in canonical `rows` to `visitor` without retaining a row. Whole
+    /// realizations outside `rows` are skipped before any look or image context
+    /// is built.
     fn visit_native<F>(
         &self,
         theta: &[f64],
         sigma: &[f64],
-        start: usize,
+        rows: core::ops::Range<usize>,
         curvature: bool,
         visitor: &mut F,
     ) -> Option<()>
@@ -313,10 +422,13 @@ impl ComponentDefinition {
     {
         let mut base = 0usize;
         for block in &self.realizations {
+            if base >= rows.end {
+                break;
+            }
             let count = block.problem.samples.len();
-            let local_start = start.saturating_sub(base);
-            if local_start >= count {
-                // Every native row of this realization precedes `start`.
+            let local_start = rows.start.saturating_sub(base);
+            let local_end = (rows.end - base).min(count);
+            if local_start >= local_end {
                 base += count;
                 continue;
             }
@@ -335,7 +447,7 @@ impl ComponentDefinition {
             // inside a realization and a return to an earlier image regenerates it.
             let mut active_position = block.problem.samples[local_start].image as usize;
             let mut current = builder.build(active_position);
-            for sample in &block.problem.samples[local_start..] {
+            for sample in &block.problem.samples[local_start..local_end] {
                 let position = sample.image as usize;
                 if position != active_position {
                     // Drop the previous image's template before evaluating the next.
@@ -408,7 +520,6 @@ impl ComponentDefinition {
                     delta: Some(body.delta.map(|slot| offset + slot)),
                     second: false,
                     curvature,
-                    clip_geometry: crate::predict::ClipGeometry::Linear,
                 };
                 let mut evaluated = evaluate_sample(
                     &active.look,
@@ -417,12 +528,30 @@ impl ComponentDefinition {
                     &columns,
                     sample.rgb,
                     theta[block.clip],
-                    1.0,
-                    &active.slopes,
                     terms,
                     &sample.target,
                     &mut jac,
                 );
+                let contributor = contributor_index(&self.contributors, tag.image.contributor);
+                let variance = libm::exp(2.0 * sigma[contributor]);
+                let weight = sample.weight;
+                let nu = self.options.fit.nu;
+                let slab = match sample.observation.slab() {
+                    Some(slab) if evaluated.violation.is_none() => {
+                        let row = crate::observation::apply(
+                            slab,
+                            weight,
+                            libm::exp(sigma[contributor]),
+                            nu,
+                            theta[block.clip],
+                            [columns.clip, columns.clip_extra],
+                            &mut evaluated,
+                            &mut jac,
+                        )?;
+                        Some(row)
+                    }
+                    _ => None,
+                };
                 let prediction_curvature = if curvature {
                     evaluated.curvature.take()
                 } else {
@@ -436,22 +565,24 @@ impl ComponentDefinition {
                 let squared = residual[0] * residual[0]
                     + residual[1] * residual[1]
                     + residual[2] * residual[2];
-                let contributor = contributor_index(&self.contributors, tag.image.contributor);
-                let variance = libm::exp(2.0 * sigma[contributor]);
-                let weight = sample.weight;
-                let alpha =
-                    (self.options.fit.nu + 3.0) / (self.options.fit.nu * variance + squared);
-                let contribution = weight * alpha;
+                let q = nu * variance + squared;
+                let (contribution, robust) = match &slab {
+                    Some(row) if !evaluated.crossing => (weight, weight * row.robust),
+                    Some(_) => (weight, 0.0),
+                    None => {
+                        let alpha = (nu + 3.0) / (nu * variance + squared);
+                        let robust = if !evaluated.crossing && q > 0.0 && q.is_finite() {
+                            weight * (-2.0 * (nu + 3.0) / (q * q))
+                        } else {
+                            0.0
+                        };
+                        (weight * alpha, robust)
+                    }
+                };
                 let retain_curvature = prediction_curvature.is_some();
                 let mut raw_to_joint: Vec<(u32, u32)> = Vec::new();
                 let mut firmware_raw: Vec<(u32, u32)> = Vec::new();
-                let nu = self.options.fit.nu;
-                let q = nu * variance + squared;
-                let robust = if !evaluated.crossing && q > 0.0 && q.is_finite() {
-                    weight * (-2.0 * (nu + 3.0) / (q * q))
-                } else {
-                    0.0
-                };
+                let mut negated_raw: Vec<(u32, u32)> = Vec::new();
                 let penalty_gradient: [f64; DOMAIN_AXES] =
                     penalty_values.gradient.map(|value| weight * value);
                 let penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES] = penalty_values
@@ -504,6 +635,39 @@ impl ComponentDefinition {
                         + derivative[2] * residual[2];
                     mapped.push((joint, *derivative, term, evaluated.axis_terms[index]));
                 }
+                // `∂/∂β_k` at fixed `s` is `∂/∂β_k − ∂/∂D` at fixed `D`.
+                for (position, beta) in block.response_beta.iter().enumerate() {
+                    let Some(beta) = beta.map(|beta| beta as u32) else {
+                        continue;
+                    };
+                    let response = block.response[position] as u32;
+                    let Some(source) = mapped.iter().position(|entry| entry.0 == response) else {
+                        continue;
+                    };
+                    let (_, derivative, term, axis) = mapped[source];
+                    match mapped.iter().position(|entry| entry.0 == beta) {
+                        Some(target) => {
+                            let entry = &mut mapped[target];
+                            for channel in 0..3 {
+                                entry.1[channel] -= derivative[channel];
+                            }
+                            entry.2 -= term;
+                            for (value, delta) in entry.3.iter_mut().zip(axis) {
+                                *value -= delta;
+                            }
+                        }
+                        None => mapped.push((
+                            beta,
+                            derivative.map(|value| -value),
+                            -term,
+                            axis.map(|value| -value),
+                        )),
+                    }
+                    if retain_curvature {
+                        let column = (block.problem.layout.response.start + position) as u32;
+                        negated_raw.push((column, beta));
+                    }
+                }
                 if let Some((_, range)) = family.firmware.iter().find(|(id, _)| *id == tag.firmware)
                 {
                     let tone_term = firmware_tone[0] * residual[0]
@@ -547,6 +711,7 @@ impl ComponentDefinition {
                             .ok()?,
                         raw_to_joint,
                         firmware_raw,
+                        negated_raw,
                     }),
                     None => None,
                 };
@@ -561,6 +726,7 @@ impl ComponentDefinition {
                         squared,
                         contributor,
                         variance,
+                        slab: slab.map(|row| (row.value, row.sigma)),
                         penalty_value: penalty_values.value,
                         penalty_gradient,
                         curvature: row_curvature,
@@ -580,8 +746,8 @@ impl ComponentDefinition {
 /// visitor instead of retaining it.
 pub(super) struct Sweep {
     pub(super) cost: f64,
-    /// `(weight, squared residual)` per contributor, for the sigma profile.
-    pub(super) pairs: Vec<Vec<(f64, f64)>>,
+    /// Per-contributor σ-profile samples.
+    pub(super) pairs: Vec<Vec<SigmaSample>>,
     #[cfg(all(test, feature = "synth"))]
     pub(super) rows: Vec<JointRow>,
     #[cfg(all(test, feature = "synth"))]
@@ -598,8 +764,8 @@ pub(super) struct Sweep {
 pub(super) struct ComponentLinearization {
     pub(super) model: JointModel<'static>,
     pub(super) cost: f64,
-    /// `(weight, squared residual)` per contributor, for the sigma profile.
-    pub(super) pairs: Vec<Vec<(f64, f64)>>,
+    /// Per-contributor σ-profile samples.
+    pub(super) pairs: Vec<Vec<SigmaSample>>,
     rows: ComponentRows,
     pub(super) raw_len: usize,
 }
@@ -667,6 +833,9 @@ impl ComponentLinearization {
                     for (raw, joint) in &row.firmware_raw {
                         raw_direction[*raw as usize] += direction[*joint as usize];
                     }
+                    for (raw, joint) in &row.negated_raw {
+                        raw_direction[*raw as usize] -= direction[*joint as usize];
+                    }
                     if row.curvature.prepare_scratch(scratch).is_err() {
                         return false;
                     }
@@ -692,11 +861,19 @@ impl ComponentLinearization {
                     for (raw, joint) in row.raw_to_joint.iter().chain(&row.firmware_raw) {
                         out[*joint as usize] += raw_out[*raw as usize];
                     }
+                    for (raw, joint) in &row.negated_raw {
+                        out[*joint as usize] -= raw_out[*raw as usize];
+                    }
                 }
             }
         }
         out.iter().all(|value| value.is_finite())
     }
+}
+
+pub(super) enum ResidualFrame<'a> {
+    InputSupport,
+    Captured(&'a [super::NativeEndpointResidualMask]),
 }
 
 impl ComponentProblem {
@@ -715,10 +892,18 @@ impl ComponentProblem {
         sigma: &[f64],
         contributors: &[super::ContributorId],
         options: &HierOptions,
+        residual_frame: ResidualFrame<'_>,
     ) -> Option<Self> {
         let mut family_ids: Vec<LookId> = Vec::new();
         for &body_index in members {
             for realization in &input.bodies[body_index].realizations {
+                if !realization
+                    .images
+                    .iter()
+                    .any(|tag| tag.image.intent == ImageIntent::Native)
+                {
+                    continue;
+                }
                 if !family_ids.contains(&realization.target.family) {
                     family_ids.push(realization.target.family.clone());
                 }
@@ -769,17 +954,15 @@ impl ComponentProblem {
                         wb_modes.push(wb);
                     }
                 }
-                let template = state.response.clone().or_else(|| realization.model.clone());
+                let template =
+                    super::evidence_response(realization, state.response.as_ref(), &active);
                 let filtered: Vec<crate::types::FitImage> = active
                     .iter()
                     .map(|index| {
-                        let mut image = realization.images[*index].image.clone();
-                        if let Some(weights) = image.stage_weights.body(FitStage::Native) {
-                            image.trust_weight = weights.trust_weight;
-                            image.sample_trust = weights.sample_trust.clone();
-                        }
-                        image.exposure_hint = body_state
-                            .xi(realization.images[*index].image.exposure_mode)
+                        let image = &realization.images[*index].image;
+                        let mut image =
+                            image.with_weights(image.stage_weights.body(FitStage::Native));
+                        image.exposure_hint = body_state.xi(image.exposure_mode)
                             + image.exposure_hint.clamp(-8.0, 8.0);
                         image
                     })
@@ -803,54 +986,6 @@ impl ComponentProblem {
                     .iter()
                     .map(|index| realization.images[*index].clone())
                     .collect();
-                let recipe_active: Vec<usize> = realization
-                    .images
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tag)| tag.image.intent == ImageIntent::Recipe)
-                    .map(|(index, _)| index)
-                    .collect();
-                let recipe = if recipe_active.is_empty() {
-                    None
-                } else {
-                    let recipe_images: Vec<crate::types::FitImage> = recipe_active
-                        .iter()
-                        .map(|index| {
-                            let mut image = realization.images[*index].image.clone();
-                            if let Some(weights) = image.stage_weights.body(FitStage::Published) {
-                                image.trust_weight = weights.trust_weight;
-                                image.sample_trust = weights.sample_trust.clone();
-                            }
-                            image.exposure_hint = body_state
-                                .xi(realization.images[*index].image.exposure_mode)
-                                + image.exposure_hint.clamp(-8.0, 8.0);
-                            image
-                        })
-                        .collect();
-                    let recipe_rows: Vec<crate::problem::RowModel<'_>> = recipe_active
-                        .iter()
-                        .map(|index| {
-                            let tag = &realization.images[*index];
-                            crate::problem::RowModel {
-                                group: 0,
-                                model: template.as_ref(),
-                                clip_k: 0.0,
-                                firmware: [0.0; 2],
-                                eligible_transform: tag.image.transform,
-                                eligible_hint: tag.image.exposure_hint.clamp(-8.0, 8.0),
-                            }
-                        })
-                        .collect();
-                    Problem::new_with_rows(&recipe_images, &recipe_rows, &options.fit).ok()
-                };
-                let recipe_tags: Vec<HierImage> = recipe_active
-                    .iter()
-                    .map(|index| realization.images[*index].clone())
-                    .collect();
-                let recipe_nuisances: Vec<[f64; 3]> = recipe_active
-                    .iter()
-                    .map(|index| state.nuisances.get(*index).copied().unwrap_or([0.0; 3]))
-                    .collect();
                 let lambdas = family_lambdas
                     .get(&realization.target.family)
                     .copied()
@@ -862,13 +997,12 @@ impl ComponentProblem {
                     family,
                     state_index,
                     problem,
-                    recipe,
-                    recipe_tags,
-                    recipe_nuisances,
                     tags,
                     active,
                     clip: 0,
                     response: Vec::new(),
+                    response_beta: Vec::new(),
+                    template: template.clone(),
                     image: Vec::new(),
                     image_slot: Vec::new(),
                     response_penalty,
@@ -880,33 +1014,60 @@ impl ComponentProblem {
                 omega: Vec::new(),
                 active_images,
             });
-            body_data.push(body.clone());
+            body_data.push(BodyAnchor {
+                transform: body.transform.clone(),
+                charts: body.charts.clone(),
+            });
             let _ = wb_modes;
         }
         if realization_blocks.is_empty() {
             return None;
         }
 
-        // Free residual coordinates from the current input support.
-        let mut residual_free: Vec<Vec<bool>> = vec![Vec::new(); family_ids.len()];
-        for (family, block_indices) in family_problems.iter().enumerate() {
-            let mut support = vec![0.0_f64; RESIDUAL_COEFS];
-            for &block_index in block_indices {
-                residual_support(
-                    &realization_blocks[block_index],
-                    &body_index_map(members),
-                    body_states,
-                    sigma,
-                    contributors,
-                    &mut support,
-                );
+        let residual_free: Vec<Vec<bool>> = match residual_frame {
+            ResidualFrame::InputSupport => {
+                let mut residual_free: Vec<Vec<bool>> = vec![Vec::new(); family_ids.len()];
+                for (family, block_indices) in family_problems.iter().enumerate() {
+                    let mut support = vec![0.0_f64; RESIDUAL_COEFS];
+                    for &block_index in block_indices {
+                        residual_support(
+                            &realization_blocks[block_index],
+                            &body_index_map(members),
+                            body_states,
+                            sigma,
+                            contributors,
+                            &mut support,
+                        );
+                    }
+                    let peak = support.iter().copied().fold(0.0_f64, f64::max);
+                    residual_free[family] = support
+                        .iter()
+                        .map(|value| peak > 0.0 && *value >= 1e-4 * peak)
+                        .collect();
+                }
+                residual_free
             }
-            let peak = support.iter().copied().fold(0.0_f64, f64::max);
-            residual_free[family] = support
-                .iter()
-                .map(|value| peak > 0.0 && *value >= 1e-4 * peak)
-                .collect();
-        }
+            ResidualFrame::Captured(masks) => {
+                let mut residual_free = Vec::with_capacity(family_ids.len());
+                for id in &family_ids {
+                    let target = &input
+                        .families
+                        .iter()
+                        .find(|family| &family.target.family == id)?
+                        .target;
+                    let mut matching = masks.iter().filter(|mask| &mask.target == target);
+                    let mask = matching.next()?;
+                    if matching.next().is_some()
+                        || mask.residual_free.len() != RESIDUAL_COEFS
+                        || family_lambdas.get(id) != Some(&mask.lambdas)
+                    {
+                        return None;
+                    }
+                    residual_free.push(mask.residual_free.clone());
+                }
+                residual_free
+            }
+        };
 
         // Look blocks are contiguous per layer so each preconditioner group is a
         // contiguous joint range.
@@ -976,7 +1137,6 @@ impl ComponentProblem {
         let outer_count = next;
         let mut bodies = Vec::with_capacity(members.len());
         for (local_body, &body_index) in members.iter().enumerate() {
-            let body = &input.bodies[body_index];
             let mut delta = [0usize; 6];
             for slot in &mut delta {
                 *slot = next;
@@ -1003,7 +1163,7 @@ impl ComponentProblem {
                 delta,
                 xi,
                 omega,
-                active_images: body.realizations.iter().map(|r| r.images.len()).sum(),
+                active_images: body_blocks[local_body].active_images,
             });
         }
         for block in realization_blocks.iter_mut() {
@@ -1016,7 +1176,22 @@ impl ComponentProblem {
                     index
                 })
                 .collect();
+            let family = &families[block.family];
+            block.response_beta = block
+                .problem
+                .parameter_ids
+                .iter()
+                .map(|id| {
+                    if id.component != looklab_model::realization::ResponseComponent::Tone {
+                        return None;
+                    }
+                    let beta = looklab_model::realization::tone_feature(id.feature).beta?;
+                    let joint = family.look_joint[family.layout.tone_beta.start + beta];
+                    (joint != u32::MAX).then_some(joint as usize)
+                })
+                .collect();
         }
+        let clip_joints: Vec<usize> = realization_blocks.iter().map(|block| block.clip).collect();
         let image_start = next;
         let mut image_slot = 0usize;
         for block in realization_blocks.iter_mut() {
@@ -1038,6 +1213,31 @@ impl ComponentProblem {
                 .collect();
         }
         let dim = next;
+        let mut joint_bounds = vec![None; dim];
+        for &clip in &clip_joints {
+            joint_bounds[clip] = Some(crate::layout::Bound {
+                lower: crate::layout::CLIP_K_MIN,
+                upper: crate::layout::CLIP_K_MAX,
+            });
+        }
+        for family in &families {
+            for local in family.layout.tone_beta.clone() {
+                let joint = family.look_joint[local];
+                if joint != u32::MAX {
+                    joint_bounds[joint as usize] = family.layout.bound(local);
+                }
+            }
+        }
+        for block in &realization_blocks {
+            for (slot, beta) in block.response.iter().zip(&block.response_beta) {
+                if beta.is_some() {
+                    joint_bounds[*slot] = Some(crate::layout::Bound {
+                        lower: 0.0,
+                        upper: f64::INFINITY,
+                    });
+                }
+            }
+        }
 
         let anchored =
             gauge.anchored_delta || members.iter().any(|index| input.bodies[*index].anchored());
@@ -1070,22 +1270,6 @@ impl ComponentProblem {
 
         let column_offset = dim.max(max_problem_total);
         let raw_len = column_offset + dim;
-        let recipe_slots = if realization_blocks
-            .iter()
-            .any(|block| block.recipe.is_some())
-        {
-            let mut nuisance = vec![false; dim];
-            for block in &realization_blocks {
-                for range in &block.image {
-                    for slot in range {
-                        nuisance[*slot] = true;
-                    }
-                }
-            }
-            (0..dim).filter(|index| !nuisance[*index]).collect()
-        } else {
-            Vec::new()
-        };
         let mut problem = ComponentProblem {
             definition: Arc::new(ComponentDefinition {
                 families,
@@ -1101,11 +1285,11 @@ impl ComponentProblem {
                 dim,
                 column_offset,
                 raw_len,
-                recipe_slots,
+                clip_joints,
+                joint_bounds,
             }),
             sigma: sigma.to_vec(),
             theta: Vec::new(),
-            recipe_checked: std::cell::Cell::new(false),
             cache_budget: std::sync::LazyLock::new(|| {
                 Arc::new(DerivativeBudget::new(DERIVATIVE_CACHE_BYTES))
             }),
@@ -1115,8 +1299,6 @@ impl ComponentProblem {
     }
 
     /// Freezes the current definition at `theta` and the problem's `sigma`.
-    /// Created once per accepted linearization; the frozen source never reads
-    /// later `theta`, `sigma` or recipe-feasibility mutations.
     pub(super) fn freeze_rows(&self, theta: &[f64]) -> FrozenRows {
         FrozenRows {
             definition: Arc::clone(&self.definition),
@@ -1169,8 +1351,18 @@ impl ComponentProblem {
         for block in &self.realizations {
             let state = &realization_states[block.state_index];
             theta[block.clip] = state.clip;
-            for (position, slot) in block.response.iter().enumerate() {
-                theta[*slot] = state.coefficients.get(position).copied().unwrap_or(0.0);
+            for ((slot, id), beta) in block
+                .response
+                .iter()
+                .zip(&block.problem.parameter_ids)
+                .zip(&block.response_beta)
+            {
+                let value = block
+                    .template
+                    .as_ref()
+                    .map_or(0.0, |model| crate::fit::model_value(model, id));
+                // A warm start's clamped realized increment enters at its bound.
+                theta[*slot] = beta.map_or(value, |beta| (theta[beta] + value).max(0.0));
             }
             for (position, slot) in block.image.iter().enumerate() {
                 let original = block.active[position];
@@ -1198,31 +1390,104 @@ impl ComponentProblem {
     pub(super) fn samples(&self) -> usize {
         self.realizations
             .iter()
-            .map(|block| {
-                block.problem.samples.len()
-                    + block
-                        .recipe
-                        .as_ref()
-                        .map_or(0, |recipe| recipe.samples.len())
-            })
+            .map(|block| block.problem.samples.len())
             .sum()
     }
 
-    pub(super) fn objective(&self, theta: &[f64]) -> Option<f64> {
-        let skip_recipe = self.recipe_unmoved(theta);
-        self.sweep_inner(theta, false, skip_recipe, &mut |_, _| {})
-            .map(|sweep| sweep.cost)
+    pub(super) fn clip_joints(&self) -> &[usize] {
+        &self.definition.clip_joints
     }
 
-    /// Whether `theta` leaves every coordinate the recipe rows read at the last
-    /// accepted linearization point, whose recipe rows were feasible.
-    fn recipe_unmoved(&self, theta: &[f64]) -> bool {
-        !self.recipe_slots.is_empty()
-            && self.recipe_checked.get()
-            && self
-                .recipe_slots
+    pub(super) fn joint_bounds(&self) -> &[Option<crate::layout::Bound>] {
+        &self.definition.joint_bounds
+    }
+
+    /// Holds every coordinate whose gradient pushes it against its bound: its gradient is
+    /// zeroed and its prior curvature and floor gain [`HOLD_STIFFNESS`] times its curvature
+    /// scale. The step solves mask held coordinates out exactly; the certificate acts on the
+    /// free coordinates to `O(1/HOLD_STIFFNESS)`.
+    fn hold_active_bounds(&self, theta: &[f64], sweep: &mut Sweep) {
+        for (index, bound) in self.definition.joint_bounds.iter().enumerate() {
+            let Some(bound) = bound else {
+                continue;
+            };
+            if !bound.binds(theta[index], -sweep.rhs[index]) {
+                continue;
+            }
+            let scale =
+                sweep.fixed[index] + sweep.penalty_diagonal[index] + sweep.data_diagonal[index];
+            let stiffness = HOLD_STIFFNESS * scale.max(1.0);
+            sweep.rhs[index] = 0.0;
+            sweep.fixed[index] += stiffness;
+            sweep.floor[index] += stiffness;
+        }
+    }
+
+    pub(super) fn sigma_log(&self) -> &[f64] {
+        &self.sigma
+    }
+
+    pub(super) fn contributors(&self) -> &[super::ContributorId] {
+        &self.definition.contributors
+    }
+
+    pub(super) fn dimension(&self) -> usize {
+        self.definition.dim
+    }
+
+    pub(super) fn outer_count(&self) -> usize {
+        self.definition.outer_count
+    }
+
+    pub(super) fn image_start(&self) -> usize {
+        self.definition.image_start
+    }
+
+    pub(super) fn family_endpoint_states(&self) -> Vec<FamilyEndpointState<'_>> {
+        self.definition
+            .families
+            .iter()
+            .map(|family| FamilyEndpointState {
+                id: &family.id,
+                lambdas: family.lambdas,
+                residual_free: &family.residual_free,
+                layout: crate::fit::endpoint::LayoutIdentity::of(&family.layout),
+            })
+            .collect()
+    }
+
+    pub(super) fn preserves_family_coordinates(
+        &self,
+        saved: &std::collections::BTreeMap<LookId, Vec<f64>>,
+    ) -> bool {
+        self.families.iter().all(|family| {
+            let Some(saved) = saved.get(&family.id) else {
+                return false;
+            };
+            if saved.len() < family.layout.residual.end {
+                return false;
+            }
+            let mut active = family.look_coords.iter().enumerate().peekable();
+            saved[..family.layout.residual.end]
                 .iter()
-                .all(|slot| theta[*slot] == self.theta[*slot])
+                .enumerate()
+                .all(|(coordinate, saved)| {
+                    let actual = match active.peek() {
+                        Some((position, local)) if **local == coordinate => {
+                            let value = self.theta[family.start + *position];
+                            active.next();
+                            value
+                        }
+                        _ => 0.0,
+                    };
+                    actual.to_bits() == saved.to_bits()
+                })
+        })
+    }
+
+    pub(super) fn objective(&self, theta: &[f64]) -> Option<f64> {
+        self.sweep_inner(theta, false, None, &mut |_, _, _| {})
+            .map(|sweep| sweep.cost)
     }
 
     pub(super) fn linearize(&self) -> Result<ComponentLinearization, SolveFailure> {
@@ -1264,16 +1529,25 @@ impl ComponentProblem {
             self.outer_count,
             self.image_start - self.outer_count,
         )?;
-        let mut groups = row_groups::GroupAccumulator::new(&self.families, self.dim);
+        let layout = row_groups::GroupLayout::new(&self.families, self.dim);
+        let mut groups = row_groups::GroupAccumulator::new(&layout);
         let mut assembly_curvature_rows = 0;
-        let sweep = self
-            .sweep_with_rows(theta, false, &mut |row, curvature| {
-                groups.push(&row);
-                accumulator.push(&row, false);
-                assembly_curvature_rows += usize::from(curvature.is_some());
-                cache.push(cached_row::CachedRow { row, curvature });
-            })
+        let mut sweep = self
+            .sweep_with_rows(
+                theta,
+                Some(&layout),
+                &mut |row, curvature, contributions| {
+                    match contributions {
+                        Some(contributions) => groups.apply(&contributions),
+                        None => groups.push(&layout, &row),
+                    }
+                    accumulator.push(&row, false);
+                    assembly_curvature_rows += usize::from(curvature.is_some());
+                    cache.push(cached_row::CachedRow { row, curvature });
+                },
+            )
             .ok_or(SolveFailure::Nonfinite)?;
+        self.hold_active_bounds(theta, &mut sweep);
         let Sweep {
             cost,
             pairs,
@@ -1300,7 +1574,7 @@ impl ComponentProblem {
             penalty,
             penalty_diagonal,
             data_diagonal,
-            groups: groups.finish(&self.families),
+            groups: groups.finish(&layout, &self.families),
             outer_count: self.outer_count,
             border_count: self.image_start - self.outer_count,
             image_width: 3,
@@ -1320,7 +1594,11 @@ impl ComponentProblem {
 
     #[cfg(all(test, feature = "synth"))]
     fn linearize_retained(&self, theta: &[f64]) -> Result<ComponentLinearization, SolveFailure> {
-        self.sweep(theta, true, false)
+        self.sweep(theta, true)
+            .map(|mut sweep| {
+                self.hold_active_bounds(theta, &mut sweep);
+                sweep
+            })
             .and_then(|sweep| self.assemble(sweep))
             .ok_or(SolveFailure::Nonfinite)
     }
@@ -1329,13 +1607,13 @@ impl ComponentProblem {
     /// also retains the joint rows and per-sample curvature used by the linear
     /// model; the trial path only needs the cost and the feasibility verdict.
     #[cfg(all(test, feature = "synth"))]
-    fn sweep(&self, theta: &[f64], rows_wanted: bool, skip_recipe: bool) -> Option<Sweep> {
+    fn sweep(&self, theta: &[f64], rows_wanted: bool) -> Option<Sweep> {
         if !rows_wanted {
-            return self.sweep_inner(theta, false, skip_recipe, &mut |_, _| {});
+            return self.sweep_inner(theta, false, None, &mut |_, _, _| {});
         }
         let mut rows: Vec<JointRow> = Vec::new();
         let mut row_curvatures: Vec<RowCurvature> = Vec::new();
-        let mut sweep = self.sweep_with_rows(theta, skip_recipe, &mut |row, curvature| {
+        let mut sweep = self.sweep_with_rows(theta, None, &mut |row, curvature, _| {
             rows.push(row);
             if let Some(curvature) = curvature {
                 row_curvatures.push(curvature);
@@ -1348,21 +1626,23 @@ impl ComponentProblem {
 
     /// Validates every analytic row before a GN certificate can admit the state.
     /// Cache retention decisions cannot bypass this admission check.
-    pub(super) fn sweep_with_rows(
+    /// With `groups`, concurrent evaluation hands `visitor` each row's contributions to them;
+    /// otherwise the contributions are `None`.
+    fn sweep_with_rows(
         &self,
         theta: &[f64],
-        skip_recipe: bool,
-        visitor: &mut dyn FnMut(JointRow, Option<RowCurvature>),
+        groups: Option<&row_groups::GroupLayout>,
+        visitor: &mut RowVisitor<'_>,
     ) -> Option<Sweep> {
-        self.sweep_inner(theta, true, skip_recipe, visitor)
+        self.sweep_inner(theta, true, groups, visitor)
     }
 
     fn sweep_inner(
         &self,
         theta: &[f64],
         rows_wanted: bool,
-        skip_recipe: bool,
-        visitor: &mut dyn FnMut(JointRow, Option<RowCurvature>),
+        groups: Option<&row_groups::GroupLayout>,
+        visitor: &mut RowVisitor<'_>,
     ) -> Option<Sweep> {
         let mut rhs = vec![0.0_f64; self.dim];
         let mut fixed = vec![0.0_f64; self.dim];
@@ -1371,15 +1651,14 @@ impl ComponentProblem {
         let mut penalty_diagonal = vec![0.0_f64; self.dim];
         let mut penalty: Vec<(u32, u32, f64)> = Vec::new();
         let mut cost = 0.0;
-        let mut pairs: Vec<Vec<(f64, f64)>> = vec![Vec::new(); self.contributors.len()];
+        let mut pairs: Vec<Vec<SigmaSample>> = vec![Vec::new(); self.contributors.len()];
         let mut gradient = vec![0.0_f64; self.dim];
 
         for family in &self.families {
             let (identity, smoothness) = look_prior(family);
-            for (position, &local) in family.look_coords.iter().enumerate() {
+            for (position, _) in family.look_coords.iter().enumerate() {
                 let joint = family.start + position;
                 let (weight, mean) = identity[position];
-                let _ = local;
                 fixed[joint] += weight;
                 floor[joint] += weight;
                 let delta = theta[joint] - mean;
@@ -1507,152 +1786,132 @@ impl ComponentProblem {
             }
         }
 
-        self.definition.visit_native(
-            theta,
-            &self.sigma,
-            0,
-            rows_wanted,
-            &mut |mapped, penalty_gn, row| {
-                let weight = row.sample_weight;
-                let squared = row.squared;
-                let variance = row.variance;
-                let nu = self.options.fit.nu;
-                cost += weight
-                    * (0.5 * (nu + 3.0) * libm::log1p(squared / (nu * variance))
-                        + 1.5 * libm::log(variance)
-                        + row.penalty_value);
-                if rows_wanted {
-                    pairs[row.contributor].push((weight, squared));
-                }
-                let contribution = row.weight;
-                for (joint, derivative, term, axis) in mapped {
-                    let joint = *joint as usize;
-                    data_diagonal[joint] += contribution
-                        * (derivative[0] * derivative[0]
-                            + derivative[1] * derivative[1]
-                            + derivative[2] * derivative[2]);
-                    let mut penalty_term = 0.0;
-                    for (a, left) in axis.iter().enumerate() {
-                        if *left == 0.0 {
-                            continue;
-                        }
-                        penalty_term += row.penalty_gradient[a] * left;
-                        for (b, right) in axis.iter().enumerate() {
-                            data_diagonal[joint] += penalty_gn[a][b] * left * right;
-                        }
+        let nu = self.options.fit.nu;
+        let mut accumulate = |mapped: &[Mapped], penalty_gn: &PenaltyGn, row: &NativeRow| {
+            let weight = row.sample_weight;
+            let squared = row.squared;
+            let variance = row.variance;
+            match row.slab {
+                Some((value, sigma)) => {
+                    cost += weight * (value + row.penalty_value);
+                    if rows_wanted {
+                        pairs[row.contributor].push(SigmaSample::Slab(sigma));
                     }
-                    gradient[joint] += contribution * term + penalty_term;
                 }
-                if rows_wanted {
-                    let (joint_row, row_curvature) = row.into_row(mapped, penalty_gn);
-                    visitor(joint_row, row_curvature);
-                }
-                Some(())
-            },
-        )?;
-
-        // When `skip_recipe` is set, the accepted point's recipe rows were
-        // feasible and no recipe input moved, so the trial keeps that verdict.
-        if !skip_recipe {
-            for block in &self.realizations {
-                let Some(recipe) = &block.recipe else {
-                    continue;
-                };
-                let family = &self.families[block.family];
-                let delta = Delta6::new(core::array::from_fn(|index| {
-                    theta[self.bodies[block.body].delta[index]]
-                }))
-                .ok()?;
-                let recipe_coefficients: Vec<f64> = recipe
-                    .parameter_ids
-                    .iter()
-                    .map(|id| {
-                        block
-                            .problem
-                            .parameter_ids
-                            .iter()
-                            .position(|candidate| candidate == id)
-                            .and_then(|position| block.response.get(position).copied())
-                            .map_or(0.0, |joint| theta[joint])
-                    })
-                    .collect();
-                let body = &self.bodies[block.body];
-                let mut recipe_jac = Jac::default();
-                let Some(first) = recipe.samples.first() else {
-                    continue;
-                };
-                let builder = ActiveLookBuilder::new(
-                    family,
-                    theta,
-                    recipe,
-                    &block.recipe_tags,
-                    &recipe_coefficients,
-                );
-                let mut active_position = first.image as usize;
-                let mut current = builder.build(active_position);
-                for sample in &recipe.samples {
-                    let position = sample.image as usize;
-                    if position != active_position {
-                        // Drop the previous image's template before evaluating the next.
-                        drop(current);
-                        current = builder.build(position);
-                        active_position = position;
-                    }
-                    let tag = &block.recipe_tags[position];
-                    let nuisance = block.recipe_nuisances[position];
-                    let xi = body
-                        .xi
-                        .iter()
-                        .find(|(mode, _)| *mode == tag.image.exposure_mode)
-                        .map_or(0.0, |(_, slot)| theta[*slot]);
-                    let omega = body
-                        .omega
-                        .iter()
-                        .find(|(class, _)| *class == tag.wb_mode)
-                        .map_or([0.0; 2], |(_, slots)| [theta[slots[0]], theta[slots[1]]]);
-                    let mut log_r = omega[0] + nuisance[1];
-                    let mut log_b = omega[1] + nuisance[2];
-                    for term in &recipe.terms[position] {
-                        let value =
-                            recipe_coefficients.get(term.index).copied().unwrap_or(0.0) * term.phi;
-                        match term.component {
-                            looklab_model::realization::ResponseComponent::WbR => log_r += value,
-                            looklab_model::realization::ResponseComponent::WbB => log_b += value,
-                            _ => {}
-                        }
-                    }
-                    let active = &current;
-                    let a0 = tag.image.transform;
-                    let context = ImageCtx {
-                        transform: a0.mul(&delta.transform()),
-                        a0,
-                        space: recipe.images[position].space,
-                        exposure_scale: libm::pow(2.0, xi + nuisance[0]),
-                        wb_r: libm::exp(log_r),
-                        wb_b: libm::exp(log_b),
-                        tone_clamp: active.tone_clamp,
-                    };
-                    let evaluated = evaluate_sample(
-                        &active.look,
-                        &recipe.layout,
-                        &context,
-                        &ColumnMap::default(),
-                        sample.rgb,
-                        theta[block.clip],
-                        1.0,
-                        &active.slopes,
-                        &recipe.terms[position],
-                        &sample.target,
-                        &mut recipe_jac,
-                    );
-                    if evaluated.penalty.is_none() || !feasible(&evaluated) {
-                        return None;
+                None => {
+                    cost += weight
+                        * (0.5 * (nu + 3.0) * libm::log1p(squared / (nu * variance))
+                            + 1.5 * libm::log(variance)
+                            + row.penalty_value);
+                    if rows_wanted {
+                        pairs[row.contributor].push(SigmaSample::Point { weight, squared });
                     }
                 }
             }
+            let contribution = row.weight;
+            for (joint, derivative, term, axis) in mapped {
+                let joint = *joint as usize;
+                data_diagonal[joint] += contribution
+                    * (derivative[0] * derivative[0]
+                        + derivative[1] * derivative[1]
+                        + derivative[2] * derivative[2]);
+                let mut penalty_term = 0.0;
+                for (a, left) in axis.iter().enumerate() {
+                    if *left == 0.0 {
+                        continue;
+                    }
+                    penalty_term += row.penalty_gradient[a] * left;
+                    for (b, right) in axis.iter().enumerate() {
+                        data_diagonal[joint] += penalty_gn[a][b] * left * right;
+                    }
+                }
+                gradient[joint] += contribution * term + penalty_term;
+            }
+        };
+        let rows = 0..self.definition.sample_count();
+        if super::concurrency::concurrent_rows(self.options.threads, rows.len()) {
+            let definition = &*self.definition;
+            let sigma = &self.sigma;
+            let produce = |range: core::ops::Range<usize>| {
+                let mut evaluated = Vec::with_capacity(range.len());
+                let complete = definition
+                    .visit_native(
+                        theta,
+                        sigma,
+                        range,
+                        rows_wanted,
+                        &mut |mapped, penalty_gn, mut row| {
+                            let retained = rows_wanted.then(|| {
+                                let joint_row = retained_row(
+                                    mapped, row.image, row.weight, row.robust, penalty_gn,
+                                );
+                                let contributions =
+                                    groups.map(|layout| layout.contributions(&joint_row));
+                                (joint_row, row.curvature.take(), contributions)
+                            });
+                            evaluated.push((mapped.to_vec(), *penalty_gn, row, retained));
+                            Some(())
+                        },
+                    )
+                    .is_some();
+                (evaluated, complete)
+            };
+            super::concurrency::ordered_chunks(
+                self.options.threads,
+                rows,
+                &produce,
+                &mut |(evaluated, complete)| {
+                    for (mapped, penalty_gn, row, retained) in evaluated {
+                        accumulate(&mapped, &penalty_gn, &row);
+                        if let Some((joint_row, row_curvature, contributions)) = retained {
+                            visitor(joint_row, row_curvature, contributions);
+                        }
+                    }
+                    complete.then_some(())
+                },
+            )?;
+        } else {
+            self.definition.visit_native(
+                theta,
+                &self.sigma,
+                rows,
+                rows_wanted,
+                &mut |mapped, penalty_gn, row| {
+                    accumulate(mapped, penalty_gn, &row);
+                    if rows_wanted {
+                        let (joint_row, row_curvature) = row.into_row(mapped, penalty_gn);
+                        visitor(joint_row, row_curvature, None);
+                    }
+                    Some(())
+                },
+            )?;
         }
 
+        // The D prior on `D = s − β_k` is rank one in `(s, β_k)`, so its diagonal floor is
+        // zero there. Half of `β_k`'s floor is split evenly over its `n` increments: with
+        // `q = floor_β / 2n`, `[[P, −P], [−P, P + q]] ⪰ diag(Pq/(P + q), 0)`.
+        let mut shared: Vec<(usize, usize)> = Vec::new();
+        for beta in self
+            .realizations
+            .iter()
+            .flat_map(|block| block.response_beta.iter())
+            .flatten()
+        {
+            match shared.iter_mut().find(|(joint, _)| joint == beta) {
+                Some(entry) => entry.1 += 1,
+                None => shared.push((*beta, 1)),
+            }
+        }
+        let shares: Vec<(usize, f64)> = shared
+            .iter()
+            .map(|(joint, count)| (*joint, floor[*joint] / (2.0 * *count as f64)))
+            .collect();
+        for (joint, _) in &shared {
+            floor[*joint] *= 0.5;
+        }
         for block in &self.realizations {
+            let response_precision = super::RESPONSE_PRIOR_PRECISION;
+            let coefficients = response_coefficients(block, theta);
             let (clip_mean, clip_sd) = self.options.fit.clip_prior;
             let precision = 1.0 / (clip_sd * clip_sd);
             let value = theta[block.clip] - clip_mean;
@@ -1660,21 +1919,55 @@ impl ComponentProblem {
             fixed[block.clip] += precision;
             floor[block.clip] += precision;
             cost += 0.5 * precision * value * value;
-            for slot in &block.response {
-                let value = theta[*slot];
-                gradient[*slot] += super::RESPONSE_PRIOR_PRECISION * value;
-                fixed[*slot] += super::RESPONSE_PRIOR_PRECISION;
-                floor[*slot] += super::RESPONSE_PRIOR_PRECISION;
-                cost += 0.5 * super::RESPONSE_PRIOR_PRECISION * value * value;
+            for ((slot, beta), value) in block
+                .response
+                .iter()
+                .zip(&block.response_beta)
+                .zip(&coefficients)
+            {
+                gradient[*slot] += response_precision * value;
+                fixed[*slot] += response_precision;
+                cost += 0.5 * response_precision * value * value;
+                match beta {
+                    None => floor[*slot] += response_precision,
+                    Some(beta) => {
+                        gradient[*beta] -= response_precision * value;
+                        fixed[*beta] += response_precision;
+                        penalty.push((*slot as u32, *beta as u32, -response_precision));
+                        penalty.push((*beta as u32, *slot as u32, -response_precision));
+                        let share = shares
+                            .iter()
+                            .find(|(joint, _)| joint == beta)
+                            .map_or(0.0, |(_, share)| *share);
+                        floor[*slot] += response_precision * share / (response_precision + share);
+                    }
+                }
             }
             for &(row, column, value) in &block.response_penalty {
-                let row_joint = block.response[row];
-                let column_joint = block.response[column];
-                gradient[row_joint] += value * theta[column_joint];
-                cost += 0.5 * value * theta[row_joint] * theta[column_joint];
-                penalty.push((row_joint as u32, column_joint as u32, value));
-                if row == column {
-                    penalty_diagonal[row_joint] += value;
+                let rows = [
+                    (block.response[row], 1.0),
+                    (block.response_beta[row].unwrap_or(usize::MAX), -1.0),
+                ];
+                let columns = [
+                    (block.response[column], 1.0),
+                    (block.response_beta[column].unwrap_or(usize::MAX), -1.0),
+                ];
+                cost += 0.5 * value * coefficients[row] * coefficients[column];
+                for (row_joint, row_sign) in rows {
+                    if row_joint == usize::MAX {
+                        continue;
+                    }
+                    gradient[row_joint] += row_sign * value * coefficients[column];
+                    for (column_joint, column_sign) in columns {
+                        if column_joint == usize::MAX {
+                            continue;
+                        }
+                        let entry = row_sign * column_sign * value;
+                        penalty.push((row_joint as u32, column_joint as u32, entry));
+                        if row_joint == column_joint {
+                            penalty_diagonal[row_joint] += entry;
+                        }
+                    }
                 }
             }
             let exposure_precision =
@@ -1726,9 +2019,6 @@ impl ComponentProblem {
             // The trial path rejects non-finite curvature exactly where the
             // linear model assembly would.
             return None;
-        }
-        if rows_wanted && theta == self.theta.as_slice() {
-            self.recipe_checked.set(true);
         }
         Some(Sweep {
             cost,
@@ -1811,9 +2101,15 @@ impl ComponentProblem {
             for (position, &coord) in family.look_coords.iter().enumerate() {
                 local[coord] = self.theta[family.start + position];
             }
-            let look = family.layout.look(&local);
-            look_map.insert(family.id.clone(), look.clone());
-            family_theta.insert(family.id.clone(), fit::look_theta(&family.layout, &look));
+            look_map.insert(family.id.clone(), family.layout.look(&local));
+            // This layout belongs to one realization; retain the pooled-family tail.
+            family_theta
+                .entry(family.id.clone())
+                .and_modify(|theta| {
+                    theta[..family.layout.residual.end]
+                        .copy_from_slice(&local[..family.layout.residual.end]);
+                })
+                .or_insert(local);
             for (firmware_id, range) in &family.firmware {
                 firmware.insert(
                     FamilyFirmwareId {
@@ -1854,12 +2150,25 @@ impl ComponentProblem {
         for block in &self.realizations {
             let state = &mut realization_states[block.state_index];
             state.clip = self.theta[block.clip];
-            for (position, slot) in block.response.iter().enumerate() {
-                if position < state.coefficients.len() {
-                    state.coefficients[position] = self.theta[*slot];
-                } else {
-                    state.coefficients.push(self.theta[*slot]);
+            state.coefficients = response_coefficients(block, &self.theta);
+            if let Some(template) = &block.template {
+                let mut params = crate::layout::Params::initial(
+                    block.problem.layout.clone(),
+                    block.problem.contributors.len(),
+                );
+                for (index, value) in state.coefficients.iter().enumerate() {
+                    params.theta[block.problem.layout.response.start + index] = *value;
                 }
+                state.response = Some(
+                    crate::fit::build_control_response(
+                        template.clone(),
+                        &block.problem,
+                        &params,
+                        block.problem.parameter_ids.clone(),
+                        Vec::new(),
+                    )
+                    .model,
+                );
             }
             for (position, slot) in block.image.iter().enumerate() {
                 let original = block.active[position];
@@ -2068,13 +2377,18 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// `D` of each response coordinate.
 fn response_coefficients(block: &RealizationBlock, theta: &[f64]) -> Vec<f64> {
-    block.response.iter().map(|slot| theta[*slot]).collect()
+    block
+        .response
+        .iter()
+        .zip(&block.response_beta)
+        .map(|(slot, beta)| theta[*slot] - beta.map_or(0.0, |beta| theta[beta]))
+        .collect()
 }
 
 struct ActiveLook {
     look: Look,
-    slopes: [f64; TONE_COEFS],
     tone_clamp: [ToneClamp; TONE_COEFS],
 }
 
@@ -2141,13 +2455,8 @@ impl<'a> ActiveLookBuilder<'a> {
             }
             _ => [ToneClamp::Interior; TONE_COEFS],
         };
-        let slopes = tone_slopes(&look);
         look = delta.apply(&look).unwrap_or(look);
-        ActiveLook {
-            look,
-            slopes,
-            tone_clamp,
-        }
+        ActiveLook { look, tone_clamp }
     }
 }
 
@@ -2170,6 +2479,9 @@ fn residual_support(
     let state = &body_states[body_index[block.body]];
     let mut jac = Jac::default();
     for sample in &block.problem.samples {
+        if sample.observation.censored() {
+            continue;
+        }
         let position = sample.image as usize;
         let tag = &block.tags[position];
         let exposure = state.xi(tag.image.exposure_mode);
@@ -2192,8 +2504,6 @@ fn residual_support(
             &ColumnMap::default(),
             sample.rgb,
             0.03,
-            1.0,
-            &[1.0; TONE_COEFS],
             &[],
             &sample.target,
             &mut jac,
@@ -2271,7 +2581,7 @@ mod tests {
     use crate::synth::{MultiBodyConfig, multi_body};
 
     #[test]
-    fn cache_budget_preserves_tone_response_boundary_admissibility() {
+    fn a_tone_response_on_its_bound_linearizes_at_every_cache_budget() {
         let schema = looklab_schema::validate_control_schema(include_str!(
             "../../../../data/bodies/fujifilm-x-t5.yaml"
         ))
@@ -2314,7 +2624,6 @@ mod tests {
             }
         }
         let block = &component.realizations[controlled];
-        let family = &component.families[block.family];
         let term = block.problem.terms[0]
             .iter()
             .find(|term| {
@@ -2323,17 +2632,17 @@ mod tests {
             })
             .expect("tone response");
         assert_eq!(term.phi, 1.0);
-        let beta = crate::layout::softplus(
-            theta[family.look_joint[family.layout.tone_beta.end - 1] as usize],
+        assert_eq!(
+            component.joint_bounds()[block.response[term.index]].map(|bound| bound.lower),
+            Some(0.0)
         );
-        theta[block.response[term.index]] = -beta;
+        theta[block.response[term.index]] = 0.0;
         assert!(component.objective(&theta).is_some());
-        let reference = component.linearize_retained(&theta).is_ok();
+        assert!(component.linearize_retained(&theta).is_ok());
         for budget in budgets {
-            assert_eq!(
+            assert!(
                 component.linearize_with_cache(&theta, budget).is_ok(),
-                reference,
-                "cache budget {budget} changed analytic admissibility"
+                "cache budget {budget}"
             );
         }
     }
@@ -2422,7 +2731,7 @@ mod tests {
             .collect();
         let designated = super::super::designated_bodies(&input.bodies, &gauges);
         let contributors = super::super::contributors_of(&input.bodies);
-        let sigma = super::super::initial_sigma(&contributors, &[]);
+        let sigma = super::super::initial_sigma(&contributors);
         let layout = Layout::with_response(0, 0, contributors.len(), 0);
         let family_theta = input
             .families
@@ -2469,6 +2778,7 @@ mod tests {
             &sigma,
             &contributors,
             &HierOptions::default(),
+            ResidualFrame::InputSupport,
         )
         .expect("component problem");
         let theta = component.theta().to_vec();
@@ -2493,6 +2803,105 @@ mod tests {
             .zip(direction)
             .map(|(value, direction)| value + step * direction)
             .collect()
+    }
+
+    /// One joint step from `theta`, the linearization at the accepted state and its
+    /// certificate, rendered bit-exactly.
+    fn step_and_certificate(component: &ComponentProblem, theta: &[f64], budget: usize) -> String {
+        let linear = component
+            .linearize_with_cache(theta, budget)
+            .expect("linearization");
+        let mut radius = None;
+        let mut positive_radius = None;
+        let mut radius_memory = crate::fit::StepMemory::default();
+        let mut gradient_scale = None;
+        let mut cert_warm = None;
+        let mut evaluations = 0usize;
+        let mut remaining = 1.0e9;
+        let mut raw_direction = vec![0.0; linear.raw_len];
+        let mut raw_out = vec![0.0; linear.raw_len];
+        let mut scratch = crate::predict::CurvatureScratch::default();
+        let mut evaluate = |candidate: &[f64]| {
+            Some(
+                component
+                    .objective(candidate)
+                    .map_or((f64::INFINITY, false), |cost| (cost, true)),
+            )
+        };
+        let mut full = |direction: &[f64], out: &mut [f64]| {
+            linear.apply(
+                direction,
+                out,
+                &mut raw_direction,
+                &mut raw_out,
+                &mut scratch,
+            )
+        };
+        let outcome = crate::fit::component_attempts(
+            &linear.model,
+            theta,
+            component.joint_bounds(),
+            0,
+            0,
+            linear.cost,
+            &mut radius,
+            &mut positive_radius,
+            &mut radius_memory,
+            &mut gradient_scale,
+            &mut cert_warm,
+            &mut evaluations,
+            &mut remaining,
+            component.samples(),
+            1.0e9,
+            crate::fit::JointSolve::new(&linear.model, 0.0)
+                .ok()
+                .as_ref(),
+            &mut evaluate,
+            &mut full,
+        );
+        let crate::fit::ComponentStepOutcome::Accepted { theta: next, .. } = &outcome else {
+            panic!("no accepted component step: {outcome:?}");
+        };
+        let next = component
+            .linearize_with_cache(next, budget)
+            .expect("next linearization");
+        let solve = crate::fit::JointSolve::new(&next.model, 0.0).expect("factor");
+        let report = crate::fit::certified_bound(
+            &next.model,
+            &solve,
+            &mut None,
+            crate::types::CertificateOrigin::FinalStage,
+        );
+        let bits = |values: &[f64]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        format!(
+            "{outcome:?} {:?} {:?} {report:?}",
+            next.cost.to_bits(),
+            bits(&next.model.rhs),
+        )
+    }
+
+    #[test]
+    fn concurrent_row_visits_reproduce_the_serial_step_and_certificate() {
+        let (mut component, theta) = fixture_with_rows(16);
+        let mut renderings = Vec::new();
+        for threads in [1, 4] {
+            Arc::get_mut(&mut component.definition)
+                .expect("unshared definition")
+                .options
+                .threads = super::super::FitThreads::new(
+                std::num::NonZeroUsize::new(threads).expect("nonzero thread count"),
+            );
+            renderings.push(
+                [0, DERIVATIVE_CACHE_BYTES]
+                    .map(|budget| step_and_certificate(&component, &theta, budget)),
+            );
+        }
+        assert_eq!(renderings[0], renderings[1]);
     }
 
     #[test]
@@ -2554,7 +2963,7 @@ mod tests {
                         .iter()
                         .map(|pairs| pairs
                             .iter()
-                            .map(|(weight, squared)| (weight.to_bits(), squared.to_bits()))
+                            .map(|sample| format!("{sample:?}"))
                             .collect::<Vec<_>>())
                         .collect::<Vec<_>>(),
                     reference
@@ -2562,7 +2971,7 @@ mod tests {
                         .iter()
                         .map(|pairs| pairs
                             .iter()
-                            .map(|(weight, squared)| (weight.to_bits(), squared.to_bits()))
+                            .map(|sample| format!("{sample:?}"))
                             .collect::<Vec<_>>())
                         .collect::<Vec<_>>(),
                 );
@@ -2679,6 +3088,107 @@ mod tests {
         assert!(worst < 1e-4, "curvature mismatch {worst:.3e}");
     }
 
+    /// An exposure-mode control's anchored tone response at an interior state, with every
+    /// realized increment `s = β_k + D` and Look `β_k` off its bound.
+    fn anchored_fixture() -> (ComponentProblem, Vec<f64>, Vec<(usize, usize)>) {
+        let schema = looklab_schema::validate_control_schema(include_str!(
+            "../../../../data/bodies/fujifilm-x-t5.yaml"
+        ))
+        .expect("schema");
+        let sim = looklab_schema::SimKey::new("classic_chrome").expect("sim");
+        let mut model =
+            looklab_model::realization::ControlResponseModel::zeroed(&schema, 1, &sim, 1)
+                .expect("model");
+        let key = looklab_schema::ControlKey::new("dynamic_range").expect("key");
+        let index = model
+            .controls
+            .iter()
+            .position(|control| control.key == key)
+            .expect("dynamic range");
+        model.controls = vec![model.controls.swap_remove(index)];
+        model.controls[0].values.truncate(1);
+        model.wb.controls.clear();
+        let (component, mut theta) = fixture_with_rows_and_model(4, Some(model));
+        let pairs: Vec<(usize, usize)> = component
+            .realizations
+            .iter()
+            .flat_map(|block| {
+                block
+                    .response
+                    .iter()
+                    .zip(&block.response_beta)
+                    .filter_map(|(slot, beta)| beta.map(|beta| (*slot, beta)))
+            })
+            .collect();
+        assert!(!pairs.is_empty());
+        for (offset, (slot, beta)) in pairs.iter().enumerate() {
+            theta[*beta] = theta[*beta].max(0.5);
+            theta[*slot] = theta[*beta] + if offset % 2 == 0 { 0.3 } else { -0.2 };
+        }
+        (component, theta, pairs)
+    }
+
+    #[test]
+    fn anchored_tone_responses_in_increment_coordinates_match_finite_differences() {
+        let (component, theta, pairs) = anchored_fixture();
+        let anchored = component.realizations.iter().any(|block| {
+            block.problem.terms[0]
+                .iter()
+                .any(|term| looklab_model::realization::TONE_ANCHORED.contains(&term.feature))
+        });
+        assert!(anchored, "the control uses the anchored tone basis");
+        let linear = component.linearize_at(&theta).expect("linearization");
+        let step = 1e-5;
+        let mut checked: Vec<Vec<f64>> = vec![direction(theta.len())];
+        for (slot, beta) in &pairs {
+            for index in [*slot, *beta] {
+                let mut unit = vec![0.0; theta.len()];
+                unit[index] = 1.0;
+                checked.push(unit);
+            }
+        }
+        let mut raw_direction = vec![0.0; linear.raw_len];
+        let mut raw_out = vec![0.0; linear.raw_len];
+        let mut scratch = crate::predict::CurvatureScratch::default();
+        for direction in &checked {
+            let plus = component
+                .linearize_at(&shifted(&theta, step, direction))
+                .expect("plus linearization");
+            let minus = component
+                .linearize_at(&shifted(&theta, -step, direction))
+                .expect("minus linearization");
+            let numeric = (plus.cost - minus.cost) / (2.0 * step);
+            let analytic: f64 = linear
+                .model
+                .rhs
+                .iter()
+                .zip(direction)
+                .map(|(rhs, direction)| -rhs * direction)
+                .sum();
+            let scale = numeric.abs().max(analytic.abs()).max(1.0);
+            assert!(
+                (numeric - analytic).abs() / scale < 1e-5,
+                "directional derivative {numeric:.12e} vs {analytic:.12e}"
+            );
+            let mut product = vec![0.0; theta.len()];
+            assert!(linear.apply(
+                direction,
+                &mut product,
+                &mut raw_direction,
+                &mut raw_out,
+                &mut scratch
+            ));
+            let mut worst = 0.0_f64;
+            for index in 0..theta.len() {
+                let numeric = (plus.model.rhs[index] - minus.model.rhs[index]) / (2.0 * step);
+                let analytic = -product[index];
+                let scale = numeric.abs().max(analytic.abs()).max(1.0);
+                worst = worst.max((numeric - analytic).abs() / scale);
+            }
+            assert!(worst < 1e-4, "curvature mismatch {worst:.3e}");
+        }
+    }
+
     #[test]
     fn a_component_step_decreases_the_objective_and_the_certificate_reports_nonstationary() {
         let (component, theta) = fixture();
@@ -2689,6 +3199,7 @@ mod tests {
             let initial_cost = linear.cost;
             let mut radius = None;
             let mut positive_radius = None;
+            let mut radius_memory = crate::fit::StepMemory::default();
             let mut gradient_scale = None;
             let mut cert_warm = None;
             let mut evaluations = 0usize;
@@ -2696,8 +3207,13 @@ mod tests {
             let mut raw_direction = vec![0.0; linear.raw_len];
             let mut raw_out = vec![0.0; linear.raw_len];
             let mut scratch = crate::predict::CurvatureScratch::default();
-            let mut evaluate =
-                |candidate: &[f64]| component.objective(candidate).map(|cost| (cost, true));
+            let mut evaluate = |candidate: &[f64]| {
+                Some(
+                    component
+                        .objective(candidate)
+                        .map_or((f64::INFINITY, false), |cost| (cost, true)),
+                )
+            };
             let mut full = |direction: &[f64], out: &mut [f64]| {
                 linear.apply(
                     direction,
@@ -2710,9 +3226,13 @@ mod tests {
             let outcome = crate::fit::component_attempts(
                 &linear.model,
                 &theta,
+                component.joint_bounds(),
+                0,
+                0,
                 initial_cost,
                 &mut radius,
                 &mut positive_radius,
+                &mut radius_memory,
                 &mut gradient_scale,
                 &mut cert_warm,
                 &mut evaluations,
@@ -2875,7 +3395,7 @@ mod cross_tests {
             })
             .collect();
         let contributors = super::super::contributors_of(&input.bodies);
-        let sigma = super::super::initial_sigma(&contributors, &[]);
+        let sigma = super::super::initial_sigma(&contributors);
         let layout = Layout::with_response(0, 0, contributors.len(), 0);
         let family_theta = input
             .families
@@ -2928,6 +3448,7 @@ mod cross_tests {
             &sigma,
             &contributors,
             &HierOptions::default(),
+            ResidualFrame::InputSupport,
         )
         .expect("component problem");
         let theta = component.theta().to_vec();
@@ -3010,7 +3531,7 @@ mod cross_tests {
         look_map.insert(family.id.clone(), look);
         let state_indices = super::super::state_indices(&input.bodies);
         let contributors = super::super::contributors_of(&input.bodies);
-        let sigma = super::super::initial_sigma(&contributors, &[]);
+        let sigma = super::super::initial_sigma(&contributors);
         let gauge = ComponentGauge {
             designated: looklab_body::BodyId::new(input.bodies[0].id.as_str()).expect("body id"),
             exposure_mode: ExposureModeId(0),

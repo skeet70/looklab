@@ -19,6 +19,7 @@ mod metric;
 mod model;
 mod optimizer;
 mod permalink;
+mod search_space;
 mod settings;
 mod target;
 mod verify;
@@ -27,9 +28,10 @@ pub mod synth;
 
 pub use calibration::Calibration;
 pub use card::{
-    Confidence, ConfidenceLevel, ControlEntry, MissedRegion, REACHABILITY_TOLERANCE_DE,
-    Reachability, ReachabilityStatus, SettingsCard, SettingsSupport, base_label, destination_scope,
-    settings_card, settings_card_with_support,
+    Confidence, ConfidenceLevel, ControlCoverage, ControlEntry, EquivalentSettings, MissedRegion,
+    REACHABILITY_TOLERANCE_DE, Reachability, ReachabilityStatus, SettingChange, SettingsCard,
+    SettingsSupport, base_label, destination_scope, equivalent_settings, settings_card,
+    settings_card_with_support,
 };
 pub use covariance::{
     ControlCovariance, CovTerm, CovarianceFile, CovarianceGroup, SparseDelta, predicted_trace,
@@ -44,14 +46,16 @@ pub use metric::{
 };
 pub use model::MatchModel;
 pub use optimizer::{
-    MatchOptions, MatchOutcome, OPTIMIZER_VERSION, PRE_CLIP_OPTIMIZER_VERSION, RunStats,
-    Suggestion, optimize, optimize_scoped,
+    EQUIVALENCE_TOLERANCE_DE, MatchOptions, MatchOutcome, OPTIMIZER_VERSION,
+    PRE_CLIP_OPTIMIZER_VERSION, RunStats, SUPERSEDED_OPTIMIZER_VERSION, Suggestion, evaluate,
+    optimize, optimize_scoped,
 };
 pub use permalink::{
-    CALIBRATED_PERMALINK_FORMAT, PERMALINK_FORMAT, Permalink, PermalinkSources, QualificationRef,
-    RENDERED_PERMALINK_FORMAT, ReportPin, ReportSubject, SELECTION_PERMALINK_FORMAT,
-    SelectionContext, SelectionMode,
+    CALIBRATED_PERMALINK_FORMAT, PERMALINK_FORMAT, PERMALINK_SEED, Permalink, PermalinkSources,
+    QualificationRef, RENDERED_PERMALINK_FORMAT, ReportPin, ReportSubject,
+    SELECTION_PERMALINK_FORMAT, SelectionContext, SelectionMode,
 };
+pub use search_space::{MAX_GROUP_COMBINATIONS, SearchSpace};
 pub use settings::{ControlDomain, Plan};
 pub use target::{ImageCount, PreparedTarget, TargetFunction, TargetSpec, TargetSupport};
 pub use verify::{

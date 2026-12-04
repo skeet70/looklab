@@ -10,6 +10,8 @@ pub enum FacadeError {
     Meta(#[from] looklab_meta::MetaError),
     #[error("model: {0}")]
     Model(#[from] looklab_model::ModelError),
+    #[error("target: {0}")]
+    Composition(#[from] looklab_model::CompositionError),
     #[error("match: {0}")]
     Match(#[from] looklab_match::MatchError),
     #[error("schema: {0:?}")]

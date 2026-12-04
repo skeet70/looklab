@@ -3114,7 +3114,6 @@ dependencies = [
  "looklab-fit",
  "looklab-match",
  "looklab-model",
- "looklab-samples",
  "looklab-schema",
  "png",
  "serde",
@@ -3127,18 +3126,24 @@ dependencies = [
 name = "looklab-fit"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "ciborium",
  "criterion",
+ "libc",
  "libm",
  "looklab-body",
  "looklab-color",
  "looklab-model",
  "looklab-samples",
  "looklab-schema",
+ "postcard",
  "rand_chacha 0.9.0",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

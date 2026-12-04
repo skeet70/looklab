@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::config::WorkerConfig;
+use crate::refit::HeldOutRefit;
 
 pub(crate) const DIAGNOSTIC_FORMAT: &str = "looklab-camera-local-diagnostics/1";
 
@@ -33,6 +34,8 @@ pub(crate) struct CameraLocalDiagnostics {
     /// Input identity of the fit that produced this record; absent on older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "HeldOutRefit::is_unflagged")]
+    pub held_out_refit: HeldOutRefit,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

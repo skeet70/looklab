@@ -31,7 +31,7 @@ fn zero_sample_trust_removes_an_image_from_the_likelihood() {
     let mut images = pool(21, 3);
     let hint = images[2].exposure_hint;
     let n = images[2].samples.n();
-    images[2].sample_trust = Some(vec![0.0; n]);
+    images[2].sample_trust = Some(vec![0.0; n].into());
     let fitted = fit(&images, &options).expect("muted");
 
     // No likelihood contribution means no gradient on the image's exposure nuisance, so it
@@ -54,7 +54,7 @@ fn zero_sample_trust_removes_an_image_from_the_likelihood() {
 #[test]
 fn sample_trust_must_match_the_sample_count() {
     let mut images = pool(22, 2);
-    images[0].sample_trust = Some(vec![1.0; 3]);
+    images[0].sample_trust = Some([1.0; 3].into());
     let error = fit(&images, &FitOptions::default()).expect_err("length check");
     assert!(matches!(
         error,
@@ -85,7 +85,7 @@ fn down_weighted_samples_pull_less() {
                 *value = 0.01;
             }
         }
-        image.sample_trust = Some(trust);
+        image.sample_trust = Some(trust.into());
     }
     let shaded = fit(&images, &options).expect("shaded");
     let left = plain.look.coef_vector();

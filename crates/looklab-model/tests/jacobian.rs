@@ -174,6 +174,7 @@ fn full_look() -> Look {
         values: (0..looklab_model::basis::RESIDUAL_COEFS)
             .map(|index| 0.02 * libm::sin(index as f64 * 0.003))
             .collect(),
+        basis: looklab_model::ResidualBasis::Tapered,
     };
     Look::new(
         Tone::spline(1.0, beta).expect("non-negative betas"),

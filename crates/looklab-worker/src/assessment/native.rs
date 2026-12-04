@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use looklab_color::ucs::Ucs;
 use looklab_fit::{ModelErrorField, ProbeUncertainty};
 use looklab_schema::{
-    AssessedPoint, CellId, EvidenceRequestKind, FirmwareId, MetricKey, ModelSubject,
+    AssessedPoint, CellId, ControlKey, EvidenceRequestKind, FirmwareId, MetricKey, ModelSubject,
     OutputEncoding, QualificationCapability, ReportMetrics, RuleRevision, SettingCombination,
     SupportedMask, WbModeKey,
 };
@@ -16,6 +16,10 @@ use crate::assessment::{
     build_report, evidence_membership, evidence_request, limitation, median, metric, outcome,
     point_matches, resolve_point, rgb_space, supported_mask,
 };
+use crate::refit::HeldOutRefit;
+
+const HELD_OUT_REFIT_NOT_CONVERGED: &str =
+    "a held-out model-error refit did not converge; no probe carries held-out evidence";
 
 #[derive(Clone, Debug)]
 pub struct NativeProbeSupport {
@@ -46,6 +50,9 @@ pub struct NativeAssessmentInput {
     pub observations: Vec<NativeObservation>,
     pub support_sigma: f64,
     pub min_independent_groups: usize,
+    pub held_out_refit: HeldOutRefit,
+    /// Controls whose reference-settings rendering is extrapolated through the CRM.
+    pub unsupported_at_reference: Vec<ControlKey>,
 }
 
 /// # Errors
@@ -90,6 +97,8 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
         observations,
         support_sigma,
         min_independent_groups,
+        held_out_refit,
+        unsupported_at_reference,
     } = input;
     let rule =
         RuleRevision::new(crate::assessment::NATIVE_PREDICTION_RULE).expect("native rule revision");
@@ -134,6 +143,11 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
             "the independent-group requirement must be positive",
         ));
     }
+    for control in &unsupported_at_reference {
+        limitations.push(limitation(format!(
+            "no image states {control} at its default: the reference-settings prediction is extrapolated through the control response, not measured"
+        )));
+    }
 
     let assessed_cells: BTreeSet<CellId> = support.iter().map(|entry| entry.cell.clone()).collect();
     let supported_cells: BTreeSet<CellId> = support
@@ -141,12 +155,17 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
         .filter(|entry| entry.supported && entry.held_out_evidence)
         .map(|entry| entry.cell.clone())
         .collect();
+    let refit_not_converged = held_out_refit == HeldOutRefit::NotConverged;
     if supported_cells.is_empty() {
         insufficient = true;
-        requests.push(evidence_request(
-            EvidenceRequestKind::MissingIndependentCaptures,
-            "no probe has supported mean-response evidence for the assessed encoding",
-        ));
+        if refit_not_converged {
+            limitations.push(limitation(HELD_OUT_REFIT_NOT_CONVERGED));
+        } else {
+            requests.push(evidence_request(
+                EvidenceRequestKind::MissingIndependentCaptures,
+                "no probe has supported mean-response evidence for the assessed encoding",
+            ));
+        }
     }
     for point in &binding.scope.points {
         if resolve_point(point, &pinned).is_none() {
@@ -289,10 +308,12 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
         }
         if !point_covered {
             insufficient = true;
-            requests.push(evidence_request(
-                EvidenceRequestKind::MissingIndependentCaptures,
-                format!("claimed point {point:?} has no supported-cell evidence"),
-            ));
+            if !refit_not_converged {
+                requests.push(evidence_request(
+                    EvidenceRequestKind::MissingIndependentCaptures,
+                    format!("claimed point {point:?} has no supported-cell evidence"),
+                ));
+            }
         }
     }
     if let Some(value) = median(&cell_discrepancies) {

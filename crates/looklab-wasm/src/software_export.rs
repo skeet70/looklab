@@ -277,6 +277,8 @@ pub struct SoftwareExportReply {
 pub enum SoftwareExportError {
     #[error("target look: {0}")]
     Look(#[from] looklab_model::ModelError),
+    #[error("target look: {0}")]
+    Target(#[from] looklab_model::CompositionError),
     #[error("unsupported software export engine {0}")]
     UnsupportedVersion(SoftwareExportVersion),
     #[error("profile: {0}")]
@@ -397,14 +399,9 @@ pub fn run_export(
         IlluminantHandling::Single => BakeIlluminant::Single { cct: request.cct },
         IlluminantHandling::DualInterpolated => BakeIlluminant::DualInterpolated,
     };
-    let output = Baker::new(&profile, &document.look, &input).bake(illuminant)?;
-    let report = validate(
-        &output,
-        &document.look,
-        &input,
-        &probe_set,
-        support.as_deref(),
-    )?;
+    let target = document.target()?;
+    let output = Baker::new(&profile, &target, &input).bake(illuminant)?;
+    let report = validate(&output, &target, &input, &probe_set, support.as_deref())?;
     for cct in output.bake.ccts() {
         if report.at(cct).is_none_or(|entry| entry.stats.count == 0) {
             return Err(SoftwareExportError::NoSupportedProbes { cct });

@@ -1604,14 +1604,100 @@ async function pages() {
       await page.goto(`${options.origin}/looks/${firstLook.slug}?version=99.0.0`);
       await page.locator('main [role=alert]:visible').first().waitFor();
       check(await page.locator('main canvas:visible').evaluateAll(canvases => canvases.every(canvas => canvas.getContext('2d').getImageData(0, 0, 1, 1).data[3] === 0)), `${size}: an unavailable pinned version never shows the latest preview`);
+      check(await page.getByRole('heading', { name: 'Get this look on your camera', exact: true }).count() === 0, `${size}: an unknown pinned version offers no match section`);
+      check(await page.getByRole('link', { name: 'Find my settings', exact: true }).count() === 0, `${size}: an unknown pinned version offers no match link`);
+      check(await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).count() === 0, `${size}: an unknown pinned version offers no card download`);
       await page.getByRole('tab', { name: 'Measurements', exact: true }).click();
       await page.locator('[role=tabpanel] [role=alert]:visible').first().waitFor();
       await page.getByRole('tab', { name: 'History', exact: true }).click();
       await page.getByLabel('Published version').selectOption(publishedVersion);
       await page.waitForURL(url => url.searchParams.get('version') === publishedVersion);
       check(new URL(page.url()).searchParams.get('version') === publishedVersion, `${size}: History version selection updates the shareable URL`);
+      const selectedSummary = firstLook.selected;
+      const selectedVersion = selectedSummary
+        ? firstLook.versions.find(entry => entry.version === selectedSummary.version)
+        : firstLook.versions.find(entry => entry.version === publishedVersion);
+      if (selectedVersion && selectedVersion.version !== publishedVersion) {
+        await page.getByLabel('Published version').selectOption(selectedVersion.version);
+        await page.waitForURL(url => url.searchParams.get('version') === selectedVersion.version);
+      }
+      const displayVersion = selectedVersion?.version ?? publishedVersion;
+      const manifest = await (await page.request.get(`${options.origin}/data/looks/${firstLook.slug}/${displayVersion}/manifest.json`)).json();
+      const artifactTable = page.locator('table.data-table').filter({ hasText: `Artifacts in version ${displayVersion}` });
+      await artifactTable.waitFor();
+      const artifactStatuses = await artifactTable.locator('tbody tr').evaluateAll(rows => rows.map(row => ({
+        name: row.querySelector('th')?.textContent?.trim(),
+        status: row.querySelector('td:last-child')?.textContent?.trim(),
+      })));
+      for (const artifact of manifest.artifacts) {
+        const row = artifactStatuses.find(entry => entry.name === artifact.name);
+        check(Boolean(row), `${size}: the artifact table lists ${artifact.name}`);
+        if (!row) continue;
+        if (artifact.name === 'card.llk' || artifact.name === 'release.json') {
+          check(row.status === 'not downloaded for this view', `${size}: browsing does not claim ${artifact.name} was verified`);
+        }
+        if (artifact.name === 'look.looklab' || artifact.name === 'preview.lut33') {
+          check(row.status === 'matches version manifest', `${size}: browsing verifies ${artifact.name}`);
+        }
+      }
       await page.getByRole('tab', { name: 'Overview', exact: true }).click();
       await page.locator('main canvas:visible').first().waitFor();
+      const currentVersion = selectedSummary
+        && selectedSummary.applicability?.state === 'current'
+        && selectedVersion
+        && selectedVersion.applicability?.state === 'current'
+        && (selectedVersion.eligibility_status === undefined || selectedVersion.eligibility_status === 'eligible');
+      const reportCurrent = Boolean(firstLook.head?.report)
+        && (catalog.reports ?? []).some(entry => entry.report === firstLook.head.report && entry.applicability?.state === 'current');
+      const targetProof = firstLook.kind === 'native_family'
+        ? Boolean(firstLook.head
+            && firstLook.head.version === selectedSummary?.version
+            && firstLook.head.applicability?.state === 'current'
+            && (reportCurrent || (firstLook.head.source_limited && !firstLook.head.report)))
+        : Boolean(selectedSummary?.eligibility
+            && (catalog.eligibility ?? []).some(entry => entry.id === selectedSummary.eligibility && entry.status === 'eligible'));
+      const newOutputs = Boolean(selectedSummary && selectedVersion && currentVersion && targetProof && selectedVersion.matchable);
+      const cardOutputs = newOutputs && Boolean(selectedVersion?.card_eligible);
+      const qualified = newOutputs
+        && !selectedVersion?.approximated
+        && selectedVersion.support !== 'early_estimate'
+        && (firstLook.kind === 'native_family' ? reportCurrent : true);
+      const expectedScope = newOutputs ? (qualified ? 'Measured for these settings' : 'Experimental') : 'Not checked';
+      check(await page.getByText(expectedScope, { exact: true }).count() >= 1, `${size}: ${displayVersion} is labelled ${expectedScope}`);
+      if (newOutputs) {
+        check(await page.getByRole('link', { name: 'Find my settings', exact: true }).count() === 1, `${size}: an eligible version offers matching`);
+      } else {
+        check(await page.getByRole('link', { name: 'Find my settings', exact: true }).count() === 0, `${size}: an unassessed version offers no matching`);
+      }
+      if (cardOutputs) {
+        check(await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).count() === 1, `${size}: an eligible target offers its card`);
+        const cardStem = firstLook.slug.replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 8) || 'LOOK';
+        const expectedCardName = `${cardStem}.LLK`;
+        check(await page.getByText(`File name: ${expectedCardName}`, { exact: true }).count() === 1, `${size}: the card shows its 8.3 file name`);
+        if (selectedVersion.support === 'early_estimate') {
+          check(await page.getByText(/This card is experimental/).count() >= 1, `${size}: an early-estimate card stays labelled experimental`);
+        }
+        const cardPath = `**/data/looks/${firstLook.slug}/${displayVersion}/card.llk`;
+        await page.route(cardPath, route => route.fulfill({ status: 503, body: 'Unavailable for this browser check' }));
+        await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).click();
+        await page.locator('main [role=alert]').filter({ hasText: /card\.llk|HTTP 503/i }).waitFor();
+        await page.unroute(cardPath);
+        const [download] = await Promise.all([
+          page.waitForEvent('download'),
+          page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).click(),
+        ]);
+        check(download.suggestedFilename() === expectedCardName, `${size}: the card download uses ${expectedCardName}`);
+      } else {
+        check(await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).count() === 0, `${size}: an unassessed version offers no card`);
+      }
+      const historicalVersion = firstLook.versions.find(entry => entry.version !== selectedSummary?.version);
+      if (historicalVersion) {
+        await page.goto(`${options.origin}/looks/${firstLook.slug}?version=${historicalVersion.version}`);
+        await page.locator('main canvas:visible').first().waitFor();
+        check(await page.getByText('Not checked', { exact: true }).count() >= 1, `${size}: a historical version is labelled not checked`);
+        check(await page.getByRole('link', { name: 'Find my settings', exact: true }).count() === 0, `${size}: a historical version offers no matching`);
+        check(await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).count() === 0, `${size}: a historical version offers no card`);
+      }
       const publicLooks = catalog.looks.filter(look => look.visibility === undefined || look.visibility === 'public');
       const builtInPublished = cameras.some(camera => camera.looks.some(slug => publishedLooks.some(look => look.slug === slug)));
       for (const theme of ['dark', 'light']) {
@@ -1699,6 +1785,59 @@ async function pages() {
         await page.goto(`${options.origin}/match/r/${options.permalink}`);
         await page.waitForSelector('h1');
         await page.screenshot({ path: `${options.out}/match-result-${size}.png`, fullPage: true });
+        const pinned = Buffer.from(options.permalink, 'base64url').toString('utf8');
+        const lookField = pinned.split('|').find(field => field.startsWith('look='));
+        check(Boolean(lookField), `${size}: the pinned result names its target look and version`);
+        const [targetSlug, targetVersion] = decodeURIComponent(lookField?.slice('look='.length) ?? '').split('@');
+        const targetLook = catalog.looks.find(look => look.slug === targetSlug);
+        const targetEntry = targetLook?.versions.find(entry => entry.version === targetVersion);
+        const targetSelected = targetLook?.selected?.version === targetVersion;
+        const targetCurrent = Boolean(targetSelected
+          && targetLook?.selected?.applicability?.state === 'current'
+          && targetEntry?.applicability?.state === 'current'
+          && (targetEntry?.eligibility_status === undefined || targetEntry.eligibility_status === 'eligible'));
+        const targetReportCurrent = Boolean(targetLook?.head?.report)
+          && (catalog.reports ?? []).some(entry => entry.report === targetLook.head.report && entry.applicability?.state === 'current');
+        const targetProof = targetLook?.kind === 'native_family'
+          ? Boolean(targetLook.head
+              && targetLook.head.target?.family === targetLook.slug
+              && targetLook.head.version === targetVersion
+              && targetLook.head.applicability?.state === 'current'
+              && (targetReportCurrent || (targetLook.head.source_limited && !targetLook.head.report)))
+          : Boolean(targetLook?.selected?.eligibility
+              && (catalog.eligibility ?? []).some(entry => entry.id === targetLook.selected.eligibility && entry.status === 'eligible'));
+        const targetCard = Boolean(targetCurrent && targetProof && targetEntry?.matchable && targetEntry?.card_eligible);
+        let cardRequests = 0;
+        const cardPath = `**/data/looks/${targetSlug}/${targetVersion}/card.llk`;
+        if (!targetCard) {
+          await page.route(cardPath, route => {
+            cardRequests += 1;
+            return route.fulfill({ status: 503, body: 'Unavailable for this browser check' });
+          });
+        }
+        await page.goto(`${options.origin}/match/r/${options.permalink}?apply=card&replay=1`);
+        const cardSection = page.getByRole('heading', { name: 'Card file', exact: true });
+        const replayFailed = page.locator('main [role=alert]').filter({ hasText: 'This recipe could not be replayed.' });
+        await cardSection.or(replayFailed).first().waitFor({ timeout: 600_000 });
+        if (await cardSection.count()) {
+          const downloadCard = page.getByRole('button', { name: /^Download .*\.LLK$/ });
+          check(await downloadCard.count() === 1, `${size}: the pinned result offers its card file`);
+          if (targetCard) {
+            const [download] = await Promise.all([
+              page.waitForEvent('download'),
+              downloadCard.click(),
+            ]);
+            check(download.suggestedFilename().endsWith('.LLK'), `${size}: a pinned current target downloads its card`);
+          } else {
+            await downloadCard.click();
+            await page.locator('main [role=alert]').filter({ hasText: /older version|not been checked|no firmware card|cannot be used|no longer valid|not listed in the site index|card\.llk|HTTP \d{3}/i }).first().waitFor({ timeout: 60_000 });
+            check(cardRequests === 0, `${size}: a pinned historical or ineligible target is refused before its card is requested`);
+          }
+        } else {
+          check(await replayFailed.count() === 1, `${size}: the pinned result either offers its card or explains why it cannot replay`);
+        }
+        await page.unroute(cardPath);
+        await page.screenshot({ path: `${options.out}/match-result-card-${size}.png`, fullPage: true });
       }
 
       console.log(`ok ${options.browser} ${size}: pages captured`);

@@ -4,8 +4,8 @@
 
 use looklab_color::Mat3;
 use looklab_export::{BakeIlluminant, Baker, CctK, InputTransform, ValidationReport, validate};
-use looklab_model::Look;
 use looklab_model::probes;
+use looklab_model::{Look, Target};
 use looklab_schema::{
     AcceptedArtifact, IlluminantHandling, InterfaceId, InterfaceProfile, validate_interface_profile,
 };
@@ -344,15 +344,16 @@ pub fn reference_round_trip(profile: &InterfaceProfile) -> Result<RoundTripRepor
         ));
     }
     let look = Look::colorimetric();
+    let target = Target::Layered(&look);
     let transform = ReferenceTransform(Mat3::IDENTITY);
     let illuminant = match profile.insertion.illuminant_handling {
         IlluminantHandling::Single => BakeIlluminant::Single { cct: CctK::D65 },
         IlluminantHandling::DualInterpolated => BakeIlluminant::DualInterpolated,
     };
-    let output = Baker::new(profile, &look, &transform)
+    let output = Baker::new(profile, &target, &transform)
         .bake(illuminant)
         .map_err(|error| PublishError::Interface(error.to_string()))?;
-    let report = validate(&output, &look, &transform, &probes::v1(), None)
+    let report = validate(&output, &target, &transform, &probes::v1(), None)
         .map_err(|error| PublishError::Interface(error.to_string()))?;
     Ok(RoundTripReport::from_validation(&report))
 }

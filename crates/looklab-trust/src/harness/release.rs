@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use looklab_color::{RgbSpace, Xyz};
 use looklab_fit::{
-    ContributorId, FitImage, FitOptions, ImageFitStats, PreviousSupport, Verdict, fit_with_history,
-    post_clip,
+    ContributorId, FitImage, FitOptions, PreviousSupport, Verdict, fit_with_history, post_clip,
 };
 use looklab_meta::{RawSerial, SerialHmac, SerialHmacKey};
 use looklab_model::{Look, LookInput, ProbeId, ProbeSet, probes};
@@ -219,6 +218,8 @@ pub struct Sim {
     next_image: u64,
     next_contribution: u128,
     root_admitted: bool,
+    /// Images whose latest verdict is a quarantine.
+    quarantined: BTreeSet<ImageRef>,
 }
 
 impl Sim {
@@ -261,6 +262,7 @@ impl Sim {
             next_image: 0,
             next_contribution: 0,
             root_admitted: false,
+            quarantined: BTreeSet::new(),
         })
     }
 
@@ -673,14 +675,29 @@ impl Sim {
             None
         };
 
-        let quarantined = result
+        let verdicts: Vec<Verdict> = result
             .image_stats
             .iter()
             .zip(&fit_indices)
-            .filter(|(stat, _)| stat.verdict == Verdict::Quarantine)
+            .map(|(stat, &index)| {
+                Verdict::from_z(stat.z, self.quarantined.contains(&self.pool[index].id))
+            })
+            .collect();
+        for (verdict, &index) in verdicts.iter().zip(&fit_indices) {
+            let id = &self.pool[index].id;
+            if *verdict == Verdict::Quarantine {
+                self.quarantined.insert(id.clone());
+            } else {
+                self.quarantined.remove(id);
+            }
+        }
+        let quarantined = verdicts
+            .iter()
+            .zip(&fit_indices)
+            .filter(|(verdict, _)| **verdict == Verdict::Quarantine)
             .map(|(_, &index)| self.pool[index].id.clone())
             .collect();
-        self.update_reputations(&weights, &result.image_stats, &fit_indices)?;
+        self.update_reputations(&weights, &verdicts, &fit_indices)?;
         self.release_index += 1;
 
         Ok(ReleaseOutcome {
@@ -987,13 +1004,13 @@ impl Sim {
     fn update_reputations(
         &mut self,
         weights: &LookWeightReport,
-        stats: &[ImageFitStats],
+        verdicts: &[Verdict],
         fit_indices: &[usize],
     ) -> HarnessResult<()> {
-        let verdicts: BTreeMap<usize, Verdict> = stats
+        let verdicts: BTreeMap<usize, Verdict> = verdicts
             .iter()
             .zip(fit_indices)
-            .map(|(stat, &index)| (index, stat.verdict))
+            .map(|(verdict, &index)| (index, *verdict))
             .collect();
         let mut totals: BTreeMap<CredentialId, (usize, usize, u32)> = BTreeMap::new();
         for image in &weights.images {

@@ -89,7 +89,8 @@ pub fn run(args: &ExportArgs) -> Result<()> {
         IlluminantHandling::Single => BakeIlluminant::Single { cct },
         IlluminantHandling::DualInterpolated => BakeIlluminant::DualInterpolated,
     };
-    let output = Baker::new(&profile, &document.look, &transform)
+    let target = document.target()?;
+    let output = Baker::new(&profile, &target, &transform)
         .bake(illuminant)
         .context("baking the Look")?;
     let probes = probes::v1();
@@ -99,14 +100,8 @@ pub fn run(args: &ExportArgs) -> Result<()> {
         .as_ref()
         .filter(|mask| mask.values.len() == probes.probes.len())
         .map(|mask| mask.values.iter().map(|value| *value > 0.5).collect());
-    let report = validate(
-        &output,
-        &document.look,
-        &transform,
-        &probes,
-        support.as_deref(),
-    )
-    .context("validating the baked artifact")?;
+    let report = validate(&output, &target, &transform, &probes, support.as_deref())
+        .context("validating the baked artifact")?;
     print_report(&report);
 
     if report.flagged() && !args.force {
@@ -247,7 +242,7 @@ mod tests {
         BaseField, BaseReference, BaseStatus, DeclaredEncoding, LicenseRecord, LutData,
         LutDefinition, MatchRefusal, OutputEncoding,
     };
-    use looklab_model::{Look, LookIdentity, LookKind, WbPolicy};
+    use looklab_model::{ClipSettings, LookIdentity, LookKind, WbPolicy};
 
     fn non_matchable() -> LookDocument {
         let lut = LutData::new(2, [0.0; 3], [1.0; 3], vec![0.0; 24]).expect("lut");
@@ -272,12 +267,13 @@ mod tests {
             superseded_by: None,
             notes: Vec::new(),
         };
-        LookDocument::from_lut_definition(
+        LookDocument::from_composition(
             LookIdentity::new("pending", "1.0.0", LookKind::LutDefined, WbPolicy::Adaptive)
                 .expect("identity"),
-            Look::colorimetric(),
             definition,
             lut,
+            None,
+            ClipSettings::default_v1(),
         )
         .expect("document")
     }

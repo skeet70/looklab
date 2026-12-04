@@ -13,7 +13,7 @@ pub(crate) fn cards(index: &SiteIndex, wanted: Option<&data::WantedFile>) -> Vec
         .filter(|look| look.visibility == looklab_publish::LookVisibility::Public)
         .filter_map(|look| {
             let version = crate::selection::browsable_version(look)?;
-            let (scope, blockers) = crate::selection::browsable_scope(look);
+            let (scope, blockers) = crate::selection::browsable_scope(look, index);
             let cameras = index
                 .bodies
                 .iter()
@@ -65,16 +65,17 @@ impl CatalogAvailability {
                 continue;
             }
             published = true;
+            let scope = crate::selection::browsable_scope(look, index).0;
             let browsable = crate::selection::browsable_version(look);
-            if browsable.is_some_and(|version| {
-                version.matchable
-                    && version.support == looklab_publish::PublishedSupport::EarlyEstimate
-            }) {
+            if scope == looklab_publish::SelectionScope::Experimental
+                && browsable.is_some_and(|version| {
+                    version.matchable
+                        && version.support == looklab_publish::PublishedSupport::EarlyEstimate
+                })
+            {
                 early = true;
             }
-            if crate::selection::browsable_scope(look).0
-                == looklab_publish::SelectionScope::Qualified
-            {
+            if scope == looklab_publish::SelectionScope::Qualified {
                 qualified = true;
             }
         }
@@ -357,6 +358,29 @@ mod tests {
     }
 
     fn index(look: LookSummary) -> SiteIndex {
+        let reports = look
+            .head
+            .as_ref()
+            .and_then(|head| {
+                let report = head.report?;
+                Some(looklab_publish::ReportSummaryEntry {
+                    report,
+                    subject: looklab_schema::ModelSubject::SharedFamily {
+                        family: head.target.family.clone(),
+                    },
+                    candidate: looklab_schema::ModelVersionId::SharedFamily {
+                        target: head.target.clone(),
+                    },
+                    capability: looklab_schema::QualificationCapability::NativePrediction,
+                    outcome: looklab_schema::AssessmentOutcome::Pass,
+                    applicability: looklab_schema::Applicability::Current,
+                    path: SitePath::new("data/reports/report.json").expect("path"),
+                    sha256: ArtifactHash::of(b""),
+                    bytes: 0,
+                })
+            })
+            .into_iter()
+            .collect();
         SiteIndex {
             format: looklab_publish::SITE_FORMAT.to_owned(),
             community_snapshot_version: 0,
@@ -366,7 +390,7 @@ mod tests {
             input_transforms: Vec::new(),
             looks: vec![look],
             scenes: Vec::new(),
-            reports: Vec::new(),
+            reports,
             eligibility: Vec::new(),
             current: Vec::new(),
             bundles: Vec::new(),

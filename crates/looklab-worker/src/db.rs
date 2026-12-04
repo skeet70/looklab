@@ -29,6 +29,24 @@ impl ImageId {
     }
 }
 
+impl serde::Serialize for ImageId {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ImageId {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom("image id is not a UUID"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContributionStatus {
     Pending,
@@ -350,26 +368,6 @@ pub async fn clear_refit_request(
         .execute(pool)
         .await?;
     Ok(())
-}
-
-pub async fn body_refitted_after(
-    pool: &SqlitePool,
-    look: &LookSlug,
-    body: &str,
-    version: u32,
-) -> Result<bool> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM release_body_params p
-         JOIN look_versions v ON v.look = p.look AND v.version = p.version
-         WHERE p.look = ? AND p.body = ? AND p.version > ?
-           AND v.status IN ('published', 'rooted')",
-    )
-    .bind(look.as_str())
-    .bind(body)
-    .bind(i64::from(version))
-    .fetch_one(pool)
-    .await?;
-    Ok(count > 0)
 }
 
 fn parse_tier(value: &str) -> Result<Tier> {
@@ -778,7 +776,11 @@ pub async fn insert_gate_failure(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO gate_failures (id, look, version, report, status, created_at)
-         VALUES (?, ?, ?, ?, 'pending', ?)",
+         SELECT ?1, ?2, ?3, ?4, 'pending', ?5
+         WHERE NOT EXISTS (
+             SELECT 1 FROM gate_failures
+             WHERE look = ?2 AND version = ?3 AND report = ?4 AND status = 'pending'
+         )",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(look)
@@ -1087,66 +1089,6 @@ pub async fn record_pool_fingerprint(
     Ok(())
 }
 
-/// The two stages of the hierarchical fit (docs/02 §4.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BodyStage {
-    Native,
-    Recipe,
-}
-
-impl BodyStage {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::Recipe => "recipe",
-        }
-    }
-}
-
-pub async fn store_release_body_params(
-    pool: &SqlitePool,
-    look: &str,
-    version: u32,
-    body: &str,
-    stage: BodyStage,
-    params: &str,
-    now: i64,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO release_body_params (look, version, body, stage, params, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (look, version, body, stage) DO UPDATE SET params = excluded.params",
-    )
-    .bind(look)
-    .bind(i64::from(version))
-    .bind(body)
-    .bind(stage.as_str())
-    .bind(params)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn release_body_params(
-    pool: &SqlitePool,
-    look: &str,
-    version: u32,
-    body: &str,
-    stage: BodyStage,
-) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT params FROM release_body_params
-         WHERE look = ? AND version = ? AND body = ? AND stage = ?",
-    )
-    .bind(look)
-    .bind(i64::from(version))
-    .bind(body)
-    .bind(stage.as_str())
-    .fetch_optional(pool)
-    .await?)
-}
-
 /// Whether a version manifest was already committed for these inputs.
 pub async fn manifest_exists(pool: &SqlitePool, look: &str, version: u32) -> Result<bool> {
     let count: i64 = sqlx::query_scalar(
@@ -1191,4 +1133,62 @@ pub async fn apply_reputation_once(
         .execute(&mut **tx)
         .await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn identical_gate_holds_share_one_moderation_item() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = looklab_server::open_database(&dir.path().join("db.sqlite"))
+            .await
+            .expect("database");
+        let look = "classic-chrome";
+        let report = r#"{"passed":false,"reason":"root regression"}"#;
+        let changed = r#"{"passed":false,"reason":"excessive drift"}"#;
+        for (report, at) in [(report, 100), (report, 200), (changed, 300)] {
+            insert_gate_failure(&pool, look, 2, report, at)
+                .await
+                .expect("hold candidate");
+        }
+
+        let catalog = looklab_schema::ManualCatalog {
+            catalog_version: looklab_schema::MANUAL_CATALOG_VERSION,
+            cameras: Vec::new(),
+        };
+        let queue = admin::mod_queue(&pool, looklab_server::Tier::Seeder, &catalog)
+            .await
+            .expect("moderation queue");
+        let items: Vec<_> = queue
+            .failed_gates
+            .iter()
+            .map(|item| {
+                (
+                    item.look.as_str(),
+                    item.version,
+                    item.created_at,
+                    &item.report.0,
+                )
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                (
+                    look,
+                    2,
+                    100,
+                    &serde_json::json!({"passed": false, "reason": "root regression"})
+                ),
+                (
+                    look,
+                    2,
+                    300,
+                    &serde_json::json!({"passed": false, "reason": "excessive drift"})
+                ),
+            ]
+        );
+    }
 }

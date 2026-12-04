@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use looklab_color::Mat3;
 use looklab_fit::ExposureModeId;
@@ -50,7 +51,7 @@ pub enum EvidenceRole {
 /// The settings and sample domain a caller wants from a realization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvidenceScope {
-    /// All ordinarily eligible native evidence.
+    /// Ordinary eligibility for both stages of a seed cohort fit.
     Seed,
     /// The exact report scope, supported cell mask and candidate physical pins.
     Qualified {
@@ -68,13 +69,11 @@ impl EvidenceScope {
         epoch: &looklab_schema::Epoch,
         family: &LookId,
         body: &BodyId,
-        role: EvidenceRole,
         physical: Option<&PhysicalContext>,
         settings: &Settings,
     ) -> bool {
         match self {
-            Self::Experimental => true,
-            Self::Seed => role == EvidenceRole::Native,
+            Self::Experimental | Self::Seed => true,
             Self::Qualified { report, pinned, .. } => {
                 !report.points.is_empty()
                     && report.assessed_bodies.contains(body)
@@ -102,48 +101,6 @@ impl EvidenceScope {
                         .is_ok_and(|cell| mask.contains(&cell))
             }
         }
-    }
-
-    /// Ignores samples the pool's own scope did not admit.
-    pub(crate) fn excludes_samples(&self, pool: &LookPool, image: &PoolImage) -> bool {
-        let Ok(family) = family_id(&pool.look) else {
-            return false;
-        };
-        let Some(epoch) = pool
-            .resources
-            .schema
-            .epochs
-            .iter()
-            .find(|epoch| epoch.id == image.epoch)
-        else {
-            return false;
-        };
-        if !self.includes(
-            epoch,
-            &family,
-            &image.realization.body,
-            image.role,
-            image.physical.as_ref(),
-            &image.settings,
-        ) {
-            return image.admitted.iter().any(|admitted| *admitted);
-        }
-        image
-            .samples
-            .in_rgb()
-            .iter()
-            .zip(&image.admitted)
-            .any(|(rgb, admitted)| {
-                if !admitted {
-                    return false;
-                }
-                let xyz = image.transform.mul_vec(rgb.map(f64::from));
-                if !(xyz[0].is_finite() && xyz[1].is_finite() && xyz[2].is_finite()) {
-                    return false;
-                }
-                let input = LookInput::new(looklab_color::Xyz::from_array(xyz));
-                !self.admits_sample(&input, image.samples.header().output_space)
-            })
     }
 }
 
@@ -217,7 +174,7 @@ pub struct PoolImage {
     pub contribution: ContributionRow,
     pub credential: CredentialInfo,
     pub contributor: EffectiveContributorId,
-    pub samples: SampleSet,
+    pub samples: Arc<SampleSet>,
     pub transform: Mat3,
     pub realization: BodyRealizationId,
     pub physical: Option<PhysicalContext>,
@@ -231,9 +188,9 @@ pub struct PoolImage {
     /// `None` when the scope admits no sample.
     pub coverage: Option<RegionCoverage>,
     /// `(s, hue, √C)` per admitted sample.
-    pub axes: Vec<(f64, f64, f64)>,
+    pub axes: Arc<Vec<(f64, f64, f64)>>,
     /// One entry per sample; only admitted samples enter fits and evidence.
-    pub admitted: Vec<bool>,
+    pub admitted: Arc<Vec<bool>>,
     pub clip_fraction: f64,
     pub role: EvidenceRole,
     pub eligibility: EvidenceEligibility,
@@ -270,7 +227,10 @@ fn observed_with_evidence(kind: DependencyKind) -> bool {
 }
 
 /// The dependency refs of one stage's eligible rows and shared pins.
-pub fn stage_dependencies(pools: &[LookPool], stage: EvidenceStage) -> Vec<DependencyRef> {
+pub fn stage_dependencies<'a>(
+    pools: impl IntoIterator<Item = &'a LookPool>,
+    stage: EvidenceStage,
+) -> Vec<DependencyRef> {
     let mut dependencies = Vec::new();
     for pool in pools {
         dependencies.push(DependencyRef::required(
@@ -978,7 +938,6 @@ pub async fn build(
                 epoch_schema,
                 &family,
                 body,
-                role,
                 physical.as_ref(),
                 &settings,
                 &unknown,
@@ -996,7 +955,7 @@ pub async fn build(
                 contribution: contribution.clone(),
                 credential: credential.clone(),
                 contributor,
-                samples,
+                samples: Arc::new(samples),
                 transform,
                 realization: realization.clone(),
                 physical,
@@ -1007,8 +966,8 @@ pub async fn build(
                 outcome,
                 capture,
                 coverage,
-                axes,
-                admitted,
+                axes: Arc::new(axes),
+                admitted: Arc::new(admitted),
                 clip_fraction,
                 role,
                 eligibility: image_eligibility,
@@ -1031,9 +990,10 @@ pub async fn build(
 }
 
 /// Resolves stage contributor graphs once over the union of admitted links.
-pub fn resolve_contributors(pools: &mut [LookPool]) -> Result<()> {
-    let (native_trust, native_links) = admitted_links(pools, false);
-    let (published_trust, published_links) = admitted_links(pools, true);
+pub fn resolve_contributors<'a>(pools: impl IntoIterator<Item = &'a mut LookPool>) -> Result<()> {
+    let pools: Vec<_> = pools.into_iter().collect();
+    let (native_trust, native_links) = admitted_links(pools.iter().map(|pool| &**pool), false);
+    let (published_trust, published_links) = admitted_links(pools.iter().map(|pool| &**pool), true);
     let native_map = resolve_effective_contributors(native_trust, &native_links);
     let published_map = resolve_effective_contributors(published_trust, &published_links);
     for pool in pools {
@@ -1048,8 +1008,8 @@ pub fn resolve_contributors(pools: &mut [LookPool]) -> Result<()> {
     Ok(())
 }
 
-fn admitted_links(
-    pools: &[LookPool],
+fn admitted_links<'a>(
+    pools: impl IntoIterator<Item = &'a LookPool>,
     include_recipe: bool,
 ) -> (BTreeSet<TrustCredentialId>, Vec<SerialLink>) {
     let mut credentials = BTreeSet::new();
@@ -1277,6 +1237,35 @@ pub(crate) fn defaults_match(
         })
 }
 
+/// Whether the image's settings state a look-affecting control away from its default.
+/// Missing values are unknown and state nothing.
+pub(crate) fn is_control_evidence(pool: &LookPool, image: &PoolImage) -> Result<bool> {
+    let family = family_id(&pool.look)?;
+    let Some(epoch) = pool
+        .resources
+        .schema
+        .epochs
+        .iter()
+        .find(|epoch| epoch.id == image.epoch)
+    else {
+        return Ok(false);
+    };
+    Ok(states_non_default(epoch, &family, &image.settings))
+}
+
+fn states_non_default(epoch: &looklab_schema::Epoch, family: &LookId, settings: &Settings) -> bool {
+    epoch
+        .controls
+        .iter()
+        .filter(|control| control.scope.includes(family) && control.look_affecting)
+        .any(|control| {
+            matches!(
+                (settings.get(&control.key), default_value(control)),
+                (Some(value), Some(default)) if *value != default
+            )
+        })
+}
+
 fn point_matches(
     point: &looklab_schema::AssessedPoint,
     defaults_assessed: bool,
@@ -1315,12 +1304,10 @@ fn scalar_of(control: &Control, value: &ControlValue) -> Option<ScalarValue> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn eligibility(
     epoch: &looklab_schema::Epoch,
     family: &LookId,
     body: &BodyId,
-    role: EvidenceRole,
     physical: Option<&PhysicalContext>,
     settings: &Settings,
     unknown: &[ControlKey],
@@ -1365,7 +1352,7 @@ fn eligibility(
     if !blockers.is_empty() {
         return EvidenceEligibility::Ineligible(blockers.into_iter().collect());
     }
-    if scope.includes(epoch, family, body, role, physical, settings) {
+    if scope.includes(epoch, family, body, physical, settings) {
         EvidenceEligibility::Eligible
     } else {
         EvidenceEligibility::Ineligible(vec![EvidenceBlocker::OutOfScope])

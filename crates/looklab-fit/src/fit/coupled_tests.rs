@@ -188,7 +188,7 @@ fn rebuild_pass(f: &mut Fixture) {
 fn perturb(f: &mut Fixture) {
     f.params.theta[f.layout.tone_c0] += 0.7;
     f.params.theta[f.layout.image(0).start] += 0.4;
-    f.params.theta[f.layout.clip] += 0.2;
+    f.params.theta[f.layout.clip] += 0.02;
     rebuild_pass(f);
 }
 
@@ -240,7 +240,7 @@ fn prior_only(f: &mut Fixture) {
     for index in layout.modes.clone() {
         f.params.theta[index] = 0.0;
     }
-    f.params.theta[layout.clip] = zeta_from_clip(f.options.clip_prior.0);
+    f.params.theta[layout.clip] = clip_coordinate(f.options.clip_prior.0);
     for index in layout.residual.clone() {
         f.params.theta[index] = 0.0;
     }
@@ -351,6 +351,14 @@ fn residual_diagonal_from_samples(samples: &[ResidualSample], full: usize) -> f6
     sum
 }
 
+/// A coordinate on its bound that the model left out of the joint space.
+fn held_on_bound(f: &Fixture, model: &JointModel<'_>, global: usize) -> bool {
+    f.layout.bound(global).is_some_and(|bound| {
+        let value = f.params.theta[global];
+        value <= bound.lower || value >= bound.upper
+    }) && !model.globals.contains(&global)
+}
+
 fn expected_index(f: &Fixture, model: &JointModel<'_>) -> (Vec<usize>, Vec<usize>) {
     let mut seen = vec![false; f.layout.total];
     let mut outer = Vec::new();
@@ -365,6 +373,9 @@ fn expected_index(f: &Fixture, model: &JointModel<'_>) -> (Vec<usize>, Vec<usize
                 continue;
             }
             seen[global] = true;
+            if held_on_bound(f, model, global) {
+                continue;
+            }
             match f.roles[global] {
                 Role::Exposure(image) | Role::Wb(image) => images[image].push(global),
                 Role::Mode(_) | Role::Clip => border.push(global),
@@ -389,7 +400,7 @@ fn expected_index(f: &Fixture, model: &JointModel<'_>) -> (Vec<usize>, Vec<usize
     sorted_actual.sort_unstable();
     assert_eq!(
         sorted_expected, sorted_actual,
-        "joint coordinates are not the free blocks plus the free residual coordinates"
+        "joint coordinates are not the free blocks, less coordinates held on a bound, plus the free residual coordinates"
     );
     assert_eq!(model.dim, globals.len());
     let mut index_of = vec![usize::MAX; f.layout.total];
@@ -457,6 +468,9 @@ fn dense_system(f: &Fixture, model: &JointModel<'_>, damping: f64) -> DenseSyste
         let mut columns: Vec<(usize, [f64; 3], [f64; DOMAIN_AXES])> = Vec::new();
         for (position, (global, derivative)) in row.columns.iter().enumerate() {
             let global = *global as usize;
+            if index_of[global] == usize::MAX && held_on_bound(f, model, global) {
+                continue;
+            }
             assert!(
                 index_of[global] != usize::MAX,
                 "retained row column {global} is not a joint coordinate"
@@ -531,6 +545,9 @@ fn dense_system(f: &Fixture, model: &JointModel<'_>, damping: f64) -> DenseSyste
         for local in 0..width {
             let global = block.params[local];
             let i = index_of[global];
+            if i == usize::MAX && held_on_bound(f, model, global) {
+                continue;
+            }
             assert!(
                 i != usize::MAX,
                 "block coordinate {global} is not a joint coordinate"
@@ -543,10 +560,12 @@ fn dense_system(f: &Fixture, model: &JointModel<'_>, damping: f64) -> DenseSyste
                 + prior_gradient[local]
                 + finite_difference_identity_gradient(&f.layout, block, &f.params.theta, global);
             for other in 0..width {
-                let j = index_of[block.params[other]];
                 let value = lambda * f.penalties[index][local * width + other];
-                matrix[i * n + j] += value;
                 gradient += value * f.params.theta[block.params[other]];
+                let j = index_of[block.params[other]];
+                if j != usize::MAX {
+                    matrix[i * n + j] += value;
+                }
             }
             rhs[i] = -gradient;
         }
@@ -1394,4 +1413,703 @@ fn frozen_response_pass_floors_every_response_lambda() {
             lam(&lambdas, kind)
         );
     }
+}
+
+fn fresh_blocks(f: &Fixture) -> (Vec<BlockAcc>, Vec<Vec<f64>>) {
+    let blocks = vec![
+        make_joint_tone_block(&f.problem, ActiveColumns::ALL),
+        make_block(&f.problem, BlockKind::Residual, ActiveColumns::ALL),
+    ];
+    let penalties = blocks
+        .iter()
+        .map(|block| block_penalty(&f.problem, block))
+        .collect();
+    (blocks, penalties)
+}
+
+fn retained_analytic_pass(f: &Fixture, blocks: &mut [BlockAcc]) -> PassOutput {
+    f.problem.pass_with_retained_analytic_rows(
+        &f.params,
+        ActiveColumns::ALL,
+        blocks,
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+        crate::problem::HessianRows::All,
+    )
+}
+
+fn streamed_analytic_pass_with(
+    f: &Fixture,
+    params: &Params,
+    blocks: &mut [BlockAcc],
+) -> PassOutput {
+    streamed_pass(
+        &f.problem,
+        params,
+        ActiveColumns::ALL,
+        blocks,
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+        crate::problem::HessianRows::All,
+        crate::problem::CurvatureMode::Analytic,
+    )
+}
+
+fn streamed_analytic_pass(f: &Fixture, blocks: &mut [BlockAcc]) -> PassOutput {
+    streamed_analytic_pass_with(f, &f.params, blocks)
+}
+
+fn cache_bits(values: &[f64]) -> Vec<u64> {
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+fn cache_direction(dim: usize) -> Vec<f64> {
+    (0..dim)
+        .map(|index| ((index % 13) as f64 - 6.0) * 0.002)
+        .collect()
+}
+
+struct CacheComparison {
+    f: Fixture,
+    reference_pass: PassOutput,
+    reference_blocks: Vec<BlockAcc>,
+    reference_penalties: Vec<Vec<f64>>,
+    reference_mask: ResidualMask,
+    pass: PassOutput,
+    blocks: Vec<BlockAcc>,
+    penalties: Vec<Vec<f64>>,
+    mask: ResidualMask,
+    scale: f64,
+}
+
+impl CacheComparison {
+    fn reference(&self) -> JointModel<'_> {
+        JointModel::new(
+            &self.f.layout,
+            &self.f.problem,
+            &self.f.params,
+            &self.f.options,
+            &self.reference_blocks,
+            &self.reference_penalties,
+            &self.f.lambdas,
+            &self.f.roles,
+            &self.reference_pass,
+            self.scale,
+            false,
+            false,
+            &self.reference_mask,
+        )
+        .expect("retained reference model")
+    }
+
+    fn metric(&self) -> JointModel<'_> {
+        JointModel::new_with_payload(
+            &self.f.layout,
+            &self.f.problem,
+            &self.f.params,
+            &self.f.options,
+            &self.blocks,
+            &self.penalties,
+            &self.f.lambdas,
+            &self.f.roles,
+            &self.pass,
+            self.scale,
+            false,
+            false,
+            &self.mask,
+            super::ordinary_rows::CachePayload::Metric,
+        )
+        .expect("metric-payload model")
+    }
+}
+
+fn cache_comparison(images: usize, samples: usize, seed: u64, budget: usize) -> CacheComparison {
+    let f = fixture(images, samples, 1.0, seed);
+    f.problem.set_cache_budget_for_test(budget);
+    let (mut reference_blocks, reference_penalties) = fresh_blocks(&f);
+    let reference_pass = retained_analytic_pass(&f, &mut reference_blocks);
+    let reference_mask = ResidualMask::from_samples(&reference_pass.residual_samples);
+    let (mut blocks, penalties) = fresh_blocks(&f);
+    let pass = streamed_analytic_pass(&f, &mut blocks);
+    assert!(
+        !pass.infeasible && pass.cost.is_finite(),
+        "the streamed fixture pass is not usable"
+    );
+    assert_eq!(
+        pass.cost.to_bits(),
+        reference_pass.cost.to_bits(),
+        "the streamed cost differs from the retained reference"
+    );
+    assert_eq!(pass.hessian_rows, reference_pass.hessian_rows);
+    assert_eq!(pass.active_samples, reference_pass.active_samples);
+    let mask = ResidualMask::from_pass(&pass).into_owned();
+    let scale =
+        reference_pass.active_samples.max(1) as f64 / reference_pass.hessian_rows.max(1) as f64;
+    CacheComparison {
+        f,
+        reference_pass,
+        reference_blocks,
+        reference_penalties,
+        reference_mask,
+        pass,
+        blocks,
+        penalties,
+        mask,
+        scale,
+    }
+}
+
+#[test]
+fn metric_cache_matches_the_retained_reference_across_shared_budgets() {
+    for budget in [0usize, 8 * 1024, 8 * 1024 * 1024] {
+        let c = cache_comparison(2, 8, SEED ^ 0x0c01, budget);
+        let reference = c.reference();
+        let metric = c.metric();
+        assert_eq!(
+            c.mask.free(),
+            c.reference_mask.free(),
+            "budget {budget}: the free residual mask changed"
+        );
+        assert_eq!(
+            metric.globals, reference.globals,
+            "budget {budget}: the joint coordinates changed"
+        );
+        assert_eq!(metric.dim, reference.dim);
+        assert_eq!(
+            cache_bits(&metric.rhs),
+            cache_bits(&reference.rhs),
+            "budget {budget}: the right-hand side changed"
+        );
+        assert!(
+            metric.residual_count > 0,
+            "budget {budget}: the fixture lost its free residual block"
+        );
+        assert!(
+            metric.border_count > 0,
+            "budget {budget}: the fixture lost its border coordinates"
+        );
+        assert!(
+            metric.image_range.iter().any(|(_, width)| *width > 0),
+            "budget {budget}: the fixture lost its image nuisance blocks"
+        );
+        assert!(
+            metric.rhs.iter().any(|value| value.abs() > 1e-9),
+            "budget {budget}: the fixture gradient was manually zeroed"
+        );
+
+        let direction = cache_direction(metric.dim);
+        let mut actual = vec![0.0_f64; metric.dim];
+        let mut expected = vec![0.0_f64; metric.dim];
+        metric.apply_positive(&direction, &mut actual);
+        reference.apply_positive(&direction, &mut expected);
+        assert!(
+            actual.iter().all(|value| value.is_finite()),
+            "budget {budget}: the positive product is nonfinite"
+        );
+        assert_eq!(
+            cache_bits(&actual),
+            cache_bits(&expected),
+            "budget {budget}: the positive product changed"
+        );
+
+        let reduced = metric.outer_count + metric.residual_count;
+        let solve = JointSolve::new(&metric, 0.1).expect("streamed Schur blocks");
+        let reference_solve = JointSolve::new(&reference, 0.1).expect("retained Schur blocks");
+        let mut reduced_actual = vec![0.0_f64; reduced];
+        let mut reduced_expected = vec![0.0_f64; reduced];
+        let mut eliminated = vec![0.0_f64; metric.dim];
+        let mut reference_eliminated = vec![0.0_f64; reference.dim];
+        let mut buffer = scratch_buffer(&metric);
+        let mut reference_buffer = scratch_buffer(&reference);
+        solve.apply_reduced(
+            &metric,
+            &direction[..reduced],
+            &mut reduced_actual,
+            &mut eliminated,
+            &mut split_scratch(&mut buffer, &metric),
+        );
+        reference_solve.apply_reduced(
+            &reference,
+            &direction[..reduced],
+            &mut reduced_expected,
+            &mut reference_eliminated,
+            &mut split_scratch(&mut reference_buffer, &reference),
+        );
+        assert!(
+            reduced_actual.iter().all(|value| value.is_finite()),
+            "budget {budget}: the reduced product is nonfinite"
+        );
+        assert_eq!(
+            cache_bits(&reduced_actual),
+            cache_bits(&reduced_expected),
+            "budget {budget}: the reduced product changed"
+        );
+        assert_eq!(
+            cache_bits(&eliminated),
+            cache_bits(&reference_eliminated),
+            "budget {budget}: the eliminated image motion changed"
+        );
+
+        let analytic = AnalyticModel::new(&metric, &c.pass, &c.f.params, c.scale)
+            .expect("analytic admission after a metric bind");
+        let mut scratch = FinalScratch::default();
+        analytic
+            .prepare(&mut scratch)
+            .expect("promoted analytic scratch");
+        let mut analytic_actual = vec![0.0_f64; metric.dim];
+        analytic
+            .apply(&direction, &mut analytic_actual, &mut scratch.hessian)
+            .expect("promoted analytic product");
+        assert!(
+            analytic_actual.iter().all(|value| value.is_finite()),
+            "budget {budget}: the promoted analytic product is nonfinite"
+        );
+
+        let reference_analytic =
+            AnalyticModel::new(&reference, &c.reference_pass, &c.f.params, c.scale)
+                .expect("reference analytic admission");
+        let mut reference_scratch = FinalScratch::default();
+        reference_analytic
+            .prepare(&mut reference_scratch)
+            .expect("reference analytic scratch");
+        let mut analytic_expected = vec![0.0_f64; reference.dim];
+        reference_analytic
+            .apply(
+                &direction,
+                &mut analytic_expected,
+                &mut reference_scratch.hessian,
+            )
+            .expect("reference analytic product");
+        assert_eq!(
+            cache_bits(&analytic_actual),
+            cache_bits(&analytic_expected),
+            "budget {budget}: the promoted analytic product changed"
+        );
+
+        let stats = c.pass.source.as_ref().expect("streamed source").stats();
+        assert_eq!(
+            stats.failed_visits, 0,
+            "budget {budget}: a cache visit failed"
+        );
+        assert!(
+            stats.cache_bytes <= budget,
+            "budget {budget}: cache {} exceeds the shared budget",
+            stats.cache_bytes
+        );
+    }
+}
+
+#[test]
+fn metric_cache_promotion_keeps_live_views_and_source_reuse_exact() {
+    let c = cache_comparison(2, 8, SEED ^ 0x0c02, 8 * 1024 * 1024);
+    let reference = c.reference();
+    let metric = c.metric();
+    assert!(
+        c.pass
+            .source
+            .as_ref()
+            .expect("streamed source")
+            .stats()
+            .cached_rows
+            > 0,
+        "the promotion fixture cached no metric rows"
+    );
+    let direction = cache_direction(metric.dim);
+
+    let mut expected_positive = vec![0.0_f64; reference.dim];
+    reference.apply_positive(&direction, &mut expected_positive);
+    let mut before_positive = vec![0.0_f64; metric.dim];
+    metric.apply_positive(&direction, &mut before_positive);
+    assert_eq!(cache_bits(&before_positive), cache_bits(&expected_positive));
+
+    let reduced = metric.outer_count + metric.residual_count;
+    let reference_solve = JointSolve::new(&reference, 0.1).expect("retained Schur blocks");
+    let mut expected_reduced = vec![0.0_f64; reduced];
+    let mut expected_eliminated = vec![0.0_f64; reference.dim];
+    let mut reference_buffer = scratch_buffer(&reference);
+    reference_solve.apply_reduced(
+        &reference,
+        &direction[..reduced],
+        &mut expected_reduced,
+        &mut expected_eliminated,
+        &mut split_scratch(&mut reference_buffer, &reference),
+    );
+    let solve = JointSolve::new(&metric, 0.1).expect("streamed Schur blocks");
+    let mut before_reduced = vec![0.0_f64; reduced];
+    let mut before_eliminated = vec![0.0_f64; metric.dim];
+    let mut buffer = scratch_buffer(&metric);
+    solve.apply_reduced(
+        &metric,
+        &direction[..reduced],
+        &mut before_reduced,
+        &mut before_eliminated,
+        &mut split_scratch(&mut buffer, &metric),
+    );
+    assert_eq!(cache_bits(&before_reduced), cache_bits(&expected_reduced));
+    assert_eq!(
+        cache_bits(&before_eliminated),
+        cache_bits(&expected_eliminated)
+    );
+
+    let analytic =
+        AnalyticModel::new(&metric, &c.pass, &c.f.params, c.scale).expect("analytic admission");
+    let mut scratch = FinalScratch::default();
+    analytic
+        .prepare(&mut scratch)
+        .expect("promoted analytic scratch");
+    let mut analytic_product = vec![0.0_f64; metric.dim];
+    analytic
+        .apply(&direction, &mut analytic_product, &mut scratch.hessian)
+        .expect("promoted analytic product");
+
+    let reference_analytic =
+        AnalyticModel::new(&reference, &c.reference_pass, &c.f.params, c.scale)
+            .expect("reference analytic admission");
+    let mut reference_scratch = FinalScratch::default();
+    reference_analytic
+        .prepare(&mut reference_scratch)
+        .expect("reference analytic scratch");
+    let mut expected_analytic = vec![0.0_f64; reference.dim];
+    reference_analytic
+        .apply(
+            &direction,
+            &mut expected_analytic,
+            &mut reference_scratch.hessian,
+        )
+        .expect("reference analytic product");
+    assert_eq!(
+        cache_bits(&analytic_product),
+        cache_bits(&expected_analytic),
+        "the promoted analytic product changed"
+    );
+
+    analytic
+        .prepare(&mut scratch)
+        .expect("second analytic scratch");
+    let mut second_analytic = vec![0.0_f64; metric.dim];
+    analytic
+        .apply(&direction, &mut second_analytic, &mut scratch.hessian)
+        .expect("second analytic product");
+    assert_eq!(
+        cache_bits(&second_analytic),
+        cache_bits(&analytic_product),
+        "a second analytic demand changed the product"
+    );
+
+    let mut after_positive = vec![0.0_f64; metric.dim];
+    metric.apply_positive(&direction, &mut after_positive);
+    assert_eq!(
+        cache_bits(&after_positive),
+        cache_bits(&before_positive),
+        "a live metric view changed after the cache prefix was replaced"
+    );
+    let mut after_reduced = vec![0.0_f64; reduced];
+    let mut after_eliminated = vec![0.0_f64; metric.dim];
+    solve.apply_reduced(
+        &metric,
+        &direction[..reduced],
+        &mut after_reduced,
+        &mut after_eliminated,
+        &mut split_scratch(&mut buffer, &metric),
+    );
+    assert_eq!(cache_bits(&after_reduced), cache_bits(&before_reduced));
+    assert_eq!(
+        cache_bits(&after_eliminated),
+        cache_bits(&before_eliminated)
+    );
+
+    let reused = c.metric();
+    assert_eq!(reused.globals, reference.globals);
+    assert_eq!(cache_bits(&reused.rhs), cache_bits(&reference.rhs));
+    let mut reused_positive = vec![0.0_f64; reused.dim];
+    reused.apply_positive(&direction, &mut reused_positive);
+    assert_eq!(
+        cache_bits(&reused_positive),
+        cache_bits(&expected_positive),
+        "a second metric model changed the positive product"
+    );
+    let reused_solve = JointSolve::new(&reused, 0.1).expect("reused Schur blocks");
+    let mut reused_reduced = vec![0.0_f64; reduced];
+    let mut reused_eliminated = vec![0.0_f64; reused.dim];
+    let mut reused_buffer = scratch_buffer(&reused);
+    reused_solve.apply_reduced(
+        &reused,
+        &direction[..reduced],
+        &mut reused_reduced,
+        &mut reused_eliminated,
+        &mut split_scratch(&mut reused_buffer, &reused),
+    );
+    assert_eq!(
+        cache_bits(&reused_reduced),
+        cache_bits(&expected_reduced),
+        "a second metric model changed the reduced product"
+    );
+    assert_eq!(
+        cache_bits(&reused_eliminated),
+        cache_bits(&expected_eliminated),
+        "a second metric model changed the eliminated motion"
+    );
+}
+
+#[test]
+fn metric_cache_keeps_analytic_admission_for_invalid_controls() {
+    let c = cache_comparison(1, 8, SEED ^ 0x0c04, 8 * 1024 * 1024);
+    let valid = c.metric();
+    let analytic = AnalyticModel::new(&valid, &c.pass, &c.f.params, c.scale)
+        .expect("a valid control must still admit an analytic model");
+    let mut scratch = FinalScratch::default();
+    analytic
+        .prepare(&mut scratch)
+        .expect("a valid control must still prepare an analytic model");
+    let direction = cache_direction(valid.dim);
+    let mut product = vec![0.0_f64; valid.dim];
+    analytic
+        .apply(&direction, &mut product, &mut scratch.hessian)
+        .expect("a valid control must still evaluate");
+    assert!(product.iter().all(|value| value.is_finite()));
+
+    let mut params = c.f.params.clone();
+    params.theta[c.f.layout.tone_c0] = 1.0e6;
+    let (mut blocks, _) = fresh_blocks(&c.f);
+    let invalid = streamed_analytic_pass_with(&c.f, &params, &mut blocks);
+    assert!(
+        invalid.infeasible || !invalid.cost.is_finite(),
+        "an out-of-domain control was accepted"
+    );
+    assert!(
+        invalid.source.is_none(),
+        "an infeasible pass created a derivative source"
+    );
+    match AnalyticModel::new(&valid, &invalid, &params, c.scale) {
+        Err(AnalyticFailure::InvalidObjective) => {}
+        Err(other) => panic!(
+            "an out-of-domain control failed admission with {}",
+            other.label()
+        ),
+        Ok(_) => panic!("an out-of-domain control was admitted"),
+    }
+
+    let mut params = c.f.params.clone();
+    params.theta[c.f.layout.sigma_of(0)] = -1000.0;
+    let (mut blocks, _) = fresh_blocks(&c.f);
+    let nonfinite = streamed_analytic_pass_with(&c.f, &params, &mut blocks);
+    assert!(
+        nonfinite.infeasible || !nonfinite.cost.is_finite(),
+        "a nonfinite control was accepted"
+    );
+    assert!(
+        nonfinite.source.is_none(),
+        "a nonfinite pass created a derivative source"
+    );
+    match AnalyticModel::new(&valid, &nonfinite, &params, c.scale) {
+        Err(AnalyticFailure::InvalidObjective) => {}
+        Err(other) => panic!(
+            "a nonfinite control failed admission with {}",
+            other.label()
+        ),
+        Ok(_) => panic!("a nonfinite control was admitted"),
+    }
+
+    let (mut blocks, _) = fresh_blocks(&c.f);
+    let recovered = streamed_analytic_pass(&c.f, &mut blocks);
+    assert!(!recovered.infeasible && recovered.cost.is_finite());
+    assert!(
+        recovered
+            .source
+            .as_ref()
+            .is_some_and(|source| source.has_analytic()),
+        "the valid control lost its analytic source after the invalid probes"
+    );
+
+    let (mut blocks, gn_penalties) = fresh_blocks(&c.f);
+    let gn = c.f.problem.pass_with_rows(
+        &c.f.params,
+        ActiveColumns::ALL,
+        &mut blocks,
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+        true,
+        true,
+    );
+    assert!(!gn.infeasible && gn.cost.is_finite());
+    assert!(gn.source.is_some(), "the Gauss-Newton pass has no source");
+    let gn_mask = ResidualMask::from_pass(&gn).into_owned();
+    let gn_scale = gn.active_samples.max(1) as f64 / gn.hessian_rows.max(1) as f64;
+    let gn_model = JointModel::new_with_payload(
+        &c.f.layout,
+        &c.f.problem,
+        &c.f.params,
+        &c.f.options,
+        &blocks,
+        &gn_penalties,
+        &c.f.lambdas,
+        &c.f.roles,
+        &gn,
+        gn_scale,
+        false,
+        false,
+        &gn_mask,
+        super::ordinary_rows::CachePayload::Metric,
+    )
+    .expect("metric model over a Gauss-Newton source");
+    match AnalyticModel::new(&gn_model, &gn, &c.f.params, gn_scale) {
+        Err(AnalyticFailure::MissingPrediction) => {}
+        Err(other) => panic!(
+            "a Gauss-Newton source failed admission with {}",
+            other.label()
+        ),
+        Ok(_) => panic!("a Gauss-Newton source was admitted for analytic products"),
+    }
+}
+
+#[test]
+fn metric_cache_promotion_and_drop_return_the_shared_allowance() {
+    let probe = cache_comparison(2, 8, SEED ^ 0x0c05, 8 * 1024 * 1024);
+    let probe_model = probe.metric();
+    let footprint = probe
+        .pass
+        .source
+        .as_ref()
+        .expect("probe source")
+        .stats()
+        .cache_bytes;
+    assert!(footprint > 0, "the fixture metric cache is empty");
+    drop(probe_model);
+    drop(probe);
+
+    let shared = footprint + footprint / 4;
+    let CacheComparison {
+        f,
+        pass,
+        blocks,
+        penalties,
+        mask,
+        scale,
+        ..
+    } = cache_comparison(2, 8, SEED ^ 0x0c05, shared);
+    let model = JointModel::new_with_payload(
+        &f.layout,
+        &f.problem,
+        &f.params,
+        &f.options,
+        &blocks,
+        &penalties,
+        &f.lambdas,
+        &f.roles,
+        &pass,
+        scale,
+        false,
+        false,
+        &mask,
+        super::ordinary_rows::CachePayload::Metric,
+    )
+    .expect("metric model under the measured allowance");
+    let first = pass
+        .source
+        .as_ref()
+        .expect("streamed source")
+        .stats()
+        .cache_bytes;
+    assert!(
+        first > 0 && first <= shared,
+        "the measured metric cache does not fit the shared allowance: {first} of {shared}"
+    );
+
+    let (mut other_blocks, other_penalties) = fresh_blocks(&f);
+    let other_pass = streamed_analytic_pass(&f, &mut other_blocks);
+    let other_mask = ResidualMask::from_pass(&other_pass).into_owned();
+    let other = JointModel::new_with_payload(
+        &f.layout,
+        &f.problem,
+        &f.params,
+        &f.options,
+        &other_blocks,
+        &other_penalties,
+        &f.lambdas,
+        &f.roles,
+        &other_pass,
+        scale,
+        false,
+        false,
+        &other_mask,
+        super::ordinary_rows::CachePayload::Metric,
+    )
+    .expect("second metric model on the shared budget");
+    let second = other_pass
+        .source
+        .as_ref()
+        .expect("second streamed source")
+        .stats()
+        .cache_bytes;
+    assert!(
+        second < first,
+        "two live metric caches overran the shared allowance: {first} + {second} of {shared}"
+    );
+    assert!(
+        first + second <= shared,
+        "the live caches exceed the shared allowance: {first} + {second} of {shared}"
+    );
+    drop(other);
+    drop(other_pass);
+
+    let analytic = AnalyticModel::new(&model, &pass, &f.params, scale)
+        .expect("analytic admission under the shared allowance");
+    let mut scratch = FinalScratch::default();
+    analytic
+        .prepare(&mut scratch)
+        .expect("promotion under the shared allowance");
+    let direction = cache_direction(model.dim);
+    let mut product = vec![0.0_f64; model.dim];
+    analytic
+        .apply(&direction, &mut product, &mut scratch.hessian)
+        .expect("analytic product under the shared allowance");
+    assert!(product.iter().all(|value| value.is_finite()));
+    assert!(
+        pass.source
+            .as_ref()
+            .expect("streamed source")
+            .stats()
+            .cache_bytes
+            <= shared,
+        "promotion exceeded the shared allowance"
+    );
+    drop(model);
+    drop(pass);
+
+    let (mut again_blocks, again_penalties) = fresh_blocks(&f);
+    let pass_again = streamed_analytic_pass(&f, &mut again_blocks);
+    let mask_again = ResidualMask::from_pass(&pass_again).into_owned();
+    JointModel::new_with_payload(
+        &f.layout,
+        &f.problem,
+        &f.params,
+        &f.options,
+        &again_blocks,
+        &again_penalties,
+        &f.lambdas,
+        &f.roles,
+        &pass_again,
+        scale,
+        false,
+        false,
+        &mask_again,
+        super::ordinary_rows::CachePayload::Metric,
+    )
+    .expect("metric model after the cache owners dropped");
+    let released = pass_again
+        .source
+        .as_ref()
+        .expect("rebuilt source")
+        .stats()
+        .cache_bytes;
+    assert_eq!(
+        released, first,
+        "dropping the promoted cache did not return its shared allowance"
+    );
 }

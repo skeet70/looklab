@@ -104,6 +104,38 @@ pub struct VerifiedRecipe {
     pub weight: f64,
 }
 
+/// Why a recipe score carries no prediction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnassessedRecipeReason {
+    /// No selected realization of the camera has a control response fitted from control evidence.
+    NoFittedControlResponse,
+}
+
+impl UnassessedRecipeReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoFittedControlResponse => "no_fitted_control_response",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "no_fitted_control_response" => Some(Self::NoFittedControlResponse),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a recipe score was predicted from a fitted model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeScoreStatus {
+    #[default]
+    Assessed,
+    Unassessed(UnassessedRecipeReason),
+}
+
 /// Predicted and measured ΔE for one recipe ([docs/03 §1]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecipeScore {
@@ -112,7 +144,10 @@ pub struct RecipeScore {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputContext>,
     pub recipe: RecipeKey,
-    pub predicted_de: f64,
+    #[serde(default)]
+    pub status: RecipeScoreStatus,
+    /// `None` exactly when the score is unassessed.
+    pub predicted_de: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub predicted_sigma: Option<f64>,
     pub measured_de: Option<f64>,
@@ -129,6 +164,36 @@ pub struct RecipeScore {
     pub model_versions: ModelVersions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<RecipeSource>,
+}
+
+impl RecipeScore {
+    /// A recipe with no prediction; it carries no measurement, verification or source.
+    pub fn unassessed(
+        recipe: RecipeKey,
+        metric: ScoringMetric,
+        look: VersionId,
+        reason: UnassessedRecipeReason,
+    ) -> Self {
+        Self {
+            metric,
+            output: None,
+            recipe,
+            status: RecipeScoreStatus::Unassessed(reason),
+            predicted_de: None,
+            predicted_sigma: None,
+            measured_de: None,
+            measured_sigma: None,
+            raw_gap: None,
+            signed_residual: None,
+            n_verifications: 0,
+            model_versions: ModelVersions {
+                input_transform: 0,
+                control_response: 0,
+                look,
+            },
+            source: None,
+        }
+    }
 }
 
 /// Scores for one Look × body × metric × output context.
@@ -243,7 +308,8 @@ pub fn score_recipe(
             metric,
             output,
             recipe,
-            predicted_de,
+            status: RecipeScoreStatus::Assessed,
+            predicted_de: Some(predicted_de),
             predicted_sigma,
             measured_de: None,
             measured_sigma: None,
@@ -283,7 +349,8 @@ pub fn score_recipe(
         metric,
         output,
         recipe,
-        predicted_de,
+        status: RecipeScoreStatus::Assessed,
+        predicted_de: Some(predicted_de),
         predicted_sigma,
         measured_de: Some(measured_de),
         measured_sigma: Some(measured_sigma),
@@ -311,7 +378,11 @@ fn score_order(left: &RecipeScore, right: &RecipeScore) -> Ordering {
         .unwrap_or(f64::INFINITY)
         .total_cmp(&right.measured_de.unwrap_or(f64::INFINITY));
     measured
-        .then_with(|| left.predicted_de.total_cmp(&right.predicted_de))
+        .then_with(|| {
+            left.predicted_de
+                .unwrap_or(f64::INFINITY)
+                .total_cmp(&right.predicted_de.unwrap_or(f64::INFINITY))
+        })
         .then_with(|| {
             left.measured_sigma
                 .unwrap_or(f64::INFINITY)

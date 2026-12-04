@@ -45,13 +45,13 @@ fn render_jacobian_neutral_identity_and_active_clip_direction() {
             let jacobian = pin
                 .render_jacobian(Ucs::new(lightness, 0.0, 0.0))
                 .expect("inactive neutral jacobian");
-            for row in 0..3 {
-                for column in 0..3 {
+            for (row, values) in jacobian.0.iter().enumerate() {
+                for (column, value) in values.iter().enumerate() {
                     let expected = if row == column { 1.0 } else { 0.0 };
                     assert!(
-                        (jacobian.0[row][column] - expected).abs() < 1e-7,
+                        (*value - expected).abs() < 1e-7,
                         "{encoding:?} J {lightness}: row {row} column {column} is {}",
-                        jacobian.0[row][column]
+                        value
                     );
                 }
             }

@@ -46,8 +46,8 @@ pub fn checkpoint_identity() -> Sha256Hex {
         .expect("build-time checkpoint identity is a lowercase sha256 digest")
 }
 
-/// Registers `sources()` once for this database and invalidates the previous
-/// implementation's dependency generations in the same transaction.
+/// Registers `sources()` once for this database; on a change, schedules refit and
+/// reassessment for subjects built under the previous sources in the same transaction.
 ///
 /// Call from `Worker::open`, never per job.
 ///

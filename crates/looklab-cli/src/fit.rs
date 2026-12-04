@@ -150,7 +150,7 @@ pub fn run(args: &FitArgs) -> Result<()> {
     println!("wrote {} ({written} bytes)", args.out.display());
 
     if !held_out.is_empty() {
-        print_held_out(&document, &result, held_out);
+        print_held_out(&document, &result, held_out)?;
     }
     Ok(())
 }
@@ -260,7 +260,15 @@ fn build_document(
     Ok(document)
 }
 
-fn print_held_out(document: &LookDocument, result: &FitResult, held_out: &[(String, FitImage)]) {
+fn print_held_out(
+    document: &LookDocument,
+    result: &FitResult,
+    held_out: &[(String, FitImage)],
+) -> Result<()> {
+    let look = document
+        .layers
+        .as_ref()
+        .context("the fitted document has no layers")?;
     let clip_k = result.realization.clip_k;
     for (name, image) in held_out {
         let set = &image.samples;
@@ -269,11 +277,11 @@ fn print_held_out(document: &LookDocument, result: &FitResult, held_out: &[(Stri
         let mut skipped = 0usize;
         for (in_rgb, out_rgb) in set.in_rgb().iter().zip(set.out_rgb()) {
             let xyz = Xyz::from_array(image.transform.mul_vec(in_rgb.map(f64::from)));
-            if checked_appearance(&document.look, xyz).is_err() {
+            if checked_appearance(look, xyz).is_err() {
                 skipped += 1;
                 continue;
             }
-            let predicted = output_encode_clip(document.look.eval(xyz), space, clip_k);
+            let predicted = output_encode_clip(look.eval(xyz), space, clip_k);
             let target_xyz = space.rgb_linear_to_xyz(Rgb::from_array(out_rgb.map(f64::from)));
             let target = ucs_of_xyz(target_xyz);
             let delta = looklab_color::ucs::delta_e_ucs(predicted, target);
@@ -292,6 +300,7 @@ fn print_held_out(document: &LookDocument, result: &FitResult, held_out: &[(Stri
             stats.count, stats.median, stats.p95, stats.max
         );
     }
+    Ok(())
 }
 
 fn rgb_space(space: OutputSpace) -> RgbSpace {

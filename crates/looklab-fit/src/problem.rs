@@ -5,17 +5,19 @@ use core::ops::Range;
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
+use looklab_color::ucs::Ucs;
 use looklab_color::{Mat3, Rgb, RgbSpace};
 use looklab_model::Look;
 use looklab_model::basis::{RESIDUAL_COEFS, TONE_COEFS};
-use looklab_model::domain_penalty::DOMAIN_AXES;
+use looklab_model::domain_penalty::{DOMAIN_AXES, DomainViolation, DomainViolationKind};
 use looklab_model::realization::{
     ControlResponseModel, ControlValue, Delta, ResponseComponent, ResponseParamId, Settings,
 };
 use looklab_model::solve::ucs_of_xyz;
 use looklab_samples::OutputSpace;
 
-use crate::layout::{BlockKind, Layout, Params, softplus, softplus_slope};
+use crate::layout::{BlockKind, Layout, Params};
+use crate::observation::SigmaSample;
 use crate::predict::{ColumnMap, ImageCtx, Jac, Layer, ResponseTerm, ToneClamp, evaluate_sample};
 use crate::row_cache::{DERIVATIVE_CACHE_BYTES, DerivativeBudget};
 use crate::types::{
@@ -29,21 +31,22 @@ pub(crate) fn response_tone_clamp(
     coefficients: &[f64],
 ) -> [ToneClamp; TONE_COEFS] {
     for term in terms {
-        if term.component == ResponseComponent::Tone && term.feature > 0 {
-            betas[term.feature as usize - 1] += coefficients[term.index] * term.phi;
+        if term.component == ResponseComponent::Tone
+            && let Some(beta) = looklab_model::realization::tone_feature(term.feature).beta
+        {
+            betas[beta] += coefficients[term.index] * term.phi;
         }
     }
     betas.map(|beta| {
-        if beta > 0.0 {
-            ToneClamp::Interior
-        } else if beta < 0.0 {
+        if beta < 0.0 {
             ToneClamp::Clamped
         } else {
-            ToneClamp::Boundary
+            ToneClamp::Interior
         }
     })
 }
 
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct ImageEntry {
     pub transform: Mat3,
     pub space: RgbSpace,
@@ -53,7 +56,6 @@ pub(crate) struct ImageEntry {
     pub contributor: usize,
     pub samples: Range<usize>,
     pub intent: ImageIntent,
-    pub known_exposure: f64,
 }
 
 /// Per-image realization context: rows sharing `group` share one clip and one control response.
@@ -72,6 +74,7 @@ pub(crate) struct RowModel<'a> {
 
 /// One realization's response-coefficient block inside `layout.response`.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct ResponseGroup {
     /// Offset of the group's first coefficient relative to `layout.response.start`.
     pub start: usize,
@@ -81,7 +84,6 @@ pub(crate) struct ResponseGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntentFilter {
     NativeOnly,
-    RecipeOnly,
     All,
 }
 
@@ -89,7 +91,6 @@ impl IntentFilter {
     pub(crate) fn includes(self, intent: ImageIntent) -> bool {
         match self {
             Self::NativeOnly => intent == ImageIntent::Native,
-            Self::RecipeOnly => intent == ImageIntent::Recipe,
             Self::All => true,
         }
     }
@@ -116,6 +117,7 @@ pub(crate) struct FrozenRowRequest {
     pub curvature: CurvatureMode,
 }
 
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Sample {
     pub rgb: [f64; 3],
     pub target: crate::predict::Target,
@@ -124,6 +126,7 @@ pub(crate) struct Sample {
     pub neutral: bool,
     /// The stored output is away from the clip shoulders, so the sample carries unclipped data.
     pub informative: bool,
+    pub observation: crate::observation::Observation,
 }
 
 /// Exposures and WB gains the eligibility probe covers, in prior standard deviations.
@@ -164,6 +167,7 @@ fn exclusion_bin(s: f64, hue: f64, chroma: f64) -> (i32, i32, i32) {
 ///
 /// Construction is the only writer: production code only borrows it, and frozen
 /// sources share the existing samples through the `Arc` instead of copying them.
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct ProblemDefinition {
     pub layout: Layout,
     pub images: Vec<ImageEntry>,
@@ -196,8 +200,10 @@ pub(crate) struct ProblemDefinition {
 ///
 /// Every field read (including `layout`) resolves through [`ProblemDefinition`], so
 /// there is a single coordinate authority. Production code never mutates it.
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Problem {
     definition: Arc<ProblemDefinition>,
+    #[cfg_attr(feature = "replay", serde(skip))]
     cache_budget: OnceLock<Arc<DerivativeBudget>>,
 }
 
@@ -237,6 +243,16 @@ impl ActiveColumns {
     };
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HessianBanks {
+    None,
+    Step,
+    Gcv,
+    Metric,
+    Joint,
+    All,
+}
+
 pub(crate) struct BlockAcc {
     pub kind: BlockKind,
     pub params: Vec<usize>,
@@ -253,6 +269,8 @@ pub(crate) struct BlockAcc {
     pub spd_hessian: Vec<f64>,
     /// Full-data gradient.
     pub gradient: Vec<f64>,
+    /// Domain-barrier part of [`Self::gradient`].
+    pub barrier_gradient: Vec<f64>,
     /// Gradient over the Hessian rows.
     pub hessian_gradient: Vec<f64>,
     /// Exact diagonal of the data Hessian over all active samples.
@@ -260,23 +278,64 @@ pub(crate) struct BlockAcc {
 }
 
 impl BlockAcc {
+    #[cfg(test)]
     pub fn new(kind: BlockKind, params: Vec<usize>, total: usize) -> Self {
+        Self::with_banks(kind, params, total, HessianBanks::All)
+    }
+
+    pub fn with_banks(
+        kind: BlockKind,
+        params: Vec<usize>,
+        total: usize,
+        banks: HessianBanks,
+    ) -> Self {
         let mut local = vec![u32::MAX; total];
         for (index, global) in params.iter().enumerate() {
             local[*global] = index as u32;
         }
         let n = params.len();
-        Self {
+        let mut block = Self {
             kind,
             params,
             local,
             image: None,
-            hessian: vec![0.0; n * n],
-            gn_hessian: vec![0.0; n * n],
-            spd_hessian: vec![0.0; n * n],
+            hessian: Vec::new(),
+            gn_hessian: Vec::new(),
+            spd_hessian: Vec::new(),
             gradient: vec![0.0; n],
+            barrier_gradient: vec![0.0; n],
             hessian_gradient: vec![0.0; n],
             full_diagonal: vec![0.0; n],
+        };
+        block.allocate_hessians(banks, &mut Vec::new());
+        block
+    }
+
+    pub fn allocate_hessians(&mut self, banks: HessianBanks, spare: &mut Vec<Vec<f64>>) {
+        let n = self.len();
+        let mut bank = || {
+            if n == 0 {
+                return Vec::new();
+            }
+            let len = n * n;
+            let Some(index) = spare.iter().position(|buffer| buffer.len() == len) else {
+                return vec![0.0; len];
+            };
+            let mut buffer = spare.swap_remove(index);
+            buffer.fill(0.0);
+            buffer
+        };
+        if !matches!(banks, HessianBanks::None | HessianBanks::Metric) {
+            self.hessian = bank();
+        }
+        if matches!(banks, HessianBanks::Gcv | HessianBanks::All) {
+            self.gn_hessian = bank();
+        }
+        if matches!(
+            banks,
+            HessianBanks::Metric | HessianBanks::Joint | HessianBanks::All
+        ) {
+            self.spd_hessian = bank();
         }
     }
 
@@ -289,6 +348,7 @@ impl BlockAcc {
         self.gn_hessian.fill(0.0);
         self.spd_hessian.fill(0.0);
         self.gradient.fill(0.0);
+        self.barrier_gradient.fill(0.0);
         self.hessian_gradient.fill(0.0);
         self.full_diagonal.fill(0.0);
     }
@@ -312,6 +372,9 @@ struct HessianBuffer {
 
 impl MirrorState {
     fn resolve(&mut self, hessian: &[f64], n: usize) -> bool {
+        if hessian.is_empty() {
+            return false;
+        }
         if *self == Self::Unchecked {
             *self = if bitwise_symmetric(hessian, n) {
                 Self::Canonical
@@ -331,6 +394,13 @@ fn bitwise_symmetric(hessian: &[f64], n: usize) -> bool {
     })
 }
 
+#[inline]
+fn add_hessian(bank: &mut [f64], entry: usize, value: f64) {
+    if !bank.is_empty() {
+        bank[entry] += value;
+    }
+}
+
 /// Each entry receives contributions in the original pair order.
 #[allow(clippy::too_many_arguments)]
 fn accumulate_block<const CANONICAL: bool>(
@@ -345,42 +415,48 @@ fn accumulate_block<const CANONICAL: bool>(
     robust: f64,
     penalty: &[[f64; DOMAIN_AXES]; DOMAIN_AXES],
 ) {
+    let has_curvature = !hessian.is_empty() || !spd_hessian.is_empty();
     for (a, (left, left_derivative, left_term, left_axis)) in buffer.iter().enumerate() {
-        for (right, right_derivative, right_term, right_axis) in buffer.iter().skip(a) {
-            let dot = left_derivative[0] * right_derivative[0]
-                + left_derivative[1] * right_derivative[1]
-                + left_derivative[2] * right_derivative[2];
-            let data = contribution * dot;
-            let mut penalty_term = 0.0;
-            for axis in 0..DOMAIN_AXES {
-                if left_axis[axis] == 0.0 {
-                    continue;
+        if has_curvature {
+            for (right, right_derivative, right_term, right_axis) in buffer.iter().skip(a) {
+                let dot = left_derivative[0] * right_derivative[0]
+                    + left_derivative[1] * right_derivative[1]
+                    + left_derivative[2] * right_derivative[2];
+                let data = contribution * dot;
+                let mut penalty_term = 0.0;
+                for axis in 0..DOMAIN_AXES {
+                    if left_axis[axis] == 0.0 {
+                        continue;
+                    }
+                    for other in 0..DOMAIN_AXES {
+                        penalty_term += penalty[axis][other] * left_axis[axis] * right_axis[other];
+                    }
                 }
-                for other in 0..DOMAIN_AXES {
-                    penalty_term += penalty[axis][other] * left_axis[axis] * right_axis[other];
-                }
-            }
-            let spd = data + penalty_term;
-            // Keep the exact original accumulation order: `block.hessian` feeds the block
-            // steps, uncertainty and recorded bit-exact baselines.
-            let weighted = data + robust * left_term * right_term + penalty_term;
-            if CANONICAL {
-                let (row, column) = if left <= right {
-                    (*left, *right)
+                let spd = data + penalty_term;
+                // Keep the exact original accumulation order: `block.hessian` feeds the block
+                // steps, uncertainty and recorded bit-exact baselines.
+                let weighted = data + robust * left_term * right_term + penalty_term;
+                if CANONICAL {
+                    let (row, column) = if left <= right {
+                        (*left, *right)
+                    } else {
+                        (*right, *left)
+                    };
+                    let entry = row as usize * n + column as usize;
+                    add_hessian(hessian, entry, weighted);
+                    add_hessian(gn_hessian, entry, data);
+                    add_hessian(spd_hessian, entry, spd);
                 } else {
-                    (*right, *left)
-                };
-                hessian[row as usize * n + column as usize] += weighted;
-                gn_hessian[row as usize * n + column as usize] += data;
-                spd_hessian[row as usize * n + column as usize] += spd;
-            } else {
-                hessian[*left as usize * n + *right as usize] += weighted;
-                gn_hessian[*left as usize * n + *right as usize] += data;
-                spd_hessian[*left as usize * n + *right as usize] += spd;
-                if right != left {
-                    hessian[*right as usize * n + *left as usize] += weighted;
-                    gn_hessian[*right as usize * n + *left as usize] += data;
-                    spd_hessian[*right as usize * n + *left as usize] += spd;
+                    let entry = *left as usize * n + *right as usize;
+                    add_hessian(hessian, entry, weighted);
+                    add_hessian(gn_hessian, entry, data);
+                    add_hessian(spd_hessian, entry, spd);
+                    if right != left {
+                        let entry = *right as usize * n + *left as usize;
+                        add_hessian(hessian, entry, weighted);
+                        add_hessian(gn_hessian, entry, data);
+                        add_hessian(spd_hessian, entry, spd);
+                    }
                 }
             }
         }
@@ -392,6 +468,9 @@ fn accumulate_block<const CANONICAL: bool>(
 }
 
 fn mirror_triangle(hessian: &mut [f64], n: usize) {
+    if hessian.is_empty() {
+        return;
+    }
     for row in 0..n {
         for column in row + 1..n {
             hessian[column * n + row] = hessian[row * n + column];
@@ -406,6 +485,8 @@ pub(crate) struct ResidualSample {
     pub clip: Mat3,
     pub alpha: f64,
     pub residual: [f64; 3],
+    /// A channel of the stored output is censored at an encoding bound.
+    pub censored: bool,
     /// `weight * ∂B/∂(res_a, res_b, res_c)`.
     pub penalty_gradient: [f64; 3],
     /// `weight * Aᵀ P A` for the Hessian-vector product.
@@ -469,7 +550,7 @@ pub(crate) struct PassOutput {
     pub hessian_rss: f64,
     pub contributor_rss: Vec<f64>,
     pub contributor_weight: Vec<f64>,
-    pub contributor_pairs: Vec<Vec<(f64, f64)>>,
+    pub contributor_pairs: Vec<Vec<SigmaSample>>,
     pub residuals: Vec<[f64; 3]>,
     pub image_rss: Vec<f64>,
     pub image_weight: Vec<f64>,
@@ -486,22 +567,45 @@ pub(crate) struct PassOutput {
     pub residual_source: Option<std::rc::Rc<crate::fit::residual_rows::ResidualRows>>,
     /// A retained observation or prediction left the evaluator's domain.
     pub infeasible: bool,
+    pub infeasible_kind: Option<PassInfeasibleKind>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassInfeasibleKind {
+    /// The inverse domain or a hard domain bound rejected the sample.
+    Domain,
+    /// A contraction or curvature quantity was not finite.
+    Nonfinite,
+}
+
+impl PassInfeasibleKind {
+    fn of_violation(violation: DomainViolation) -> Self {
+        match violation.kind {
+            DomainViolationKind::NonFinite => Self::Nonfinite,
+            DomainViolationKind::ReferenceTone { .. }
+            | DomainViolationKind::Lightness { .. }
+            | DomainViolationKind::Response { .. }
+            | DomainViolationKind::ReconstructionDenominator { .. } => Self::Domain,
+        }
+    }
 }
 
 /// Marks a pass infeasible when an image's effective Look left the model domain.
 fn infeasible_pass(mut output: PassOutput) -> PassOutput {
     output.infeasible = true;
+    output.infeasible_kind = Some(PassInfeasibleKind::Domain);
     output.cost = f64::INFINITY;
     output.image_cost.fill(f64::INFINITY);
     output
 }
 
 struct LikelihoodScale {
+    sigma: f64,
     nu_variance: f64,
     log_scale: f64,
 }
 
-fn space_of(output: OutputSpace) -> RgbSpace {
+pub(crate) fn space_of(output: OutputSpace) -> RgbSpace {
     match output {
         OutputSpace::Srgb => RgbSpace::Srgb,
         OutputSpace::AdobeRgb => RgbSpace::AdobeRgb,
@@ -570,13 +674,14 @@ struct EvaluatedRow {
     is_hessian: bool,
     has_jacobian: bool,
     weight: f64,
-    /// `weight * alpha`, the Student-t contribution.
+    /// `weight * alpha`, the data-term contribution.
     contribution: f64,
-    /// Residual the Student-t likelihood uses.
+    /// Residual the data term uses; the whitened `ρ` of a slab observation.
     fitting: [f64; 3],
     /// `prediction - target`.
     residual: [f64; 3],
     squared: f64,
+    sigma_sample: SigmaSample,
     robust: f64,
     log_likelihood: f64,
     log_scale: f64,
@@ -587,6 +692,7 @@ struct EvaluatedRow {
     penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
     feasible: bool,
     usable: bool,
+    violation: Option<DomainViolation>,
     axis_terms: Vec<[f64; DOMAIN_AXES]>,
     clip_jacobian: Mat3,
     residual_indices: [usize; 64],
@@ -602,8 +708,6 @@ struct RowEvaluator<'a, 'b> {
     definition: &'a ProblemDefinition,
     params: &'a Params,
     base: &'b Look,
-    slope: [f64; TONE_COEFS],
-    clip_slope: f64,
     config: RowConfig<'a>,
     nu_plus_three: f64,
     likelihood: Vec<LikelihoodScale>,
@@ -620,8 +724,6 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
         definition: &'a ProblemDefinition,
         params: &'a Params,
         base: &'b Look,
-        slope: [f64; TONE_COEFS],
-        clip_slope: f64,
         config: RowConfig<'a>,
     ) -> Self {
         let nu = definition.nu;
@@ -630,6 +732,7 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             .map(|index| {
                 let variance = params.sigma(index) * params.sigma(index);
                 LikelihoodScale {
+                    sigma: params.sigma(index),
                     nu_variance: nu * variance,
                     log_scale: if want_objective {
                         1.5 * libm::log(variance)
@@ -643,8 +746,6 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             definition,
             params,
             base,
-            slope,
-            clip_slope,
             config,
             nu_plus_three: nu + 3.0,
             likelihood,
@@ -710,35 +811,79 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             &[]
         };
         let weight = sample.weight;
-        let (prediction, fitting, penalty, mut evaluated) = if config.needs_jacobian {
-            let evaluated = evaluate_sample(
+        let contributor = definition.images[image].contributor;
+        let sigma = self.likelihood[contributor].sigma;
+        let mut slab_row = None;
+        let mut slab_value = None;
+        let (prediction, fitting, penalty, violation, mut evaluated) = if config.needs_jacobian {
+            let mut evaluated = evaluate_sample(
                 self.look.as_ref(),
                 &definition.layout,
                 self.context.as_ref().expect("image context"),
                 &columns,
                 sample.rgb,
                 clip_k,
-                self.clip_slope,
-                &self.slope,
                 terms,
                 &sample.target,
                 &mut self.scratch.jac,
             );
+            if let Some(slab) = sample.observation.slab()
+                && evaluated.violation.is_none()
+            {
+                slab_row = crate::observation::apply(
+                    slab,
+                    weight,
+                    sigma,
+                    definition.nu,
+                    clip_k,
+                    [columns.clip, columns.clip_extra],
+                    &mut evaluated,
+                    &mut self.scratch.jac,
+                );
+                if slab_row.is_none() {
+                    evaluated.penalty = None;
+                }
+            }
             (
                 evaluated.prediction,
                 evaluated.residual,
                 evaluated.penalty,
+                evaluated.violation,
                 Some(evaluated),
             )
         } else {
-            let (prediction, fitting, penalty) = crate::predict::predict_only(
+            match crate::predict::predict_only(
                 self.look.as_ref(),
                 self.context.as_ref().expect("image context"),
                 sample.rgb,
                 clip_k,
                 &sample.target,
-            );
-            (prediction, fitting, penalty, None)
+            ) {
+                Ok((prediction, fitting, penalty)) => match sample.observation.slab() {
+                    Some(slab) => match crate::observation::value(
+                        slab,
+                        weight,
+                        fitting,
+                        sigma,
+                        definition.nu,
+                        clip_k,
+                    ) {
+                        Some(value) => {
+                            slab_value = Some((value.value, value.sigma));
+                            (prediction, value.residual, Some(penalty), None, None)
+                        }
+                        None => (prediction, fitting, None, None, None),
+                    },
+                    None => (prediction, fitting, Some(penalty), None, None),
+                },
+                Err(violation) => (
+                    Ucs::new(0.0, 0.0, 0.0),
+                    [0.0; 3],
+                    None,
+                    Some(violation),
+                    None,
+                ),
+            }
         };
         let feasible = penalty.as_ref().is_some_and(|penalty| {
             penalty.value.is_finite()
@@ -777,21 +922,44 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             prediction.b - target.b,
         ];
         let squared = fitting[0] * fitting[0] + fitting[1] * fitting[1] + fitting[2] * fitting[2];
-        let contributor = definition.images[image].contributor;
         let nu_variance = self.likelihood[contributor].nu_variance;
-        let log_scale = self.likelihood[contributor].log_scale;
         let nu_plus_three = self.nu_plus_three;
-        let (log_likelihood, alpha) = if config.want_objective {
-            ProblemDefinition::irls(squared, nu_variance, nu_plus_three)
-        } else {
-            (0.0, nu_plus_three / (nu_variance + squared))
+        let slab_scalars = slab_row
+            .as_ref()
+            .map(|row| (row.value, row.robust, row.sigma))
+            .or(slab_value.map(|(value, sigma)| (value, 0.0, sigma)));
+        let (log_likelihood, alpha, log_scale, sigma_sample, slab_robust) = match slab_scalars {
+            Some((value, robust, sigma_sample)) => (
+                if config.want_objective { value } else { 0.0 },
+                1.0,
+                0.0,
+                SigmaSample::Slab(sigma_sample),
+                Some(robust),
+            ),
+            None => {
+                let (log_likelihood, alpha) = if config.want_objective {
+                    ProblemDefinition::irls(squared, nu_variance, nu_plus_three)
+                } else {
+                    (0.0, nu_plus_three / (nu_variance + squared))
+                };
+                (
+                    log_likelihood,
+                    alpha,
+                    self.likelihood[contributor].log_scale,
+                    SigmaSample::Point { weight, squared },
+                    None,
+                )
+            }
         };
         let contribution = weight * alpha;
         let q = nu_variance + squared;
-        let robust = if !crossing && q > 0.0 && q.is_finite() {
-            weight * (-2.0 * nu_plus_three / (q * q))
-        } else {
-            0.0
+        let robust = match slab_robust {
+            Some(robust) if !crossing => weight * robust,
+            Some(_) => 0.0,
+            None if !crossing && q > 0.0 && q.is_finite() => {
+                weight * (-2.0 * nu_plus_three / (q * q))
+            }
+            None => 0.0,
         };
         let penalty_gradient: [f64; DOMAIN_AXES] = penalty_gradient.map(|value| weight * value);
         let penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES] =
@@ -951,6 +1119,7 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
                 clip: evaluated.clip_jacobian,
                 alpha: contribution,
                 residual: fitting,
+                censored: sample.observation.censored(),
                 penalty_gradient: [
                     penalty_gradient[1],
                     penalty_gradient[2] + penalty_gradient[4],
@@ -980,6 +1149,7 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             fitting,
             residual,
             squared,
+            sigma_sample,
             robust,
             log_likelihood,
             log_scale,
@@ -988,6 +1158,7 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             penalty_gn,
             feasible,
             usable,
+            violation,
             axis_terms,
             clip_jacobian,
             residual_indices,
@@ -1228,6 +1399,12 @@ impl Problem {
                     informative: out_rgb[index]
                         .iter()
                         .all(|value| *value > 0.06 && *value < 0.94),
+                    observation: crate::observation::Observation::of(
+                        out_rgb[index],
+                        space,
+                        options.clip_prior.0,
+                        (options.sigma_prior.1 / options.sigma_prior.0).sqrt(),
+                    ),
                 });
             }
             entries.push(ImageEntry {
@@ -1244,19 +1421,6 @@ impl Problem {
                     .unwrap_or(0),
                 samples: start..samples.len(),
                 intent: image.intent,
-                known_exposure: rows[image_index].model.map_or(0.0, |model| {
-                    model
-                        .exposure
-                        .steps
-                        .iter()
-                        .filter_map(|step| match image.settings.get(&step.key) {
-                            Some(looklab_model::realization::ControlValue::Step(value)) => {
-                                Some((*value - step.default) as f64 * step.ev_per_step)
-                            }
-                            _ => None,
-                        })
-                        .sum()
-                }),
             });
         }
         if samples.is_empty() {
@@ -1331,21 +1495,9 @@ impl Problem {
 }
 
 impl ProblemDefinition {
-    pub fn look_and_slope(&self, params: &Params) -> (Look, [f64; TONE_COEFS]) {
-        (params.look(), self.tone_slope(params))
-    }
-
     pub(crate) fn realized_look(&self, params: &Params, index: usize) -> Result<Look> {
         let base = params.look();
         Ok(self.effective_look(params, &base, index)?.into_owned())
-    }
-
-    fn tone_slope(&self, params: &Params) -> [f64; TONE_COEFS] {
-        let mut slope = [0.0_f64; TONE_COEFS];
-        for (k, value) in slope.iter_mut().enumerate() {
-            *value = softplus_slope(params.theta[self.layout.tone_beta.start + k]);
-        }
-        slope
     }
 
     fn effective_look<'a>(
@@ -1394,16 +1546,14 @@ impl ProblemDefinition {
             .any(|term| term.component == ResponseComponent::Tone && term.feature > 0)
         {
             response_tone_clamp(
-                core::array::from_fn(|k| softplus(params.theta[self.layout.tone_beta.start + k])),
+                core::array::from_fn(|k| params.theta[self.layout.tone_beta.start + k]),
                 &self.terms[index],
                 &params.theta[self.layout.response.clone()],
             )
         } else {
             [ToneClamp::Interior; TONE_COEFS]
         };
-        let exposure = nuisance[0]
-            + image.mode.map_or(0.0, |mode| params.mode_offset(mode))
-            + image.known_exposure;
+        let exposure = nuisance[0] + image.mode.map_or(0.0, |mode| params.mode_offset(mode));
         ImageCtx {
             transform: image.transform,
             a0: image.transform,
@@ -1434,7 +1584,6 @@ impl ProblemDefinition {
             delta: None,
             second: false,
             curvature: false,
-            clip_geometry: crate::predict::ClipGeometry::Logistic,
         }
     }
 
@@ -1773,9 +1922,8 @@ impl Problem {
         curvature: CurvatureMode,
         mut sink: Option<PassSink<'_>>,
     ) -> PassOutput {
+        crate::fit::endpoint::record_problem_pass(self.samples.len());
         let base = params.look();
-        let slope = self.tone_slope(params);
-        let clip_slope = params.clip_slope();
         let total = self.layout.total;
         let mut retained_columns = vec![false; if retain_rows { total } else { 0 }];
         if retain_rows {
@@ -1833,6 +1981,7 @@ impl Problem {
             active_samples: 0,
             hessian_rows: 0,
             infeasible: false,
+            infeasible_kind: None,
         };
         // Admission: every image's effective Look must evaluate, including images
         // with no selected sample. Validate in image order and drop each template
@@ -1848,8 +1997,6 @@ impl Problem {
             self.definition.as_ref(),
             params,
             &base,
-            slope,
-            clip_slope,
             RowConfig {
                 active,
                 retained_columns: retained_columns.as_slice(),
@@ -1883,6 +2030,19 @@ impl Problem {
             let robust = evaluated.robust;
             if !evaluated.feasible {
                 output.infeasible = true;
+                let kind = match evaluated.violation {
+                    Some(violation) => PassInfeasibleKind::of_violation(violation),
+                    // A non-finite penalty can occur without a domain violation.
+                    None => PassInfeasibleKind::Nonfinite,
+                };
+                // Non-finite arithmetic takes precedence over later domain failures.
+                output.infeasible_kind = Some(
+                    if output.infeasible_kind == Some(PassInfeasibleKind::Nonfinite) {
+                        PassInfeasibleKind::Nonfinite
+                    } else {
+                        kind
+                    },
+                );
             }
             output.active_samples += 1;
             if is_hessian {
@@ -1902,7 +2062,7 @@ impl Problem {
             let contributor = self.images[image].contributor;
             output.contributor_rss[contributor] += weight * squared;
             output.contributor_weight[contributor] += weight;
-            output.contributor_pairs[contributor].push((weight, squared));
+            output.contributor_pairs[contributor].push(evaluated.sigma_sample);
             if want_residuals {
                 output.residuals[index] = evaluated.residual;
             }
@@ -1912,6 +2072,7 @@ impl Problem {
             }
             if contraction_failed {
                 output.infeasible = true;
+                output.infeasible_kind = Some(PassInfeasibleKind::Nonfinite);
                 output.cost = f64::INFINITY;
                 output.image_cost[image] = f64::INFINITY;
                 continue;
@@ -1919,6 +2080,9 @@ impl Problem {
             if evaluated.has_jacobian {
                 if !evaluated.usable {
                     output.infeasible = true;
+                    if output.infeasible_kind.is_none() {
+                        output.infeasible_kind = Some(PassInfeasibleKind::Nonfinite);
+                    }
                     output.cost = f64::INFINITY;
                     output.image_cost[image] = f64::INFINITY;
                 }
@@ -1969,6 +2133,7 @@ impl Problem {
                         }
                         block.gradient[local as usize] +=
                             contribution * evaluator.scratch.column_terms[column_index] + gradient;
+                        block.barrier_gradient[local as usize] += gradient;
                         block.full_diagonal[local as usize] +=
                             contribution * evaluator.scratch.column_norms[column_index] + diagonal;
                         if is_hessian {
@@ -2017,7 +2182,12 @@ impl Problem {
                 if entry.columns.is_empty() {
                     continue;
                 }
-                if entry.mirror.resolve(&block.hessian, n) {
+                let symmetric_bank = if block.hessian.is_empty() {
+                    &block.spd_hessian
+                } else {
+                    &block.hessian
+                };
+                if entry.mirror.resolve(symmetric_bank, n) {
                     accumulate_block::<true>(
                         &mut block.hessian,
                         &mut block.gn_hessian,
@@ -2188,14 +2358,10 @@ impl FrozenProblemRows {
             return Some(());
         }
         let base = self.params.look();
-        let slope = self.definition.tone_slope(&self.params);
-        let clip_slope = self.params.clip_slope();
         let mut evaluator = RowEvaluator::new(
             self.definition.as_ref(),
             &self.params,
             &base,
-            slope,
-            clip_slope,
             RowConfig {
                 active: self.request.active,
                 retained_columns: self.retained_columns.as_slice(),
@@ -2942,9 +3108,10 @@ mod tests {
                 sample.rgb,
                 params.clip_k(),
                 &sample.target,
-            );
+            )
+            .expect("predict_only sample is feasible");
             let columns = problem.column_map(&params, image, ActiveColumns::ALL);
-            let (look, slope) = problem.look_and_slope(&params);
+            let look = params.look();
             let mut jac = crate::predict::Jac::default();
             let out = crate::predict::evaluate_sample(
                 &look,
@@ -2953,8 +3120,6 @@ mod tests {
                 &columns,
                 sample.rgb,
                 params.clip_k(),
-                params.clip_slope(),
-                &slope,
                 &problem.terms[image],
                 &sample.target,
                 &mut jac,
@@ -2983,7 +3148,6 @@ mod tests {
                     out.residual[channel]
                 );
             }
-            let penalty_value = penalty_value.expect("predict_only sample is feasible");
             let penalty = out.penalty.expect("evaluated sample is feasible");
             let scale = penalty_value.value.abs().max(penalty.value.abs()).max(1e-9);
             assert!(

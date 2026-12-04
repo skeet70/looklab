@@ -14,13 +14,13 @@ use looklab_model::clip;
 use looklab_model::composite::{self, CompositeChart, CompositeDerivative};
 use looklab_model::domain_penalty::{self, DOMAIN_AXES, PenaltyDerivatives};
 use looklab_model::look;
-use looklab_model::realization::{LayerKind, ResponseComponent, feature_coefficient};
+use looklab_model::realization::{LayerKind, ResponseComponent, feature_coefficient, tone_feature};
 use looklab_model::solve;
 use looklab_model::{LayerValues, Look, LookInput};
 
 use crate::basis;
 use crate::layout::Layout;
-use crate::predict::{ClipGeometry, ColumnMap, ImageCtx, ResponseTerm, Target, ToneClamp};
+use crate::predict::{ColumnMap, ImageCtx, ResponseTerm, Target, ToneClamp};
 
 struct LayerBases {
     tone_c0: u32,
@@ -97,13 +97,8 @@ impl Active {
     }
 
     /// The term's own `(parameter, derivative)` pair.
-    fn first_param(&self, bases: &LayerBases, tone_slope: &[f64; TONE_COEFS]) -> (u32, f64) {
-        let derivative = if self.flavor() == FLAVOR_TONE_BETA {
-            tone_slope[self.local as usize - 1]
-        } else {
-            1.0
-        };
-        (self.base_theta(bases), derivative)
+    fn first_param(&self, bases: &LayerBases) -> (u32, f64) {
+        (self.base_theta(bases), 1.0)
     }
 
     fn extra_params<'a>(
@@ -122,11 +117,10 @@ impl Active {
     fn params<'a>(
         &'a self,
         bases: &'a LayerBases,
-        tone_slope: &'a [f64; TONE_COEFS],
         pairs: &'a [(u32, f64)],
         responses: &'a [ResponseSpan],
     ) -> impl Iterator<Item = (u32, f64)> + 'a {
-        core::iter::once(self.first_param(bases, tone_slope))
+        core::iter::once(self.first_param(bases))
             .chain(self.extra_params(pairs, responses).iter().copied())
     }
 
@@ -208,10 +202,6 @@ struct SampleData {
     response_pairs: Vec<(u32, f64)>,
     responses: Vec<ResponseSpan>,
     bases: LayerBases,
-    /// `dβ_k/dη_k` for the tone spline.
-    tone_slope: [f64; TONE_COEFS],
-    /// `d²β_k/dη_k²` for the tone spline.
-    tone_second: [f64; TONE_COEFS],
     /// `∂n_a/∂t` and `∂n_b/∂t` of the tone term's tint spread.
     na_slope: f64,
     nb_slope: f64,
@@ -220,7 +210,8 @@ struct SampleData {
     tint_a_curv: f64,
     tint_b_curv: f64,
     x_map: XMap,
-    clip: Vec<(u32, f64, f64)>,
+    /// Joint indices of the clip `k` columns.
+    clip: Vec<u32>,
     total: usize,
     error: Option<CurvatureError>,
 }
@@ -229,7 +220,6 @@ pub(crate) struct PredictionCurvature {
     data: SampleData,
     f_x: [[f64; 3]; 4],
     f_l: [[f64; 9]; 4],
-    f_k: [f64; 4],
     f_xx: [[[f64; 3]; 3]; 4],
     f_xl: [[[f64; 9]; 3]; 4],
     f_xk: [[f64; 3]; 4],
@@ -242,7 +232,6 @@ pub(crate) struct SampleCurvature {
     data: SampleData,
     f_x: [f64; 3],
     f_l: [f64; 9],
-    f_k: f64,
     f_xx: [[f64; 3]; 3],
     f_xl: [[f64; 9]; 3],
     f_xk: [f64; 3],
@@ -281,6 +270,57 @@ pub(crate) enum CurvatureError {
 }
 
 impl PredictionCurvature {
+    /// Replaces the three output channels `p` by `map · p`.
+    pub(crate) fn mix(&mut self, map: &[[f64; 3]; 3]) {
+        fn scalar(channels: &mut [f64; 4], map: &[[f64; 3]; 3]) {
+            let old = [channels[0], channels[1], channels[2]];
+            for (row, weights) in map.iter().enumerate() {
+                channels[row] = old[0] * weights[0] + old[1] * weights[1] + old[2] * weights[2];
+            }
+        }
+        fn vector<const N: usize>(channels: &mut [[f64; N]; 4], map: &[[f64; 3]; 3]) {
+            let old = [channels[0], channels[1], channels[2]];
+            for (row, weights) in map.iter().enumerate() {
+                for i in 0..N {
+                    channels[row][i] =
+                        old[0][i] * weights[0] + old[1][i] * weights[1] + old[2][i] * weights[2];
+                }
+            }
+        }
+        fn matrix<const N: usize, const M: usize>(
+            channels: &mut [[[f64; M]; N]; 4],
+            map: &[[f64; 3]; 3],
+        ) {
+            let old = [channels[0], channels[1], channels[2]];
+            for (row, weights) in map.iter().enumerate() {
+                for i in 0..N {
+                    for j in 0..M {
+                        channels[row][i][j] = old[0][i][j] * weights[0]
+                            + old[1][i][j] * weights[1]
+                            + old[2][i][j] * weights[2];
+                    }
+                }
+            }
+        }
+        scalar(&mut self.f_kk, map);
+        vector(&mut self.f_x, map);
+        vector(&mut self.f_l, map);
+        vector(&mut self.f_xk, map);
+        vector(&mut self.f_lk, map);
+        matrix(&mut self.f_xx, map);
+        matrix(&mut self.f_xl, map);
+        matrix(&mut self.f_ll, map);
+    }
+
+    /// Adds `second` to the output channels' `∂²p/∂k²`.
+    pub(crate) fn shift_clip(&mut self, second: [f64; 3]) {
+        for channel in 0..3 {
+            self.f_kk[channel] += second[channel];
+        }
+    }
+}
+
+impl PredictionCurvature {
     pub(crate) fn contract(
         self: Box<Self>,
         residual_adjoint: [f64; 3],
@@ -290,7 +330,6 @@ impl PredictionCurvature {
             data,
             f_x: prediction_x,
             f_l: prediction_l,
-            f_k: prediction_k,
             f_xx: prediction_xx,
             f_xl: prediction_xl,
             f_xk: prediction_xk,
@@ -309,7 +348,6 @@ impl PredictionCurvature {
         ];
         let mut f_x = [0.0_f64; 3];
         let mut f_l = [0.0_f64; 9];
-        let mut f_k = 0.0;
         let mut f_xx = [[0.0_f64; 3]; 3];
         let mut f_xl = [[0.0_f64; 9]; 3];
         let mut f_xk = [0.0_f64; 3];
@@ -337,7 +375,6 @@ impl PredictionCurvature {
                     f_ll[j][m] += weight * prediction_ll[channel][j][m];
                 }
             }
-            f_k += weight * prediction_k[channel];
             f_kk += weight * prediction_kk[channel];
         }
         let finite = f_x
@@ -348,7 +385,7 @@ impl PredictionCurvature {
             .chain(f_xx.iter().flatten())
             .chain(f_xl.iter().flatten())
             .chain(f_ll.iter().flatten())
-            .chain([&f_k, &f_kk])
+            .chain([&f_kk])
             .all(|value| value.is_finite());
         if !finite {
             return Err(CurvatureError::NonFinite);
@@ -357,7 +394,6 @@ impl PredictionCurvature {
             data,
             f_x,
             f_l,
-            f_k,
             f_xx,
             f_xl,
             f_xk,
@@ -379,7 +415,7 @@ impl SampleCurvature {
                 + data.x_map.wb_r.capacity()
                 + data.x_map.wb_b.capacity())
                 * core::mem::size_of::<(u32, f64)>()
-            + data.clip.capacity() * core::mem::size_of::<(u32, f64, f64)>()
+            + data.clip.capacity() * core::mem::size_of::<u32>()
     }
 
     pub(crate) fn prepare_scratch(
@@ -412,16 +448,11 @@ impl SampleCurvature {
             .chain(data.active.iter().flat_map(|active| {
                 core::iter::once(active.base_theta(&data.bases) as usize).chain(
                     active
-                        .params(
-                            &data.bases,
-                            &data.tone_slope,
-                            &data.response_pairs,
-                            &data.responses,
-                        )
+                        .params(&data.bases, &data.response_pairs, &data.responses)
                         .map(|(index, _)| index as usize),
                 )
             }))
-            .chain(data.clip.iter().map(|(index, _, _)| *index as usize))
+            .chain(data.clip.iter().map(|index| *index as usize))
     }
 
     /// [`Self::add_hvp`] without the scan over the whole output buffer. Callers that
@@ -476,22 +507,16 @@ impl SampleCurvature {
                 }
             }
         }
-        let mut v_k = 0.0;
         let mut k_dir = 0.0;
-        for (theta, slope, _) in &data.clip {
-            let value = direction[*theta as usize];
-            v_k += value;
-            k_dir += slope * value;
+        for theta in &data.clip {
+            k_dir += direction[*theta as usize];
         }
 
         for (slot, active) in data.active.iter().enumerate() {
             let mut value = 0.0;
-            for (theta, derivative) in active.params(
-                &data.bases,
-                &data.tone_slope,
-                &data.response_pairs,
-                &data.responses,
-            ) {
+            for (theta, derivative) in
+                active.params(&data.bases, &data.response_pairs, &data.responses)
+            {
                 value += derivative * direction[theta as usize];
             }
             scratch.c_dir[slot] = value;
@@ -625,17 +650,14 @@ impl SampleCurvature {
         }
         for (slot, active) in data.active.iter().enumerate() {
             let value = scratch.out_c[slot];
-            for (theta, derivative) in active.params(
-                &data.bases,
-                &data.tone_slope,
-                &data.response_pairs,
-                &data.responses,
-            ) {
+            for (theta, derivative) in
+                active.params(&data.bases, &data.response_pairs, &data.responses)
+            {
                 out[theta as usize] += derivative * value;
             }
         }
-        for (theta, slope, _) in &data.clip {
-            out[*theta as usize] += slope * p_k;
+        for theta in &data.clip {
+            out[*theta as usize] += p_k;
         }
 
         let mut g_x = self.f_x;
@@ -681,25 +703,6 @@ impl SampleCurvature {
                 out[theta as usize] +=
                     g_delta[slot] * v_e + g_r_delta[slot] * v_r + g_b_delta[slot] * v_b;
             }
-        }
-
-        for active in &data.active {
-            if active.flavor() != FLAVOR_TONE_BETA {
-                continue;
-            }
-            let second = data.tone_second[active.local as usize - 1];
-            if second == 0.0 {
-                continue;
-            }
-            let mut g_c = 0.0;
-            for (layer, factor) in active.moves(data.na_slope, data.nb_slope) {
-                g_c += factor * self.f_l[layer];
-            }
-            let theta = active.base_theta(&data.bases) as usize;
-            out[theta] += g_c * active.weight * second * direction[theta];
-        }
-        for (theta, _, second) in &data.clip {
-            out[*theta as usize] += self.f_k * second * v_k;
         }
 
         Ok(())
@@ -1397,8 +1400,6 @@ struct LayerBuild {
     response_pairs: Vec<(u32, f64)>,
     responses: Vec<ResponseSpan>,
     bases: LayerBases,
-    tone_slope: [f64; TONE_COEFS],
-    tone_second: [f64; TONE_COEFS],
     na_slope: f64,
     nb_slope: f64,
     tint_slope: [f64; TINT_COEFS],
@@ -1418,7 +1419,12 @@ fn response_params(
     for term in terms {
         let derivative = match term.component {
             ResponseComponent::Tone => {
-                if active.is_tone() && local == term.feature {
+                let tone = tone_feature(term.feature);
+                if !active.is_tone() {
+                    None
+                } else if local == 0 && tone.c0 != 0.0 {
+                    Some(term.phi * tone.c0)
+                } else if tone.beta.is_some_and(|beta| local as usize == beta + 1) {
                     Some(term.phi)
                 } else {
                     None
@@ -1493,7 +1499,6 @@ fn layer_build(
     w_x: &[f64; 3],
     w_xx: &[[f64; 3]; 3],
     terms: &[ResponseTerm],
-    beta_slope: &[f64; TONE_COEFS],
     tone_clamp: &[ToneClamp; TONE_COEFS],
 ) -> Result<LayerBuild, CurvatureError> {
     let mut l_x = [[0.0_f64; 3]; 9];
@@ -1526,16 +1531,10 @@ fn layer_build(
     bases.start[2] = layout.tint_b.start as u32;
     bases.start[3] = layout.g.start as u32;
     bases.start[4] = layout.r.start as u32;
-    bases.start[5] = layout.lambda.start as u32;
+    bases.start[5] = layout.lambda_origin() as u32;
     bases.start[6] = layout.residual.start as u32;
     bases.start[7] = layout.residual.start as u32;
     bases.start[8] = layout.residual.start as u32;
-    let mut tone_slope = [0.0_f64; TONE_COEFS];
-    let mut tone_second = [0.0_f64; TONE_COEFS];
-    for k in 0..TONE_COEFS {
-        tone_slope[k] = beta_slope[k];
-        tone_second[k] = beta_slope[k] * (1.0 - beta_slope[k]);
-    }
     let mut tint_slope = [0.0_f64; TINT_COEFS];
 
     let (tint_idx, tint_w, tint_d) = basis::tint_values(values.t);
@@ -1598,10 +1597,8 @@ fn layer_build(
 
         let d1 = basis::tone_basis_derivative(input.s_lookup);
         for k in 0..TONE_COEFS {
-            match tone_clamp[k] {
-                ToneClamp::Boundary => return Err(CurvatureError::Singular),
-                ToneClamp::Clamped => continue,
-                ToneClamp::Interior => {}
+            if tone_clamp[k] == ToneClamp::Clamped {
+                continue;
             }
             let weight = input.tone_weights[k + 1];
             let t_c = weight;
@@ -1696,6 +1693,9 @@ fn layer_build(
                 for j in 0..3 {
                     l_xx[layer as usize][i][j] += coefficient * dxx[i][j];
                 }
+            }
+            if layer == 5 {
+                continue;
             }
             let term = Active::new(layer, FLAVOR_LAYER, local as u32, weight);
             let response =
@@ -2065,8 +2065,25 @@ fn layer_build(
         }
     }
 
-    let (indices, weights, first, second) =
+    let (indices, mut weights, mut first, mut second) =
         basis::residual_values_second(input.s_lookup, input.residual_a, input.residual_b);
+    let taper = look.residual_taper(input);
+    let [rho_a, rho_b] = taper.gradient;
+    let [[rho_aa, rho_ab], [_, rho_bb]] = taper.hessian;
+    for m in 0..64 {
+        let grid = weights[m];
+        let [s, a, b] = [first[0][m], first[1][m], first[2][m]];
+        weights[m] = taper.value * grid;
+        first[0][m] = taper.value * s;
+        first[1][m] = taper.value * a + rho_a * grid;
+        first[2][m] = taper.value * b + rho_b * grid;
+        second[0][0][m] *= taper.value;
+        second[0][1][m] = taper.value * second[0][1][m] + rho_a * s;
+        second[0][2][m] = taper.value * second[0][2][m] + rho_b * s;
+        second[1][1][m] = taper.value * second[1][1][m] + 2.0 * rho_a * a + rho_aa * grid;
+        second[2][2][m] = taper.value * second[2][2][m] + 2.0 * rho_b * b + rho_bb * grid;
+        second[1][2][m] = taper.value * second[1][2][m] + rho_a * b + rho_b * a + rho_ab * grid;
+    }
     for m in 0..64 {
         let node = indices[m];
         let weight = weights[m];
@@ -2145,8 +2162,6 @@ fn layer_build(
         response_pairs,
         responses,
         bases,
-        tone_slope,
-        tone_second,
         na_slope,
         nb_slope,
         tint_slope,
@@ -2337,8 +2352,6 @@ pub(crate) fn failed(error: CurvatureError) -> PredictionCurvature {
                 tone_c0: 0,
                 start: [0; 9],
             },
-            tone_slope: [0.0; TONE_COEFS],
-            tone_second: [0.0; TONE_COEFS],
             na_slope: 0.0,
             nb_slope: 0.0,
             tint_slope: [0.0; TINT_COEFS],
@@ -2362,7 +2375,6 @@ pub(crate) fn failed(error: CurvatureError) -> PredictionCurvature {
         },
         f_x: [[0.0; 3]; 4],
         f_l: [[0.0; 9]; 4],
-        f_k: [0.0; 4],
         f_xx: [[[0.0; 3]; 3]; 4],
         f_xl: [[[0.0; 9]; 3]; 4],
         f_xk: [[0.0; 3]; 4],
@@ -2380,8 +2392,6 @@ pub(crate) fn build(
     columns: &ColumnMap,
     rgb: [f64; 3],
     clip_k: f64,
-    clip_slope: f64,
-    beta_slope: &[f64; TONE_COEFS],
     terms: &[ResponseTerm],
     target: &Target,
     penalty: &PenaltyDerivatives,
@@ -2395,8 +2405,6 @@ pub(crate) fn build(
         columns,
         rgb,
         clip_k,
-        clip_slope,
-        beta_slope,
         terms,
         target,
         penalty,
@@ -2416,8 +2424,6 @@ fn build_inner(
     columns: &ColumnMap,
     rgb: [f64; 3],
     clip_k: f64,
-    clip_slope: f64,
-    beta_slope: &[f64; TONE_COEFS],
     terms: &[ResponseTerm],
     target: &Target,
     penalty: &PenaltyDerivatives,
@@ -2452,7 +2458,6 @@ fn build_inner(
         &xb.w_x,
         &xb.w_xx,
         terms,
-        beta_slope,
         &image.tone_clamp,
     )?;
     // A clipped outer-neutral crossing has no classical residual Hessian: the row
@@ -2469,7 +2474,6 @@ fn build_inner(
 
     let mut f_x = [[0.0_f64; 3]; 4];
     let mut f_l = [[0.0_f64; 9]; 4];
-    let mut f_k = [0.0_f64; 4];
     let mut f_xx = [[[0.0_f64; 3]; 3]; 4];
     let mut f_xl = [[[0.0_f64; 9]; 3]; 4];
     let mut f_xk = [[0.0_f64; 3]; 4];
@@ -2488,7 +2492,6 @@ fn build_inner(
         for i in 0..3 {
             f_x[channel][i] += maps.w[channel] * w_x[i];
         }
-        f_k[channel] = maps.k[channel];
         for a in 0..5 {
             for b in 0..5 {
                 for i in 0..3 {
@@ -2671,23 +2674,16 @@ fn build_inner(
         x_map.x_b_delta[slot] = image.a0.mul_vec(basis_matrix.mul_vec([0.0, 0.0, cam[2]]));
     }
 
-    let clip_second = match columns.clip_geometry {
-        ClipGeometry::Logistic => clip_slope * (1.0 - 2.0 * (clip_k - 0.005) / 0.095),
-        ClipGeometry::Linear => 0.0,
-    };
-    let mut clip_group = Vec::new();
-    if let Some(index) = columns.clip {
-        clip_group.push((index as u32, clip_slope, clip_second));
-    }
-    if let Some(index) = columns.clip_extra {
-        clip_group.push((index as u32, clip_slope, clip_second));
-    }
+    let clip_group: Vec<u32> = [columns.clip, columns.clip_extra]
+        .into_iter()
+        .flatten()
+        .map(|index| index as u32)
+        .collect();
 
     let finite = f_x
         .iter()
         .flatten()
         .chain(f_l.iter().flatten())
-        .chain(f_k.iter())
         .chain(f_xx.iter().flatten().flatten())
         .chain(f_xl.iter().flatten().flatten())
         .chain(f_xk.iter().flatten())
@@ -2708,8 +2704,6 @@ fn build_inner(
             response_pairs: layer.response_pairs,
             responses: layer.responses,
             bases: layer.bases,
-            tone_slope: layer.tone_slope,
-            tone_second: layer.tone_second,
             na_slope: layer.na_slope,
             nb_slope: layer.nb_slope,
             tint_slope: layer.tint_slope,
@@ -2722,7 +2716,6 @@ fn build_inner(
         },
         f_x,
         f_l,
-        f_k,
         f_xx,
         f_xl,
         f_xk,
@@ -2735,7 +2728,7 @@ fn build_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{Params, softplus_slope};
+    use crate::layout::Params;
     use crate::predict::{Jac, evaluate_sample};
     use looklab_color::Mat3;
     use looklab_color::ucs::Ucs;
@@ -2779,14 +2772,6 @@ mod tests {
         }
     }
 
-    fn slopes(params: &Params) -> [f64; TONE_COEFS] {
-        let mut out = [0.0_f64; TONE_COEFS];
-        for (k, value) in out.iter_mut().enumerate() {
-            *value = softplus_slope(params.theta[params.layout.tone_beta.start + k]);
-        }
-        out
-    }
-
     #[derive(Clone, Copy)]
     struct Adjoints {
         residual: [f64; 3],
@@ -2805,12 +2790,9 @@ mod tests {
         let look = effective_look(params, layout, terms);
         let context = context(params, layout, terms);
         let clip_k = params.clip_k();
-        let clip_slope = params.clip_slope();
-        let slopes = slopes(params);
         let mut jac = Jac::default();
         let out = evaluate_sample(
-            &look, layout, &context, columns, rgb, clip_k, clip_slope, &slopes, terms, target,
-            &mut jac,
+            &look, layout, &context, columns, rgb, clip_k, terms, target, &mut jac,
         );
         let penalty = out
             .penalty
@@ -2942,7 +2924,6 @@ mod tests {
                 delta: None,
                 second: false,
                 curvature: false,
-                clip_geometry: ClipGeometry::Logistic,
             };
             let mut params = Params::initial(layout.clone(), 1);
             let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -2955,6 +2936,7 @@ mod tests {
             for index in 0..layout.total {
                 params.theta[index] += 0.05 * (next() - 0.5);
             }
+            params.theta[layout.lambda_plane.clone()].fill(0.0);
             params.theta[layout.response.start + 1] = 1.0;
             let neutral = matches!(
                 kind,
@@ -3040,8 +3022,6 @@ mod tests {
                 &self.columns,
                 self.rgb,
                 params.clip_k(),
-                params.clip_slope(),
-                &slopes(params),
                 &self.terms,
                 &self.target,
                 &mut jac,
@@ -3092,8 +3072,6 @@ mod tests {
                 },
                 self.rgb,
                 params.clip_k(),
-                params.clip_slope(),
-                &slopes(params),
                 &self.terms,
                 &self.target,
                 &mut jac,
@@ -3141,8 +3119,6 @@ mod tests {
                 &self.columns,
                 self.rgb,
                 params.clip_k(),
-                params.clip_slope(),
-                &slopes(params),
                 &self.terms,
                 &self.target,
                 &mut jac,
@@ -3170,7 +3146,9 @@ mod tests {
             state ^= state << 17;
             (state >> 11) as f64 / (1u64 << 53) as f64
         };
-        (0..layout.total).map(|_| 0.05 * (next() - 0.5)).collect()
+        let mut out: Vec<f64> = (0..layout.total).map(|_| 0.05 * (next() - 0.5)).collect();
+        out[layout.lambda_plane.clone()].fill(0.0);
+        out
     }
 
     fn coordinate_direction(layout: &Layout, index: usize) -> Vec<f64> {
@@ -3638,8 +3616,6 @@ mod tests {
                 },
                 rgb,
                 params.clip_k(),
-                params.clip_slope(),
-                &slopes(&params),
                 &[],
                 &target,
                 &mut jac,
