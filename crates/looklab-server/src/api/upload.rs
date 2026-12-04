@@ -9,12 +9,11 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt as _;
-use looklab_upload::{Challenge, Envelope, WebAuthnAssertion, parse_envelope_strict, peek_nonce};
+use looklab_upload::{Challenge, Envelope, parse_envelope_strict, peek_nonce};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use tokio::task;
-use webauthn_rs::prelude::Passkey;
 
+use crate::api::auth::SessionAuth;
 use crate::blob::{BlobHash, BlobStore};
 use crate::body_schema::{
     RenderClassProblem, RenderDeclaration, SettingsProblem, SnapshotVersionError, classify_renders,
@@ -22,16 +21,15 @@ use crate::body_schema::{
 };
 use crate::db::now_unix;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::ids::{BlobAttemptId, ContributionId, CredentialId, RawCredentialId, StatusToken};
+use crate::ids::{BlobAttemptId, ContributionId, CredentialId};
+use crate::intake::Disposition;
 use crate::preparse::{EnvelopeHeader, parse_header};
 use crate::rate_limit::{Action, RateKey};
-use crate::state::{AppState, BatchAdmissionError, PendingPromotion, PromotionError};
+use crate::state::{AppState, BatchAdmissionError, PromotionError};
 use crate::store::{
-    self, ContributionKind, EstablishSend, IntentKind, NewContribution, NewImage, NewSend,
-    StoredSend,
+    self, ContributionKind, ContributionStatus, EstablishSend, ImageStatus, IntentKind,
+    NewContribution, NewImage, NewSend, StoredSend,
 };
-use crate::trust::{CredentialStanding, NEW_CREDENTIAL_STANDING};
-use crate::verify::verify_assertion;
 
 const NONCE_END: usize = 40;
 
@@ -39,11 +37,14 @@ const DEFERRED_RETENTION_DAYS: i64 = 180;
 
 #[derive(Serialize)]
 pub struct UploadResponse {
-    status_token: Option<String>,
     contribution_id: ContributionId,
 }
 
-pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> ApiResult<Response> {
+pub async fn upload(
+    State(state): State<Arc<AppState>>,
+    session: Result<SessionAuth, ApiError>,
+    request: Request,
+) -> ApiResult<Response> {
     let _slot = state
         .upload_slots
         .clone()
@@ -80,174 +81,95 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
         }
         _ => ApiError::new(ErrorCode::MalformedEnvelope),
     })?;
+    let session = session?;
     if !state.rate_limiter.check(&RateKey::GlobalUpload) {
         return Err(ApiError::new(ErrorCode::RateLimited));
     }
 
-    let raw_id = RawCredentialId::new(header.assertion.credential_id.clone());
-    let assertion_hash = assertion_digest(&header.assertion);
-    let mut promotion: Option<PendingPromotion> = None;
-    let mut resolved;
-    let mut send_expires_at;
+    let challenge = Challenge::for_send(&header.nonce, &header.send_manifest_hash);
+    let actor = session
+        .authorize_without_touch(challenge.as_bytes(), &header.session_signature)
+        .await?;
+    let credential = actor.credential().clone();
+    if store::intake_blocked(&state.db, &credential)
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?
     {
-        let _guard = state.lock_assertion().await;
-        let mut stored = store::find_credential(&state.db, raw_id.as_slice())
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-        if let Some(credential) = &stored
-            && store::intake_blocked(&state.db, &credential.id)
+        return Err(ApiError::new(ErrorCode::CredentialBlocked));
+    }
+    let standing = store::credential_standing(&state.db, &credential)
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?
+        .ok_or_else(|| ApiError::new(ErrorCode::CredentialUnknown))?;
+    let send = store::find_send(&state.db, &header.nonce)
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let mut send_expires_at = send.as_ref().map(|send| send.expires_at);
+    match send {
+        Some(send) => {
+            check_send_binding(&send, header.send_manifest_hash.as_bytes(), &credential)?;
+            check_send_open(&send)?;
+            check_batch_pending(&state, &header).await?;
+        }
+        None => {
+            let batch_hashes = header
+                .send_manifest
+                .batches
+                .iter()
+                .map(|hash| *hash.as_bytes())
+                .collect::<Vec<_>>();
+            let attestation_hashes = header
+                .send_manifest
+                .attestations
+                .iter()
+                .map(|hash| *hash.as_bytes())
+                .collect::<Vec<_>>();
+            let new_send = NewSend {
+                manifest_hash: header.send_manifest_hash.as_bytes(),
+                nonce: &header.nonce,
+                credential_id: credential.as_str().as_bytes(),
+                token_hash: session.token_hash().as_bytes(),
+                batch_hashes: &batch_hashes,
+                attestation_hashes: &attestation_hashes,
+            };
+            match store::establish_send(&state.db, &new_send)
                 .await
                 .map_err(|_| ApiError::new(ErrorCode::Internal))?
-        {
-            return Err(ApiError::new(ErrorCode::CredentialBlocked));
-        }
-        let pending = if stored.is_none() {
-            state.pending_credential(raw_id.as_slice())
-        } else {
-            None
-        };
-        if stored.is_none() && pending.is_none() {
-            stored = store::find_credential(&state.db, raw_id.as_slice())
-                .await
-                .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-        }
-        resolved = match (stored, pending) {
-            (Some(credential), _) => ResolvedCredential {
-                passkey: credential.passkey,
-                revision: Some(credential.revision),
-                standing: credential.standing,
-                existing: Some(credential.id),
-            },
-            (None, Some((passkey, _))) => ResolvedCredential {
-                passkey,
-                revision: None,
-                standing: NEW_CREDENTIAL_STANDING,
-                existing: None,
-            },
-            (None, None) => return Err(ApiError::new(ErrorCode::CredentialUnknown)),
-        };
-        let send = store::find_send(&state.db, &header.nonce)
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-        send_expires_at = send.as_ref().map(|send| send.expires_at);
-        match send {
-            Some(send) => {
-                check_send_binding(
-                    &send,
-                    header.send_manifest_hash.as_bytes(),
-                    &header.assertion.credential_id,
-                    &assertion_hash,
-                )?;
-                check_send_open(&send)?;
-                check_batch_pending(&state, &header).await?;
-                if resolved.existing.is_none() {
-                    let claim = state
-                        .claim_pending(&resolved.passkey, &resolved.passkey)
-                        .map_err(promotion_error)?;
-                    match claim {
-                        Some(held) => promotion = Some(held),
-                        None => {
-                            resolved = persisted_credential(&state, &raw_id).await?;
-                        }
-                    }
+            {
+                EstablishSend::Established => {
+                    send_expires_at = Some(
+                        store::find_send(&state.db, &header.nonce)
+                            .await
+                            .map_err(|_| ApiError::new(ErrorCode::Internal))?
+                            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?
+                            .expires_at,
+                    );
                 }
-            }
-            None => {
-                let challenge = Challenge::for_send(&header.nonce, &header.send_manifest_hash);
-                let verified = verify_assertion(
-                    &resolved.passkey,
-                    &header.assertion,
-                    challenge,
-                    &state.config.origin,
-                    &state.config.rp_id,
-                )
-                .map_err(|_| ApiError::new(ErrorCode::SignatureInvalid))?;
-                if resolved.existing.is_some() {
-                    update_passkey(&state, &resolved, &verified).await?;
-                } else {
-                    let claim = state
-                        .claim_pending(&resolved.passkey, &verified)
-                        .map_err(promotion_error)?;
-                    match claim {
-                        Some(held) => promotion = Some(held),
-                        None => {
-                            let persisted = persisted_credential(&state, &raw_id).await?;
-                            let verified = verify_assertion(
-                                &persisted.passkey,
-                                &header.assertion,
-                                challenge,
-                                &state.config.origin,
-                                &state.config.rp_id,
-                            )
-                            .map_err(|_| ApiError::new(ErrorCode::SignatureInvalid))?;
-                            update_passkey(&state, &persisted, &verified).await?;
-                            resolved = persisted;
-                        }
-                    }
+                EstablishSend::Existing(send) => {
+                    send_expires_at = Some(send.expires_at);
+                    check_send_binding(&send, header.send_manifest_hash.as_bytes(), &credential)?;
+                    check_send_open(&send)?;
+                    check_batch_pending(&state, &header).await?;
                 }
-                let batch_hashes = header
-                    .send_manifest
-                    .batches
-                    .iter()
-                    .map(|hash| *hash.as_bytes())
-                    .collect::<Vec<_>>();
-                let attestation_hashes = header
-                    .send_manifest
-                    .attestations
-                    .iter()
-                    .map(|hash| *hash.as_bytes())
-                    .collect::<Vec<_>>();
-                let new_send = NewSend {
-                    manifest_hash: header.send_manifest_hash.as_bytes(),
-                    nonce: &header.nonce,
-                    credential_id: &header.assertion.credential_id,
-                    assertion_hash: &assertion_hash,
-                    batch_hashes: &batch_hashes,
-                    attestation_hashes: &attestation_hashes,
-                };
-                match store::establish_send(&state.db, &new_send)
-                    .await
-                    .map_err(|_| ApiError::new(ErrorCode::Internal))?
-                {
-                    EstablishSend::Established => {
-                        send_expires_at = Some(
-                            store::find_send(&state.db, &header.nonce)
-                                .await
-                                .map_err(|_| ApiError::new(ErrorCode::Internal))?
-                                .ok_or_else(|| ApiError::new(ErrorCode::Internal))?
-                                .expires_at,
-                        );
-                    }
-                    EstablishSend::Existing(send) => {
-                        send_expires_at = Some(send.expires_at);
-                        check_send_binding(
-                            &send,
-                            header.send_manifest_hash.as_bytes(),
-                            &header.assertion.credential_id,
-                            &assertion_hash,
-                        )?;
-                        check_send_open(&send)?;
-                        check_batch_pending(&state, &header).await?;
-                    }
-                    EstablishSend::Unknown => {
-                        return Err(ApiError::new(ErrorCode::NonceUnknown));
-                    }
-                    EstablishSend::Expired => {
-                        return Err(ApiError::new(ErrorCode::NonceExpired));
-                    }
-                    EstablishSend::Replayed => {
-                        return Err(ApiError::new(ErrorCode::NonceReplayed));
-                    }
+                EstablishSend::Unknown => {
+                    return Err(ApiError::new(ErrorCode::NonceUnknown));
+                }
+                EstablishSend::Expired => {
+                    return Err(ApiError::new(ErrorCode::NonceExpired));
+                }
+                EstablishSend::Replayed => {
+                    return Err(ApiError::new(ErrorCode::NonceReplayed));
                 }
             }
         }
     }
-    if !state.rate_limiter.check(&RateKey::Assertion {
+    if !state.rate_limiter.check(&RateKey::Action {
         action: Action::Upload,
-        id: raw_id.clone(),
+        credential: credential.clone(),
     }) {
         return Err(ApiError::new(ErrorCode::RateLimited));
     }
+    session.touch().await;
 
     let send_expires_at = send_expires_at.ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
     let attempt = state
@@ -263,7 +185,7 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
             BatchAdmissionError::Capacity => ApiError::new(ErrorCode::Busy),
         })?;
 
-    let params = state.trust.pow_params(resolved.standing);
+    let params = state.trust.pow_params(standing);
     let n_images = header.n_images();
     let pow_json = serde_json::to_string(header.pow.as_array())
         .map_err(|_| ApiError::new(ErrorCode::Internal))?;
@@ -316,55 +238,79 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
         }
         _ => None,
     };
-    let classified = classify_renders(
-        body_record,
-        RenderDeclaration {
-            firmware: envelope.manifest.firmware_version.as_str(),
-            sim_key: &envelope.manifest.sim_key,
-            signed_class: envelope.manifest.render_class,
+    let dispositions = envelope
+        .manifest
+        .images
+        .iter()
+        .map(|image| Disposition::of(&image.meta))
+        .collect::<Vec<_>>();
+    let camera_images = dispositions
+        .iter()
+        .filter(|disposition| **disposition == Disposition::Camera)
+        .count();
+    let classified = if camera_images == 0 {
+        Vec::new()
+    } else {
+        classify_renders(
+            body_record,
+            RenderDeclaration {
+                firmware: envelope.manifest.firmware_version.as_str(),
+                sim_key: &envelope.manifest.sim_key,
+                signed_class: envelope.manifest.render_class,
+                card,
+                card_family: card_family.as_ref(),
+                setting_filter: mono_filter_setting(
+                    body_record,
+                    envelope.manifest.firmware_version.as_str(),
+                    &envelope.manifest.settings,
+                ),
+            },
+            envelope
+                .manifest
+                .images
+                .iter()
+                .zip(&dispositions)
+                .filter(|(_, disposition)| **disposition == Disposition::Camera)
+                .map(|(image, _)| &image.meta),
+        )
+        .map_err(render_class_error)?
+    };
+    if camera_images > 0 {
+        validate_settings(
+            body_record,
+            envelope.manifest.firmware_version.as_str(),
+            &envelope.manifest.sim_key,
+            card_family.as_ref(),
+            &envelope.manifest.settings,
             card,
-            card_family: card_family.as_ref(),
-            setting_filter: mono_filter_setting(
-                body_record,
-                envelope.manifest.firmware_version.as_str(),
-                &envelope.manifest.settings,
-            ),
-        },
-        envelope.manifest.images.iter().map(|image| &image.meta),
-    )
-    .map_err(render_class_error)?;
-    validate_settings(
-        body_record,
-        envelope.manifest.firmware_version.as_str(),
-        &envelope.manifest.sim_key,
-        card_family.as_ref(),
-        &envelope.manifest.settings,
-        card,
-        envelope.manifest.render_class == looklab_upload::RenderClass::Monochrome,
-    )
-    .map_err(settings_error)?;
+            envelope.manifest.render_class == looklab_upload::RenderClass::Monochrome,
+        )
+        .map_err(settings_error)?;
+    }
 
-    let model_scope =
-        if envelope.manifest.render_class == looklab_upload::RenderClass::Colour && !card {
-            let epoch = body_record
-                .schema
-                .epoch_for(envelope.manifest.firmware_version.as_str())
-                .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
-            let classified = classified
-                .first()
-                .ok_or_else(|| ApiError::new(ErrorCode::MalformedEnvelope))?;
-            Some(ModelEvidenceScope {
-                realization: looklab_schema::BodyRealizationId {
-                    body: body_record.schema.body.clone(),
-                    epoch: looklab_schema::ControlEpochId::new(epoch.id),
-                    native_sim: classified.native_sim.clone(),
-                },
-                native_family: matches!(envelope.manifest.intent, looklab_upload::Intent::Native)
-                    .then(|| classified.family.clone()),
-            })
-        } else {
-            None
-        };
+    let model_scope = if camera_images > 0
+        && envelope.manifest.render_class == looklab_upload::RenderClass::Colour
+        && !card
+    {
+        let epoch = body_record
+            .schema
+            .epoch_for(envelope.manifest.firmware_version.as_str())
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        let classified = classified
+            .first()
+            .ok_or_else(|| ApiError::new(ErrorCode::MalformedEnvelope))?;
+        Some(ModelEvidenceScope {
+            realization: looklab_schema::BodyRealizationId {
+                body: body_record.schema.body.clone(),
+                epoch: looklab_schema::ControlEpochId::new(epoch.id),
+                native_sim: classified.native_sim.clone(),
+            },
+            native_family: matches!(envelope.manifest.intent, looklab_upload::Intent::Native)
+                .then(|| classified.family.clone()),
+        })
+    } else {
+        None
+    };
 
     let serial_hmac = match envelope.serial.take() {
         Some(serial) => {
@@ -380,10 +326,7 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
     drop(bodies);
 
     let Envelope {
-        manifest,
-        assertion,
-        blobs,
-        ..
+        manifest, blobs, ..
     } = envelope;
 
     let setting_source = serde_json::to_string(
@@ -395,12 +338,23 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
             .collect::<Vec<_>>(),
     )
     .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let mut classified = classified.into_iter();
     let images = manifest
         .images
         .iter()
         .zip(counts)
-        .zip(classified)
-        .map(|((image, n_samples), classified)| -> ApiResult<NewImage> {
+        .zip(dispositions)
+        .map(|((image, n_samples), disposition)| -> ApiResult<NewImage> {
+            let excluded = disposition.excluded();
+            let classification = if excluded {
+                None
+            } else {
+                Some(
+                    classified
+                        .next()
+                        .ok_or_else(|| ApiError::new(ErrorCode::MalformedEnvelope))?,
+                )
+            };
             Ok(NewImage {
                 samples_hash: image.blob_sha256,
                 n_samples,
@@ -408,13 +362,30 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
                     .map_err(|_| ApiError::new(ErrorCode::Internal))?,
                 rerender_group: image.rerender_group.map(|group| hex(group.as_bytes())),
                 setting_source: setting_source.clone(),
-                render_class: classified.render_class,
-                native_sim: Some(classified.native_sim),
-                family: Some(classified.family),
-                mono_filter: classified.mono_filter,
+                render_class: classification
+                    .as_ref()
+                    .map_or(manifest.render_class, |classified| classified.render_class),
+                native_sim: classification
+                    .as_ref()
+                    .map(|classified| classified.native_sim.clone()),
+                family: classification
+                    .as_ref()
+                    .map(|classified| classified.family.clone()),
+                mono_filter: classification.and_then(|classified| classified.mono_filter),
+                status: if excluded {
+                    ImageStatus::Quarantined
+                } else {
+                    ImageStatus::Pending
+                },
+                status_reason: disposition.reason(),
             })
         })
         .collect::<ApiResult<Vec<_>>>()?;
+    let status = if camera_images == 0 {
+        ContributionStatus::Quarantined
+    } else {
+        ContributionStatus::Pending
+    };
 
     let (intent, target_look, card) = match &manifest.intent {
         looklab_upload::Intent::Native => (IntentKind::Native, None, None),
@@ -436,12 +407,6 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
             Some(now_unix() + DEFERRED_RETENTION_DAYS * 86_400)
         }
     };
-    let first_contribution = resolved.existing.is_none();
-    let token = if first_contribution {
-        Some(StatusToken::generate().map_err(|_| ApiError::new(ErrorCode::Internal))?)
-    } else {
-        None
-    };
     let contribution_id = ContributionId::new();
     let staged = StagedUpload::new(
         images.iter().map(|image| image.samples_hash).collect(),
@@ -455,24 +420,14 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
         staged.expires_at,
     )
     .await?;
-    let promotion = if resolved.existing.is_some() {
-        None
-    } else {
-        Some(
-            promotion
-                .take()
-                .ok_or_else(|| ApiError::new(ErrorCode::Internal))?,
-        )
-    };
     let completion = complete(
         &state,
-        promotion,
         NewContribution {
             id: contribution_id.clone(),
-            credential_id: resolved.existing.clone().unwrap_or_else(CredentialId::new),
+            credential_id: credential.clone(),
             manifest_hash: *header.manifest_hash.as_bytes(),
             send_nonce: header.nonce,
-            signature: assertion.signature,
+            session_token_hash: *session.token_hash().as_bytes(),
             pow: pow_json,
             kind: ContributionKind::from_upload(manifest.kind),
             serial_hmac,
@@ -489,9 +444,9 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
             render_class: manifest.render_class,
             monochrome_authorization: manifest.monochrome_authorization,
             deferred_until,
+            status,
             images,
         },
-        token.as_ref(),
         &staged,
         model_scope,
     )
@@ -508,34 +463,22 @@ pub async fn upload(State(state): State<Arc<AppState>>, request: Request) -> Api
     }
     attempt.succeed();
 
-    state.remove_pending_credential(raw_id.as_slice());
     Ok((
         StatusCode::CREATED,
-        Json(UploadResponse {
-            status_token: token.map(|token| token.as_str().to_owned()),
-            contribution_id,
-        }),
+        Json(UploadResponse { contribution_id }),
     )
         .into_response())
-}
-
-struct ResolvedCredential {
-    passkey: Passkey,
-    revision: Option<store::CredentialRevision>,
-    standing: CredentialStanding,
-    existing: Option<CredentialId>,
 }
 
 pub(crate) fn check_send_binding(
     send: &StoredSend,
     manifest_hash: &[u8; 32],
-    credential_id: &[u8],
-    assertion_hash: &[u8; 32],
+    credential: &CredentialId,
 ) -> ApiResult<()> {
     if send.manifest_hash != *manifest_hash {
         return Err(ApiError::new(ErrorCode::SendManifestInvalid));
     }
-    if send.credential_id != credential_id || send.assertion_hash != *assertion_hash {
+    if send.credential_id != credential.as_str().as_bytes() {
         return Err(ApiError::new(ErrorCode::SendCredentialMismatch));
     }
     Ok(())
@@ -562,23 +505,6 @@ async fn check_batch_pending(state: &AppState, header: &EnvelopeHeader) -> ApiRe
     }
 }
 
-pub(crate) fn assertion_digest(assertion: &WebAuthnAssertion) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    for field in [
-        &assertion.credential_id,
-        &assertion.authenticator_data,
-        &assertion.client_data_json,
-        &assertion.signature,
-    ] {
-        hasher.update(u32::try_from(field.len()).unwrap_or(u32::MAX).to_le_bytes());
-        hasher.update(field);
-    }
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&digest);
-    bytes
-}
-
 struct ModelEvidenceScope {
     realization: looklab_schema::BodyRealizationId,
     native_family: Option<looklab_schema::LookId>,
@@ -586,9 +512,7 @@ struct ModelEvidenceScope {
 
 async fn complete(
     state: &AppState,
-    promotion: Option<PendingPromotion>,
     contribution: NewContribution,
-    token: Option<&StatusToken>,
     staged: &StagedUpload,
     model_scope: Option<ModelEvidenceScope>,
 ) -> ApiResult<()> {
@@ -599,17 +523,6 @@ async fn complete(
         .map_err(database_error)?
     {
         return Err(ApiError::new(ErrorCode::CredentialBlocked));
-    }
-    if let Some(promotion) = promotion.as_ref() {
-        store::insert_credential(
-            &mut tx,
-            &contribution.credential_id,
-            promotion.passkey().cred_id().as_slice(),
-            promotion.passkey(),
-            promotion.display_handle(),
-        )
-        .await
-        .map_err(database_error)?;
     }
     store::insert_contribution(&mut tx, &contribution).await?;
     if let Some(scope) = model_scope {
@@ -662,26 +575,13 @@ async fn complete(
         return Err(ApiError::new(ErrorCode::BatchReplayed));
     }
     store::increment_send_received(&mut tx, &contribution.send_nonce).await?;
-    if let Some(token) = token {
-        store::insert_status_token(&mut tx, &contribution.credential_id, &token.hash()).await?;
-    }
-    if contribution.render_class == looklab_upload::RenderClass::Colour {
+    if contribution.status == ContributionStatus::Pending
+        && contribution.render_class == looklab_upload::RenderClass::Colour
+    {
         store::enqueue_consistency_score(&mut tx, &contribution.id).await?;
     }
     store::clear_staged(&mut tx, &staged.attempt).await?;
-    match promotion {
-        Some(promotion) => {
-            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let _ = done_tx.send(promotion.commit(tx).await);
-            });
-            done_rx
-                .await
-                .map_err(|_| ApiError::new(ErrorCode::Internal))?
-                .map_err(database_error)?;
-        }
-        None => tx.commit().await.map_err(database_error)?,
-    }
+    tx.commit().await.map_err(database_error)?;
     Ok(())
 }
 
@@ -689,42 +589,6 @@ pub(super) fn promotion_error(error: PromotionError) -> ApiError {
     match error {
         PromotionError::Stale => ApiError::new(ErrorCode::SignatureInvalid),
         PromotionError::Busy => ApiError::new(ErrorCode::Busy),
-    }
-}
-
-async fn persisted_credential(
-    state: &AppState,
-    raw_id: &RawCredentialId,
-) -> ApiResult<ResolvedCredential> {
-    let credential = store::find_credential(&state.db, raw_id.as_slice())
-        .await
-        .map_err(|_| ApiError::new(ErrorCode::Internal))?
-        .ok_or_else(|| ApiError::new(ErrorCode::CredentialUnknown))?;
-    Ok(ResolvedCredential {
-        passkey: credential.passkey,
-        revision: Some(credential.revision),
-        standing: credential.standing,
-        existing: Some(credential.id),
-    })
-}
-
-async fn update_passkey(
-    state: &AppState,
-    credential: &ResolvedCredential,
-    verified: &Passkey,
-) -> ApiResult<()> {
-    let id = credential
-        .existing
-        .as_ref()
-        .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
-    let revision = credential
-        .revision
-        .as_ref()
-        .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
-    match store::update_credential_passkey(&state.db, id, verified, revision).await {
-        Ok(store::CredentialUpdate::Applied) => Ok(()),
-        Ok(store::CredentialUpdate::Stale) => Err(ApiError::new(ErrorCode::SignatureInvalid)),
-        Err(_) => Err(ApiError::new(ErrorCode::Internal)),
     }
 }
 
@@ -919,6 +783,8 @@ mod tests {
             registration_ttl: Duration::from_secs(300),
             body_timeout: Duration::from_secs(30),
             blob_retention_days: 30,
+            session_idle: 30 * 86_400,
+            session_absolute: 365 * 86_400,
             cors_origins: Vec::new(),
             site: SiteConfig::default(),
             pow: PowConfig::default(),
@@ -941,7 +807,7 @@ mod tests {
             credential_id: credential.clone(),
             manifest_hash: [0; 32],
             send_nonce: Nonce::from_bytes([1; 32]),
-            signature: vec![0],
+            session_token_hash: [0; 32],
             pow: "[]".to_owned(),
             kind: crate::store::ContributionKind::Library,
             serial_hmac: None,
@@ -957,6 +823,7 @@ mod tests {
             render_class: RenderClass::Colour,
             monochrome_authorization: None,
             deferred_until: None,
+            status: crate::store::ContributionStatus::Pending,
             images: Vec::new(),
         }
     }
@@ -998,7 +865,7 @@ mod tests {
         };
         let contribution = contribution(&credential);
         let id = contribution.id.clone();
-        let error = complete(&state, None, contribution, None, &staged, None)
+        let error = complete(&state, contribution, &staged, None)
             .await
             .expect_err("blocked completion");
         let response = error.into_response();

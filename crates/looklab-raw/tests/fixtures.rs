@@ -120,10 +120,14 @@ fn compare_with_reference(name: &str, json: &str) {
         "{name} reference geometry"
     );
 
-    for channel in 0..3 {
+    for (channel, (actual, expected)) in channel_means(&img)
+        .iter()
+        .zip(&reference.mean[..3])
+        .enumerate()
+    {
         assert_close(
-            channel_means(&img)[channel],
-            reference.mean[channel],
+            *actual,
+            *expected,
             &format!("{name} mean channel {channel}"),
         );
     }

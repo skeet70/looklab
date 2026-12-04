@@ -13,7 +13,7 @@ pub const MAGIC: [u8; 6] = *b"LLPTCH";
 pub const VERSION: u16 = 1;
 pub const ROW_BYTES: usize = 2 + 4 * 3 * 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PatchId(u16);
 
 impl PatchId {

@@ -12,6 +12,7 @@ pub mod card;
 pub mod cct;
 pub mod downstream;
 pub mod error;
+pub mod lut_explain;
 pub mod lut_look;
 pub mod native;
 pub mod quantize;
@@ -22,7 +23,8 @@ mod serde_names;
 
 pub use artifact::{Artifact, Curve1d, Lut3d, MAX_LUT_SIZE, Matrix3x3, Shaper1d};
 pub use bake::{
-    ArtifactAtCct, BakeIlluminant, BakeOutput, Baker, InsertionSpec, ShaperParams, baked_look,
+    ArtifactAtCct, BakeIlluminant, BakeOutput, Baker, InsertionSpec, ShaperParams, baked_layers,
+    baked_look,
 };
 pub use camera::{DngInputTransform, InputTransform};
 pub use card::{
@@ -37,9 +39,10 @@ pub use downstream::{
 };
 pub use error::{ExportError, Result};
 pub use looklab_schema::{Format, InsertionPoint, Interpolation, Precision};
+pub use lut_explain::{ExplanationOptions, LayeredExplanation, explain_lut_look};
 pub use lut_look::{
-    DeltaSummary, LutLookError, LutLookImport, LutLookOptions, approximation_publishable,
-    composed_ucs, definition_delta, import_lut_look, lut_data_from_cube, preview_composed_encoded,
+    DeltaSummary, LutLookError, LutLookImport, LutLookOptions, definition_delta, import_lut_look,
+    lut_data_from_cube,
 };
 pub use native::{NativeDocument, read_native_json, write_native_json};
 pub use sim::{CctReport, DeltaStats, Support, ValidationReport, validate};

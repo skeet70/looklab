@@ -90,6 +90,25 @@ impl Epoch {
             .find(|sim| sim.key.as_str() == key.as_str())
     }
 
+    /// The mode the default of the first exposure-affecting enum control names, else the
+    /// first declared mode; the same rule an image's settings select by.
+    pub fn default_exposure_mode(&self) -> Option<&ExposureModeKey> {
+        self.controls
+            .iter()
+            .filter(|control| {
+                control.kind == ControlType::Enum && control.affects.contains(&Affects::Exposure)
+            })
+            .find_map(|control| match &control.default {
+                ControlDefault::Enum(value) => self
+                    .exposure_modes
+                    .iter()
+                    .find(|mode| mode.key.as_str() == value.as_str())
+                    .map(|mode| &mode.key),
+                _ => None,
+            })
+            .or_else(|| self.exposure_modes.first().map(|mode| &mode.key))
+    }
+
     pub fn monochrome_capability(&self) -> Option<&MonochromeCapability> {
         self.monochrome.as_ref()
     }

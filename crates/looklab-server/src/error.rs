@@ -20,6 +20,7 @@ pub enum ErrorCode {
     NonceExpired,
     NonceReplayed,
     SignatureInvalid,
+    ClockSkew,
     PowInvalid,
     SendManifestInvalid,
     SendReplayed,
@@ -36,6 +37,7 @@ pub enum ErrorCode {
     CredentialBlocked,
     RegistrationUnknown,
     TokenUnknown,
+    SessionExpired,
     ContributionUnknown,
     Forbidden,
     NotFound,
@@ -61,7 +63,7 @@ impl ErrorCode {
             Self::SendReplayed | Self::BatchReplayed => StatusCode::CONFLICT,
             Self::SendCredentialMismatch => StatusCode::UNAUTHORIZED,
             Self::SendExpired => StatusCode::BAD_REQUEST,
-            Self::SignatureInvalid => StatusCode::UNAUTHORIZED,
+            Self::SignatureInvalid | Self::ClockSkew => StatusCode::UNAUTHORIZED,
             Self::PowInvalid => StatusCode::BAD_REQUEST,
             Self::BodyUnknown
             | Self::SchemaInvalid
@@ -73,6 +75,7 @@ impl ErrorCode {
             Self::CredentialBlocked => StatusCode::FORBIDDEN,
             Self::RegistrationUnknown => StatusCode::NOT_FOUND,
             Self::TokenUnknown => StatusCode::NOT_FOUND,
+            Self::SessionExpired => StatusCode::UNAUTHORIZED,
             Self::ContributionUnknown => StatusCode::NOT_FOUND,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
@@ -101,6 +104,7 @@ impl ErrorCode {
             Self::SendCredentialMismatch => "SEND_CREDENTIAL_MISMATCH",
             Self::SendExpired => "SEND_EXPIRED",
             Self::SignatureInvalid => "SIGNATURE_INVALID",
+            Self::ClockSkew => "CLOCK_SKEW",
             Self::PowInvalid => "POW_INVALID",
             Self::BodyUnknown => "BODY_UNKNOWN",
             Self::SchemaInvalid => "SCHEMA_INVALID",
@@ -112,6 +116,7 @@ impl ErrorCode {
             Self::CredentialBlocked => "CREDENTIAL_BLOCKED",
             Self::RegistrationUnknown => "REGISTRATION_UNKNOWN",
             Self::TokenUnknown => "TOKEN_UNKNOWN",
+            Self::SessionExpired => "SESSION_EXPIRED",
             Self::ContributionUnknown => "CONTRIBUTION_UNKNOWN",
             Self::Forbidden => "FORBIDDEN",
             Self::NotFound => "NOT_FOUND",
@@ -192,6 +197,7 @@ impl From<crate::admin::AdminError> for ApiError {
             | E::UnknownVersion
             | E::UnknownProposal
             | E::UnknownLook
+            | E::UnknownBody
             | E::NoActiveRecord(_) => ErrorCode::NotFound,
             E::NotAuthorized => ErrorCode::Forbidden,
             E::Trust(T::NotAuthorized { .. } | T::ScopeNotWithinIssuer) => ErrorCode::Forbidden,
@@ -215,6 +221,8 @@ impl From<crate::admin::AdminError> for ApiError {
             | E::EmptyManifest
             | E::InvalidArtifact(_)
             | E::InvalidProposal(_)
+            | E::NotDefaultExposureMode(_)
+            | E::UnknownWbMode
             | E::CyclicBaseDependency => ErrorCode::MalformedEnvelope,
         };
         Self::new(code)

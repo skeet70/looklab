@@ -1009,7 +1009,8 @@ fn covered_dataset(
             outputs,
             vec![1.0; n],
             vec![SampleFlags::NONE; n],
-        )?;
+        )?
+        .into();
         data.points[image_index] = points;
     }
     Ok(data)

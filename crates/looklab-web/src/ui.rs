@@ -123,11 +123,16 @@ pub fn Gates(checks: Vec<GateCheck>) -> impl IntoView {
 
 /// A `looklab-report` SVG fragment, with the report's palette and labels.
 #[component]
-pub fn Plot(title: String, svg: String) -> impl IntoView {
+pub fn Plot(
+    title: String,
+    svg: String,
+    #[prop(optional)] split: Option<looklab_report::PriorDrivenSplit>,
+) -> impl IntoView {
     view! {
         <figure class="plot">
             <figcaption>{title}</figcaption>
             <div class="plot-body" inner_html=svg></div>
+            {split.map(|split| view! { <p class="muted prior-driven">{split.note()}</p> })}
         </figure>
     }
 }

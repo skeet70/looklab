@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+use std::sync::Arc;
+
 use looklab_color::ucs::Ucs;
 use looklab_color::{Mat3, RgbSpace};
 use looklab_model::realization::{ControlResponseModel, ResponseParamId, Settings};
@@ -16,6 +18,10 @@ pub enum FitError {
     NoSamples,
     #[error("held-out model error has no evidence")]
     NoModelErrorEvidence,
+    #[error("held-out model error could not be estimated")]
+    ModelErrorFailed,
+    #[error("a held-out model-error refit did not reach convergence")]
+    HeldOutRefitNotConverged,
     #[error(
         "probe {}: non-finite covariance, sigma, bias or pre-clip value",
         .probe.as_str()
@@ -43,17 +49,48 @@ pub enum FitError {
     Realization(#[from] looklab_model::realization::RealizationError),
     #[error("hierarchical fit: {0}")]
     Hierarchy(String),
+    #[error("body samples left the inverse domain")]
+    BodyInverseDomain,
+    #[error("the solve's entry state is outside the evaluator domain")]
+    EntryOutOfDomain,
+    #[error("the warm start of {0} is outside the evaluator domain")]
+    WarmStartOutOfDomain(WarmStartBlock),
     #[error("resume state does not match the current hierarchy layout")]
     ResumeMismatch,
+    #[error("native-stage memo does not match the current fit")]
+    NativeStageMismatch,
+    #[error("native-stage memo: {0}")]
+    NativeStageMemo(String),
     #[error("row context: {0}")]
     RowContext(String),
     #[error("firmware identity: {0}")]
     Firmware(String),
     #[error("component gauge: {0}")]
     MissingGauge(String),
+    #[cfg(feature = "replay")]
+    #[error("fit replay: {0}")]
+    Replay(String),
+    #[error("campaign endpoint: {0}")]
+    Endpoint(String),
 }
 
 pub type Result<T, E = FitError> = core::result::Result<T, E>;
+
+/// The block whose warm start failed its first evaluation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WarmStartBlock {
+    Family(looklab_schema::LookId),
+    Body(looklab_schema::BodyId),
+}
+
+impl core::fmt::Display for WarmStartBlock {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Family(family) => write!(formatter, "family {}", family.as_str()),
+            Self::Body(body) => write!(formatter, "body {}", body.as_str()),
+        }
+    }
+}
 
 /// Body exposure mode; mode 0 is the default mode and carries the `ξ` gauge.
 #[derive(
@@ -94,13 +131,15 @@ pub enum FitStage {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct ImageWeights {
     pub trust_weight: f64,
-    pub sample_trust: Option<Vec<f32>>,
+    pub sample_trust: Option<Arc<[f32]>>,
     pub duplicates: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct StageImageWeights {
     /// Native-stage weights for the body and realization block.
     pub native_body: Option<ImageWeights>,
@@ -124,13 +163,14 @@ impl StageImageWeights {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct FitImage {
-    pub samples: SampleSet,
+    pub samples: Arc<SampleSet>,
     pub transform: Mat3,
     pub exposure_hint: f64,
     pub trust_weight: f64,
     /// Per-sample multipliers of `trust_weight` (docs/05 §6 caps are per region).
-    pub sample_trust: Option<Vec<f32>>,
+    pub sample_trust: Option<Arc<[f32]>>,
     /// Stage-specific weights override `trust_weight`/`sample_trust` when present.
     pub stage_weights: StageImageWeights,
     pub exposure_mode: ExposureModeId,
@@ -142,9 +182,9 @@ pub struct FitImage {
 }
 
 impl FitImage {
-    pub fn new(samples: SampleSet, transform: Mat3) -> Self {
+    pub fn new(samples: impl Into<Arc<SampleSet>>, transform: Mat3) -> Self {
         Self {
-            samples,
+            samples: samples.into(),
             transform,
             exposure_hint: 0.0,
             trust_weight: 1.0,
@@ -157,17 +197,27 @@ impl FitImage {
             intent: ImageIntent::Native,
         }
     }
+
+    pub(crate) fn with_weights(&self, weights: Option<&ImageWeights>) -> Self {
+        let mut image = self.clone();
+        if let Some(weights) = weights {
+            image.trust_weight = weights.trust_weight;
+            image.sample_trust.clone_from(&weights.sample_trust);
+        }
+        image
+    }
 }
 
 /// Recipe images are fitted after θ_L is frozen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub enum ImageIntent {
     #[default]
     Native,
     Recipe,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FitOptions {
     pub seed: u64,
     pub n_eff: f64,
@@ -320,7 +370,7 @@ pub struct ImageFitStats {
     pub reason: Option<OutlierReason>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeEstimate {
     pub id_hint: usize,
     /// Pre-clip `J'a'b'` the Look defines.
@@ -335,9 +385,10 @@ pub struct ProbeEstimate {
     pub post_covariance: [[f64; 3]; 3],
     /// `sqrt(tr post covariance)`, ΔE.
     pub post_sigma_de: f64,
-    /// `|b_p|` from the prior and penalty curvature, post-clip, ΔE.
+    /// `|b_p|` from the prior, penalty and domain-barrier gradients, post-clip, ΔE.
     pub bias_de: f64,
-    /// `min` per-channel clip derivative is at least 0.25, so pre-clip J′ is identifiable.
+    /// Every pre-clip output channel lies inside `(0, 1)` with clip derivative at least 0.25, so
+    /// data, not the prior, determines pre-clip J′a′b′ (docs/02 §3.4).
     pub pre_clip_reliable: bool,
     /// Outermost hue-grid chroma knot (c=3), where G/R/Λ leverage is largest.
     pub gamut_edge: bool,
@@ -358,7 +409,7 @@ pub struct ProbeEstimate {
 }
 
 /// Previous published state, for support hysteresis (docs/02 §5).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PreviousSupport {
     pub sigma: Vec<bool>,
     pub bias: Vec<bool>,
@@ -502,9 +553,9 @@ impl PlateauHistory {
 pub struct FitStateGeneration(pub u32);
 
 impl FitStateGeneration {
-    /// Stable clipped-white composition, fixed per-image retained rows, the two final-stage
-    /// trust-region radii and the four-wall domain penalty.
-    pub const CURRENT: Self = Self(8);
+    /// Tone increments `β ≥ 0` and clip `k ∈ [0.005, 0.1]` as bounded coordinates and the
+    /// tone prior in J′.
+    pub const CURRENT: Self = Self(9);
 }
 
 /// Everything needed to continue a fit that exhausted its budget.
@@ -531,14 +582,28 @@ pub struct FitState {
     pub plateau: PlateauHistory,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Opaque state the final refinement carries between visits and across resumes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FinalStageState {
+    /// Trust radius of the analytic step model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_radius: Option<crate::TrustRadius>,
+    /// Trust radius of the positive step model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positive_trust_radius: Option<crate::TrustRadius>,
+    /// Gradient norm the relative inner tolerance is measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_reference: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeUncertainty {
     pub probes: Vec<ProbeEstimate>,
     pub ids: Vec<ProbeId>,
     pub supported_fraction: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Density {
     pub s_bins: usize,
     pub hue_bins: usize,
@@ -556,7 +621,7 @@ impl Density {
 }
 
 /// A non-negative energy in nats of the tempered fit objective.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, serde::Serialize)]
 pub struct Nats(f64);
 
 impl Nats {
@@ -572,8 +637,16 @@ impl Nats {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for Nats {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::checked(value)
+            .ok_or_else(|| serde::de::Error::custom("expected finite nonnegative nats"))
+    }
+}
+
 /// Where in the fit the reported certificate was computed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CertificateOrigin {
     /// The final refinement stage certified its own linearization state.
     FinalStage,
@@ -582,7 +655,7 @@ pub enum CertificateOrigin {
 }
 
 /// Why a stationarity certificate could not resolve.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CertificateTermination {
     /// The linear solve hit its iteration or stall limit.
     WorkLimit,
@@ -621,7 +694,7 @@ impl CertificateTermination {
 }
 
 /// First-order, model-scaled stationarity of the free coordinates.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StationarityCertificate {
     /// The certified upper bound on the stationarity energy is at or below 1e-3 nats.
     CertifiedStationary { upper: Nats },
@@ -638,7 +711,7 @@ impl StationarityCertificate {
 }
 
 /// Work and explicit residual of a certificate solve.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CertificateWork {
     pub iterations: usize,
     /// Explicit relative residual of the complete undamped system after back-substitution.
@@ -648,7 +721,7 @@ pub struct CertificateWork {
 }
 
 /// Certified interval on the stationarity energy, retained even when it is not decisive.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StationarityBounds {
     pub lower: Nats,
     pub upper: Nats,
@@ -656,7 +729,7 @@ pub struct StationarityBounds {
 
 /// The last stationarity certification attempt for the returned native objective.
 /// Recipe images are excluded and the Look is frozen for them.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StationarityReport {
     pub origin: CertificateOrigin,
     pub certificate: StationarityCertificate,
@@ -689,6 +762,7 @@ impl core::ops::AddAssign for SampleEvaluations {
 
 /// Samples a fit dropped because they left the evaluator's domain at some permitted nuisance value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct DomainExclusion {
     /// Exposure `s` bin, quarter stop.
     pub s_bin: i32,

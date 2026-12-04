@@ -159,6 +159,7 @@ fn fitted_realization_recovers_held_out_nondefault_renders() {
     let response = result.control_response.as_ref().expect("control response");
     let transform = dataset.images[0].transform;
     let fitted = MatchModel::new(
+        &schema,
         result.look.clone(),
         response.model.clone(),
         transform,
@@ -169,6 +170,7 @@ fn fitted_realization_recovers_held_out_nondefault_renders() {
     )
     .expect("fitted model");
     let truth = MatchModel::new(
+        &schema,
         truth_look(seed),
         dataset.truth_model.clone(),
         transform,
@@ -180,12 +182,7 @@ fn fitted_realization_recovers_held_out_nondefault_renders() {
     .expect("truth model");
     let plan = Plan::new(&schema, epoch).expect("plan");
     let probes = synth::probes();
-    let options = MatchOptions {
-        seed,
-        warm_restarts: 8,
-        perturbation_rounds: 3,
-        ..MatchOptions::default()
-    };
+    let options = MatchOptions::default();
     let mut passed = 0;
     let targets = 10;
     for index in 0..targets {

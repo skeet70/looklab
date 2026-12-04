@@ -18,6 +18,7 @@ use looklab_worker::assessment::{
     PinnedModes, ProbePrediction, RecoveryObservation, SettingObservation, assess, assess_controls,
     assess_cross_body, assess_native, assess_selected, matching_scope_covers, qualify_engine,
 };
+use looklab_worker::refit::HeldOutRefit;
 
 fn body(name: &str) -> BodyId {
     BodyId::new(name).expect("body")
@@ -221,6 +222,8 @@ fn native_group_leakage_is_insufficient() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: vec![group("same-raw")],
         observations: vec![NativeObservation {
@@ -259,6 +262,8 @@ fn native_contrary_held_out_error_fails() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: vec![group("train")],
         observations: vec![NativeObservation {
@@ -278,6 +283,44 @@ fn native_contrary_held_out_error_fails() {
 }
 
 #[test]
+fn native_reports_a_reference_rendering_extrapolated_through_the_control_response() {
+    let dynamic_range = looklab_schema::ControlKey::new("dynamic_range").expect("control key");
+    let input = NativeAssessmentInput {
+        binding: binding(
+            &body("fujifilm/x-t5"),
+            scope(vec![combination(&[])], vec![body("fujifilm/x-t5")]),
+        ),
+        encoding: OutputEncoding::Srgb,
+        pinned: pinned(),
+        min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: vec![dynamic_range.clone()],
+        support: native_support(),
+        training_groups: Vec::new(),
+        observations: vec![NativeObservation {
+            group: group("held-out"),
+            settings: combination(&[]),
+            firmware: Some(firmware()),
+            wb_mode: Some(wb_mode()),
+            cell: cell("cell-0"),
+            predicted: ucs(50.0, 0.0, 0.0),
+            observed: ucs(50.0, 0.0, 0.0),
+            source: EvidenceSource::Observed,
+        }],
+        support_sigma: 1.5,
+    };
+    let assessment = assess_native(input);
+    let named: Vec<&str> = assessment
+        .report
+        .limitations
+        .iter()
+        .map(|limitation| limitation.as_str())
+        .filter(|limitation| limitation.contains(dynamic_range.as_str()))
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", assessment.report.limitations);
+}
+
+#[test]
 fn native_accepts_adobe_rgb_scope() {
     let mut report_scope = scope(vec![combination(&[])], vec![body("fujifilm/x-t5")]);
     report_scope.output_encoding = OutputEncoding::AdobeRgb;
@@ -286,6 +329,8 @@ fn native_accepts_adobe_rgb_scope() {
         encoding: OutputEncoding::AdobeRgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: Vec::new(),
         observations: vec![NativeObservation {
@@ -329,6 +374,8 @@ fn native_uses_group_means_not_observation_median() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 3,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: Vec::new(),
         observations,
@@ -366,6 +413,8 @@ fn native_does_not_cancel_residuals_across_physical_points() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: Vec::new(),
         observations: vec![
@@ -400,6 +449,8 @@ fn native_repeated_rows_in_one_group_do_not_create_independent_support() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 3,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: Vec::new(),
         observations,
@@ -438,6 +489,8 @@ fn native_out_of_domain_rows_do_not_poison_a_supported_pass() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: Vec::new(),
         observations: vec![
@@ -473,6 +526,8 @@ fn native_out_of_domain_rows_do_not_poison_a_supported_fail() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: Vec::new(),
         observations: vec![
@@ -495,6 +550,8 @@ fn native_out_of_domain_rows_alone_are_insufficient() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: Vec::new(),
         observations: vec![NativeObservation {
@@ -535,6 +592,8 @@ fn native_without_supported_cells_is_insufficient() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support,
         training_groups: Vec::new(),
         observations: vec![NativeObservation {
@@ -553,6 +612,50 @@ fn native_without_supported_cells_is_insufficient() {
     assert_eq!(
         assessment.report.outcome,
         AssessmentOutcome::InsufficientEvidence
+    );
+}
+
+#[test]
+fn native_unconverged_held_out_refit_requests_no_captures() {
+    let mut support = native_support();
+    for entry in &mut support {
+        entry.supported = false;
+    }
+    let input = NativeAssessmentInput {
+        binding: binding(
+            &body("fujifilm/x-t5"),
+            scope(vec![combination(&[])], vec![body("fujifilm/x-t5")]),
+        ),
+        encoding: OutputEncoding::Srgb,
+        pinned: pinned(),
+        min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::NotConverged,
+        unsupported_at_reference: Vec::new(),
+        support,
+        training_groups: Vec::new(),
+        observations: vec![NativeObservation {
+            group: group("held-out"),
+            settings: combination(&[]),
+            firmware: Some(firmware()),
+            wb_mode: Some(wb_mode()),
+            cell: cell("cell-0"),
+            predicted: ucs(50.0, 0.0, 0.0),
+            observed: ucs(50.0, 0.0, 0.0),
+            source: EvidenceSource::Observed,
+        }],
+        support_sigma: 1.5,
+    };
+    let assessment = assess_native(input);
+    assert_eq!(
+        assessment.report.outcome,
+        AssessmentOutcome::InsufficientEvidence
+    );
+    assert!(
+        assessment
+            .report
+            .evidence_requests
+            .iter()
+            .all(|request| request.kind != EvidenceRequestKind::MissingIndependentCaptures)
     );
 }
 
@@ -1171,6 +1274,7 @@ fn cross_body(
             mask
         }),
         report: Some(ModelReportId::from_digest([1; 32])),
+        held_out_refit: HeldOutRefit::Unflagged,
     };
     let scope = scope(vec![combination(&[])], vec![first.clone(), second.clone()]);
     CrossBodyAssessmentInput {
@@ -1235,6 +1339,27 @@ fn cross_body_shared_group_is_insufficient() {
             .evidence_requests
             .iter()
             .any(|request| { request.kind == EvidenceRequestKind::MissingIndependentCaptures })
+    );
+}
+
+#[test]
+fn cross_body_unconverged_held_out_refit_requests_no_cross_body_evidence() {
+    let mut input = cross_body(0.5, None);
+    for prediction in &mut input.bodies[1].predictions {
+        prediction.supported = false;
+    }
+    input.bodies[1].held_out_refit = HeldOutRefit::NotConverged;
+    let assessment = assess_cross_body(input);
+    assert_eq!(
+        assessment.report.outcome,
+        AssessmentOutcome::InsufficientEvidence
+    );
+    assert!(
+        assessment
+            .report
+            .evidence_requests
+            .iter()
+            .all(|request| request.kind != EvidenceRequestKind::MissingCrossBodyEvidence)
     );
 }
 
@@ -1373,6 +1498,8 @@ fn dispatch_routes_each_capability() {
         encoding: OutputEncoding::Srgb,
         pinned: pinned(),
         min_independent_groups: 1,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
         support: native_support(),
         training_groups: Vec::new(),
         observations: vec![NativeObservation {

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use looklab_match::{
-    AssessmentStatus, ConfidenceLevel, DeltaStats, MatchOutcome, OutputContext, ReachabilityStatus,
-    ScoringMetric, SettingsCard, SettingsSupport, Suggestion,
+    AssessmentStatus, ConfidenceLevel, ControlCoverage, DeltaStats, EquivalentSettings,
+    MatchOutcome, OutputContext, ReachabilityStatus, ScoringMetric, SettingsCard, SettingsSupport,
+    Suggestion,
 };
 use looklab_model::file::{LookVersion, Slug};
 use looklab_model::realization::Settings;
@@ -16,6 +17,7 @@ pub struct CardEntryDto {
     pub default_value: String,
     pub changed: bool,
     pub affects: Vec<String>,
+    pub coverage: ControlCoverage,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,6 +68,9 @@ pub struct CardDto {
     /// Set when the destination realization excludes or approximates the target.
     #[serde(default)]
     pub destination_scope: Option<String>,
+    /// Settings the probes cannot distinguish from this card's.
+    #[serde(default)]
+    pub equivalent: Vec<EquivalentSettings>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +104,7 @@ impl CardDto {
                     default_value: entry.default_value.clone(),
                     changed: entry.changed,
                     affects: entry.affects.clone(),
+                    coverage: entry.coverage,
                 })
                 .collect(),
             exposure_note: card.exposure_note.clone(),
@@ -128,6 +134,7 @@ impl CardDto {
             experimental: card.experimental,
             approximated_base: card.approximated_base.clone(),
             destination_scope: card.destination_scope.clone(),
+            equivalent: card.equivalent.clone(),
         }
     }
 }

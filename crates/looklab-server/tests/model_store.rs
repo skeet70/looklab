@@ -174,6 +174,11 @@ async fn insert_revision(
             subject,
             version,
             stage: RealizationStage::Native,
+            estimator: if status == RealizationStatus::Diagnostic {
+                model_store::RealizationEstimator::Diagnostic
+            } else {
+                model_store::RealizationEstimator::Conditional
+            },
             target,
             body_state_version,
             input_transform_version: 1,
@@ -300,9 +305,20 @@ fn eligible_target(target: &FamilyTargetId) -> TargetEligibility {
 }
 
 async fn publishable_target(pool: &SqlitePool, target: &FamilyTargetId) {
+    publishable_target_with(pool, target, &[]).await;
+}
+
+async fn publishable_target_with(
+    pool: &SqlitePool,
+    target: &FamilyTargetId,
+    dependencies: &[DependencyRef],
+) {
     let job = JobId::new();
     running_job(pool, &job).await;
     let mut conn = pool.acquire().await.expect("connection");
+    let snapshot = model_store::dependency_snapshot(&mut conn, dependencies)
+        .await
+        .expect("snapshot");
     let outcome = model_store::seed_family_target(
         &mut conn,
         &FamilySeed {
@@ -316,12 +332,12 @@ async fn publishable_target(pool: &SqlitePool, target: &FamilyTargetId) {
             },
             source_limited: true,
             seed_bodies: &[body("fujifilm/x-t5")],
-            dependencies: &[],
+            dependencies,
             lease: JobLease {
                 job: &job,
                 attempts: 1,
             },
-            snapshot: &[],
+            snapshot: &snapshot,
             observed_pending: PendingGeneration::new(0),
         },
         0,
@@ -329,7 +345,9 @@ async fn publishable_target(pool: &SqlitePool, target: &FamilyTargetId) {
     .await
     .expect("seed");
     assert_eq!(outcome, FamilySelectionOutcome::Selected);
-    model_store::record_target_eligibility(&mut conn, &eligible_target(target), 0)
+    let mut eligibility = eligible_target(target);
+    eligibility.dependencies = dependencies.to_vec();
+    model_store::record_target_eligibility(&mut conn, &eligibility, 0)
         .await
         .expect("eligibility");
 }
@@ -537,6 +555,15 @@ async fn qualified_realization(
     target: &FamilyTargetId,
     domain: &str,
 ) -> QualifiedRealization {
+    qualified_realization_with(pool, target, domain, &[transform_dependency()]).await
+}
+
+async fn qualified_realization_with(
+    pool: &SqlitePool,
+    target: &FamilyTargetId,
+    domain: &str,
+    dependencies: &[DependencyRef],
+) -> QualifiedRealization {
     let subject = realization(1, "classic_chrome");
     let key = SubjectKey::for_realization(&subject);
     let version = insert_revision(
@@ -544,7 +571,7 @@ async fn qualified_realization(
         &subject,
         target,
         RealizationStatus::Candidate,
-        &[transform_dependency()],
+        dependencies,
     )
     .await;
     let revision = RealizationRevisionId::for_version(&BodyRealizationVersionId {
@@ -571,7 +598,7 @@ async fn qualified_realization(
     let report = model_store::insert_report(
         &mut conn,
         &report,
-        &[transform_dependency()],
+        dependencies,
         &[],
         &EvidenceMembership::default(),
         0,
@@ -1034,7 +1061,7 @@ async fn stale_runs_cannot_roll_back_a_newer_selection() {
 }
 
 #[tokio::test]
-async fn invalidated_dependencies_fence_commits() {
+async fn reinterpreted_dependencies_fence_commits_and_keep_the_selection() {
     let (_dir, pool) = fixture().await;
     family_version(&pool, "classic-chrome", 1).await;
     let target = family_target(1);
@@ -1141,12 +1168,14 @@ async fn invalidated_dependencies_fence_commits() {
     )
     .await
     .expect("projection")
-    .expect("invalidated projection");
-    assert_eq!(
-        projection.applicability,
-        Applicability::Invalidated {
-            reason: looklab_schema::InvalidationReason::TransformReinterpretation
-        }
+    .expect("served projection");
+    assert_eq!(projection.applicability, Applicability::Current);
+    assert!(
+        model_store::pending_generation(&mut conn, &key)
+            .await
+            .expect("pending")
+            .get()
+            > 0
     );
 }
 
@@ -1807,7 +1836,7 @@ async fn eligibility_snapshots_are_immutable_and_invalidation_preserves_history(
     let summary = model_store::invalidate(
         &mut conn,
         &cohort_dependency,
-        looklab_schema::InvalidationReason::CohortReinterpretation,
+        looklab_schema::InvalidationReason::EvidenceLoss,
         1,
     )
     .await
@@ -2897,7 +2926,7 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
     model_store::invalidate(
         &mut conn,
         &transform_dependency(),
-        looklab_schema::InvalidationReason::TransformReinterpretation,
+        looklab_schema::InvalidationReason::EvidenceLoss,
         2,
     )
     .await
@@ -2908,7 +2937,7 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
     assert_eq!(
         invalidated[0].applicability,
         Applicability::Invalidated {
-            reason: looklab_schema::InvalidationReason::TransformReinterpretation
+            reason: looklab_schema::InvalidationReason::EvidenceLoss
         }
     );
     let rewrite = sqlx::query("UPDATE model_bundle_revisions SET manifest = '{}'")
@@ -3287,4 +3316,304 @@ async fn blob_references_include_model_artifacts_and_exclude_unreferenced_stagin
         .await
         .expect("view count");
     assert_eq!(count, 0, "unreferenced staging hash must be deletable");
+}
+
+#[tokio::test]
+async fn a_reserved_family_version_writes_and_reads_a_manifest() {
+    let (_dir, pool) = fixture().await;
+    let look = looklab_upload::LookSlug::new("classic-chrome").expect("look slug");
+    let family = looklab_schema::LookId::new("classic-chrome").expect("look id");
+    let mut conn = pool.acquire().await.expect("connection");
+    let target = model_store::reserve_family_version(&mut conn, &family, 0)
+        .await
+        .expect("reserve family version");
+    let artifacts = vec![looklab_server::admin::ManifestArtifact {
+        name: "look.looklab".to_owned(),
+        sha256: "0".repeat(64),
+    }];
+    let record = looklab_server::admin::write_version_manifest_conn(
+        &mut conn,
+        &look,
+        looklab_trust::VersionId::new(target.version.get()),
+        looklab_server::admin::VersionStatus::Published,
+        &artifacts,
+        &[],
+    )
+    .await
+    .expect("write version manifest");
+    assert_eq!(record.version, target.version.get());
+    let read = looklab_server::admin::manifest_record(
+        &pool,
+        &look,
+        looklab_trust::VersionId::new(target.version.get()),
+    )
+    .await
+    .expect("read version manifest");
+    assert_eq!(read.artifacts, artifacts);
+}
+
+#[tokio::test]
+async fn a_source_change_keeps_published_versions_served_and_schedules_refits() {
+    let (_dir, pool) = fixture().await;
+    let previous = test_sources();
+    model_store::sync_active_numerical_sources_fenced(&pool, &previous, 0)
+        .await
+        .expect("previous sources");
+    family_version(&pool, "classic-chrome", 1).await;
+    let target = family_target(1);
+    let source_dependencies = previous.dependencies();
+    publishable_target_with(&pool, &target, &source_dependencies).await;
+    let mut realization_dependencies = vec![transform_dependency()];
+    realization_dependencies.extend(source_dependencies.iter().cloned());
+    let qualified =
+        qualified_realization_with(&pool, &target, "controls", &realization_dependencies).await;
+    let job = JobId::new();
+    running_job(&pool, &job).await;
+    let mut conn = pool.acquire().await.expect("connection");
+    assert_eq!(
+        select_qualified(
+            &mut conn,
+            &qualified,
+            &target,
+            &job,
+            ExpectedSelection::Absent,
+            1
+        )
+        .await,
+        SelectionOutcome::Selected
+    );
+    let bundle = MatchBundleRevision {
+        id: MatchBundleRevisionId::from_digest([0; 32]),
+        body: body("fujifilm/x-t5"),
+        epoch: ControlEpochId::new(1),
+        schema_snapshot_version: 1,
+        input_transform_version: 1,
+        body_state_version: BodyStateVersion::new(1).expect("body state"),
+        body_realization_params_version: 1,
+        sims: vec![BundleSimEntry {
+            native_sim: SimKey::new("classic_chrome").expect("sim"),
+            realization: qualified.revision.clone(),
+            family_version: target.clone(),
+            base_artifact: Sha256Hex::from_bytes([2; 32]),
+            control_response: Sha256Hex::from_bytes([3; 32]),
+            covariance: None,
+            control_response_version: 1,
+            clip_k: 1.0,
+            realization_params_version: 1,
+            body_params: Some(Sha256Hex::from_bytes([6; 32])),
+            realization_params: None,
+        }],
+        excluded: Vec::<BundleExclusion>::new(),
+        manifest_hash: MatchBundleRevisionId::from_digest([0; 32]),
+        producer: SourceRef::new("worker@1").expect("producer"),
+        created_at: 0,
+    }
+    .sealed();
+    let bundle_id = model_store::insert_bundle_revision(
+        &mut conn,
+        &NewBundleRevision {
+            body: &body("fujifilm/x-t5"),
+            epoch: 1,
+            manifest: &bundle.manifest(),
+            artifacts: &[],
+            dependencies: &source_dependencies,
+        },
+        1,
+    )
+    .await
+    .expect("bundle");
+    let bundle_dependencies =
+        model_store::dependencies(&mut conn, "bundle_revision", &bundle_id.to_hex())
+            .await
+            .expect("bundle dependencies");
+    let bundle_snapshot = model_store::dependency_snapshot(&mut conn, &bundle_dependencies)
+        .await
+        .expect("bundle snapshot");
+    assert_eq!(
+        model_store::select_bundle(
+            &mut conn,
+            &model_store::BundleSelection {
+                body: &body("fujifilm/x-t5"),
+                epoch: 1,
+                use_: ProjectionUse::ExperimentalMatch,
+                id: &bundle_id,
+                expected: None,
+                lease: JobLease {
+                    job: &job,
+                    attempts: 1,
+                },
+                sources: &previous,
+                snapshot: &bundle_snapshot,
+            },
+            1,
+        )
+        .await
+        .expect("bundle selection"),
+        BundleSelectionOutcome::Selected
+    );
+    let family_key = SubjectKey::for_family(&target.family);
+    let realization_pending = model_store::pending_generation(&mut conn, &qualified.key)
+        .await
+        .expect("realization pending");
+    let family_pending = model_store::pending_generation(&mut conn, &family_key)
+        .await
+        .expect("family pending");
+    drop(conn);
+
+    let next = NumericalSources {
+        fitter: SourceRef::new("fit@2").expect("fitter"),
+        evaluator: SourceRef::new("evaluator@2").expect("evaluator"),
+        model: SourceRef::new("model@2").expect("model"),
+    };
+    model_store::sync_active_numerical_sources_fenced(&pool, &next, 2)
+        .await
+        .expect("next sources");
+
+    let mut conn = pool.acquire().await.expect("connection");
+    let projection = model_store::current_projection(
+        &mut conn,
+        &qualified.key,
+        ProjectionUse::QualifiedMatch,
+        QualificationCapability::ControlsMatching,
+        &qualified.scope_key,
+    )
+    .await
+    .expect("projection")
+    .expect("matching projection");
+    assert_eq!(projection.applicability, Applicability::Current);
+    assert_eq!(projection.selected_report, Some(qualified.report));
+    assert!(
+        model_store::report_applicable(&mut conn, &qualified.report)
+            .await
+            .expect("report applicability")
+    );
+    let head = model_store::family_head(&mut conn, &target.family)
+        .await
+        .expect("head")
+        .expect("family head");
+    assert_eq!(head.target, target);
+    assert_eq!(head.applicability, Applicability::Current);
+    assert_eq!(
+        model_store::accepted_family_version(&mut conn, &target.family, target.version)
+            .await
+            .expect("accepted version")
+            .expect("accepted")
+            .status,
+        model_store::AcceptedFamilyVersionStatus::Provisional
+    );
+    assert_eq!(
+        model_store::target_eligibility(&mut conn, &PublishedTargetId::from(&target))
+            .await
+            .expect("eligibility")
+            .expect("current eligibility")
+            .status,
+        TargetEligibilityStatus::Eligible
+    );
+    let bundles = model_store::current_bundles(&mut conn)
+        .await
+        .expect("current bundles");
+    assert_eq!(bundles.len(), 1);
+    assert_eq!(bundles[0].bundle, bundle_id);
+    assert_eq!(bundles[0].applicability, Applicability::Current);
+    assert!(
+        model_store::pending_generation(&mut conn, &qualified.key)
+            .await
+            .expect("realization pending")
+            .get()
+            > realization_pending.get()
+    );
+    assert!(
+        model_store::pending_generation(&mut conn, &family_key)
+            .await
+            .expect("family pending")
+            .get()
+            > family_pending.get()
+    );
+    assert!(matches!(
+        select_qualified(
+            &mut conn,
+            &qualified,
+            &target,
+            &job,
+            ExpectedSelection::Selected(SelectionRef {
+                revision: &qualified.revision,
+                report: Some(&qualified.report),
+            }),
+            3,
+        )
+        .await,
+        SelectionOutcome::Rejected(model_store::SelectionRejection::SupersededSources)
+    ));
+}
+
+async fn native_stage(conn: &mut sqlx::SqliteConnection, byte: u8) -> Option<Vec<u8>> {
+    model_store::component_native_stage(
+        conn,
+        &model_store::NativeStageKey::new(Sha256Hex::from_bytes([byte; 32])),
+    )
+    .await
+    .expect("native stage")
+}
+
+#[tokio::test]
+async fn a_component_keeps_only_its_latest_native_stage() {
+    let (_dir, pool) = fixture().await;
+    let mut conn = pool.acquire().await.expect("connection");
+    let look = |name: &str| looklab_schema::LookId::new(name).expect("look");
+    let key = |byte: u8| model_store::NativeStageKey::new(Sha256Hex::from_bytes([byte; 32]));
+
+    model_store::record_component_native_stage(
+        &mut conn,
+        &key(1),
+        &[look("astia"), look("provia")],
+        b"first",
+        1,
+    )
+    .await
+    .expect("record first");
+    model_store::record_component_native_stage(&mut conn, &key(2), &[look("velvia")], b"other", 1)
+        .await
+        .expect("record other");
+    assert_eq!(
+        native_stage(&mut conn, 1).await.as_deref(),
+        Some(&b"first"[..])
+    );
+
+    model_store::record_component_native_stage(
+        &mut conn,
+        &key(3),
+        &[look("provia"), look("eterna")],
+        b"merged",
+        2,
+    )
+    .await
+    .expect("record merged");
+    assert_eq!(
+        native_stage(&mut conn, 1).await,
+        None,
+        "a component sharing a family replaces the earlier state"
+    );
+    assert_eq!(
+        native_stage(&mut conn, 3).await.as_deref(),
+        Some(&b"merged"[..])
+    );
+    assert_eq!(
+        native_stage(&mut conn, 2).await.as_deref(),
+        Some(&b"other"[..]),
+        "a disjoint component keeps its state"
+    );
+
+    model_store::record_component_native_stage(
+        &mut conn,
+        &key(3),
+        &[look("provia"), look("eterna")],
+        b"merged",
+        3,
+    )
+    .await
+    .expect("record again");
+    assert_eq!(
+        native_stage(&mut conn, 3).await.as_deref(),
+        Some(&b"merged"[..])
+    );
 }

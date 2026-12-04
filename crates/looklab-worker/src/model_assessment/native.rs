@@ -154,6 +154,8 @@ pub(crate) fn run(
             observations,
             support_sigma: options.support_sigma,
             min_independent_groups: options.min_probe_clusters.max(1),
+            held_out_refit: loaded.release.held_out_refit,
+            unsupported_at_reference: loaded.model.unsupported_at_reference(),
         }),
         evaluated.into_iter().collect(),
     ))

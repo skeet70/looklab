@@ -19,15 +19,33 @@ use looklab_schema::{
 
 use crate::fit;
 use crate::gauge::{ComponentGauge, WbModeClass};
-use crate::layout::{Layout, Params, softplus_inverse, softplus_slope};
+use crate::layout::{Bound, CLIP_K_MAX, CLIP_K_MIN, Layout, Params};
+use crate::observation::SigmaSample;
 use crate::predict::{ColumnMap, ImageCtx, Jac, ResponseTerm, evaluate_sample};
 use crate::problem::{Problem, RowModel, Sample};
 use crate::solve::{factor_in_place, solve_in_place};
 use crate::types::{
     CertificateOrigin, CertificateTermination, CertificateWork, ContributorId, Density,
-    ExposureModeId, ExposureOffset, FitError, FitImage, FitOptions, FitStage, ImageIntent,
-    ImageNuisances, Nats, PreviousSupport, ProbeUncertainty, Result, StageLambdas,
-    StationarityBounds, StationarityCertificate, StationarityReport,
+    ExposureModeId, ExposureOffset, FinalStageState, FitError, FitImage, FitOptions, FitStage,
+    ImageIntent, ImageNuisances, Nats, PreviousSupport, ProbeUncertainty, Result, StageLambdas,
+    StationarityBounds, StationarityCertificate, StationarityReport, WarmStartBlock,
+};
+
+mod component;
+mod concurrency;
+#[cfg(all(test, feature = "long-tests"))]
+mod control_response_tests;
+mod native_endpoint;
+mod native_stage;
+#[cfg(all(feature = "replay", not(target_arch = "wasm32")))]
+pub mod replay;
+pub use concurrency::FitThreads;
+pub use native_endpoint::{
+    NativeEndpoint, NativeEndpointFamilyClip, NativeEndpointResidualMask, certify_native_endpoint,
+};
+use native_stage::{FamilyPublication, NativeFamily, RecipeStart};
+pub use native_stage::{
+    NativeStageDigest, NativeStageMemo, fit_hierarchical_from_native_stage, native_stage_digest,
 };
 
 /// Two firmware offset coordinates: a constant `T` shift and a constant `log G` shift.
@@ -69,6 +87,7 @@ pub struct FamilyFirmwareId {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct HierImage {
     pub image: FitImage,
     pub firmware: FirmwareId,
@@ -95,6 +114,7 @@ pub struct RealizationWarmStart {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct RealizationData {
     pub id: BodyRealizationId,
     pub target: FamilyTargetId,
@@ -104,6 +124,7 @@ pub struct RealizationData {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct BodyData {
     pub id: BodyId,
     pub transform: InputTransform,
@@ -131,12 +152,14 @@ impl BodyData {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub enum FamilyMode {
-    Fit { initial: Option<Look> },
-    Pinned(Look),
+    Fit,
+    Pinned(Box<Look>),
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct FamilyData {
     pub target: FamilyTargetId,
     pub mode: FamilyMode,
@@ -147,13 +170,14 @@ impl FamilyData {
     pub fn pinned(target: FamilyTargetId, look: Look) -> Self {
         Self {
             target,
-            mode: FamilyMode::Pinned(look),
+            mode: FamilyMode::Pinned(Box::new(look)),
             previous_support: None,
         }
     }
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct HierInput {
     pub families: Vec<FamilyData>,
     pub bodies: Vec<BodyData>,
@@ -163,9 +187,13 @@ pub struct HierInput {
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Generation 4: family-scoped firmware keys, frozen retained rows, free/fixed body
-    /// coordinates and the four-wall domain penalty.
-    pub const CURRENT: Self = Self(4);
+    /// Generation 7 stores family tone increments `β ≥ 0` directly and Λ without its `C = 0`
+    /// plane.
+    pub const CURRENT: Self = Self(7);
+    /// Whether a fit can resume from a state of this generation.
+    pub fn resumable(self) -> bool {
+        self == Self::CURRENT
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -191,6 +219,9 @@ pub struct FamilyResume {
     pub target: FamilyTargetId,
     pub theta: Vec<f64>,
     pub lambdas: StageLambdas,
+    /// Final-refinement state of the conditional Look solve, carried only when it certified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_state: Option<FinalStageState>,
 }
 
 /// Subject-bound hierarchical solver state for resuming an unfinished solve.
@@ -211,10 +242,13 @@ pub struct HierState {
     pub sigma: Vec<(ContributorId, f64)>,
     pub body_decrement: Option<f64>,
     pub families_certified: bool,
+    /// Step-model state of each component's joint refinement, by component index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint: Vec<FinalStageState>,
     pub converged: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum BodyPin {
     /// Shared body Δ/ξ/ω are free coordinates of the conditional objective.
     Free,
@@ -238,6 +272,7 @@ impl BodyPin {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct HierOptions {
     pub fit: FitOptions,
     pub outer_iterations: usize,
@@ -248,13 +283,13 @@ pub struct HierOptions {
     pub gauges: Vec<ComponentGauge>,
     /// Persisted component membership for exact gauge reuse and missing-gauge detection.
     pub gauge_scopes: Vec<GaugeScope>,
-    /// Initial contributor variances for the free stage and fixed scales for the realization stage.
-    pub shared_sigma: Vec<(ContributorId, f64)>,
-    /// Firmware offsets in force; the free stage updates them, the pinned stage never does.
+    /// Fixed firmware offsets used by pinned-family fits.
     pub firmware: Vec<(FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS])>,
     /// Whether shared body Δ/ξ/ω are free or fixed at an authoritative body-stage state.
     pub body_pin: BodyPin,
     pub resume: Option<HierState>,
+    /// Does not affect results.
+    pub threads: FitThreads,
 }
 
 impl Default for HierOptions {
@@ -267,15 +302,16 @@ impl Default for HierOptions {
             anchor: AnchorOptions::default(),
             gauges: Vec::new(),
             gauge_scopes: Vec::new(),
-            shared_sigma: Vec::new(),
             firmware: Vec::new(),
             body_pin: BodyPin::Free,
             resume: None,
+            threads: FitThreads::default(),
         }
     }
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct BodyParameters {
     pub id: BodyId,
     /// Fitted `Δ` with the source prior covariance.
@@ -285,6 +321,7 @@ pub struct BodyParameters {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct RealizationParameters {
     pub id: BodyRealizationId,
     pub target: FamilyTargetId,
@@ -298,6 +335,7 @@ pub struct RealizationParameters {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct LookProvenance {
     pub body: BodyId,
     pub realization: BodyRealizationId,
@@ -312,12 +350,14 @@ pub struct LookProvenance {
 
 /// Image indices of one body inside a pooled family fit.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct BodyGroup {
     pub body: BodyId,
     pub images: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct FamilyParameters {
     pub target: FamilyTargetId,
     pub look: Look,
@@ -335,6 +375,7 @@ pub struct FamilyParameters {
     /// Full conditional solver state, for subject-bound resume.
     pub theta: Vec<f64>,
     pub lambdas: StageLambdas,
+    pub held_out: HeldOutEvidence,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -348,11 +389,15 @@ pub enum HierLimitation {
     BodyNotStationary,
     /// The finalized native body snapshot certificate is not certified stationary.
     NativeBodyNotStationary,
+    RecipeStageInfeasible,
     /// Family probe uncertainty uses the nominal target clip, not each realization's fitted k.
     NominalClipForProbeUncertainty,
+    /// A family's held-out model-error refit did not converge; its probes carry no held-out evidence.
+    HeldOutRefitFailed,
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct HierDiagnostics {
     pub evaluations: usize,
     pub outer_iterations: usize,
@@ -366,6 +411,7 @@ pub struct HierDiagnostics {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct HierarchicalFit {
     pub families: Vec<FamilyParameters>,
     pub bodies: Vec<BodyParameters>,
@@ -373,15 +419,19 @@ pub struct HierarchicalFit {
     pub components: Vec<ComponentGauge>,
     pub diagnostics: HierDiagnostics,
     pub state: HierState,
+    #[cfg_attr(feature = "replay", serde(skip))]
+    pub native_stage: Option<NativeStageMemo>,
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct PinnedFamily {
     pub target: FamilyTargetId,
     pub look: Look,
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct GaugeBinding {
     pub gauge: ComponentGauge,
     /// `true` only when the binding came from `HierOptions::gauges`.
@@ -389,13 +439,14 @@ pub struct GaugeBinding {
 }
 
 /// Persisted gauge plus the bodies of the component it was established for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GaugeScope {
     pub gauge: ComponentGauge,
     pub bodies: Vec<BodyId>,
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize))]
 pub struct RealizationFit {
     pub families: Vec<PinnedFamily>,
     pub bodies: Vec<BodyParameters>,
@@ -610,7 +661,7 @@ pub fn firmware_look(look: &Look, offset: [f64; FIRMWARE_PARAMETERS]) -> Look {
     out
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct BodyState {
     delta: Delta6,
     xi: Vec<(ExposureModeId, f64)>,
@@ -671,7 +722,39 @@ impl BodyState {
     }
 }
 
-#[derive(Clone, Debug)]
+fn native_images(realization: &RealizationData) -> Vec<usize> {
+    realization
+        .images
+        .iter()
+        .enumerate()
+        .filter(|(_, tag)| tag.image.intent == ImageIntent::Native)
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The realization's control response over the values its `active` images state, with
+/// `fitted`'s response for the values it holds. Without a model in the input the
+/// realization has none.
+fn evidence_response(
+    realization: &RealizationData,
+    fitted: Option<&ControlResponseModel>,
+    active: &[usize],
+) -> Option<ControlResponseModel> {
+    let base = realization.model.as_ref()?;
+    let base = match fitted {
+        Some(fitted) => base.overlaid(fitted),
+        None => base.clone(),
+    };
+    Some(
+        base.restricted(
+            active
+                .iter()
+                .map(|index| &realization.images[*index].image.settings),
+        ),
+    )
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct RealizationState {
     clip: f64,
     nuisances: Vec<[f64; 3]>,
@@ -683,18 +766,19 @@ struct RealizationState {
 impl RealizationState {
     fn initial(realization: &RealizationData, clip: f64) -> Self {
         match &realization.warm {
-            Some(warm) => Self::from_warm(warm, realization.images.len()),
+            Some(warm) => Self::from_warm(warm, realization),
             None => Self {
                 clip,
                 nuisances: vec![[0.0; 3]; realization.images.len()],
-                response: realization.model.clone(),
+                response: evidence_response(realization, None, &native_images(realization)),
                 coefficients: Vec::new(),
                 damping: 1e-3,
             },
         }
     }
 
-    fn from_warm(warm: &RealizationWarmStart, images: usize) -> Self {
+    fn from_warm(warm: &RealizationWarmStart, realization: &RealizationData) -> Self {
+        let images = realization.images.len();
         let nuisances = if warm.nuisances.len() == images {
             warm.nuisances
                 .iter()
@@ -706,7 +790,11 @@ impl RealizationState {
         Self {
             clip: warm.clip_k,
             nuisances,
-            response: warm.response.clone(),
+            response: evidence_response(
+                realization,
+                warm.response.as_ref(),
+                &native_images(realization),
+            ),
             coefficients: warm.coefficients.clone(),
             damping: warm.damping,
         }
@@ -744,10 +832,14 @@ struct BodyLayout {
     mode_ids: Vec<ExposureModeId>,
     wb_ids: Vec<WbModeClass>,
     fixed: bool,
+    /// Whether the shared `Δ` coordinates are free; a one-body component fixes them at the gauge.
+    delta_free: bool,
     clip: usize,
     image: Vec<[usize; 3]>,
     active: Vec<usize>,
     response: Vec<usize>,
+    /// Lower bound of each response coordinate; empty when unbounded.
+    response_lower: Vec<f64>,
     total: usize,
     offset: usize,
 }
@@ -773,7 +865,7 @@ struct BodyPass {
     /// Sequential operation count used by the Hessian error bound.
     hessian_terms: usize,
     cost: f64,
-    pairs: Vec<Vec<(f64, f64)>>,
+    pairs: Vec<Vec<SigmaSample>>,
     infeasible: bool,
 }
 
@@ -801,11 +893,18 @@ struct JointStep {
     locals: Vec<Vec<f64>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyStatus {
+    Complete,
+    WorkLimit,
+    Infeasible,
+}
+
 struct BodyOutcome {
-    pairs: Vec<Vec<(f64, f64)>>,
+    pairs: Vec<Vec<SigmaSample>>,
     evaluations: usize,
     decrement: Option<f64>,
-    exhausted: bool,
+    status: BodyStatus,
     plateau: bool,
 }
 
@@ -845,6 +944,7 @@ fn body_layout(
     wb_modes: &[WbModeClass],
     gauge: &ComponentGauge,
     designated: bool,
+    delta_free: bool,
     fixed: bool,
     response_count: usize,
     offset: usize,
@@ -855,10 +955,14 @@ fn body_layout(
         next += 1;
         index
     };
-    let (delta, xi, omega, mode_ids, wb_ids) = if fixed {
-        ([0usize; 6], Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    let delta = if fixed || !delta_free {
+        [0usize; 6]
     } else {
-        let delta = core::array::from_fn(|_| alloc());
+        core::array::from_fn(|_| alloc())
+    };
+    let (xi, omega, mode_ids, wb_ids) = if fixed {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    } else {
         let xi: Vec<Option<usize>> = modes
             .iter()
             .map(|mode| {
@@ -879,7 +983,7 @@ fn body_layout(
                 }
             })
             .collect();
-        (delta, xi, omega, modes.to_vec(), wb_modes.to_vec())
+        (xi, omega, modes.to_vec(), wb_modes.to_vec())
     };
     let clip = alloc();
     let image = active.iter().map(|_| [alloc(), alloc(), alloc()]).collect();
@@ -891,23 +995,15 @@ fn body_layout(
         mode_ids,
         wb_ids,
         fixed,
+        delta_free: delta_free && !fixed,
         clip,
         image,
         active: active.to_vec(),
         response,
+        response_lower: Vec::new(),
         total: next,
         offset,
     }
-}
-
-fn tone_slopes(look: &Look) -> [f64; TONE_COEFS] {
-    let mut slopes = [1.0_f64; TONE_COEFS];
-    if let Tone::Spline { beta, .. } = &look.tone {
-        for (slope, value) in slopes.iter_mut().zip(beta.iter()) {
-            *slope = softplus_slope(softplus_inverse(*value));
-        }
-    }
-    slopes
 }
 
 /// Adds the sample-weighted domain-penalty gradient and Gauss-Newton curvature
@@ -952,6 +1048,63 @@ fn accumulate_domain_penalty(
     }
 }
 
+#[derive(Clone, Debug)]
+struct DeltaGaugeTerm {
+    precision: f64,
+    weights: Vec<f64>,
+    deltas: Vec<[f64; 6]>,
+    /// Component slot of the body being evaluated.
+    body: usize,
+}
+
+fn delta_gauge_weights(bodies: &[BodyData], members: &[usize]) -> Option<(Vec<f64>, f64)> {
+    let counts: Vec<f64> = members
+        .iter()
+        .map(|index| {
+            bodies[*index]
+                .realizations
+                .iter()
+                .flat_map(|realization| realization.images.iter())
+                .filter(|tag| tag.image.intent == ImageIntent::Native)
+                .count() as f64
+        })
+        .collect();
+    let total: f64 = counts.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let weights: Vec<f64> = counts.iter().map(|count| count / total).collect();
+    let mut precision = f64::INFINITY;
+    for &index in members {
+        let matrix = bodies[index].transform.covariance().precision().ok()?;
+        precision = precision.min(delta_floor(&matrix));
+    }
+    (precision.is_finite() && precision > 0.0).then_some((weights, precision))
+}
+
+fn delta_gauge_term(
+    bodies: &[BodyData],
+    members: &[usize],
+    body_index: usize,
+    body_states: &[BodyState],
+    gauge: &ComponentGauge,
+) -> Option<DeltaGaugeTerm> {
+    if gauge.anchored_delta {
+        return None;
+    }
+    let (weights, precision) = delta_gauge_weights(bodies, members)?;
+    let body = members.iter().position(|index| *index == body_index)?;
+    Some(DeltaGaugeTerm {
+        precision,
+        weights,
+        deltas: members
+            .iter()
+            .map(|index| body_states[*index].delta.params())
+            .collect(),
+        body,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn body_pass(
     body: &BodyData,
@@ -971,6 +1124,7 @@ fn body_pass(
     options: &HierOptions,
     delta_precision: &[[f64; 6]; 6],
     include_body_terms: bool,
+    gauge: Option<&DeltaGaugeTerm>,
 ) -> Result<BodyPass> {
     let total = layout.total;
     let mut gradient = vec![0.0_f64; total];
@@ -979,7 +1133,7 @@ fn body_pass(
     let mut hessian_abs = vec![0.0_f64; total];
     let mut cost = 0.0;
     let mut infeasible = false;
-    let mut pairs: Vec<Vec<(f64, f64)>> = vec![Vec::new(); contributors.len()];
+    let mut pairs: Vec<Vec<SigmaSample>> = vec![Vec::new(); contributors.len()];
     let mut map = vec![u32::MAX; problem_layout.total + total];
     let mut local_of = vec![u32::MAX; total];
     for (local, global) in local_indices(layout).iter().enumerate() {
@@ -992,7 +1146,6 @@ fn body_pass(
 
     struct ActiveLook {
         look: Look,
-        slopes: [f64; TONE_COEFS],
         tone_clamp: [crate::predict::ToneClamp; TONE_COEFS],
     }
     let firmware_ids: Vec<FamilyFirmwareId> = active
@@ -1034,13 +1187,8 @@ fn body_pass(
                 }
                 _ => [crate::predict::ToneClamp::Interior; TONE_COEFS],
             };
-            let slopes = tone_slopes(&look);
             look = delta.apply(&look)?;
-            Ok(ActiveLook {
-                look,
-                slopes,
-                tone_clamp,
-            })
+            Ok(ActiveLook { look, tone_clamp })
         })
         .collect::<Result<_>>()?;
 
@@ -1072,11 +1220,7 @@ fn body_pass(
                 _ => {}
             }
         }
-        let ActiveLook {
-            look,
-            slopes,
-            tone_clamp,
-        } = &active_looks[position];
+        let ActiveLook { look, tone_clamp } = &active_looks[position];
         let a0 = tag.image.transform;
         let transform = a0.mul(&body_state.delta.transform());
         let context = ImageCtx {
@@ -1123,24 +1267,45 @@ fn body_pass(
                     .map(|index| index + layout.offset)
             },
             clip_extra: Some(layout.clip + layout.offset),
-            delta: (!layout.fixed).then(|| layout.delta.map(|index| index + layout.offset)),
+            delta: layout
+                .delta_free
+                .then(|| layout.delta.map(|index| index + layout.offset)),
             second: false,
             curvature: false,
-            clip_geometry: crate::predict::ClipGeometry::Linear,
         };
-        let evaluated = evaluate_sample(
+        let mut evaluated = evaluate_sample(
             look,
             problem_layout,
             &context,
             &columns,
             sample.rgb,
             state.clip,
-            1.0,
-            slopes,
             &terms[position],
             &sample.target,
             &mut jac,
         );
+        let contributor = contributor_index(contributors, tag.image.contributor);
+        let slab_row = match sample.observation.slab() {
+            Some(slab) if evaluated.violation.is_none() => {
+                let row = crate::observation::apply(
+                    slab,
+                    sample.weight,
+                    libm::exp(sigma[contributor]),
+                    options.fit.nu,
+                    state.clip,
+                    [columns.clip, columns.clip_extra],
+                    &mut evaluated,
+                    &mut jac,
+                );
+                if row.is_none() {
+                    infeasible = true;
+                    cost = f64::INFINITY;
+                    continue;
+                }
+                row
+            }
+            _ => None,
+        };
         let residual = evaluated.residual;
         let Some(penalty) = evaluated.penalty.as_ref() else {
             infeasible = true;
@@ -1175,16 +1340,26 @@ fn body_pass(
         }
         let squared =
             residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2];
-        let contributor = contributor_index(contributors, tag.image.contributor);
-        let variance = libm::exp(2.0 * sigma[contributor]);
-        let nu = options.fit.nu;
-        let ratio = squared / (nu * variance);
-        let alpha = (nu + 3.0) / (nu * variance + squared);
         let weight = sample.weight;
-        cost += weight
-            * (0.5 * (nu + 3.0) * libm::log1p(ratio) + 1.5 * libm::log(variance) + penalty.value);
-        pairs[contributor].push((weight, squared));
-        let contribution = weight * alpha;
+        let contribution = match &slab_row {
+            Some(row) => {
+                cost += weight * (row.value + penalty.value);
+                pairs[contributor].push(SigmaSample::Slab(row.sigma));
+                weight
+            }
+            None => {
+                let variance = libm::exp(2.0 * sigma[contributor]);
+                let nu = options.fit.nu;
+                let ratio = squared / (nu * variance);
+                let alpha = (nu + 3.0) / (nu * variance + squared);
+                cost += weight
+                    * (0.5 * (nu + 3.0) * libm::log1p(ratio)
+                        + 1.5 * libm::log(variance)
+                        + penalty.value);
+                pairs[contributor].push(SigmaSample::Point { weight, squared });
+                weight * alpha
+            }
+        };
 
         let mut buffer: Vec<(u32, [f64; 3], [f64; DOMAIN_AXES])> =
             Vec::with_capacity(jac.cols.len());
@@ -1229,7 +1404,7 @@ fn body_pass(
     let exposure_sd = options.fit.exposure_prior_sd;
     let wb_sd = options.fit.wb_prior_sd;
     let mode_sd = options.fit.exposure_mode_prior_sd;
-    if include_body_terms {
+    if include_body_terms && layout.delta_free {
         let delta_params = body_state.delta.params();
         for (index, value) in delta_params.iter().enumerate() {
             let mut quadratic = 0.0;
@@ -1245,6 +1420,32 @@ fn body_pass(
             }
             cost += 0.5 * value * quadratic;
         }
+        if let Some(gauge) = gauge {
+            let current = body_state.delta.params();
+            let mut mean = [0.0_f64; 6];
+            for (slot, weight) in gauge.weights.iter().enumerate() {
+                let delta = if slot == gauge.body {
+                    current
+                } else {
+                    gauge.deltas[slot]
+                };
+                for (channel, value) in delta.iter().enumerate() {
+                    mean[channel] += weight * value;
+                }
+            }
+            let weight = gauge.weights[gauge.body];
+            for (channel, value) in mean.iter().enumerate() {
+                let gradient_value = gauge.precision * weight * value;
+                gradient[layout.delta[channel]] += gradient_value;
+                gradient_abs[layout.delta[channel]] += gradient_value.abs();
+                let curvature = gauge.precision * weight * weight;
+                hessian[layout.delta[channel] * total + layout.delta[channel]] += curvature;
+                hessian_abs[layout.delta[channel]] += curvature;
+            }
+            cost += 0.5 * gauge.precision * mean.iter().map(|value| value * value).sum::<f64>();
+        }
+    }
+    if include_body_terms {
         for (position, mode) in layout.mode_ids.iter().enumerate() {
             if let Some(index) = layout.xi[position] {
                 let value = body_state.xi(*mode);
@@ -1301,7 +1502,7 @@ fn body_pass(
         }
     }
 
-    if include_body_terms && !body.charts.is_empty() {
+    if include_body_terms && layout.delta_free && !body.charts.is_empty() {
         let transform = body
             .transform
             .with_delta(body_state.delta, body.transform.covariance());
@@ -1354,8 +1555,10 @@ fn body_pass(
 
 fn local_indices(layout: &BodyLayout) -> Vec<usize> {
     let mut indices = Vec::new();
-    if !layout.fixed {
+    if layout.delta_free {
         indices.extend(layout.delta);
+    }
+    if !layout.fixed {
         indices.extend(layout.xi.iter().flatten().copied());
         for pair in &layout.omega {
             indices.extend(pair.iter().flatten().copied());
@@ -1487,14 +1690,16 @@ fn apply_shared_step(
     step: &[f64],
     factor: f64,
 ) -> bool {
-    let mut params = body_state.delta.params();
-    for index in 0..6 {
-        params[index] += factor * step[layout.delta[index]];
+    if layout.delta_free {
+        let mut params = body_state.delta.params();
+        for index in 0..6 {
+            params[index] += factor * step[layout.delta[index]];
+        }
+        let Ok(delta) = Delta6::new(params) else {
+            return false;
+        };
+        body_state.delta = delta;
     }
-    let Ok(delta) = Delta6::new(params) else {
-        return false;
-    };
-    body_state.delta = delta;
     for (position, id) in layout.mode_ids.iter().enumerate() {
         if let Some(index) = layout.xi[position]
             && let Some((_, value)) = body_state
@@ -1526,7 +1731,13 @@ fn apply_local_step(layout: &BodyLayout, state: &mut RealizationState, step: &[f
     state.clip = (state.clip + factor * step[layout.clip - base]).clamp(0.005, 0.1);
     for (position, local) in layout.response.iter().enumerate() {
         if position < state.coefficients.len() {
-            state.coefficients[position] += factor * step[*local - base];
+            let lower = layout
+                .response_lower
+                .get(position)
+                .copied()
+                .unwrap_or(f64::NEG_INFINITY);
+            state.coefficients[position] =
+                (state.coefficients[position] + factor * step[*local - base]).max(lower);
         }
     }
     for (position, columns) in layout.image.iter().enumerate() {
@@ -1551,15 +1762,18 @@ fn ensure_modes(state: &mut BodyState, images: &[HierImage], active: &[usize]) {
 }
 
 /// The designated body's default exposure mode and WB class are the component reference.
-fn enforce_body_gauge(state: &mut BodyState, gauge: &ComponentGauge, designated: bool) {
+/// Returns whether a coordinate moved.
+fn enforce_body_gauge(state: &mut BodyState, gauge: &ComponentGauge, designated: bool) -> bool {
     if !designated {
-        return;
+        return false;
     }
+    let mut changed = false;
     if let Some((_, value)) = state
         .xi
         .iter_mut()
         .find(|(candidate, _)| *candidate == gauge.exposure_mode)
     {
+        changed |= *value != 0.0;
         *value = 0.0;
     }
     if let Some((_, value)) = state
@@ -1567,8 +1781,10 @@ fn enforce_body_gauge(state: &mut BodyState, gauge: &ComponentGauge, designated:
         .iter_mut()
         .find(|(candidate, _)| *candidate == gauge.wb_mode)
     {
+        changed |= *value != [0.0; 2];
         *value = [0.0; 2];
     }
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1579,6 +1795,7 @@ fn build_body_objective(
     body_state: &mut BodyState,
     gauge: &ComponentGauge,
     designated: bool,
+    delta_free: bool,
     options: &HierOptions,
     include_recipe: bool,
     fixed_body: bool,
@@ -1623,9 +1840,6 @@ fn build_body_objective(
     } else {
         FitStage::Native
     };
-    if !fixed_body {
-        enforce_body_gauge(body_state, gauge, designated);
-    }
     for (realization_index, realization) in body.realizations.iter().enumerate() {
         let active = &actives[realization_index];
         if active.is_empty() {
@@ -1639,17 +1853,14 @@ fn build_body_objective(
         let filtered: Vec<FitImage> = active
             .iter()
             .map(|index| {
-                let mut image = realization.images[*index].image.clone();
-                if let Some(weights) = image.stage_weights.body(stage) {
-                    image.trust_weight = weights.trust_weight;
-                    image.sample_trust = weights.sample_trust.clone();
-                }
+                let image = &realization.images[*index].image;
+                let mut image = image.with_weights(image.stage_weights.body(stage));
                 image.exposure_hint =
                     body_state.xi(image.exposure_mode) + image.exposure_hint.clamp(-8.0, 8.0);
                 image
             })
             .collect();
-        let template = state.response.clone().or_else(|| realization.model.clone());
+        let template = evidence_response(realization, state.response.as_ref(), active);
         let rows: Vec<RowModel<'_>> = active
             .iter()
             .map(|index| {
@@ -1666,13 +1877,19 @@ fn build_body_objective(
             .collect();
         let problem = Problem::new_with_rows(&filtered, &rows, &options.fit)?;
         let response_count = problem.parameter_ids.len();
-        if state.coefficients.len() != response_count {
+        let same_parameters = state
+            .response
+            .as_ref()
+            .map(ControlResponseModel::parameter_ids)
+            == template.as_ref().map(ControlResponseModel::parameter_ids);
+        if !same_parameters || state.coefficients.len() != response_count {
             let mut params = Params::initial(problem.layout.clone(), problem.contributors.len());
             if let Some(model) = &template {
                 fit::seed_response_params(&problem, &mut params, model);
             }
             state.coefficients = params.theta[problem.layout.response.clone()].to_vec();
         }
+        state.response = template.clone();
         realization_states[state_index] = state;
         let layout = body_layout(
             active,
@@ -1680,6 +1897,7 @@ fn build_body_objective(
             &wb_modes,
             gauge,
             designated,
+            delta_free,
             fixed_body,
             response_count,
             problem.layout.total,
@@ -1719,11 +1937,13 @@ fn body_pass_objective<'a>(
     options: &HierOptions,
     precision: &[[f64; 6]; 6],
     fixed_body: bool,
+    gauge: Option<&DeltaGaugeTerm>,
 ) -> Result<Vec<BodyPass>> {
     let mut passes = Vec::with_capacity(objective.blocks.len());
     for (index, block) in objective.blocks.iter().enumerate() {
         let realization = &body.realizations[block.realization_index];
-        passes.push(body_pass(
+        let state = states(block.state_index);
+        let mut pass = body_pass(
             body,
             realization,
             &block.active,
@@ -1735,15 +1955,71 @@ fn body_pass_objective<'a>(
             firmware,
             &block.layout,
             body_state,
-            states(block.state_index),
+            state,
             sigma,
             contributors,
             options,
             precision,
             index == 0 && !fixed_body,
-        )?);
+            gauge,
+        )?;
+        let lower = response_lower(block, body, looks);
+        let total = block.layout.total;
+        for ((slot, bound), value) in block
+            .layout
+            .response
+            .iter()
+            .zip(&lower)
+            .zip(&state.coefficients)
+        {
+            if *value <= *bound && pass.gradient[*slot] > 0.0 {
+                hold_body_coordinate(&mut pass, *slot, total);
+            }
+        }
+        let clip = Bound {
+            lower: CLIP_K_MIN,
+            upper: CLIP_K_MAX,
+        };
+        if clip.binds(state.clip, pass.gradient[block.layout.clip]) {
+            hold_body_coordinate(&mut pass, block.layout.clip, total);
+        }
+        passes.push(pass);
     }
     Ok(passes)
+}
+
+/// Removes a coordinate held on its bound from the body step and certificate.
+fn hold_body_coordinate(pass: &mut BodyPass, slot: usize, total: usize) {
+    pass.gradient[slot] = 0.0;
+    for other in 0..total {
+        if other != slot {
+            pass.hessian[slot * total + other] = 0.0;
+            pass.hessian[other * total + slot] = 0.0;
+        }
+    }
+}
+
+/// Lower bound of each response coordinate of `block`. θ_L is fixed in the body block, so
+/// the realized increment `β_k + D ≥ 0` of a tone feature that moves `β_k` is the box
+/// `D ≥ −β_k` (docs/02 §4.1).
+fn response_lower(block: &BodyBlock, body: &BodyData, looks: &BTreeMap<LookId, Look>) -> Vec<f64> {
+    let betas = looks
+        .get(&body.realizations[block.realization_index].target.family)
+        .and_then(|look| look.tone.betas());
+    block
+        .problem
+        .parameter_ids
+        .iter()
+        .map(|id| {
+            let beta = (id.component == looklab_model::realization::ResponseComponent::Tone)
+                .then(|| looklab_model::realization::tone_feature(id.feature).beta)
+                .flatten();
+            match (beta, betas) {
+                (Some(k), Some(betas)) => -betas[k],
+                _ => f64::NEG_INFINITY,
+            }
+        })
+        .collect()
 }
 
 fn step_factor(step: &JointStep) -> f64 {
@@ -1776,11 +2052,13 @@ fn fit_body(
     firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     gauge: &ComponentGauge,
     designated: bool,
+    delta_free: bool,
     sigma: &[f64],
     contributors: &[ContributorId],
     options: &HierOptions,
     include_recipe: bool,
     remaining: &mut f64,
+    delta_gauge: Option<&DeltaGaugeTerm>,
 ) -> Result<BodyOutcome> {
     let fixed_body = options.body_pin.fixed();
     let mut pairs = vec![Vec::new(); contributors.len()];
@@ -1790,23 +2068,32 @@ fn fit_body(
         .covariance()
         .precision()
         .map_err(|error| FitError::Hierarchy(format!("delta prior: {error}")))?;
-    let objective = build_body_objective(
+    let mut objective = build_body_objective(
         body,
         state_indices,
         realization_states,
         body_state,
         gauge,
         designated,
+        delta_free,
         options,
         include_recipe,
         fixed_body,
     )?;
+    for block in &mut objective.blocks {
+        let lower = response_lower(block, body, looks);
+        let state = &mut realization_states[block.state_index];
+        for (value, lower) in state.coefficients.iter_mut().zip(&lower) {
+            *value = value.max(*lower);
+        }
+        block.layout.response_lower = lower;
+    }
     if objective.blocks.is_empty() {
         return Ok(BodyOutcome {
             pairs,
             evaluations,
             decrement: Some(0.0),
-            exhausted: false,
+            status: BodyStatus::Complete,
             plateau: true,
         });
     }
@@ -1821,7 +2108,7 @@ fn fit_body(
             pairs,
             evaluations,
             decrement: None,
-            exhausted: true,
+            status: BodyStatus::WorkLimit,
             plateau: false,
         });
     }
@@ -1838,12 +2125,17 @@ fn fit_body(
         options,
         &precision,
         fixed_body,
+        delta_gauge,
     )?;
     evaluations += 1;
     if passes.iter().any(|pass| pass.infeasible) {
-        return Err(FitError::Hierarchy(
-            "body samples left the inverse domain".to_string(),
-        ));
+        return Ok(BodyOutcome {
+            pairs,
+            evaluations,
+            decrement: None,
+            status: BodyStatus::Infeasible,
+            plateau: false,
+        });
     }
     let mut cost: f64 = passes.iter().map(|pass| pass.cost).sum();
     let mut recent = vec![cost];
@@ -1899,6 +2191,7 @@ fn fit_body(
             options,
             &precision,
             fixed_body,
+            delta_gauge,
         )?;
         evaluations += 1;
         let trial_cost: f64 = trial_passes.iter().map(|pass| pass.cost).sum();
@@ -1959,8 +2252,129 @@ fn fit_body(
         pairs,
         evaluations,
         decrement,
-        exhausted,
+        status: if exhausted {
+            BodyStatus::WorkLimit
+        } else {
+            BodyStatus::Complete
+        },
         plateau,
+    })
+}
+
+struct RecipeStage {
+    decrement: Option<f64>,
+    exhausted: bool,
+    infeasible: bool,
+}
+
+fn larger_decrement(left: Option<f64>, right: Option<f64>) -> Option<f64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        _ => None,
+    }
+}
+
+/// Repeats the recipe-stage body blocks of every component until the recipe body certificate is
+/// stationary, for at most `max_sweeps` passes.
+#[allow(clippy::too_many_arguments)]
+fn fit_recipe_stage(
+    input: &HierInput,
+    state_indices: &[Vec<usize>],
+    groups: &[Vec<usize>],
+    gauges: &[ComponentGauge],
+    designated: &[bool],
+    realization_states: &mut [RealizationState],
+    body_states: &mut [BodyState],
+    looks: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    sigma: &[f64],
+    contributors: &[ContributorId],
+    options: &HierOptions,
+    remaining: &mut f64,
+    evaluations: &mut usize,
+) -> Result<RecipeStage> {
+    let mut decrement = None;
+    for sweep in 0..options.fit.max_sweeps.max(1) {
+        if crate::fit::fit_diag() {
+            eprintln!("hier recipe pass {sweep} components {}", groups.len());
+        }
+        let mut pass = Some(0.0);
+        for (component, members) in groups.iter().enumerate() {
+            let gauge = &gauges[component];
+            for index in members {
+                let delta_gauge =
+                    delta_gauge_term(&input.bodies, members, *index, body_states, gauge);
+                let outcome = fit_body(
+                    &input.bodies[*index],
+                    &state_indices[*index],
+                    realization_states,
+                    &mut body_states[*index],
+                    looks,
+                    firmware,
+                    gauge,
+                    designated[*index],
+                    !options.body_pin.fixed(),
+                    sigma,
+                    contributors,
+                    options,
+                    true,
+                    remaining,
+                    delta_gauge.as_ref(),
+                )?;
+                tracing::info!(
+                    component,
+                    body = input.bodies[*index].id.as_str(),
+                    stage = "recipe",
+                    status = ?outcome.status,
+                    evaluations = outcome.evaluations,
+                    "body block fitted"
+                );
+                *evaluations += outcome.evaluations;
+                match outcome.status {
+                    BodyStatus::WorkLimit => {
+                        return Ok(RecipeStage {
+                            decrement: pass,
+                            exhausted: true,
+                            infeasible: false,
+                        });
+                    }
+                    BodyStatus::Infeasible => {
+                        return Ok(RecipeStage {
+                            decrement: None,
+                            exhausted: false,
+                            infeasible: true,
+                        });
+                    }
+                    BodyStatus::Complete => {}
+                }
+                pass = larger_decrement(pass, outcome.decrement);
+            }
+        }
+        decrement = pass;
+        let report = certify_bodies(
+            input,
+            state_indices,
+            body_states,
+            realization_states,
+            looks,
+            firmware,
+            groups,
+            gauges,
+            designated,
+            sigma,
+            contributors,
+            options,
+            true,
+            remaining,
+        );
+        if report.certificate.is_certified_stationary() {
+            break;
+        }
+    }
+    Ok(RecipeStage {
+        decrement,
+        exhausted: false,
+        infeasible: false,
     })
 }
 
@@ -1983,11 +2397,16 @@ fn body_floors(
     objective: &BodyObjective,
     precision: &[[f64; 6]; 6],
     options: &HierOptions,
+    gauge: Option<&DeltaGaugeTerm>,
 ) -> (Vec<f64>, Vec<Vec<f64>>) {
     let s = objective.shared_total;
     let mut shared = vec![0.0_f64; s];
     if s >= 6 {
-        let delta = delta_floor(precision);
+        let mut delta = delta_floor(precision);
+        if let Some(gauge) = gauge {
+            let weight = gauge.weights[gauge.body];
+            delta += gauge.precision * weight * weight;
+        }
         for value in &mut shared[..6] {
             *value = delta;
         }
@@ -2393,6 +2812,10 @@ fn certify_bodies(
             &mut body_state,
             gauge,
             designated[body_index],
+            groups
+                .iter()
+                .find(|members| members.contains(&body_index))
+                .is_some_and(|members| members.len() > 1),
             options,
             include_recipe,
             fixed_body,
@@ -2425,6 +2848,13 @@ fn certify_bodies(
             continue;
         }
         *remaining -= objective.sample_cost;
+        let delta_gauge = delta_gauge_term(
+            &input.bodies,
+            &groups[component],
+            body_index,
+            body_states,
+            gauge,
+        );
         let layouts: Vec<BodyLayout> = objective
             .blocks
             .iter()
@@ -2442,6 +2872,7 @@ fn certify_bodies(
             options,
             &precision,
             fixed_body,
+            delta_gauge.as_ref(),
         ) {
             Ok(passes) => passes,
             Err(_) => {
@@ -2467,7 +2898,8 @@ fn certify_bodies(
             });
             continue;
         }
-        let (floors_shared, floors_local) = body_floors(&objective, &precision, options);
+        let (floors_shared, floors_local) =
+            body_floors(&objective, &precision, options, delta_gauge.as_ref());
         reports.push(certify_body_pass(
             &passes,
             &layouts,
@@ -2488,113 +2920,364 @@ fn certify_bodies(
     combine_body_certificates(reports)
 }
 
-/// Recertify every family against the finalized body, firmware and gauge state.
 #[allow(clippy::too_many_arguments)]
-fn certify_families(
+fn diag_body_cost(
     input: &HierInput,
     state_indices: &[Vec<usize>],
     body_states: &[BodyState],
     realization_states: &[RealizationState],
+    looks: &BTreeMap<LookId, Look>,
     firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     groups: &[Vec<usize>],
     gauges: &[ComponentGauge],
+    designated: &[bool],
     sigma: &[f64],
     contributors: &[ContributorId],
-    family_theta: &BTreeMap<LookId, Vec<f64>>,
-    family_lambdas: &BTreeMap<LookId, StageLambdas>,
-    family_results: &BTreeMap<LookId, fit::LookOnlyResult>,
     options: &HierOptions,
-    evaluations: &mut usize,
-    remaining: &mut f64,
-) -> Result<BTreeMap<LookId, StationarityReport>> {
-    let mut reports = BTreeMap::new();
-    for family in &input.families {
-        let family_id = &family.target.family;
-        let Some(result) = family_results.get(family_id) else {
+) -> f64 {
+    let mut cost = 0.0;
+    for (body_index, body) in input.bodies.iter().enumerate() {
+        let Some(component) = groups
+            .iter()
+            .position(|members| members.contains(&body_index))
+        else {
             continue;
         };
-        let designated_body = family_designated(&input.bodies, groups, gauges, family_id);
-        let pool = family_pool(
-            family_id,
-            None,
-            &input.bodies,
-            state_indices,
-            body_states,
-            realization_states,
-            false,
-            designated_body.as_deref(),
-            firmware,
-        );
-        if pool.images.is_empty() {
+        let mut states = realization_states.to_vec();
+        let mut body_state = body_states[body_index].clone();
+        let Ok(precision) = body.transform.covariance().precision() else {
             continue;
+        };
+        let Ok(objective) = build_body_objective(
+            body,
+            &state_indices[body_index],
+            &mut states,
+            &mut body_state,
+            &gauges[component],
+            designated[body_index],
+            groups[component].len() > 1,
+            options,
+            false,
+            options.body_pin.fixed(),
+        ) else {
+            continue;
+        };
+        let Ok(passes) = body_pass_objective(
+            &objective,
+            body,
+            &body_state,
+            |index| &states[index],
+            looks,
+            firmware,
+            sigma,
+            contributors,
+            options,
+            &precision,
+            options.body_pin.fixed(),
+            None,
+        ) else {
+            continue;
+        };
+        cost += passes.iter().map(|pass| pass.cost).sum::<f64>();
+    }
+    cost
+}
+
+/// One shifted state: body cost at the re-solved Look, the Look objective, its sample term,
+/// the body cost at the baseline Look, the solved Look and its theta.
+#[allow(clippy::too_many_arguments)]
+struct ShiftState {
+    body_cost: f64,
+    look_cost: f64,
+    sample: f64,
+    fixed_look_body: f64,
+    /// Look objective and sample term at the shifted pool with the baseline Look.
+    fixed_look_cost: f64,
+    fixed_look_sample: f64,
+    look: Look,
+    theta: Vec<f64>,
+    lambdas: StageLambdas,
+    final_state: Option<FinalStageState>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diag_shift_state(
+    input: &HierInput,
+    state_indices: &[Vec<usize>],
+    body_states: &[BodyState],
+    realization_states: &[RealizationState],
+    look_map: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    groups: &[Vec<usize>],
+    gauges: &[ComponentGauge],
+    designated: &[bool],
+    sigma: &[f64],
+    contributors: &[ContributorId],
+    options: &HierOptions,
+    family: &FamilyData,
+    warm: &Look,
+    theta: Option<&[f64]>,
+    lambdas: StageLambdas,
+    final_state: Option<FinalStageState>,
+    shift: f64,
+) -> Option<ShiftState> {
+    let family_id = &family.target.family;
+    let designated_body = family_designated(&input.bodies, groups, gauges, family_id);
+    let mut shifted = realization_states.to_vec();
+    for (body_index, body) in input.bodies.iter().enumerate() {
+        for (realization_index, realization) in body.realizations.iter().enumerate() {
+            let state_index = state_indices[body_index][realization_index];
+            for (image_index, tag) in realization.images.iter().enumerate() {
+                if tag.image.intent == ImageIntent::Native {
+                    shifted[state_index].nuisances[image_index][0] += shift;
+                }
+            }
         }
+    }
+    let pool = family_pool(
+        family_id,
+        None,
+        &input.bodies,
+        state_indices,
+        body_states,
+        &shifted,
+        false,
+        false,
+        designated_body.as_deref(),
+        firmware,
+    );
+    if pool.images.is_empty() {
+        return None;
+    }
+    let clip_k = pool.nominal_clip.unwrap_or(0.03);
+    let scales = sigma_pairs(contributors, sigma);
+    let nuisances = pool_nuisances(&pool, &shifted);
+    let mut budget = f64::INFINITY;
+    let solved = fit::run_look_only_rows(
+        &pool.images,
+        &options.fit,
+        Some(warm),
+        clip_k,
+        &pool.rows,
+        family.previous_support.as_ref(),
+        theta,
+        Some(&nuisances),
+        Some(lambdas),
+        final_state,
+        false,
+        &scales,
+        &mut budget,
+        fit::ProbeRequest::Compute,
+    )
+    .ok()?;
+    let mut shifted_looks = look_map.clone();
+    shifted_looks.insert(family_id.clone(), solved.look.clone());
+    let body_cost = diag_body_cost(
+        input,
+        state_indices,
+        body_states,
+        &shifted,
+        &shifted_looks,
+        firmware,
+        groups,
+        gauges,
+        designated,
+        sigma,
+        contributors,
+        options,
+    );
+    let fixed_look_body = diag_body_cost(
+        input,
+        state_indices,
+        body_states,
+        &shifted,
+        look_map,
+        firmware,
+        groups,
+        gauges,
+        designated,
+        sigma,
+        contributors,
+        options,
+    );
+    let (look_cost, sample) = fit::diag_look_cost(
+        &pool.images,
+        &options.fit,
+        Some(&solved.look),
+        clip_k,
+        &pool.rows,
+        Some(&solved.theta),
+        Some(&nuisances),
+        solved.lambdas,
+        &scales,
+    )
+    .ok()?;
+    let (fixed_look_cost, fixed_look_sample) = fit::diag_look_cost(
+        &pool.images,
+        &options.fit,
+        Some(warm),
+        clip_k,
+        &pool.rows,
+        theta,
+        Some(&nuisances),
+        lambdas,
+        &scales,
+    )
+    .ok()?;
+    Some(ShiftState {
+        body_cost,
+        look_cost,
+        sample,
+        fixed_look_body,
+        fixed_look_cost,
+        fixed_look_sample,
+        look: solved.look,
+        theta: solved.theta,
+        lambdas: solved.lambdas,
+        final_state: solved.final_state,
+    })
+}
+
+/// Shift every native image's exposure nuisance, re-solve the Look with the body held,
+/// and report the total objective at each state.
+#[allow(clippy::too_many_arguments)]
+fn diag_exposure_shift(
+    input: &HierInput,
+    state_indices: &[Vec<usize>],
+    body_states: &[BodyState],
+    realization_states: &[RealizationState],
+    look_map: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    groups: &[Vec<usize>],
+    gauges: &[ComponentGauge],
+    designated: &[bool],
+    sigma: &[f64],
+    contributors: &[ContributorId],
+    options: &HierOptions,
+    family_theta: &BTreeMap<LookId, Vec<f64>>,
+    family_lambdas: &BTreeMap<LookId, StageLambdas>,
+    family_final_state: &BTreeMap<LookId, FinalStageState>,
+) {
+    for family in &input.families {
+        let family_id = &family.target.family;
+        let Some(warm) = look_map.get(family_id) else {
+            continue;
+        };
         let theta = family_theta.get(family_id).map(Vec::as_slice);
         let lambdas = family_lambdas
             .get(family_id)
             .copied()
             .unwrap_or(options.fit.initial_lambdas);
-        let report = match fit::certify_look_rows(
-            &pool.images,
-            &options.fit,
-            Some(&result.look),
-            pool.nominal_clip.unwrap_or(0.03),
-            &pool.rows,
+        let final_state = family_final_state.get(family_id).copied();
+        let report = |label: &str, shift: f64, state: &ShiftState| {
+            eprintln!(
+                "hier shift {label} {shift:+.3} family {family_id} total {:.12e} body {:.12e} look {:.12e} sample {:.12e} fixed_look_total {:.12e} fixed_look_body {:.12e} fixed_look_look {:.12e} fixed_look_sample {:.12e}",
+                state.body_cost + state.look_cost - state.sample,
+                state.body_cost,
+                state.look_cost,
+                state.sample,
+                state.fixed_look_body + state.fixed_look_cost - state.fixed_look_sample,
+                state.fixed_look_body,
+                state.fixed_look_cost,
+                state.fixed_look_sample
+            );
+        };
+        let Some(base) = diag_shift_state(
+            input,
+            state_indices,
+            body_states,
+            realization_states,
+            look_map,
+            firmware,
+            groups,
+            gauges,
+            designated,
+            sigma,
+            contributors,
+            options,
+            family,
+            warm,
             theta,
             lambdas,
-            &sigma_pairs(contributors, sigma),
-            evaluations,
-            remaining,
-        ) {
-            Ok(report) => report,
-            Err(_) => StationarityReport {
-                origin: CertificateOrigin::PostFitRecertification,
-                certificate: StationarityCertificate::Unresolved {
-                    termination: CertificateTermination::InvalidObjective,
-                },
-                work: None,
-                bounds: None,
-            },
+            final_state,
+            0.0,
+        ) else {
+            continue;
         };
-        reports.insert(family_id.clone(), report);
-    }
-    Ok(reports)
-}
-
-fn certified_reports(
-    reports: &BTreeMap<LookId, StationarityReport>,
-) -> (Option<StationarityReport>, bool) {
-    let certificate = reports
-        .values()
-        .copied()
-        .find(|report| !report.certificate.is_certified_stationary())
-        .or_else(|| reports.values().next().copied());
-    let certified = !reports.is_empty()
-        && reports
-            .values()
-            .all(|report| report.certificate.is_certified_stationary());
-    (certificate, certified)
-}
-
-fn apply_component_gauges(
-    body_states: &mut [BodyState],
-    groups: &[Vec<usize>],
-    gauges: &[ComponentGauge],
-    bodies: &[BodyData],
-    include_recipe: bool,
-    recenter_delta: bool,
-) {
-    for (component, members) in groups.iter().enumerate() {
-        let gauge = &gauges[component];
-        for index in members {
-            let designated = bodies[*index].id.as_str() == gauge.designated.as_str();
-            enforce_body_gauge(&mut body_states[*index], gauge, designated);
+        report("baseline", 0.0, &base);
+        let baseline_total = base.body_cost + base.look_cost - base.sample;
+        let baseline_fixed_total =
+            base.fixed_look_body + base.fixed_look_cost - base.fixed_look_sample;
+        let mut last: Option<(f64, ShiftState)> = None;
+        for shift in [0.02_f64, 0.05, 0.1, -0.02, -0.05, -0.1] {
+            let Some(state) = diag_shift_state(
+                input,
+                state_indices,
+                body_states,
+                realization_states,
+                look_map,
+                firmware,
+                groups,
+                gauges,
+                designated,
+                sigma,
+                contributors,
+                options,
+                family,
+                warm,
+                theta,
+                lambdas,
+                final_state,
+                shift,
+            ) else {
+                continue;
+            };
+            report("warm-from-baseline", shift, &state);
+            eprintln!(
+                "hier shift slope {shift:+.3} envelope_slope {:.6e} fixed_look_slope {:.6e}",
+                (state.body_cost + state.look_cost - state.sample - baseline_total) / shift,
+                (state.fixed_look_body + state.fixed_look_cost
+                    - state.fixed_look_sample
+                    - baseline_fixed_total)
+                    / shift
+            );
+            if shift < -0.09 {
+                last = Some((shift, state));
+            }
         }
-        if recenter_delta && !gauge.anchored_delta {
-            apply_component_gauge(body_states, members, bodies, include_recipe);
+        if let Some((_, state)) = last {
+            let Some(returned) = diag_shift_state(
+                input,
+                state_indices,
+                body_states,
+                realization_states,
+                look_map,
+                firmware,
+                groups,
+                gauges,
+                designated,
+                sigma,
+                contributors,
+                options,
+                family,
+                &state.look,
+                Some(&state.theta),
+                state.lambdas,
+                state.final_state,
+                0.0,
+            ) else {
+                continue;
+            };
+            report("return-to-zero", 0.0, &returned);
+            eprintln!(
+                "hier shift return-to-zero delta_from_baseline {:.12e}",
+                returned.body_cost + returned.look_cost - returned.sample - baseline_total
+            );
         }
     }
 }
 
+#[cfg(test)]
 fn apply_delta_gauge(states: &mut [BodyState], active: &[Vec<usize>]) {
     let total: f64 = active.iter().map(|indices| indices.len() as f64).sum();
     if total <= 0.0 {
@@ -2618,6 +3301,7 @@ fn apply_delta_gauge(states: &mut [BodyState], active: &[Vec<usize>]) {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn apply_component_gauge(
     body_states: &mut [BodyState],
@@ -2647,7 +3331,133 @@ fn apply_component_gauge(
     }
 }
 
-fn update_sigma(sigma: &mut [f64], pairs: &[Vec<(f64, f64)>], options: &FitOptions) {
+/// Everything a trial rebuilds before it can evaluate the rows a later block sees.
+struct TrialContext<'a> {
+    input: &'a HierInput,
+    state_indices: &'a [Vec<usize>],
+    realization_states: &'a [RealizationState],
+    groups: &'a [Vec<usize>],
+    gauges: &'a [ComponentGauge],
+    firmware: &'a BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    look_map: &'a BTreeMap<LookId, Look>,
+    contributors: &'a [ContributorId],
+    sigma: &'a [f64],
+    stage: FitStage,
+    options: &'a HierOptions,
+}
+
+/// Sample work and pass count charged by a trial.
+struct TrialWork<'a> {
+    remaining: &'a mut f64,
+    evaluations: &'a mut usize,
+}
+
+impl TrialContext<'_> {
+    /// Whether the current stage's rows stay inside the evaluator domain.
+    fn states_feasible(
+        &self,
+        candidate: &[BodyState],
+        members: &[usize],
+        work: &mut TrialWork<'_>,
+    ) -> Result<bool> {
+        for family in &self.input.families {
+            let family_id = &family.target.family;
+            let Some(look) = self.look_map.get(family_id) else {
+                continue;
+            };
+            if !members.iter().any(|index| {
+                self.input.bodies[*index]
+                    .realizations
+                    .iter()
+                    .any(|realization| {
+                        &realization.target.family == family_id
+                            && (self.stage == FitStage::Published
+                                || realization
+                                    .images
+                                    .iter()
+                                    .any(|tag| tag.image.intent == ImageIntent::Native))
+                    })
+            }) {
+                continue;
+            }
+            let designated_body =
+                family_designated(&self.input.bodies, self.groups, self.gauges, family_id);
+            let pool = family_pool(
+                family_id,
+                None,
+                &self.input.bodies,
+                self.state_indices,
+                candidate,
+                self.realization_states,
+                self.stage == FitStage::Published,
+                true,
+                designated_body.as_deref(),
+                self.firmware,
+            );
+            if pool.images.is_empty() {
+                continue;
+            }
+            let feasible = fit::look_rows_feasible(
+                &pool.images,
+                &pool.rows,
+                pool.nominal_clip.unwrap_or(0.03),
+                look,
+                &self.options.fit,
+                &sigma_pairs(self.contributors, self.sigma),
+                work.remaining,
+                work.evaluations,
+            )?;
+            if !feasible {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Apply every component's designated pin, all or nothing.
+    fn apply_pins(&self, body_states: &mut [BodyState], work: &mut TrialWork<'_>) -> Result<bool> {
+        let mut candidate = body_states.to_vec();
+        let mut changed = false;
+        for (component, members) in self.groups.iter().enumerate() {
+            let gauge = &self.gauges[component];
+            for index in members {
+                let designated = self.input.bodies[*index].id.as_str() == gauge.designated.as_str();
+                changed |= enforce_body_gauge(&mut candidate[*index], gauge, designated);
+            }
+        }
+        if !changed {
+            return Ok(true);
+        }
+        for members in self.groups {
+            if !self.states_feasible(&candidate, members, work)? {
+                return Ok(false);
+            }
+        }
+        body_states.clone_from_slice(&candidate);
+        Ok(true)
+    }
+
+    /// Apply one component's delta recentre, all or nothing.
+    #[cfg(test)]
+    fn apply_recentre(
+        &self,
+        body_states: &mut [BodyState],
+        component: usize,
+        include_recipe: bool,
+        work: &mut TrialWork<'_>,
+    ) -> Result<bool> {
+        let members = &self.groups[component];
+        let mut candidate = body_states.to_vec();
+        apply_component_gauge(&mut candidate, members, &self.input.bodies, include_recipe);
+        if !self.states_feasible(&candidate, members, work)? {
+            return Ok(false);
+        }
+        body_states.clone_from_slice(&candidate);
+        Ok(true)
+    }
+}
+
+fn update_sigma(sigma: &mut [f64], pairs: &[Vec<SigmaSample>], options: &FitOptions) {
     let (a, b) = options.sigma_prior;
     let nu = options.nu;
     for (index, list) in pairs.iter().enumerate() {
@@ -2658,11 +3468,9 @@ fn update_sigma(sigma: &mut [f64], pairs: &[Vec<(f64, f64)>], options: &FitOptio
         let mut high = 6.0_f64;
         for _ in 0..48 {
             let mid = 0.5 * (low + high);
-            let variance = libm::exp(2.0 * mid);
             let mut derivative = 2.0 * a - 2.0 * b * libm::exp(-2.0 * mid);
-            for (weight, squared) in list {
-                let u = squared / (nu * variance);
-                derivative += weight * (3.0 - (nu + 3.0) * u / (1.0 + u));
+            for sample in list {
+                derivative += sample.d_log_sigma(mid, nu);
             }
             if derivative > 0.0 {
                 high = mid;
@@ -2709,10 +3517,12 @@ pub fn firmware_images(
         ));
     };
     let layout = problem.layout.clone();
-    let slopes = tone_slopes(look);
     let mut per_image: Vec<Vec<crate::epoch::SampleProjection>> = vec![Vec::new(); images.len()];
     let mut jac = Jac::default();
     for sample in &problem.samples {
+        if sample.observation.censored() {
+            continue;
+        }
         let index = sample.image as usize;
         let nuisance = nuisances[index];
         let context = ImageCtx {
@@ -2731,8 +3541,6 @@ pub fn firmware_images(
             &ColumnMap::default(),
             sample.rgb,
             clips[index],
-            1.0,
-            &slopes,
             &[],
             &sample.target,
             &mut jac,
@@ -2759,12 +3567,12 @@ pub fn firmware_images(
         });
     }
     let groups = firmware_groups(firmware);
-    Ok(images
-        .iter()
+    Ok(per_image
+        .into_iter()
         .enumerate()
-        .map(|(index, _)| crate::epoch::ImageProjection {
+        .map(|(index, samples)| crate::epoch::ImageProjection {
             group: groups[&firmware[index]],
-            samples: per_image[index].clone(),
+            samples,
         })
         .collect())
 }
@@ -2782,12 +3590,11 @@ fn firmware_groups(firmware: &[FirmwareId]) -> BTreeMap<FirmwareId, u32> {
 /// Firmware basis at every v1 probe, for the predicted-difference effect gate.
 pub fn firmware_probe_basis(look: &Look) -> Vec<[[f64; 3]; FIRMWARE_PARAMETERS]> {
     let layout = Layout::with_response(1, 0, 1, 0);
-    let slopes = tone_slopes(look);
     let probes = looklab_model::probes::v1();
     let mut jac = Jac::default();
     let mut out = Vec::with_capacity(probes.probes.len());
     for probe in &probes.probes {
-        let _ = crate::predict::evaluate_probe(look, &layout, probe.xyz, &slopes, &mut jac);
+        let _ = crate::predict::evaluate_probe(look, &layout, probe.xyz, &mut jac);
         let mut basis = [[0.0_f64; 3]; FIRMWARE_PARAMETERS];
         for (column, derivative) in jac.cols.iter().zip(jac.derivs.iter()) {
             let column = *column as usize;
@@ -2806,6 +3613,32 @@ pub fn firmware_probe_basis(look: &Look) -> Vec<[[f64; 3]; FIRMWARE_PARAMETERS]>
     out
 }
 
+fn pool_nuisances(pool: &FamilyPool<'_>, realization_states: &[RealizationState]) -> Vec<[f64; 3]> {
+    pool.origins
+        .iter()
+        .map(|(state_index, image_index, xi)| {
+            let nuisance = realization_states[*state_index].nuisances[*image_index];
+            [xi + nuisance[0], nuisance[1], nuisance[2]]
+        })
+        .collect()
+}
+
+fn apply_family_theta(
+    theta: &[f64],
+    layout: &Layout,
+    origins: &[(usize, usize, f64)],
+    realization_states: &mut [RealizationState],
+) {
+    for (index, (state_index, image_index, xi)) in origins.iter().enumerate() {
+        let range = layout.image(index);
+        realization_states[*state_index].nuisances[*image_index] = [
+            theta[range.start] - xi,
+            theta[range.start + 1],
+            theta[range.start + 2],
+        ];
+    }
+}
+
 struct FamilyPool<'a> {
     images: Vec<FitImage>,
     rows: Vec<RowModel<'a>>,
@@ -2813,6 +3646,8 @@ struct FamilyPool<'a> {
     groups: Vec<BodyGroup>,
     firmware: Vec<FirmwareId>,
     nominal_clip: Option<f64>,
+    /// `(realization state index, image index within the realization, body mode offset)` per pool image.
+    origins: Vec<(usize, usize, f64)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2824,6 +3659,7 @@ fn family_pool<'a>(
     body_states: &[BodyState],
     realization_states: &'a [RealizationState],
     include_recipe: bool,
+    bake_nuisances: bool,
     designated: Option<&str>,
     firmware_offsets: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
 ) -> FamilyPool<'a> {
@@ -2832,6 +3668,7 @@ fn family_pool<'a>(
     let mut clips = Vec::new();
     let mut groups = Vec::new();
     let mut firmware = Vec::new();
+    let mut origins = Vec::new();
     let mut nominal_clip = None;
     let mut group = 0usize;
     for (body_index, body) in bodies.iter().enumerate() {
@@ -2855,26 +3692,32 @@ fn family_pool<'a>(
                 }
                 let omega = body_state.omega(tag.wb_mode);
                 let nuisance = state.nuisances[index];
-                let gain = Mat3::diag([
-                    libm::exp(omega[0] + nuisance[1]),
-                    1.0,
-                    libm::exp(omega[1] + nuisance[2]),
-                ]);
-                let mut image = tag.image.clone();
-                if let Some(weights) = image.stage_weights.look() {
-                    image.trust_weight = weights.trust_weight;
-                    image.sample_trust = weights.sample_trust.clone();
-                }
+                let (wb_r, wb_b, exposure) = if bake_nuisances {
+                    (
+                        omega[0] + nuisance[1],
+                        omega[1] + nuisance[2],
+                        body_state.xi(tag.image.exposure_mode) + nuisance[0].clamp(-8.0, 8.0),
+                    )
+                } else {
+                    (
+                        omega[0],
+                        omega[1],
+                        body_state.xi(tag.image.exposure_mode)
+                            + tag.image.exposure_hint.clamp(-8.0, 8.0),
+                    )
+                };
+                let gain = Mat3::diag([libm::exp(wb_r), 1.0, libm::exp(wb_b)]);
+                let mut image = tag.image.with_weights(tag.image.stage_weights.look());
                 image.transform = tag
                     .image
                     .transform
                     .mul(&body_state.delta.transform())
                     .mul(&gain);
-                image.exposure_hint =
-                    body_state.xi(image.exposure_mode) + nuisance[0].clamp(-8.0, 8.0);
+                image.exposure_hint = exposure;
                 image.exposure_mode = ExposureModeId(0);
                 indices.push(images.len());
                 images.push(image);
+                origins.push((state_index, index, body_state.xi(tag.image.exposure_mode)));
                 rows.push(RowModel {
                     group,
                     model: state.response.as_ref(),
@@ -2915,13 +3758,316 @@ fn family_pool<'a>(
         groups,
         firmware,
         nominal_clip,
+        origins,
     }
+}
+
+/// Whether the initial evaluation uses supplied solver state.
+fn has_warm_start(input: &HierInput, options: &HierOptions) -> bool {
+    options.resume.is_some()
+        || input.bodies.iter().any(|body| {
+            body.warm.is_some()
+                || body
+                    .realizations
+                    .iter()
+                    .any(|realization| realization.warm.is_some())
+        })
+}
+
+/// Read-only state of one per-family stage. A family's solve reads and its result writes only
+/// that family's realizations and firmware keys, so the solves of one stage are independent.
+struct FamilyStage<'a> {
+    input: &'a HierInput,
+    state_indices: &'a [Vec<usize>],
+    groups: &'a [Vec<usize>],
+    gauges: &'a [ComponentGauge],
+    body_states: &'a [BodyState],
+    realization_states: &'a [RealizationState],
+    firmware: &'a BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    contributors: &'a [ContributorId],
+    sigma: &'a [f64],
+    options: &'a HierOptions,
+}
+
+/// A conditional Look solve, before it is written back.
+struct FamilySolve {
+    result: fit::LookOnlyResult,
+    layout: Layout,
+    origins: Vec<(usize, usize, f64)>,
+    deferred: Option<fit::DeferredProbes>,
+}
+
+/// Feasible firmware offsets of one family, before they are written back.
+#[derive(Default)]
+struct FirmwareEstimate {
+    accepted: Vec<(FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS])>,
+    evaluations: usize,
+}
+
+enum ProbeBinding {
+    /// No fitted result or no native images.
+    Skipped,
+    Unbound,
+    Bound {
+        probes: ProbeUncertainty,
+        density: Density,
+        output_space: RgbSpace,
+        held_out: Result<HeldOutEvidence>,
+    },
+}
+
+impl<'a> FamilyStage<'a> {
+    fn pool(&self, family: &LookId, bake_nuisances: bool) -> FamilyPool<'a> {
+        let designated = family_designated(&self.input.bodies, self.groups, self.gauges, family);
+        family_pool(
+            family,
+            None,
+            &self.input.bodies,
+            self.state_indices,
+            self.body_states,
+            self.realization_states,
+            false,
+            bake_nuisances,
+            designated.as_deref(),
+            self.firmware,
+        )
+    }
+
+    /// `None` when the family has no native images.
+    fn solve_look(
+        &self,
+        family: &FamilyData,
+        initial: Option<&Look>,
+        theta: Option<&[f64]>,
+        lambdas: Option<StageLambdas>,
+        radius: Option<FinalStageState>,
+        remaining: &mut f64,
+    ) -> Result<Option<FamilySolve>> {
+        let pool = self.pool(&family.target.family, false);
+        if pool.images.is_empty() {
+            return Ok(None);
+        }
+        let nuisances = pool_nuisances(&pool, self.realization_states);
+        let scales = sigma_pairs(self.contributors, self.sigma);
+        let problem = Problem::new_with_rows(&pool.images, &pool.rows, &self.options.fit)?;
+        let layout = problem.layout.clone();
+        drop(problem);
+        let mut deferred = None;
+        let result = fit::run_look_only_rows(
+            &pool.images,
+            &self.options.fit,
+            initial,
+            pool.nominal_clip.unwrap_or(0.03),
+            &pool.rows,
+            family.previous_support.as_ref(),
+            theta,
+            Some(&nuisances),
+            lambdas,
+            radius,
+            true,
+            &scales,
+            remaining,
+            fit::ProbeRequest::Defer(&mut deferred),
+        )?;
+        Ok(Some(FamilySolve {
+            result,
+            layout,
+            origins: pool.origins,
+            deferred,
+        }))
+    }
+
+    fn estimate_firmware(
+        &self,
+        family: &LookId,
+        look: &Look,
+        remaining: &mut f64,
+    ) -> Result<FirmwareEstimate> {
+        let mut estimate = FirmwareEstimate::default();
+        let pool = self.pool(family, true);
+        if pool.images.is_empty() {
+            return Ok(estimate);
+        }
+        let offsets = estimate_firmware(
+            look,
+            &pool.images,
+            &pool.rows,
+            &pool.firmware,
+            &pool.clips,
+            self.sigma,
+            self.contributors,
+            &self.options.fit,
+            self.options.firmware_prior_sd,
+            remaining,
+        )?;
+        for (id, offset) in offsets {
+            let key = FamilyFirmwareId {
+                family: family.clone(),
+                firmware: id,
+            };
+            let previous = self.firmware.get(&key).copied().unwrap_or([0.0; 2]);
+            if offset == previous {
+                continue;
+            }
+            let feasible = firmware_offset_feasible(
+                look,
+                &pool.images,
+                &pool.rows,
+                &pool.firmware,
+                &key.firmware,
+                offset,
+                pool.nominal_clip.unwrap_or(0.03),
+                &self.options.fit,
+                &sigma_pairs(self.contributors, self.sigma),
+                remaining,
+                &mut estimate.evaluations,
+            )?;
+            if feasible {
+                estimate.accepted.push((key, offset));
+            }
+        }
+        Ok(estimate)
+    }
+
+    fn bind_probes(
+        &self,
+        family: &FamilyData,
+        result: &fit::LookOnlyResult,
+        theta: Option<&[f64]>,
+        lambdas: Option<StageLambdas>,
+    ) -> ProbeBinding {
+        let pool = self.pool(&family.target.family, false);
+        if pool.images.is_empty() {
+            return ProbeBinding::Skipped;
+        }
+        tracing::info!(images = pool.images.len(), "family probe binding started");
+        let options = &self.options.fit;
+        let Ok(problem) = Problem::new_with_rows(&pool.images, &pool.rows, options) else {
+            return ProbeBinding::Unbound;
+        };
+        let nuisances = pool_nuisances(&pool, self.realization_states);
+        let lambdas = lambdas.unwrap_or(options.initial_lambdas);
+        let Ok(params) = fit::seed_look_only_params(
+            &problem,
+            options,
+            Some(&result.look),
+            pool.nominal_clip.unwrap_or(0.03),
+            &pool.rows,
+            theta,
+            Some(&nuisances),
+            &sigma_pairs(self.contributors, self.sigma),
+        ) else {
+            return ProbeBinding::Unbound;
+        };
+        let Ok((mut probes, density, output_space)) = fit::look_only_probes(
+            &problem,
+            &params,
+            &lambdas,
+            family.previous_support.as_ref(),
+            options,
+        ) else {
+            return ProbeBinding::Unbound;
+        };
+        // The look-only parent fit is complete; its sample/hessian
+        // working set is not an input to the held-out refits.
+        drop(problem);
+        drop(params);
+        drop(nuisances);
+        let held_out = apply_family_model_error(
+            &mut probes,
+            &pool,
+            &result.look,
+            &density,
+            output_space,
+            options,
+            result.clip_k,
+            family.previous_support.as_ref(),
+        );
+        ProbeBinding::Bound {
+            probes,
+            density,
+            output_space,
+            held_out,
+        }
+    }
+}
+
+/// Held-out model-error evidence behind one family's published probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HeldOutEvidence {
+    Applied,
+    /// No held-out model-error term is attached to the probes.
+    Unavailable,
+    /// A held-out refit did not converge; every support cause is cleared.
+    RefitNotConverged,
+}
+
+/// Adds the held-out model-error term and its evidence cause to a family's probes
+/// (docs/02 §5). Missing or failed held-out evidence publishes all-unsupported.
+#[allow(clippy::too_many_arguments)]
+fn apply_family_model_error(
+    probes: &mut ProbeUncertainty,
+    pool: &FamilyPool<'_>,
+    look: &Look,
+    density: &Density,
+    space: RgbSpace,
+    options: &FitOptions,
+    clip_k: f64,
+    previous: Option<&PreviousSupport>,
+) -> Result<HeldOutEvidence> {
+    // The family fit is look-only, so the held-out refits carry no shared response model.
+    match crate::model_error::estimate_model_error(
+        &pool.images,
+        &pool.groups,
+        None,
+        options,
+        clip_k,
+    ) {
+        Ok(field) => {
+            crate::model_error::apply_model_error(
+                probes, &field, look, density, space, options, clip_k, previous,
+            );
+            tracing::info!(outcome = "applied", "family model error");
+            Ok(HeldOutEvidence::Applied)
+        }
+        Err(FitError::NoModelErrorEvidence) => {
+            clear_published_support(probes);
+            tracing::info!(outcome = "no-evidence", "family model error");
+            Ok(HeldOutEvidence::Unavailable)
+        }
+        Err(FitError::HeldOutRefitNotConverged) => {
+            for probe in &mut probes.probes {
+                probe.supported_sigma = false;
+                probe.supported_density = false;
+                probe.supported_clusters = false;
+                probe.supported_bias = false;
+            }
+            clear_published_support(probes);
+            tracing::info!(outcome = "refit-not-converged", "family model error");
+            Ok(HeldOutEvidence::RefitNotConverged)
+        }
+        Err(error) => {
+            clear_published_support(probes);
+            tracing::info!(outcome = "error", %error, "family model error");
+            Err(error)
+        }
+    }
+}
+
+/// A mask that did not pass the estimator never publishes support.
+fn clear_published_support(probes: &mut ProbeUncertainty) {
+    for probe in &mut probes.probes {
+        probe.supported_evidence = false;
+        probe.supported = false;
+    }
+    probes.supported_fraction = 0.0;
 }
 
 #[allow(clippy::too_many_arguments)]
 fn estimate_firmware(
     base_look: &Look,
     pool: &[FitImage],
+    rows: &[RowModel<'_>],
     firmware: &[FirmwareId],
     clips: &[f64],
     sigma: &[f64],
@@ -2933,7 +4079,9 @@ fn estimate_firmware(
     if pool.is_empty() {
         return Ok(Vec::new());
     }
-    let Ok(problem) = Problem::new_with(pool, None, options) else {
+    // The estimator reads the same retained rows as the conditional Look solve. Eligibility
+    // uses the authoritative transform and hint, not the body-modified pool state.
+    let Ok(problem) = Problem::new_with_rows(pool, rows, options) else {
         return Ok(Vec::new());
     };
     let samples = problem.samples.len() as f64;
@@ -2942,11 +4090,20 @@ fn estimate_firmware(
     }
     *remaining -= samples;
     let layout = problem.layout.clone();
-    let slopes = tone_slopes(base_look);
+    // The estimate is a step from the kept per-image offset, so linearise there.
+    let shifted: Vec<Look> = problem
+        .firmware
+        .iter()
+        .map(|offset| firmware_look(base_look, *offset))
+        .collect();
     let mut blocks: BTreeMap<FirmwareId, ([[f64; 2]; 2], [f64; 2])> = BTreeMap::new();
+    let mut current_offsets: BTreeMap<FirmwareId, [f64; FIRMWARE_PARAMETERS]> = BTreeMap::new();
     let mut jac = Jac::default();
     for sample in &problem.samples {
         let index = sample.image as usize;
+        current_offsets
+            .entry(firmware[index].clone())
+            .or_insert(problem.firmware[index]);
         let context = ImageCtx {
             transform: pool[index].transform,
             a0: pool[index].transform,
@@ -2957,27 +4114,48 @@ fn estimate_firmware(
             tone_clamp: [crate::predict::ToneClamp::Interior; TONE_COEFS],
         };
         let columns = ColumnMap::default();
-        let evaluated = evaluate_sample(
-            base_look,
+        let mut evaluated = evaluate_sample(
+            &shifted[index],
             &layout,
             &context,
             &columns,
             sample.rgb,
             clips[index],
-            1.0,
-            &slopes,
             &[],
             &sample.target,
             &mut jac,
         );
         require_feasible_projection(&evaluated, "firmware estimate")?;
-        let residual = evaluated.residual;
-        let squared =
-            residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2];
         let contributor = contributor_index(contributors, pool[index].contributor);
-        let variance = libm::exp(2.0 * sigma[contributor]);
-        let alpha = (options.nu + 3.0) / (options.nu * variance + squared);
-        let weight = sample.weight * alpha;
+        let weight = match sample.observation.slab() {
+            Some(slab) => {
+                if crate::observation::apply(
+                    slab,
+                    sample.weight,
+                    libm::exp(sigma[contributor]),
+                    options.nu,
+                    clips[index],
+                    [None, None],
+                    &mut evaluated,
+                    &mut jac,
+                )
+                .is_none()
+                {
+                    continue;
+                }
+                sample.weight
+            }
+            None => {
+                let residual = evaluated.residual;
+                let squared = residual[0] * residual[0]
+                    + residual[1] * residual[1]
+                    + residual[2] * residual[2];
+                let variance = libm::exp(2.0 * sigma[contributor]);
+                let alpha = (options.nu + 3.0) / (options.nu * variance + squared);
+                sample.weight * alpha
+            }
+        };
+        let residual = evaluated.residual;
         let mut basis = [[0.0_f64; 3]; FIRMWARE_PARAMETERS];
         for (column, value) in jac.cols.iter().zip(jac.derivs.iter()) {
             let column = *column as usize;
@@ -3014,7 +4192,13 @@ fn estimate_firmware(
     let mut out = Vec::new();
     for (id, (hessian, gradient)) in blocks {
         let mut matrix = hessian;
-        let rhs = [-gradient[0], -gradient[1]];
+        let current = current_offsets.get(&id).copied().unwrap_or([0.0; 2]);
+        let mut rhs = [-gradient[0], -gradient[1]];
+        for a in 0..2 {
+            for b in 0..2 {
+                rhs[a] += hessian[a][b] * current[b];
+            }
+        }
         for (index, sd) in firmware_prior_sd.iter().enumerate() {
             matrix[index][index] += 1.0 / (sd * sd);
         }
@@ -3023,6 +4207,47 @@ fn estimate_firmware(
         }
     }
     Ok(out)
+}
+
+/// Whether `offset` keeps every retained row tagged with `id` inside the evaluator domain.
+#[allow(clippy::too_many_arguments)]
+fn firmware_offset_feasible(
+    look: &Look,
+    images: &[FitImage],
+    rows: &[RowModel<'_>],
+    firmware: &[FirmwareId],
+    id: &FirmwareId,
+    offset: [f64; FIRMWARE_PARAMETERS],
+    clip_k: f64,
+    options: &FitOptions,
+    sigma: &[(ContributorId, f64)],
+    remaining: &mut f64,
+    evaluations: &mut usize,
+) -> Result<bool> {
+    #[cfg(test)]
+    if std::env::var_os("LOOKLAB_HIER_NO_FIRMWARE_TRIAL").is_some() {
+        return Ok(true);
+    }
+    let mut candidate: Vec<RowModel<'_>> = rows.to_vec();
+    for (row, tag) in candidate.iter_mut().zip(firmware) {
+        if tag == id {
+            row.firmware = offset;
+        }
+    }
+    let feasible = fit::look_rows_feasible(
+        images,
+        &candidate,
+        clip_k,
+        look,
+        options,
+        sigma,
+        remaining,
+        evaluations,
+    );
+    if crate::fit::fit_diag() {
+        eprintln!("hier firmware trial {id:?} offset {offset:?} feasible {feasible:?}");
+    }
+    feasible
 }
 
 fn solve_2x2(matrix: [[f64; 2]; 2], rhs: [f64; 2]) -> Option<[f64; 2]> {
@@ -3051,18 +4276,8 @@ fn contributors_of(bodies: &[BodyData]) -> Vec<ContributorId> {
     contributors
 }
 
-fn initial_sigma(contributors: &[ContributorId], shared: &[(ContributorId, f64)]) -> Vec<f64> {
-    contributors
-        .iter()
-        .map(|id| {
-            shared
-                .iter()
-                .find(|(candidate, _)| candidate == id)
-                .map_or(libm::log(1.5), |(_, variance)| {
-                    libm::log((*variance).max(1e-6))
-                })
-        })
-        .collect()
+fn initial_sigma(contributors: &[ContributorId]) -> Vec<f64> {
+    vec![libm::log(1.5); contributors.len()]
 }
 
 fn sigma_pairs(contributors: &[ContributorId], sigma: &[f64]) -> Vec<(ContributorId, f64)> {
@@ -3109,6 +4324,13 @@ fn components(bodies: &[BodyData]) -> Vec<Vec<usize>> {
     let mut by_family: BTreeMap<LookId, usize> = BTreeMap::new();
     for (index, body) in bodies.iter().enumerate() {
         for realization in &body.realizations {
+            if !realization
+                .images
+                .iter()
+                .any(|tag| tag.image.intent == ImageIntent::Native)
+            {
+                continue;
+            }
             match by_family.get(&realization.target.family) {
                 Some(first) => {
                     let a = find(&mut parent, *first);
@@ -3429,13 +4651,26 @@ fn validate(input: &HierInput) -> Result<()> {
     Ok(())
 }
 
+fn resume_matches(state: &HierState, input: &HierInput, options: &HierOptions) -> bool {
+    state.generation.resumable()
+        && state.fingerprint == fingerprint_for_generation(input, options, state.generation)
+}
+
 fn fingerprint(input: &HierInput, options: &HierOptions) -> HierFingerprint {
+    fingerprint_for_generation(input, options, HierStateGeneration::CURRENT)
+}
+
+fn fingerprint_for_generation(
+    input: &HierInput,
+    options: &HierOptions,
+    generation: HierStateGeneration,
+) -> HierFingerprint {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for family in &input.families {
         family.target.hash(&mut hasher);
         match &family.mode {
-            FamilyMode::Fit { .. } => 0u8.hash(&mut hasher),
+            FamilyMode::Fit => 0u8.hash(&mut hasher),
             FamilyMode::Pinned(_) => 1u8.hash(&mut hasher),
         }
     }
@@ -3484,7 +4719,7 @@ fn fingerprint(input: &HierInput, options: &HierOptions) -> HierFingerprint {
                 }
                 if let Some(trust) = &image.sample_trust {
                     trust.len().hash(&mut hasher);
-                    for value in trust {
+                    for value in trust.iter() {
                         value.to_bits().hash(&mut hasher);
                     }
                 }
@@ -3492,9 +4727,13 @@ fn fingerprint(input: &HierInput, options: &HierOptions) -> HierFingerprint {
             }
         }
     }
-    format!("{:?}", options.fit).hash(&mut hasher);
-    options.outer_iterations.hash(&mut hasher);
-    options.body_iterations.hash(&mut hasher);
+    // Budgets and iteration limits are solver settings: a resume may change them (docs/02 §4).
+    let estimand = FitOptions {
+        max_sweeps: 0,
+        sweep_budget: 0.0,
+        ..options.fit
+    };
+    format!("{estimand:?}").hash(&mut hasher);
     format!("{:?}", options.body_pin).hash(&mut hasher);
     for value in options.firmware_prior_sd {
         value.to_bits().hash(&mut hasher);
@@ -3502,17 +4741,13 @@ fn fingerprint(input: &HierInput, options: &HierOptions) -> HierFingerprint {
     format!("{:?}", options.anchor).hash(&mut hasher);
     format!("{:?}", options.gauges).hash(&mut hasher);
     format!("{:?}", options.gauge_scopes).hash(&mut hasher);
-    for (id, variance) in &options.shared_sigma {
-        id.hash(&mut hasher);
-        variance.to_bits().hash(&mut hasher);
-    }
     for (id, offset) in &options.firmware {
         id.hash(&mut hasher);
         for value in offset {
             value.to_bits().hash(&mut hasher);
         }
     }
-    HierStateGeneration::CURRENT.0.hash(&mut hasher);
+    generation.0.hash(&mut hasher);
     env!("CARGO_PKG_VERSION").hash(&mut hasher);
     HierFingerprint(hasher.finish())
 }
@@ -3609,10 +4844,13 @@ fn family_designated(
         .zip(gauges)
         .find(|(members, _)| {
             members.iter().any(|index| {
-                bodies[*index]
-                    .realizations
-                    .iter()
-                    .any(|realization| &realization.target.family == family)
+                bodies[*index].realizations.iter().any(|realization| {
+                    &realization.target.family == family
+                        && realization
+                            .images
+                            .iter()
+                            .any(|tag| tag.image.intent == ImageIntent::Native)
+                })
             })
         })
         .map(|(_, gauge)| gauge.designated.as_str().to_owned())
@@ -3626,6 +4864,7 @@ struct ResumeTargets<'a> {
     firmware: &'a mut BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     family_theta: &'a mut BTreeMap<LookId, Vec<f64>>,
     family_lambdas: &'a mut BTreeMap<LookId, StageLambdas>,
+    family_final_state: &'a mut BTreeMap<LookId, FinalStageState>,
 }
 
 fn resume_states(
@@ -3641,6 +4880,7 @@ fn resume_states(
         firmware,
         family_theta,
         family_lambdas,
+        family_final_state,
     } = targets;
     for resume in &state.bodies {
         if let Some(index) = input.bodies.iter().position(|body| body.id == resume.id) {
@@ -3655,14 +4895,23 @@ fn resume_states(
                 let state_index = state_indices[body_index][realization_index];
                 realization_states[state_index] = RealizationState::from_warm(
                     &resume.state,
-                    body.realizations[realization_index].images.len(),
+                    &body.realizations[realization_index],
                 );
             }
         }
     }
+    // Legacy certification endpoints use pre-bounded Look coordinates and trust metrics.
+    let legacy = state.generation != HierStateGeneration::CURRENT;
     for resume in &state.families {
-        family_theta.insert(resume.target.family.clone(), resume.theta.clone());
+        let mut theta = resume.theta.clone();
+        if legacy {
+            Layout::upgrade_legacy_look(&mut theta);
+        }
+        family_theta.insert(resume.target.family.clone(), theta);
         family_lambdas.insert(resume.target.family.clone(), resume.lambdas);
+        if !legacy && let Some(final_state) = resume.final_state {
+            family_final_state.insert(resume.target.family.clone(), final_state);
+        }
     }
     for (index, (_, variance)) in state.sigma.iter().enumerate() {
         if index < sigma.len() {
@@ -3711,12 +4960,13 @@ fn build_state(
     published_body_states: &[BodyState],
     published_realization_states: &[RealizationState],
     recipe_fitted: bool,
-    family_results: &BTreeMap<LookId, fit::LookOnlyResult>,
+    family_results: &BTreeMap<LookId, NativeFamily>,
     firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     contributors: &[ContributorId],
     sigma: &[f64],
     body_decrement: Option<f64>,
     families_certified: bool,
+    joint: Vec<FinalStageState>,
     converged: bool,
 ) -> HierState {
     let mut bodies = Vec::new();
@@ -3770,6 +5020,7 @@ fn build_state(
             },
             theta: result.theta.clone(),
             lambdas: result.lambdas,
+            final_state: result.final_state.map(Into::into),
         })
         .collect();
     HierState {
@@ -3792,13 +5043,349 @@ fn build_state(
             .collect(),
         body_decrement,
         families_certified,
+        joint,
         converged,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct GaugeEndpointState<'a> {
+    designated: &'a str,
+    exposure_mode: u32,
+    wb_mode: u32,
+    anchored_delta: bool,
+}
+
+fn gauge_endpoint_state(gauge: &ComponentGauge) -> GaugeEndpointState<'_> {
+    GaugeEndpointState {
+        designated: gauge.designated.as_str(),
+        exposure_mode: gauge.exposure_mode.0,
+        wb_mode: gauge.wb_mode.0,
+        anchored_delta: gauge.anchored_delta,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ComponentEndpointState<'a> {
+    schema: &'static str,
+    kind: &'static str,
+    component: usize,
+    sweep: usize,
+    theta: &'a [f64],
+    sigma_log: &'a [f64],
+    contributors: &'a [ContributorId],
+    families: Vec<component::FamilyEndpointState<'a>>,
+    clip_joints: &'a [usize],
+    dimension: usize,
+    outer_count: usize,
+    image_start: usize,
+    gauge: GaugeEndpointState<'a>,
+    cost: f64,
+    iterations: usize,
+    sweeps: usize,
+    samples: usize,
+    trust_radius: Option<f64>,
+    positive_trust_radius: Option<f64>,
+    gradient_reference: Option<f64>,
+    evaluations: usize,
+    remaining: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn component_endpoint_state<'a>(
+    problem: &'a component::ComponentProblem,
+    gauge: &'a ComponentGauge,
+    component: usize,
+    sweep: usize,
+    cost: f64,
+    iterations: usize,
+    sweeps: usize,
+    trust_radius: Option<crate::TrustRadius>,
+    positive_trust_radius: Option<crate::TrustRadius>,
+    gradient_reference: Option<f64>,
+    evaluations: usize,
+    remaining: f64,
+) -> ComponentEndpointState<'a> {
+    ComponentEndpointState {
+        schema: "looklab-clip-campaign-endpoint/1",
+        kind: "component-last-accepted",
+        component,
+        sweep,
+        theta: problem.theta(),
+        sigma_log: problem.sigma_log(),
+        contributors: problem.contributors(),
+        families: problem.family_endpoint_states(),
+        clip_joints: problem.clip_joints(),
+        dimension: problem.dimension(),
+        outer_count: problem.outer_count(),
+        image_start: problem.image_start(),
+        gauge: gauge_endpoint_state(gauge),
+        cost,
+        iterations,
+        sweeps,
+        samples: problem.samples(),
+        trust_radius: trust_radius.map(crate::TrustRadius::get),
+        positive_trust_radius: positive_trust_radius.map(crate::TrustRadius::get),
+        gradient_reference,
+        evaluations,
+        remaining,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct HierarchicalFamilyState<'a> {
+    target: &'a FamilyTargetId,
+    theta: &'a [f64],
+    lambdas: StageLambdas,
+    clip_k: f64,
+}
+
+#[derive(serde::Serialize)]
+struct HierarchicalEndpointState<'a> {
+    schema: &'static str,
+    kind: &'static str,
+    converged: bool,
+    families_certified: bool,
+    outer_iterations: usize,
+    evaluations: usize,
+    body_decrement: Option<f64>,
+    sigma_v: &'a [(ContributorId, f64)],
+    families: Vec<HierarchicalFamilyState<'a>>,
+    components: Vec<GaugeEndpointState<'a>>,
+    limitations: Vec<&'static str>,
+    family_certificate: Option<crate::fit::endpoint::CertificateSummary>,
+    body_certificate: Option<crate::fit::endpoint::CertificateSummary>,
+    native_body_certificate: Option<crate::fit::endpoint::CertificateSummary>,
+}
+
+fn limitation_label(limitation: &HierLimitation) -> &'static str {
+    match limitation {
+        HierLimitation::NotConverged => "not-converged",
+        HierLimitation::NoFamilyCertificate => "no-family-certificate",
+        HierLimitation::FamilyNotStationary => "family-not-stationary",
+        HierLimitation::BodyCertificateUnavailable => "body-certificate-unavailable",
+        HierLimitation::BodyNotStationary => "body-not-stationary",
+        HierLimitation::NativeBodyNotStationary => "native-body-not-stationary",
+        HierLimitation::RecipeStageInfeasible => "recipe-stage-infeasible",
+        HierLimitation::NominalClipForProbeUncertainty => "nominal-clip-for-probe-uncertainty",
+        HierLimitation::HeldOutRefitFailed => "held-out-refit-failed",
+    }
+}
+
+fn hierarchical_endpoint_state(fit: &HierarchicalFit) -> HierarchicalEndpointState<'_> {
+    HierarchicalEndpointState {
+        schema: "looklab-clip-campaign-endpoint/1",
+        kind: "hierarchical-terminal-state",
+        converged: fit.diagnostics.converged,
+        families_certified: fit.state.families_certified,
+        outer_iterations: fit.diagnostics.outer_iterations,
+        evaluations: fit.diagnostics.evaluations,
+        body_decrement: fit.diagnostics.body_decrement,
+        sigma_v: &fit.diagnostics.sigma_v,
+        families: fit
+            .families
+            .iter()
+            .map(|family| HierarchicalFamilyState {
+                target: &family.target,
+                theta: &family.theta,
+                lambdas: family.lambdas,
+                clip_k: family.clip_k,
+            })
+            .collect(),
+        components: fit.components.iter().map(gauge_endpoint_state).collect(),
+        limitations: fit
+            .diagnostics
+            .limitations
+            .iter()
+            .map(limitation_label)
+            .collect(),
+        family_certificate: fit
+            .diagnostics
+            .family_certificate
+            .as_ref()
+            .map(crate::fit::endpoint::certificate_summary),
+        body_certificate: fit
+            .diagnostics
+            .body_certificate
+            .as_ref()
+            .map(crate::fit::endpoint::certificate_summary),
+        native_body_certificate: fit
+            .diagnostics
+            .native_body_certificate
+            .as_ref()
+            .map(crate::fit::endpoint::certificate_summary),
+    }
+}
+
+fn hierarchical_outcome(fit: &HierarchicalFit) -> &'static str {
+    if fit.diagnostics.converged {
+        return "certified-stationary";
+    }
+    let unresolved = [
+        fit.diagnostics.family_certificate,
+        fit.diagnostics.body_certificate,
+        fit.diagnostics.native_body_certificate,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|report| {
+        matches!(
+            report.certificate,
+            StationarityCertificate::Unresolved { .. }
+        )
+    });
+    if unresolved {
+        "unresolved"
+    } else {
+        "nonconverged"
+    }
+}
+
+#[derive(serde::Serialize)]
+struct RealizationEndpointEntry<'a> {
+    id: &'a BodyRealizationId,
+    target: &'a FamilyTargetId,
+    clip_k: f64,
+    damping: f64,
+    recipe_fitted: bool,
+}
+
+#[derive(serde::Serialize)]
+struct RealizationEndpointState<'a> {
+    schema: &'static str,
+    kind: &'static str,
+    converged: bool,
+    evaluations: usize,
+    outer_iterations: usize,
+    sigma_v: &'a [(ContributorId, f64)],
+    families: Vec<&'a FamilyTargetId>,
+    realizations: Vec<RealizationEndpointEntry<'a>>,
+    limitations: Vec<&'static str>,
+    body_certificate: Option<crate::fit::endpoint::CertificateSummary>,
+    native_body_certificate: Option<crate::fit::endpoint::CertificateSummary>,
+}
+
+fn realization_endpoint_state(fit: &RealizationFit) -> RealizationEndpointState<'_> {
+    RealizationEndpointState {
+        schema: "looklab-clip-campaign-endpoint/1",
+        kind: "realizations-terminal-state",
+        converged: fit.diagnostics.converged,
+        evaluations: fit.diagnostics.evaluations,
+        outer_iterations: fit.diagnostics.outer_iterations,
+        sigma_v: &fit.diagnostics.sigma_v,
+        families: fit.families.iter().map(|family| &family.target).collect(),
+        realizations: fit
+            .realizations
+            .iter()
+            .map(|realization| RealizationEndpointEntry {
+                id: &realization.id,
+                target: &realization.target,
+                clip_k: realization.clip_k,
+                damping: realization.damping,
+                recipe_fitted: realization.recipe_fitted,
+            })
+            .collect(),
+        limitations: fit
+            .diagnostics
+            .limitations
+            .iter()
+            .map(limitation_label)
+            .collect(),
+        body_certificate: fit
+            .diagnostics
+            .body_certificate
+            .as_ref()
+            .map(crate::fit::endpoint::certificate_summary),
+        native_body_certificate: fit
+            .diagnostics
+            .native_body_certificate
+            .as_ref()
+            .map(crate::fit::endpoint::certificate_summary),
+    }
+}
+
+fn realization_outcome(fit: &RealizationFit) -> &'static str {
+    if fit.diagnostics.converged {
+        return "certified-stationary";
+    }
+    let unresolved = [
+        fit.diagnostics.body_certificate,
+        fit.diagnostics.native_body_certificate,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|report| {
+        matches!(
+            report.certificate,
+            StationarityCertificate::Unresolved { .. }
+        )
+    });
+    if unresolved {
+        "unresolved"
+    } else {
+        "nonconverged"
     }
 }
 
 /// Fit every family from its native evidence, then run the recipe stage with
 /// every family target frozen.
 pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<HierarchicalFit> {
+    run_hierarchical(input, options, None)
+}
+
+fn run_hierarchical(
+    input: &HierInput,
+    options: &HierOptions,
+    endpoint: Option<&NativeEndpoint>,
+) -> Result<HierarchicalFit> {
+    #[cfg(all(feature = "replay", not(target_arch = "wasm32")))]
+    let capture = replay::CallCapture::hierarchical(input, options, endpoint)?;
+    let owner = crate::fit::endpoint::open_from_env()?;
+    let result = fit_hierarchical_impl(
+        input,
+        options,
+        endpoint,
+        #[cfg(all(feature = "replay", not(target_arch = "wasm32")))]
+        capture.as_ref(),
+    );
+    let outcome = match &result {
+        Ok(fit) => {
+            #[cfg(all(feature = "replay", not(target_arch = "wasm32")))]
+            if let Some(capture) = capture
+                && let Err(error) = capture.finish(fit)
+            {
+                crate::fit::endpoint::finish(owner, false, "hierarchical-error")?;
+                return Err(error);
+            }
+            let outcome = hierarchical_outcome(fit);
+            if crate::fit::endpoint::enabled() {
+                let state = hierarchical_endpoint_state(fit);
+                if let Err(error) = crate::fit::endpoint::record_terminal_json(
+                    outcome,
+                    fit.diagnostics.converged.then_some("stationary"),
+                    Some(fit.diagnostics.converged),
+                    &state,
+                ) {
+                    crate::fit::endpoint::finish(owner, false, "hierarchical-error")?;
+                    return Err(error);
+                }
+            }
+            outcome
+        }
+        Err(_) => "hierarchical-error",
+    };
+    crate::fit::endpoint::finish(owner, result.is_ok(), outcome)?;
+    result
+}
+
+fn fit_hierarchical_impl(
+    input: &HierInput,
+    options: &HierOptions,
+    endpoint: Option<&NativeEndpoint>,
+    #[cfg(all(feature = "replay", not(target_arch = "wasm32")))] capture: Option<
+        &replay::CallCapture,
+    >,
+) -> Result<HierarchicalFit> {
     validate(input)?;
     if options.body_pin.fixed() {
         return Err(FitError::Hierarchy(
@@ -3828,9 +5415,16 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         .collect();
     let designated = designated_bodies(&input.bodies, &gauges);
     let contributors = contributors_of(&input.bodies);
-    let fingerprint = fingerprint(input, options);
-    if let Some(state) = &options.resume
-        && (state.generation != HierStateGeneration::CURRENT || state.fingerprint != fingerprint)
+    tracing::info!(
+        bodies = input.bodies.len(),
+        families = input.families.len(),
+        components = groups.len(),
+        endpoint = endpoint.is_some(),
+        "hierarchical fit started"
+    );
+    if endpoint.is_none()
+        && let Some(state) = &options.resume
+        && !resume_matches(state, input, options)
     {
         return Err(FitError::ResumeMismatch);
     }
@@ -3841,19 +5435,23 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         .flat_map(|body| {
             body.realizations
                 .iter()
-                .map(|realization| RealizationState::initial(realization, 0.03))
+                .map(|realization| RealizationState::initial(realization, options.fit.clip_prior.0))
         })
         .collect();
-    let mut sigma = initial_sigma(&contributors, &options.shared_sigma);
-    let mut firmware: BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]> =
-        options.firmware.iter().cloned().collect();
+    let mut sigma = initial_sigma(&contributors);
+    let mut firmware = BTreeMap::new();
     let mut family_theta: BTreeMap<LookId, Vec<f64>> = BTreeMap::new();
     let mut family_lambdas: BTreeMap<LookId, StageLambdas> = BTreeMap::new();
+    let mut family_final_state: BTreeMap<LookId, FinalStageState> = BTreeMap::new();
     let mut family_results: BTreeMap<LookId, fit::LookOnlyResult> = BTreeMap::new();
+    let mut deferred_probes: BTreeMap<LookId, fit::DeferredProbes> = BTreeMap::new();
     let mut look_map: BTreeMap<LookId, Look> = BTreeMap::new();
     let mut completed_outer = 0usize;
     let mut last_body_decrement = None;
-    if let Some(state) = &options.resume {
+    if let Some(state) = endpoint
+        .map(|endpoint| &endpoint.state)
+        .or(options.resume.as_ref())
+    {
         completed_outer = state.outer_iterations;
         last_body_decrement = state.body_decrement;
         resume_states(
@@ -3867,137 +5465,25 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 firmware: &mut firmware,
                 family_theta: &mut family_theta,
                 family_lambdas: &mut family_lambdas,
+                family_final_state: &mut family_final_state,
             },
         );
     }
+    if let Some(endpoint) = endpoint {
+        for (value, (_, variance)) in sigma.iter_mut().zip(&endpoint.state.sigma) {
+            *value = libm::log(*variance);
+        }
+        last_body_decrement = None;
+    }
     let mut evaluations = 0usize;
     let mut remaining = options.fit.sweep_budget;
-    for family in &input.families {
-        let family_id = &family.target.family;
-        if look_map.contains_key(family_id) {
-            continue;
-        }
-        let designated_body = family_designated(&input.bodies, &groups, &gauges, family_id);
-        let pool = family_pool(
-            family_id,
-            None,
-            &input.bodies,
-            &state_indices,
-            &body_states,
-            &realization_states,
-            false,
-            designated_body.as_deref(),
-            &firmware,
-        );
-        if pool.images.is_empty() {
-            return Err(FitError::NoImages);
-        }
-        let initial = match &family.mode {
-            FamilyMode::Fit { initial } => initial.as_ref(),
-            FamilyMode::Pinned(_) => unreachable!("validated free family mode"),
-        };
-        let theta = family_theta.get(family_id).map(Vec::as_slice);
-        let lambdas = family_lambdas.get(family_id).copied();
-        let scales = sigma_pairs(&contributors, &sigma);
-        let result = fit::run_look_only_rows(
-            &pool.images,
-            &options.fit,
-            initial,
-            pool.nominal_clip.unwrap_or(0.03),
-            &pool.rows,
-            family.previous_support.as_ref(),
-            theta,
-            lambdas,
-            &scales,
-            &mut remaining,
-        )?;
-        evaluations += result.evaluations;
-        look_map.insert(family_id.clone(), result.look.clone());
-        family_results.insert(family_id.clone(), result);
-    }
-
-    let mut outer_iterations = completed_outer;
-    let mut converged = false;
-    let mut exhausted = false;
-    let invocation_end = completed_outer + options.outer_iterations.max(1);
-    for iteration in completed_outer..invocation_end {
-        outer_iterations = iteration + 1;
-        let previous_bodies = body_states.clone();
-        let previous_realizations = realization_states.clone();
-        let mut all_pairs: Vec<Vec<(f64, f64)>> = vec![Vec::new(); contributors.len()];
-        let mut body_decrement: Option<f64> = Some(0.0);
-        let mut body_plateau = true;
-        for (component, members) in groups.iter().enumerate() {
-            let gauge = &gauges[component];
-            for index in members {
-                let outcome = fit_body(
-                    &input.bodies[*index],
-                    &state_indices[*index],
-                    &mut realization_states,
-                    &mut body_states[*index],
-                    &look_map,
-                    &firmware,
-                    gauge,
-                    designated[*index],
-                    &sigma,
-                    &contributors,
-                    options,
-                    false,
-                    &mut remaining,
-                )?;
-                for (slot, list) in all_pairs.iter_mut().enumerate() {
-                    list.extend(outcome.pairs[slot].iter().copied());
-                }
-                evaluations += outcome.evaluations;
-                body_plateau &= outcome.plateau;
-                if outcome.exhausted {
-                    exhausted = true;
-                    break;
-                }
-                body_decrement = match (body_decrement, outcome.decrement) {
-                    (Some(current), Some(value)) => Some(current.max(value)),
-                    _ => None,
-                };
-            }
-            if exhausted {
-                break;
-            }
-            if !gauge.anchored_delta {
-                apply_component_gauge(&mut body_states, members, &input.bodies, false);
-            }
-        }
-        if exhausted {
-            break;
-        }
-        let previous_sigma = sigma.clone();
-        update_sigma(&mut sigma, &all_pairs, &options.fit);
-        last_body_decrement = body_decrement;
-        if remaining <= 0.0 {
-            exhausted = true;
-            break;
-        }
-
-        let mut change = body_states
-            .iter()
-            .zip(previous_bodies.iter())
-            .map(|(current, previous)| body_distance(current, previous))
-            .fold(0.0_f64, f64::max);
-        change = change.max(
-            realization_states
-                .iter()
-                .zip(previous_realizations.iter())
-                .map(|(current, previous)| realization_distance(current, previous))
-                .fold(0.0_f64, f64::max),
-        );
-        change = change.max(
-            sigma
-                .iter()
-                .zip(previous_sigma.iter())
-                .map(|(current, previous)| (current - previous).abs())
-                .fold(0.0_f64, f64::max),
-        );
+    if let Some(endpoint) = endpoint {
         for family in &input.families {
             let family_id = &family.target.family;
+            if look_map.contains_key(family_id) {
+                continue;
+            }
+            let _family = tracing::info_span!("family", family = family_id.as_str()).entered();
             let designated_body = family_designated(&input.bodies, &groups, &gauges, family_id);
             let pool = family_pool(
                 family_id,
@@ -4007,254 +5493,1100 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 &body_states,
                 &realization_states,
                 false,
+                false,
                 designated_body.as_deref(),
                 &firmware,
             );
             if pool.images.is_empty() {
-                continue;
+                return Err(FitError::NoImages);
             }
-            let warm = look_map.get(family_id);
-            let theta = if iteration == completed_outer {
-                family_theta.get(family_id).map(Vec::as_slice)
-            } else {
-                None
-            };
-            let result = fit::run_look_only_rows(
-                &pool.images,
+            let theta = family_theta.get(family_id).map(Vec::as_slice);
+            let nuisances = pool_nuisances(&pool, &realization_states);
+            let lambdas = family_lambdas.get(family_id).copied();
+            let scales = sigma_pairs(&contributors, &sigma);
+            let problem = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?;
+            let saved = theta.ok_or(FitError::ResumeMismatch)?;
+            if saved.len() < problem.layout.residual.end {
+                return Err(FitError::ResumeMismatch);
+            }
+            let mut pooled = vec![0.0; problem.layout.total];
+            pooled[..problem.layout.residual.end]
+                .copy_from_slice(&saved[..problem.layout.residual.end]);
+            let params = fit::seed_look_only_params(
+                &problem,
                 &options.fit,
-                warm,
+                None,
                 pool.nominal_clip.unwrap_or(0.03),
                 &pool.rows,
-                family.previous_support.as_ref(),
-                theta,
-                family_lambdas.get(family_id).copied(),
-                &sigma_pairs(&contributors, &sigma),
-                &mut remaining,
+                Some(&pooled),
+                Some(&nuisances),
+                &scales,
             )?;
-            evaluations += result.evaluations;
-            if let Some(previous) = warm {
-                change = change.max(look_distance(previous, &result.look));
-            }
-            family_theta.insert(family_id.clone(), result.theta.clone());
-            family_lambdas.insert(family_id.clone(), result.lambdas);
-            let offsets = estimate_firmware(
-                &result.look,
-                &pool.images,
-                &pool.firmware,
-                &pool.clips,
-                &sigma,
-                &contributors,
-                &options.fit,
-                options.firmware_prior_sd,
-                &mut remaining,
-            )?;
-            for (id, offset) in &offsets {
-                firmware.insert(
-                    FamilyFirmwareId {
-                        family: family_id.clone(),
-                        firmware: id.clone(),
+            let look = params.look();
+            let clip = endpoint
+                .family_clips
+                .iter()
+                .find(|clip| clip.target == family.target)
+                .ok_or(FitError::ResumeMismatch)?
+                .clip;
+            let density = crate::density::build(&problem, &params, options.fit.density_floor);
+            let output_space = problem.images[0].space;
+            let theta = params.theta;
+            family_results.insert(
+                family_id.clone(),
+                fit::LookOnlyResult {
+                    look: look.clone(),
+                    probes: ProbeUncertainty {
+                        probes: Vec::new(),
+                        ids: Vec::new(),
+                        supported_fraction: 0.0,
                     },
-                    *offset,
-                );
+                    density,
+                    clip_k: clip.k,
+                    output_space,
+                    evaluations: 0,
+                    theta: theta.clone(),
+                    lambdas: lambdas.ok_or(FitError::ResumeMismatch)?,
+                    final_state: None,
+                },
+            );
+            look_map.insert(family_id.clone(), look);
+            family_theta.insert(family_id.clone(), theta);
+        }
+    } else {
+        let stage = FamilyStage {
+            input,
+            state_indices: &state_indices,
+            groups: &groups,
+            gauges: &gauges,
+            body_states: &body_states,
+            realization_states: &realization_states,
+            firmware: &firmware,
+            contributors: &contributors,
+            sigma: &sigma,
+            options,
+        };
+        let warm = has_warm_start(input, options);
+        let solves = concurrency::try_map_budgeted(
+            options.threads,
+            &mut remaining,
+            &input.families,
+            |family, remaining| {
+                let family_id = &family.target.family;
+                let _family = tracing::info_span!("family", family = family_id.as_str()).entered();
+                stage
+                    .solve_look(
+                        family,
+                        None,
+                        family_theta.get(family_id).map(Vec::as_slice),
+                        family_lambdas.get(family_id).copied(),
+                        family_final_state.get(family_id).copied(),
+                        remaining,
+                    )
+                    .map_err(|error| match error {
+                        FitError::EntryOutOfDomain if warm => FitError::WarmStartOutOfDomain(
+                            WarmStartBlock::Family(family_id.clone()),
+                        ),
+                        error => error,
+                    })?
+                    .ok_or(FitError::NoImages)
+            },
+        )?;
+        for (family, solve) in input.families.iter().zip(solves) {
+            let family_id = &family.target.family;
+            let FamilySolve {
+                result,
+                layout,
+                origins,
+                deferred,
+            } = solve;
+            evaluations += result.evaluations;
+            apply_family_theta(&result.theta, &layout, &origins, &mut realization_states);
+            if let Some(state) = result.final_state {
+                family_final_state.insert(family_id.clone(), state);
+            } else {
+                family_final_state.remove(family_id);
             }
             look_map.insert(family_id.clone(), result.look.clone());
+            family_theta.insert(family_id.clone(), result.theta.clone());
+            family_lambdas.insert(family_id.clone(), result.lambdas);
             family_results.insert(family_id.clone(), result);
-        }
-        if remaining <= 0.0 {
-            exhausted = true;
-        }
-        if change < 1e-5 && body_plateau && !exhausted {
-            converged = true;
-            break;
-        }
-        if exhausted {
-            break;
+            if let Some(inputs) = deferred {
+                deferred_probes.insert(family_id.clone(), inputs);
+            }
         }
     }
 
-    if outer_iterations == completed_outer {
-        converged = options.resume.as_ref().is_some_and(|state| state.converged);
+    let mut outer_iterations = completed_outer;
+    let mut exhausted = false;
+    let mut last_change = f64::INFINITY;
+    let mut last_body_plateau = false;
+    let invocation_end = completed_outer + options.outer_iterations.max(1);
+    if endpoint.is_none() {
+        for iteration in completed_outer..invocation_end {
+            outer_iterations = iteration + 1;
+            let _outer = tracing::info_span!("outer", iteration).entered();
+            tracing::info!("outer iteration started");
+            {
+                let trial = TrialContext {
+                    input,
+                    state_indices: &state_indices,
+                    realization_states: &realization_states,
+                    groups: &groups,
+                    gauges: &gauges,
+                    firmware: &firmware,
+                    look_map: &look_map,
+                    contributors: &contributors,
+                    sigma: &sigma,
+                    stage: FitStage::Native,
+                    options,
+                };
+                let mut work = TrialWork {
+                    remaining: &mut remaining,
+                    evaluations: &mut evaluations,
+                };
+                trial.apply_pins(&mut body_states, &mut work)?;
+            }
+            let previous_bodies = body_states.clone();
+            let previous_realizations = realization_states.clone();
+            let mut all_pairs: Vec<Vec<SigmaSample>> = vec![Vec::new(); contributors.len()];
+            let mut body_decrement: Option<f64> = Some(0.0);
+            let mut body_plateau = true;
+            for (component, members) in groups.iter().enumerate() {
+                if crate::fit::fit_diag() {
+                    eprintln!(
+                        "hier component {component} bodies {} recipe false",
+                        members.len()
+                    );
+                }
+                let gauge = &gauges[component];
+                for index in members {
+                    let delta_gauge =
+                        delta_gauge_term(&input.bodies, members, *index, &body_states, gauge);
+                    let outcome = fit_body(
+                        &input.bodies[*index],
+                        &state_indices[*index],
+                        &mut realization_states,
+                        &mut body_states[*index],
+                        &look_map,
+                        &firmware,
+                        gauge,
+                        designated[*index],
+                        !options.body_pin.fixed(),
+                        &sigma,
+                        &contributors,
+                        options,
+                        false,
+                        &mut remaining,
+                        delta_gauge.as_ref(),
+                    )?;
+                    tracing::info!(
+                        component,
+                        body = input.bodies[*index].id.as_str(),
+                        status = ?outcome.status,
+                        plateau = outcome.plateau,
+                        evaluations = outcome.evaluations,
+                        "body block fitted"
+                    );
+                    for (slot, list) in all_pairs.iter_mut().enumerate() {
+                        list.extend(outcome.pairs[slot].iter().copied());
+                    }
+                    evaluations += outcome.evaluations;
+                    body_plateau &= outcome.plateau;
+                    if outcome.status == BodyStatus::Infeasible {
+                        return Err(FitError::BodyInverseDomain);
+                    }
+                    if outcome.status == BodyStatus::WorkLimit {
+                        exhausted = true;
+                        break;
+                    }
+                    body_decrement = match (body_decrement, outcome.decrement) {
+                        (Some(current), Some(value)) => Some(current.max(value)),
+                        _ => None,
+                    };
+                }
+                if exhausted {
+                    break;
+                }
+            }
+            if exhausted {
+                tracing::info!(stop = "work-limit", "outer iteration finished");
+                break;
+            }
+            let previous_sigma = sigma.clone();
+            update_sigma(&mut sigma, &all_pairs, &options.fit);
+            last_body_decrement = body_decrement;
+            if remaining <= 0.0 {
+                exhausted = true;
+                tracing::info!(stop = "work-limit", "outer iteration finished");
+                break;
+            }
+
+            let mut change = body_states
+                .iter()
+                .zip(previous_bodies.iter())
+                .map(|(current, previous)| body_distance(current, previous))
+                .fold(0.0_f64, f64::max);
+            change = change.max(
+                realization_states
+                    .iter()
+                    .zip(previous_realizations.iter())
+                    .map(|(current, previous)| realization_distance(current, previous))
+                    .fold(0.0_f64, f64::max),
+            );
+            change = change.max(
+                sigma
+                    .iter()
+                    .zip(previous_sigma.iter())
+                    .map(|(current, previous)| (current - previous).abs())
+                    .fold(0.0_f64, f64::max),
+            );
+            // Move every non-Look parameter first: the body step, sigma, firmware and gauge
+            // recentre all precede the Look solves, so the last move before certification is
+            // a Look solve.
+            let estimates = {
+                let stage = FamilyStage {
+                    input,
+                    state_indices: &state_indices,
+                    groups: &groups,
+                    gauges: &gauges,
+                    body_states: &body_states,
+                    realization_states: &realization_states,
+                    firmware: &firmware,
+                    contributors: &contributors,
+                    sigma: &sigma,
+                    options,
+                };
+                concurrency::try_map_budgeted(
+                    options.threads,
+                    &mut remaining,
+                    &input.families,
+                    |family, remaining| match look_map.get(&family.target.family) {
+                        Some(look) => {
+                            stage.estimate_firmware(&family.target.family, look, remaining)
+                        }
+                        None => Ok(FirmwareEstimate::default()),
+                    },
+                )?
+            };
+            for estimate in estimates {
+                evaluations += estimate.evaluations;
+                firmware.extend(estimate.accepted);
+            }
+            let solves = {
+                let stage = FamilyStage {
+                    input,
+                    state_indices: &state_indices,
+                    groups: &groups,
+                    gauges: &gauges,
+                    body_states: &body_states,
+                    realization_states: &realization_states,
+                    firmware: &firmware,
+                    contributors: &contributors,
+                    sigma: &sigma,
+                    options,
+                };
+                concurrency::try_map_budgeted(
+                    options.threads,
+                    &mut remaining,
+                    &input.families,
+                    |family, remaining| {
+                        let family_id = &family.target.family;
+                        let _family =
+                            tracing::info_span!("family", family = family_id.as_str()).entered();
+                        stage.solve_look(
+                            family,
+                            look_map.get(family_id),
+                            family_theta.get(family_id).map(Vec::as_slice),
+                            family_lambdas.get(family_id).copied(),
+                            family_final_state.get(family_id).copied(),
+                            remaining,
+                        )
+                    },
+                )?
+            };
+            for (family, solve) in input.families.iter().zip(solves) {
+                let Some(FamilySolve {
+                    result,
+                    layout,
+                    origins,
+                    deferred,
+                }) = solve
+                else {
+                    continue;
+                };
+                let family_id = &family.target.family;
+                evaluations += result.evaluations;
+                apply_family_theta(&result.theta, &layout, &origins, &mut realization_states);
+                if let Some(state) = result.final_state {
+                    family_final_state.insert(family_id.clone(), state);
+                } else {
+                    family_final_state.remove(family_id);
+                }
+                if let Some(previous) = look_map.get(family_id) {
+                    change = change.max(look_distance(previous, &result.look));
+                }
+                family_theta.insert(family_id.clone(), result.theta.clone());
+                family_lambdas.insert(family_id.clone(), result.lambdas);
+                look_map.insert(family_id.clone(), result.look.clone());
+                family_results.insert(family_id.clone(), result);
+                if let Some(inputs) = deferred {
+                    deferred_probes.insert(family_id.clone(), inputs);
+                }
+            }
+            if remaining <= 0.0 {
+                exhausted = true;
+            }
+            last_change = change;
+            last_body_plateau = body_plateau;
+            tracing::info!(change, body_plateau, exhausted, "outer iteration finished");
+            if change < 1e-5 && body_plateau && !exhausted {
+                break;
+            }
+            if exhausted {
+                break;
+            }
+        }
+
+        {
+            let trial = TrialContext {
+                input,
+                state_indices: &state_indices,
+                realization_states: &realization_states,
+                groups: &groups,
+                gauges: &gauges,
+                firmware: &firmware,
+                look_map: &look_map,
+                contributors: &contributors,
+                sigma: &sigma,
+                stage: FitStage::Native,
+                options,
+            };
+            let mut work = TrialWork {
+                remaining: &mut remaining,
+                evaluations: &mut evaluations,
+            };
+            trial.apply_pins(&mut body_states, &mut work)?;
+        }
     }
-    apply_component_gauges(
-        &mut body_states,
-        &groups,
-        &gauges,
-        &input.bodies,
-        false,
-        true,
-    );
-    let native_body_certificate = Some(certify_bodies(
-        input,
-        &state_indices,
-        &body_states,
-        &realization_states,
-        &look_map,
-        &firmware,
-        &groups,
-        &gauges,
-        &designated,
-        &sigma,
-        &contributors,
-        options,
-        false,
-        &mut remaining,
-    ));
-    let native_body_certified =
-        native_body_certificate.is_some_and(|report| report.certificate.is_certified_stationary());
-    let native_family_reports = certify_families(
-        input,
-        &state_indices,
-        &body_states,
-        &realization_states,
-        &firmware,
-        &groups,
-        &gauges,
-        &sigma,
-        &contributors,
-        &family_theta,
-        &family_lambdas,
-        &family_results,
-        options,
-        &mut evaluations,
-        &mut remaining,
-    )?;
-    let (family_certificate, certified_families) = certified_reports(&native_family_reports);
-    let mut final_family_publications: BTreeMap<LookId, (ProbeUncertainty, Density, RgbSpace)> =
-        BTreeMap::new();
+    let mut joint_reports = Vec::new();
+    let mut joint_converged = true;
+    let mut joint_states = vec![FinalStageState::default(); groups.len()];
+    for (component, members) in groups.iter().enumerate() {
+        let _component = tracing::info_span!("component", component).entered();
+        let gauge = &gauges[component];
+        let Some(mut problem) = component::ComponentProblem::build(
+            input,
+            members,
+            &state_indices,
+            &body_states,
+            &realization_states,
+            &family_theta,
+            &family_lambdas,
+            &firmware,
+            gauge,
+            &designated,
+            &sigma,
+            &contributors,
+            options,
+            match endpoint {
+                Some(endpoint) if !endpoint.residual_masks.is_empty() => {
+                    component::ResidualFrame::Captured(&endpoint.residual_masks)
+                }
+                _ => component::ResidualFrame::InputSupport,
+            },
+        ) else {
+            tracing::info!(bodies = members.len(), "joint refinement unavailable");
+            joint_converged = false;
+            continue;
+        };
+        if endpoint.is_some() && !problem.preserves_family_coordinates(&family_theta) {
+            return Err(FitError::Hierarchy(
+                "native endpoint component layout changes saved Look coordinates".to_string(),
+            ));
+        }
+        if let Some(endpoint) = endpoint
+            && !endpoint.residual_masks.is_empty()
+        {
+            for family in problem.family_endpoint_states() {
+                let mask = endpoint
+                    .residual_masks
+                    .iter()
+                    .find(|mask| &mask.target.family == family.id)
+                    .ok_or(FitError::ResumeMismatch)?;
+                if mask.residual_free.as_slice() != family.residual_free {
+                    return Err(FitError::Hierarchy(
+                        "native endpoint residual coordinate mask changed".to_string(),
+                    ));
+                }
+            }
+        }
+        let resumed = options
+            .resume
+            .as_ref()
+            .and_then(|state| state.joint.get(component))
+            .copied()
+            .unwrap_or_default();
+        let mut radius = resumed.trust_radius;
+        let mut positive_radius = resumed.positive_trust_radius;
+        let mut radius_memory = fit::StepMemory::default();
+        let mut gradient_scale = resumed.gradient_reference;
+        let mut cert_warm = None;
+        let mut recent: Vec<f64> = Vec::new();
+        let mut certified = false;
+        let mut joint_sweeps = 0usize;
+        let mut linear = match problem.linearize() {
+            Ok(linear) => linear,
+            Err(_) => {
+                tracing::info!(bodies = members.len(), "joint linearization failed");
+                joint_converged = false;
+                continue;
+            }
+        };
+        tracing::info!(
+            bodies = members.len(),
+            dimension = linear.model.dim,
+            cost = linear.cost,
+            "joint refinement started"
+        );
+        if endpoint.is_some() {
+            let mut next_sigma = sigma.clone();
+            update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
+            let moved = next_sigma
+                .iter()
+                .zip(&sigma)
+                .map(|(current, previous)| (current - previous).abs())
+                .fold(0.0_f64, f64::max);
+            if moved > 1e-6 {
+                joint_converged = false;
+            }
+            let solve = fit::JointSolve::new(&linear.model, 0.0).map_err(|_| {
+                FitError::Hierarchy("native endpoint joint factorization failed".to_string())
+            })?;
+            let report = fit::certified_bound(
+                &linear.model,
+                &solve,
+                &mut cert_warm,
+                CertificateOrigin::PostFitRecertification,
+            );
+            tracing::info!(
+                certificate = ?report.certificate,
+                sigma_moved = moved,
+                "endpoint component certificate"
+            );
+            joint_converged &= report.certificate.is_certified_stationary();
+            joint_reports.push(report);
+            continue;
+        }
+        for sweep in 0..options.fit.max_sweeps {
+            joint_sweeps += 1;
+            let mut next_sigma = sigma.clone();
+            update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
+            let moved = next_sigma
+                .iter()
+                .zip(&sigma)
+                .map(|(current, previous)| (current - previous).abs())
+                .fold(0.0_f64, f64::max);
+            if moved > 1e-6 {
+                sigma = next_sigma;
+                problem.set_sigma(&sigma);
+                // Release the previous linearization before building its
+                // replacement so two full component models are never live.
+                drop(linear);
+                linear = match problem.linearize() {
+                    Ok(linear) => linear,
+                    Err(_) => {
+                        joint_converged = false;
+                        break;
+                    }
+                };
+            }
+            recent.push(linear.cost);
+            if recent.len() > 5 {
+                recent.remove(0);
+            }
+            let plateau = recent.len() >= 5
+                && (recent[0] - recent[recent.len() - 1]).abs() <= 1e-3 * recent[0].abs().max(1.0);
+            // One factorization per linearization serves the plateau certificate,
+            // the trust-region preconditioner and the convergence certificate.
+            let solve = fit::JointSolve::new(&linear.model, 0.0).ok();
+            if plateau && let Some(solve) = &solve {
+                let report = fit::certified_bound(
+                    &linear.model,
+                    solve,
+                    &mut cert_warm,
+                    CertificateOrigin::FinalStage,
+                );
+                tracing::info!(sweep, certificate = ?report.certificate, "joint plateau certificate");
+                if report.certificate.is_certified_stationary() {
+                    joint_reports.push(report);
+                    certified = true;
+                    break;
+                }
+            }
+            let theta = problem.theta().to_vec();
+            let cost = linear.cost;
+            let before_evaluations = evaluations;
+            // The attempt's closures and pass scratch borrow the current
+            // linearization. Keep them in an inner scope so they are released
+            // before any replacement linearization is built.
+            let outcome = {
+                let mut raw_direction = vec![0.0_f64; linear.raw_len];
+                let mut raw_out = vec![0.0_f64; linear.raw_len];
+                let mut scratch = crate::predict::CurvatureScratch::default();
+                let mut evaluate = |candidate: &[f64]| {
+                    Some(
+                        problem
+                            .objective(candidate)
+                            .map_or((f64::INFINITY, false), |cost| (cost, true)),
+                    )
+                };
+                let mut full = |direction: &[f64], out: &mut [f64]| {
+                    linear.apply(
+                        direction,
+                        out,
+                        &mut raw_direction,
+                        &mut raw_out,
+                        &mut scratch,
+                    )
+                };
+                fit::component_attempts(
+                    &linear.model,
+                    &theta,
+                    problem.joint_bounds(),
+                    component,
+                    sweep,
+                    cost,
+                    &mut radius,
+                    &mut positive_radius,
+                    &mut radius_memory,
+                    &mut gradient_scale,
+                    &mut cert_warm,
+                    &mut evaluations,
+                    &mut remaining,
+                    problem.samples(),
+                    options.fit.sweep_budget,
+                    solve.as_ref(),
+                    &mut evaluate,
+                    &mut full,
+                )
+            };
+            let (label, step, iterations) = match &outcome {
+                fit::ComponentStepOutcome::Accepted {
+                    step, iterations, ..
+                } => ("Accepted", *step, *iterations),
+                fit::ComponentStepOutcome::Stationary(_) => ("Stationary", "-", 0),
+                fit::ComponentStepOutcome::Stalled => ("Stalled", "-", 0),
+                fit::ComponentStepOutcome::Budget => ("Budget", "-", 0),
+                fit::ComponentStepOutcome::Endpoint(_) => ("Endpoint", "-", 0),
+            };
+            tracing::info!(
+                sweep,
+                cost,
+                outcome = label,
+                step,
+                iterations,
+                dimension = linear.model.dim,
+                "joint sweep"
+            );
+            if crate::fit::fit_diag() {
+                eprintln!(
+                    "hier joint component {component} sweep {sweep} outcome {label} step {step} iterations {iterations} evaluations {} rows {} remaining {remaining:.3e}",
+                    evaluations - before_evaluations,
+                    linear.model.row_count()
+                );
+                if let Some(stats) = linear.derivative_stats() {
+                    eprintln!(
+                        "hier joint derivatives cache_budget={} cache_bytes={} cached_rows={} native_rows={} assembly_curvature_rows={} cached_row_visits={} regenerated_linear_rows={} regenerated_curvature_rows={} failed_visits={}",
+                        stats.cache_budget,
+                        stats.cache_bytes,
+                        stats.cached_rows,
+                        stats.native_rows,
+                        stats.assembly_curvature_rows,
+                        stats.cached_row_visits,
+                        stats.regenerated_linear_rows,
+                        stats.regenerated_curvature_rows,
+                        stats.failed_visits,
+                    );
+                }
+            }
+            match outcome {
+                fit::ComponentStepOutcome::Accepted {
+                    theta, iterations, ..
+                } => {
+                    problem.set_theta(theta);
+                    let mut next_sigma = sigma.clone();
+                    update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
+                    sigma = next_sigma;
+                    problem.set_sigma(&sigma);
+                    // The accepted step is fully captured in `theta` and the
+                    // sigma update above. Release the consumed linearization
+                    // before rebuilding at the accepted state so the old and
+                    // replacement component models are never live together.
+                    drop(linear);
+                    linear = match problem.linearize() {
+                        Ok(linear) => linear,
+                        Err(_) => {
+                            joint_converged = false;
+                            break;
+                        }
+                    };
+                    if crate::fit::endpoint::enabled() {
+                        let state = component_endpoint_state(
+                            &problem,
+                            gauge,
+                            component,
+                            sweep,
+                            linear.cost,
+                            iterations,
+                            joint_sweeps,
+                            radius,
+                            positive_radius,
+                            gradient_scale,
+                            evaluations,
+                            remaining,
+                        );
+                        crate::fit::endpoint::record_component(component, &state)?;
+                    }
+                }
+                fit::ComponentStepOutcome::Stationary(report) => {
+                    joint_reports.push(report);
+                    certified = true;
+                    break;
+                }
+                fit::ComponentStepOutcome::Stalled | fit::ComponentStepOutcome::Budget => {
+                    joint_converged = false;
+                    break;
+                }
+                fit::ComponentStepOutcome::Endpoint(error) => return Err(error),
+            }
+        }
+        tracing::info!(
+            sweeps = joint_sweeps,
+            certified,
+            certificate = ?joint_reports
+                .last()
+                .filter(|_| certified)
+                .map(|report| report.certificate),
+            "joint refinement finished"
+        );
+        if crate::fit::fit_diag() {
+            eprintln!(
+                "hier joint component {component} sweeps {joint_sweeps} certified {certified}"
+            );
+        }
+        if !certified {
+            joint_converged = false;
+        }
+        joint_states[component] = FinalStageState {
+            trust_radius: radius,
+            positive_trust_radius: positive_radius,
+            gradient_reference: gradient_scale,
+        };
+        problem.write_back(
+            &mut body_states,
+            &mut realization_states,
+            &mut family_theta,
+            &mut firmware,
+            &mut look_map,
+        );
+        for family in &input.families {
+            let family_id = &family.target.family;
+            let (Some(look), Some(theta)) = (look_map.get(family_id), family_theta.get(family_id))
+            else {
+                continue;
+            };
+            if let Some(result) = family_results.get_mut(family_id) {
+                result.look = look.clone();
+                result.theta = theta.clone();
+                result.final_state = None;
+            }
+        }
+    }
+    let post_joint = PostJoint {
+        state_indices,
+        groups,
+        gauges,
+        designated,
+        contributors,
+        body_states,
+        realization_states,
+        sigma,
+        firmware,
+        family_theta,
+        family_lambdas,
+        family_final_state,
+        family_results,
+        deferred_probes,
+        look_map,
+        completed_outer,
+        last_body_decrement,
+        evaluations,
+        remaining,
+        outer_iterations,
+        exhausted,
+        last_change,
+        last_body_plateau,
+        joint_reports,
+        joint_converged,
+        joint_states,
+        fixed_endpoint: endpoint.is_some(),
+    };
+    #[cfg(all(feature = "replay", not(target_arch = "wasm32")))]
+    if let Some(capture) = capture {
+        capture.post_joint(input, options, &post_joint)?;
+    }
+    finish_hierarchical(input, options, post_joint)
+}
+
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+struct PostJoint {
+    state_indices: Vec<Vec<usize>>,
+    groups: Vec<Vec<usize>>,
+    gauges: Vec<ComponentGauge>,
+    designated: Vec<bool>,
+    contributors: Vec<ContributorId>,
+    body_states: Vec<BodyState>,
+    realization_states: Vec<RealizationState>,
+    sigma: Vec<f64>,
+    firmware: BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    family_theta: BTreeMap<LookId, Vec<f64>>,
+    family_lambdas: BTreeMap<LookId, StageLambdas>,
+    family_final_state: BTreeMap<LookId, FinalStageState>,
+    family_results: BTreeMap<LookId, fit::LookOnlyResult>,
+    deferred_probes: BTreeMap<LookId, fit::DeferredProbes>,
+    look_map: BTreeMap<LookId, Look>,
+    completed_outer: usize,
+    last_body_decrement: Option<f64>,
+    evaluations: usize,
+    remaining: f64,
+    outer_iterations: usize,
+    exhausted: bool,
+    last_change: f64,
+    last_body_plateau: bool,
+    joint_reports: Vec<StationarityReport>,
+    joint_converged: bool,
+    joint_states: Vec<FinalStageState>,
+    fixed_endpoint: bool,
+}
+
+fn finish_hierarchical(
+    input: &HierInput,
+    options: &HierOptions,
+    post_joint: PostJoint,
+) -> Result<HierarchicalFit> {
+    let PostJoint {
+        state_indices,
+        groups,
+        gauges,
+        designated,
+        contributors,
+        body_states,
+        realization_states,
+        sigma,
+        firmware,
+        family_theta,
+        family_lambdas,
+        family_final_state,
+        family_results,
+        deferred_probes,
+        look_map,
+        completed_outer,
+        last_body_decrement,
+        mut evaluations,
+        remaining,
+        outer_iterations,
+        exhausted,
+        last_change,
+        last_body_plateau,
+        joint_reports,
+        joint_converged,
+        joint_states,
+        fixed_endpoint,
+    } = post_joint;
+    let joint_certificate = if joint_reports.is_empty() {
+        None
+    } else {
+        Some(combine_body_certificates(joint_reports))
+    };
+    if !fixed_endpoint && crate::fit::fit_diag() && std::env::var_os("LOOKLAB_HIER_SHIFT").is_some()
+    {
+        diag_exposure_shift(
+            input,
+            &state_indices,
+            &body_states,
+            &realization_states,
+            &look_map,
+            &firmware,
+            &groups,
+            &gauges,
+            &designated,
+            &sigma,
+            &contributors,
+            options,
+            &family_theta,
+            &family_lambdas,
+            &family_final_state,
+        );
+    }
+    let mut publications = BTreeMap::new();
     let mut probes_bound = true;
+    let mut held_out_refit_failed = false;
+    let stage = FamilyStage {
+        input,
+        state_indices: &state_indices,
+        groups: &groups,
+        gauges: &gauges,
+        body_states: &body_states,
+        realization_states: &realization_states,
+        firmware: &firmware,
+        contributors: &contributors,
+        sigma: &sigma,
+        options,
+    };
+    for family in &input.families {
+        let family_id = &family.target.family;
+        let binding = {
+            let _family = tracing::info_span!("family", family = family_id.as_str()).entered();
+            match family_results.get(family_id) {
+                Some(result) => stage.bind_probes(
+                    family,
+                    result,
+                    family_theta.get(family_id).map(Vec::as_slice),
+                    family_lambdas.get(family_id).copied(),
+                ),
+                None => ProbeBinding::Skipped,
+            }
+        };
+        match binding {
+            ProbeBinding::Skipped => {}
+            ProbeBinding::Unbound => probes_bound = false,
+            ProbeBinding::Bound {
+                probes,
+                density,
+                output_space,
+                held_out,
+            } => {
+                evaluations += 1;
+                let held_out = held_out.unwrap_or_else(|_| {
+                    probes_bound = false;
+                    HeldOutEvidence::Unavailable
+                });
+                held_out_refit_failed |= held_out == HeldOutEvidence::RefitNotConverged;
+                publications.insert(
+                    family_id.clone(),
+                    FamilyPublication {
+                        probes,
+                        density,
+                        output_space,
+                        held_out,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut publication_error = None;
+    let mut native_families = BTreeMap::new();
     for family in &input.families {
         let family_id = &family.target.family;
         let Some(result) = family_results.get(family_id) else {
             continue;
         };
-        let designated_body = family_designated(&input.bodies, &groups, &gauges, family_id);
-        let pool = family_pool(
-            family_id,
-            None,
-            &input.bodies,
-            &state_indices,
-            &body_states,
-            &realization_states,
-            false,
-            designated_body.as_deref(),
-            &firmware,
-        );
-        if pool.images.is_empty() {
+        if publications.contains_key(family_id) {
             continue;
         }
-        let problem = match Problem::new_with_rows(&pool.images, &pool.rows, &options.fit) {
-            Ok(problem) => problem,
-            Err(_) => {
-                probes_bound = false;
-                continue;
-            }
-        };
-        let theta = family_theta.get(family_id).map(Vec::as_slice);
-        let lambdas = family_lambdas
-            .get(family_id)
-            .copied()
-            .unwrap_or(options.fit.initial_lambdas);
-        let params = match fit::seed_look_only_params(
-            &problem,
-            &options.fit,
-            Some(&result.look),
-            pool.nominal_clip.unwrap_or(0.03),
-            &pool.rows,
-            theta,
-            &sigma_pairs(&contributors, &sigma),
-        ) {
-            Ok(params) => params,
-            Err(_) => {
-                probes_bound = false;
-                continue;
-            }
-        };
-        match fit::look_only_probes(
-            &problem,
-            &params,
-            &lambdas,
-            family.previous_support.as_ref(),
-            &options.fit,
-        ) {
-            Ok((probes, density, output_space)) => {
-                evaluations += 1;
-                final_family_publications
-                    .insert(family_id.clone(), (probes, density, output_space));
-            }
-            Err(_) => probes_bound = false,
+        if fixed_endpoint {
+            publication_error = Some(FitError::Hierarchy(
+                "native endpoint probe binding failed".to_string(),
+            ));
+            break;
         }
+        let mut probes = match deferred_probes.get(family_id) {
+            Some(inputs) => match inputs.compute(family.previous_support.as_ref(), &options.fit) {
+                Ok(probes) => probes,
+                Err(error) => {
+                    publication_error = Some(error);
+                    break;
+                }
+            },
+            None => result.probes.clone(),
+        };
+        clear_published_support(&mut probes);
+        publications.insert(
+            family_id.clone(),
+            FamilyPublication {
+                probes,
+                density: result.density.clone(),
+                output_space: result.output_space,
+                held_out: HeldOutEvidence::Unavailable,
+            },
+        );
     }
+    drop(deferred_probes);
+    for (id, result) in family_results {
+        native_families.insert(
+            id,
+            NativeFamily {
+                theta: result.theta,
+                lambdas: result.lambdas,
+                final_state: result.final_state.map(Into::into),
+                clip_k: result.clip_k,
+            },
+        );
+    }
+    let memoizable = !fixed_endpoint && options.resume.is_none();
+    let (realization_states, sigma) =
+        native_stage::pack_rows(input, realization_states, contributors, sigma, memoizable);
+    let start = RecipeStart {
+        state_indices,
+        groups,
+        gauges,
+        designated,
+        body_states,
+        realization_states,
+        sigma,
+        firmware,
+        native_families,
+        publications,
+        look_map,
+        completed_outer,
+        last_body_decrement,
+        evaluations,
+        remaining,
+        outer_iterations,
+        exhausted,
+        last_change,
+        last_body_plateau,
+        joint_certificate,
+        joint_converged,
+        joint_states: joint_states.into_iter().map(Into::into).collect(),
+        fixed_endpoint,
+        probes_bound,
+        held_out_refit_failed,
+    };
+    let mut fit = finish_recipe(input, options, &start, publication_error)?;
+    if memoizable {
+        let digest = native_stage::digest_with_gauges(input, options, Ok(&start.gauges));
+        fit.native_stage = Some(NativeStageMemo::new(digest, start));
+    }
+    Ok(fit)
+}
 
-    let native_body_states = body_states.clone();
-    let native_realization_states = realization_states.clone();
-    let native_looks = look_map.clone();
-    let native_results = family_results.clone();
+fn finish_recipe(
+    input: &HierInput,
+    options: &HierOptions,
+    start: &RecipeStart,
+    publication_error: Option<FitError>,
+) -> Result<HierarchicalFit> {
+    let RecipeStart {
+        ref state_indices,
+        ref groups,
+        ref gauges,
+        ref designated,
+        body_states: ref native_body_states,
+        ref firmware,
+        native_families: ref native_results,
+        ref publications,
+        ref look_map,
+        completed_outer,
+        mut last_body_decrement,
+        mut evaluations,
+        mut remaining,
+        outer_iterations,
+        mut exhausted,
+        last_change,
+        last_body_plateau,
+        joint_certificate,
+        joint_converged,
+        ref joint_states,
+        fixed_endpoint,
+        probes_bound,
+        held_out_refit_failed,
+        ..
+    } = *start;
+    let mut converged = joint_converged;
+    let native_body_certificate = joint_certificate;
+    let native_body_certified = joint_converged;
+    let family_certificate = joint_certificate;
+    let certified_families = joint_converged;
+    let (native_realization_states, contributors, sigma) = start.unpack_rows(input, options);
+    let mut body_states = native_body_states.clone();
+    let mut realization_states = native_realization_states.clone();
 
     let recipe = has_recipe(&input.bodies);
+    let mut recipe_infeasible = false;
     if recipe {
-        let mut recipe_decrement: Option<f64> = Some(0.0);
-        'recipe: for (component, members) in groups.iter().enumerate() {
-            let gauge = &gauges[component];
-            for index in members {
-                let outcome = fit_body(
-                    &input.bodies[*index],
-                    &state_indices[*index],
-                    &mut realization_states,
-                    &mut body_states[*index],
-                    &look_map,
-                    &firmware,
-                    gauge,
-                    designated[*index],
-                    &sigma,
-                    &contributors,
-                    options,
-                    true,
-                    &mut remaining,
-                )?;
-                evaluations += outcome.evaluations;
-                if outcome.exhausted {
-                    exhausted = true;
-                    break 'recipe;
-                }
-                recipe_decrement = match (recipe_decrement, outcome.decrement) {
-                    (Some(current), Some(value)) => Some(current.max(value)),
-                    _ => None,
-                };
-            }
-            if !gauge.anchored_delta {
-                apply_component_gauge(&mut body_states, members, &input.bodies, true);
-            }
-        }
-        last_body_decrement = recipe_decrement;
+        let stage = fit_recipe_stage(
+            input,
+            state_indices,
+            groups,
+            gauges,
+            designated,
+            &mut realization_states,
+            &mut body_states,
+            look_map,
+            firmware,
+            &sigma,
+            &contributors,
+            options,
+            &mut remaining,
+            &mut evaluations,
+        )?;
+        exhausted |= stage.exhausted;
+        recipe_infeasible = stage.infeasible;
+        last_body_decrement = stage.decrement;
     }
-    if exhausted {
+    if exhausted || recipe_infeasible {
         converged = false;
     }
-    apply_component_gauges(
-        &mut body_states,
-        &groups,
-        &gauges,
-        &input.bodies,
-        recipe,
-        true,
-    );
+    if !recipe_infeasible && !fixed_endpoint {
+        let trial = TrialContext {
+            input,
+            state_indices,
+            realization_states: &realization_states,
+            groups,
+            gauges,
+            firmware,
+            look_map,
+            contributors: &contributors,
+            sigma: &sigma,
+            stage: if recipe {
+                FitStage::Published
+            } else {
+                FitStage::Native
+            },
+            options,
+        };
+        let mut work = TrialWork {
+            remaining: &mut remaining,
+            evaluations: &mut evaluations,
+        };
+        let pinned = trial.apply_pins(&mut body_states, &mut work)?;
+        if !pinned {
+            converged = false;
+            recipe_infeasible = recipe;
+        }
+    }
 
-    let body_certificate = Some(certify_bodies(
-        input,
-        &state_indices,
-        &body_states,
-        &realization_states,
-        &look_map,
-        &firmware,
-        &groups,
-        &gauges,
-        &designated,
-        &sigma,
-        &contributors,
-        options,
-        recipe,
-        &mut remaining,
-    ));
+    let body_certificate = (!recipe_infeasible).then(|| {
+        certify_bodies(
+            input,
+            state_indices,
+            &body_states,
+            &realization_states,
+            look_map,
+            firmware,
+            groups,
+            gauges,
+            designated,
+            &sigma,
+            &contributors,
+            options,
+            recipe,
+            &mut remaining,
+        )
+    });
     let published_body_certified =
         body_certificate.is_some_and(|report| report.certificate.is_certified_stationary());
     if let Some(bounds) = body_certificate.and_then(|report| report.bounds) {
@@ -4262,6 +6594,28 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
     }
     let certified_body = native_body_certified && published_body_certified;
     let numerically_converged = converged && certified_families && certified_body && probes_bound;
+    if crate::fit::fit_diag() {
+        eprintln!(
+            "hier converge terms converged {converged} families {certified_families} body {certified_body} probes {probes_bound} numerically {numerically_converged} outer {} completed {completed_outer} change {last_change:.3e} body_plateau {last_body_plateau} exhausted {exhausted} body_decrement {:?}",
+            outer_iterations, last_body_decrement
+        );
+    }
+    tracing::info!(
+        converged,
+        certified_families,
+        certified_body,
+        probes_bound,
+        numerically_converged,
+        outer_iterations,
+        evaluations,
+        last_change,
+        exhausted,
+        recipe_infeasible,
+        "hierarchical fit finished"
+    );
+    if let Some(error) = publication_error {
+        return Err(error);
+    }
 
     let mut families = Vec::new();
     for family in &input.families {
@@ -4269,17 +6623,18 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         let Some(result) = native_results.get(family_id) else {
             continue;
         };
-        let designated_body = family_designated(&input.bodies, &groups, &gauges, family_id);
+        let designated_body = family_designated(&input.bodies, groups, gauges, family_id);
         let pool = family_pool(
             family_id,
             None,
             &input.bodies,
-            &state_indices,
-            &native_body_states,
+            state_indices,
+            native_body_states,
             &native_realization_states,
             false,
+            true,
             designated_body.as_deref(),
-            &firmware,
+            firmware,
         );
         let mut provenance = Vec::new();
         for (body_index, body) in input.bodies.iter().enumerate() {
@@ -4303,23 +6658,19 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
                 ));
             }
         }
-        let (probes, density, output_space) = match final_family_publications.get(family_id) {
-            Some((probes, density, output_space)) => {
-                ((*probes).clone(), (*density).clone(), *output_space)
-            }
-            None => (
-                result.probes.clone(),
-                result.density.clone(),
-                result.output_space,
-            ),
-        };
+        let FamilyPublication {
+            probes,
+            density,
+            output_space,
+            held_out,
+        } = publications[family_id].clone();
         families.push(FamilyParameters {
             target: family.target.clone(),
-            look: native_looks
+            look: look_map
                 .get(family_id)
                 .cloned()
                 .unwrap_or_else(Look::colorimetric),
-            firmware: family_firmware_offsets(family_id, &pool.firmware, &firmware),
+            firmware: family_firmware_offsets(family_id, &pool.firmware, firmware),
             probes,
             density,
             clip_k: result.clip_k,
@@ -4329,9 +6680,11 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             groups: pool.groups,
             theta: result.theta.clone(),
             lambdas: result.lambdas,
+            held_out,
         });
     }
 
+    let recipe_fitted = recipe && !recipe_infeasible && !exhausted;
     let bodies_out = input
         .bodies
         .iter()
@@ -4345,12 +6698,12 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
             realizations_out.push(realization_parameters(
                 realization,
                 &realization_states[state_index],
-                has_recipe(&input.bodies),
+                recipe_fitted,
             ));
             state_index += 1;
         }
     }
-    let diagnostics = diagnostics(
+    let mut diagnostics = diagnostics(
         evaluations,
         outer_iterations,
         &contributors,
@@ -4364,35 +6717,82 @@ pub fn fit_hierarchical(input: &HierInput, options: &HierOptions) -> Result<Hier
         },
         true,
     );
+    if recipe_infeasible {
+        diagnostics
+            .limitations
+            .push(HierLimitation::RecipeStageInfeasible);
+    }
+    if held_out_refit_failed {
+        diagnostics
+            .limitations
+            .push(HierLimitation::HeldOutRefitFailed);
+    }
     let state = build_state(
-        fingerprint,
+        fingerprint(input, options),
         outer_iterations,
         input,
-        &native_body_states,
+        native_body_states,
         &native_realization_states,
         &body_states,
         &realization_states,
-        recipe,
-        &native_results,
-        &firmware,
+        recipe_fitted,
+        native_results,
+        firmware,
         &contributors,
         &sigma,
         last_body_decrement,
         certified_families,
+        joint_states.iter().copied().map(Into::into).collect(),
         numerically_converged,
     );
     Ok(HierarchicalFit {
         families,
         bodies: bodies_out,
         realizations: realizations_out,
-        components: gauges,
+        components: gauges.clone(),
         diagnostics,
         state,
+        native_stage: None,
     })
 }
 
 /// Fit realization parameters against pinned family targets without moving them.
 pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<RealizationFit> {
+    #[cfg(all(feature = "replay", not(target_arch = "wasm32")))]
+    let capture = replay::CallCapture::realizations(input, options)?;
+    let owner = crate::fit::endpoint::open_from_env()?;
+    let result = fit_realizations_impl(input, options);
+    let outcome = match &result {
+        Ok(fit) => {
+            #[cfg(all(feature = "replay", not(target_arch = "wasm32")))]
+            if let Some(capture) = capture
+                && let Err(error) = capture.finish(fit)
+            {
+                crate::fit::endpoint::finish(owner, false, "realizations-error")?;
+                return Err(error);
+            }
+            let outcome = realization_outcome(fit);
+            if crate::fit::endpoint::enabled() {
+                let state = realization_endpoint_state(fit);
+                if let Err(error) = crate::fit::endpoint::record_terminal_json(
+                    outcome,
+                    fit.diagnostics.converged.then_some("stationary"),
+                    Some(fit.diagnostics.converged),
+                    &state,
+                ) {
+                    crate::fit::endpoint::finish(owner, false, "realizations-error")?;
+                    return Err(error);
+                }
+            }
+            outcome
+        }
+        Err(_) => "realizations-error",
+    };
+    crate::fit::endpoint::finish(owner, result.is_ok(), outcome)?;
+    result
+}
+
+fn fit_realizations_impl(input: &HierInput, options: &HierOptions) -> Result<RealizationFit> {
     validate(input)?;
     let mut pinned = Vec::new();
     let mut look_map = BTreeMap::new();
@@ -4404,9 +6804,9 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
         };
         pinned.push(PinnedFamily {
             target: family.target.clone(),
-            look: look.clone(),
+            look: (**look).clone(),
         });
-        look_map.insert(family.target.family.clone(), look.clone());
+        look_map.insert(family.target.family.clone(), (**look).clone());
     }
     for body in &input.bodies {
         for realization in &body.realizations {
@@ -4436,8 +6836,14 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
     let designated = designated_bodies(&input.bodies, &gauges);
     let contributors = contributors_of(&input.bodies);
     let fingerprint = fingerprint(input, options);
+    tracing::info!(
+        bodies = input.bodies.len(),
+        families = input.families.len(),
+        components = groups.len(),
+        "realization fit started"
+    );
     if let Some(state) = &options.resume
-        && (state.generation != HierStateGeneration::CURRENT || state.fingerprint != fingerprint)
+        && !resume_matches(state, input, options)
     {
         return Err(FitError::ResumeMismatch);
     }
@@ -4446,24 +6852,21 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
         .bodies
         .iter()
         .flat_map(|body| {
-            body.realizations.iter().map(|realization| {
-                let clip = look_map
-                    .get(&realization.target.family)
-                    .map_or(0.03, |look| look.clip.k);
-                RealizationState::initial(realization, clip)
-            })
+            body.realizations
+                .iter()
+                .map(|realization| RealizationState::initial(realization, options.fit.clip_prior.0))
         })
         .collect();
-    let mut sigma = initial_sigma(&contributors, &options.shared_sigma);
+    let mut sigma = initial_sigma(&contributors);
     let mut firmware: BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]> =
         options.firmware.iter().cloned().collect();
     let mut family_theta = BTreeMap::new();
     let mut family_lambdas = BTreeMap::new();
+    let mut family_final_state = BTreeMap::new();
     let mut completed_outer = 0usize;
     let mut last_body_decrement = None;
     if let Some(state) = &options.resume {
         completed_outer = state.outer_iterations;
-        last_body_decrement = state.body_decrement;
         resume_states(
             input,
             &state_indices,
@@ -4475,25 +6878,86 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
                 firmware: &mut firmware,
                 family_theta: &mut family_theta,
                 family_lambdas: &mut family_lambdas,
+                family_final_state: &mut family_final_state,
             },
         );
     }
     apply_body_pin(input, options, &mut body_states)?;
+    let warm = has_warm_start(input, options);
     let mut outer_iterations = completed_outer;
-    let mut converged = false;
-    let mut exhausted = false;
     let mut evaluations = 0usize;
     let mut remaining = options.fit.sweep_budget;
-    let invocation_end = completed_outer + options.outer_iterations.max(1);
-    for iteration in completed_outer..invocation_end {
-        outer_iterations = iteration + 1;
-        let previous_bodies = body_states.clone();
-        let previous_realizations = realization_states.clone();
-        let mut body_decrement: Option<f64> = Some(0.0);
-        let mut body_plateau = true;
+    let unresolved = |termination| StationarityReport {
+        origin: CertificateOrigin::PostFitRecertification,
+        certificate: StationarityCertificate::Unresolved { termination },
+        work: None,
+        bounds: None,
+    };
+    let certify = |body_states: &[BodyState],
+                   realization_states: &[RealizationState],
+                   stage,
+                   remaining: &mut f64| {
+        certify_bodies(
+            input,
+            &state_indices,
+            body_states,
+            realization_states,
+            &look_map,
+            &firmware,
+            &groups,
+            &gauges,
+            &designated,
+            &sigma,
+            &contributors,
+            options,
+            stage == FitStage::Published,
+            remaining,
+        )
+    };
+    let apply_gauge = |body_states: &mut [BodyState],
+                       realization_states: &[RealizationState],
+                       stage,
+                       work: &mut TrialWork<'_>| {
+        if options.body_pin.fixed() {
+            return Ok(true);
+        }
+        TrialContext {
+            input,
+            state_indices: &state_indices,
+            realization_states,
+            groups: &groups,
+            gauges: &gauges,
+            firmware: &firmware,
+            look_map: &look_map,
+            contributors: &contributors,
+            sigma: &sigma,
+            stage,
+            options,
+        }
+        .apply_pins(body_states, work)
+    };
+    apply_gauge(
+        &mut body_states,
+        &realization_states,
+        FitStage::Native,
+        &mut TrialWork {
+            remaining: &mut remaining,
+            evaluations: &mut evaluations,
+        },
+    )?;
+    let mut native_certificate = unresolved(CertificateTermination::WorkLimit);
+    let mut work_limited = false;
+    for sweep in 0..options.fit.max_sweeps.max(1) {
+        let iteration = outer_iterations;
+        outer_iterations += 1;
+        let _outer = tracing::info_span!("outer", iteration).entered();
+        tracing::info!("outer iteration started");
+        let mut body_decrement = Some(0.0);
         for (component, members) in groups.iter().enumerate() {
             let gauge = &gauges[component];
             for index in members {
+                let delta_gauge =
+                    delta_gauge_term(&input.bodies, members, *index, &body_states, gauge);
                 let outcome = fit_body(
                     &input.bodies[*index],
                     &state_indices[*index],
@@ -4503,155 +6967,152 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
                     &firmware,
                     gauge,
                     designated[*index],
+                    !options.body_pin.fixed(),
                     &sigma,
                     &contributors,
                     options,
                     false,
                     &mut remaining,
+                    delta_gauge.as_ref(),
                 )?;
+                tracing::info!(
+                    component,
+                    body = input.bodies[*index].id.as_str(),
+                    status = ?outcome.status,
+                    plateau = outcome.plateau,
+                    evaluations = outcome.evaluations,
+                    "body block fitted"
+                );
                 evaluations += outcome.evaluations;
-                body_plateau &= outcome.plateau;
-                if outcome.exhausted {
-                    exhausted = true;
-                    break;
+                body_decrement = larger_decrement(body_decrement, outcome.decrement);
+                match outcome.status {
+                    BodyStatus::Infeasible => {
+                        return Err(if warm && sweep == 0 {
+                            FitError::WarmStartOutOfDomain(WarmStartBlock::Body(
+                                input.bodies[*index].id.clone(),
+                            ))
+                        } else {
+                            FitError::BodyInverseDomain
+                        });
+                    }
+                    BodyStatus::WorkLimit => {
+                        work_limited = true;
+                        break;
+                    }
+                    BodyStatus::Complete => {}
                 }
-                body_decrement = match (body_decrement, outcome.decrement) {
-                    (Some(current), Some(value)) => Some(current.max(value)),
-                    _ => None,
-                };
             }
-            if exhausted {
+            if work_limited {
                 break;
             }
         }
         last_body_decrement = body_decrement;
-        if exhausted {
+        if work_limited {
+            native_certificate = unresolved(CertificateTermination::WorkLimit);
+            tracing::info!(stop = "work-limit", "outer iteration finished");
             break;
         }
-        if remaining <= 0.0 {
-            exhausted = true;
-            break;
-        }
-        let mut change = body_states
-            .iter()
-            .zip(previous_bodies.iter())
-            .map(|(current, previous)| body_distance(current, previous))
-            .fold(0.0_f64, f64::max);
-        change = change.max(
-            realization_states
-                .iter()
-                .zip(previous_realizations.iter())
-                .map(|(current, previous)| realization_distance(current, previous))
-                .fold(0.0_f64, f64::max),
-        );
-        if change < 1e-5 && body_plateau {
-            converged = true;
-            break;
-        }
-    }
-    if outer_iterations == completed_outer {
-        converged = options.resume.as_ref().is_some_and(|state| state.converged);
-    }
-    if !options.body_pin.fixed() {
-        apply_component_gauges(
+        let pinned = apply_gauge(
             &mut body_states,
-            &groups,
-            &gauges,
-            &input.bodies,
-            false,
-            false,
-        );
-    }
-    let native_body_certificate = Some(certify_bodies(
-        input,
-        &state_indices,
-        &body_states,
-        &realization_states,
-        &look_map,
-        &firmware,
-        &groups,
-        &gauges,
-        &designated,
-        &sigma,
-        &contributors,
-        options,
-        false,
-        &mut remaining,
-    ));
-    let native_body_certified =
-        native_body_certificate.is_some_and(|report| report.certificate.is_certified_stationary());
-    let native_body_states = body_states.clone();
-    let native_realization_states = realization_states.clone();
-    let recipe = has_recipe(&input.bodies);
-    if recipe {
-        let mut recipe_decrement: Option<f64> = Some(0.0);
-        'recipe: for (component, members) in groups.iter().enumerate() {
-            let gauge = &gauges[component];
-            for index in members {
-                let outcome = fit_body(
-                    &input.bodies[*index],
-                    &state_indices[*index],
-                    &mut realization_states,
-                    &mut body_states[*index],
-                    &look_map,
-                    &firmware,
-                    gauge,
-                    designated[*index],
-                    &sigma,
-                    &contributors,
-                    options,
-                    true,
-                    &mut remaining,
-                )?;
-                evaluations += outcome.evaluations;
-                if outcome.exhausted {
-                    exhausted = true;
-                    break 'recipe;
+            &realization_states,
+            FitStage::Native,
+            &mut TrialWork {
+                remaining: &mut remaining,
+                evaluations: &mut evaluations,
+            },
+        )?;
+        native_certificate = if pinned {
+            certify(
+                &body_states,
+                &realization_states,
+                FitStage::Native,
+                &mut remaining,
+            )
+        } else {
+            unresolved(CertificateTermination::InvalidObjective)
+        };
+        tracing::info!(certificate = ?native_certificate.certificate, "outer iteration finished");
+        if native_certificate.certificate.is_certified_stationary()
+            || matches!(
+                native_certificate.certificate,
+                StationarityCertificate::Unresolved {
+                    termination: CertificateTermination::WorkLimit,
                 }
-                recipe_decrement = match (recipe_decrement, outcome.decrement) {
-                    (Some(current), Some(value)) => Some(current.max(value)),
-                    _ => None,
-                };
-            }
+            )
+        {
+            break;
         }
-        last_body_decrement = recipe_decrement;
     }
-    if exhausted {
-        converged = false;
-    }
-    if !options.body_pin.fixed() {
-        apply_component_gauges(
-            &mut body_states,
+    let native_body_certified = native_certificate.certificate.is_certified_stationary();
+    let mut body_certificate = Some(native_certificate);
+    let mut recipe_infeasible = false;
+    let native_snapshot = if native_body_certified && has_recipe(&input.bodies) {
+        let snapshot = (body_states.clone(), realization_states.clone());
+        let stage = fit_recipe_stage(
+            input,
+            &state_indices,
             &groups,
             &gauges,
-            &input.bodies,
-            recipe,
-            false,
-        );
-    }
-    let body_certificate = Some(certify_bodies(
-        input,
-        &state_indices,
-        &body_states,
-        &realization_states,
-        &look_map,
-        &firmware,
-        &groups,
-        &gauges,
-        &designated,
-        &sigma,
-        &contributors,
-        options,
-        recipe,
-        &mut remaining,
-    ));
-    let published_body_certified =
-        body_certificate.is_some_and(|report| report.certificate.is_certified_stationary());
+            &designated,
+            &mut realization_states,
+            &mut body_states,
+            &look_map,
+            &firmware,
+            &sigma,
+            &contributors,
+            options,
+            &mut remaining,
+            &mut evaluations,
+        )?;
+        last_body_decrement = stage.decrement;
+        work_limited = stage.exhausted;
+        recipe_infeasible = stage.infeasible;
+        body_certificate = if recipe_infeasible {
+            None
+        } else if work_limited {
+            Some(unresolved(CertificateTermination::WorkLimit))
+        } else if apply_gauge(
+            &mut body_states,
+            &realization_states,
+            FitStage::Published,
+            &mut TrialWork {
+                remaining: &mut remaining,
+                evaluations: &mut evaluations,
+            },
+        )? {
+            Some(certify(
+                &body_states,
+                &realization_states,
+                FitStage::Published,
+                &mut remaining,
+            ))
+        } else {
+            recipe_infeasible = true;
+            None
+        };
+        Some(snapshot)
+    } else {
+        None
+    };
+    let numerically_converged = native_body_certified
+        && body_certificate.is_some_and(|report| report.certificate.is_certified_stationary());
+    let recipe_fitted = native_snapshot.is_some() && numerically_converged;
     if let Some(bounds) = body_certificate.and_then(|report| report.bounds) {
         last_body_decrement = Some(bounds.upper.get());
     }
-    let certified_body = native_body_certified && published_body_certified;
-    let numerically_converged = converged && certified_body;
+    tracing::info!(
+        native_body_certified,
+        numerically_converged,
+        outer_iterations,
+        evaluations,
+        work_limited,
+        recipe_infeasible,
+        "realization fit finished"
+    );
+    let (native_body_states, native_realization_states) = native_snapshot.as_ref().map_or(
+        (body_states.as_slice(), realization_states.as_slice()),
+        |(bodies, realizations)| (bodies.as_slice(), realizations.as_slice()),
+    );
     let bodies_out = input
         .bodies
         .iter()
@@ -4665,12 +7126,12 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
             realizations_out.push(realization_parameters(
                 realization,
                 &realization_states[state_index],
-                has_recipe(&input.bodies),
+                recipe_fitted,
             ));
             state_index += 1;
         }
     }
-    let diagnostics = diagnostics(
+    let mut diagnostics = diagnostics(
         evaluations,
         outer_iterations,
         &contributors,
@@ -4679,26 +7140,32 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
         Certificates {
             family: None,
             body: body_certificate,
-            native_body: native_body_certificate,
+            native_body: Some(native_certificate),
             body_decrement: last_body_decrement,
         },
         false,
     );
+    if recipe_infeasible {
+        diagnostics
+            .limitations
+            .push(HierLimitation::RecipeStageInfeasible);
+    }
     let state = build_state(
         fingerprint,
         outer_iterations,
         input,
-        &native_body_states,
-        &native_realization_states,
+        native_body_states,
+        native_realization_states,
         &body_states,
         &realization_states,
-        recipe,
+        recipe_fitted,
         &BTreeMap::new(),
         &firmware,
         &contributors,
         &sigma,
         last_body_decrement,
         true,
+        Vec::new(),
         numerically_converged,
     );
     Ok(RealizationFit {
@@ -4724,10 +7191,12 @@ mod review_tests {
             mode_ids: Vec::new(),
             wb_ids: Vec::new(),
             fixed: false,
+            delta_free: true,
             clip: 6,
             image: vec![[7, 8, 9]],
             active: vec![1],
             response: Vec::new(),
+            response_lower: Vec::new(),
             total: 10,
             offset: 0,
         };
@@ -4754,10 +7223,12 @@ mod review_tests {
             mode_ids: Vec::new(),
             wb_ids: Vec::new(),
             fixed: false,
+            delta_free: true,
             clip: 6,
             image: Vec::new(),
             active: Vec::new(),
             response: Vec::new(),
+            response_lower: Vec::new(),
             total: 6,
             offset: 0,
         };
@@ -4795,10 +7266,12 @@ mod review_tests {
             mode_ids: Vec::new(),
             wb_ids: Vec::new(),
             fixed: false,
+            delta_free: true,
             clip: 6,
             image: Vec::new(),
             active: Vec::new(),
             response: Vec::new(),
+            response_lower: Vec::new(),
             total: 6,
             offset: 0,
         };
@@ -4823,6 +7296,896 @@ mod review_tests {
             bounds.upper.get() >= 0.5 + 1.0e-4,
             "first-order Hessian accumulation error missing from upper bound: {}",
             bounds.upper.get()
+        );
+    }
+
+    #[test]
+    fn legacy_endpoint_look_coordinates_are_rewritten() {
+        let family = LookId::new("family-0").expect("family id");
+        let layout = Layout::with_response(0, 0, 0, 0);
+        let mut saved = vec![0.0_f64; layout.total];
+        saved[layout.tone_beta.start] = libm::log(libm::expm1(0.75));
+        saved[layout.tone_beta.start + 1] = -800.0;
+        let restore = |generation: HierStateGeneration| {
+            let state = HierState {
+                generation,
+                fingerprint: HierFingerprint(0),
+                outer_iterations: 0,
+                bodies: Vec::new(),
+                realizations: Vec::new(),
+                published_bodies: Vec::new(),
+                published_realizations: Vec::new(),
+                families: vec![FamilyResume {
+                    target: FamilyTargetId {
+                        family: family.clone(),
+                        version: looklab_schema::TargetVersion::new(1).expect("target version"),
+                    },
+                    theta: saved.clone(),
+                    lambdas: FitOptions::default().initial_lambdas,
+                    final_state: Some(FinalStageState::default()),
+                }],
+                firmware: Vec::new(),
+                sigma: Vec::new(),
+                body_decrement: None,
+                families_certified: false,
+                joint: Vec::new(),
+                converged: false,
+            };
+            let input = HierInput {
+                families: Vec::new(),
+                bodies: Vec::new(),
+            };
+            let mut firmware = BTreeMap::new();
+            let mut family_theta = BTreeMap::new();
+            let mut family_lambdas = BTreeMap::new();
+            let mut family_final_state = BTreeMap::new();
+            resume_states(
+                &input,
+                &[],
+                &state,
+                ResumeTargets {
+                    body_states: &mut [],
+                    realization_states: &mut [],
+                    sigma: &mut [],
+                    firmware: &mut firmware,
+                    family_theta: &mut family_theta,
+                    family_lambdas: &mut family_lambdas,
+                    family_final_state: &mut family_final_state,
+                },
+            );
+            (
+                family_theta.remove(&family).expect("family θ"),
+                family_final_state.contains_key(&family),
+            )
+        };
+
+        assert!(!HierStateGeneration(6).resumable());
+        assert!(!HierStateGeneration(5).resumable());
+        let (theta, final_state) = restore(HierStateGeneration(5));
+        assert!((theta[layout.tone_beta.start] - 0.75).abs() < 1e-12);
+        assert_eq!(theta[layout.tone_beta.start + 1], 0.0);
+        assert!(!final_state);
+
+        let (theta, final_state) = restore(HierStateGeneration::CURRENT);
+        assert_eq!(theta, saved);
+        assert!(final_state);
+    }
+}
+
+/// Every operation that moves parameters is a trial on all retained rows.
+#[cfg(all(test, feature = "synth"))]
+mod feasibility_trial_tests {
+    use super::*;
+    use looklab_body::BodyPrior;
+    use looklab_color::Rgb;
+    use looklab_color::ucs::{Ucs, UcsSpace, ucs_to_jmh};
+    use looklab_model::soft_clip;
+    use looklab_model::solve::{reference_model, ucs_of_xyz};
+    use looklab_samples::{SampleFlags, SampleSet};
+    use looklab_schema::{SimKey, TargetVersion};
+
+    const SEED: u64 = 0x5eed_0f11;
+    const TONE_SHIFT: f64 = -0.4;
+    const CLIP_K: f64 = 0.03;
+
+    fn options() -> HierOptions {
+        HierOptions {
+            fit: FitOptions {
+                seed: SEED,
+                max_samples_per_image: usize::MAX,
+                hessian_samples: usize::MAX,
+                max_sweeps: 6,
+                sweep_budget: f64::MAX,
+                run_gcv: false,
+                ..FitOptions::default()
+            },
+            outer_iterations: 3,
+            ..HierOptions::default()
+        }
+    }
+
+    fn shift_targets(image: &mut FitImage, space: RgbSpace) {
+        let out_rgb = image.samples.out_rgb().to_vec();
+        let shifted: Vec<[f32; 3]> = out_rgb
+            .iter()
+            .map(|values| {
+                let target = ucs_of_xyz(
+                    space.rgb_linear_to_xyz(Rgb::from_array(values.map(|value| value as f64))),
+                );
+                let moved = Ucs::new(target.j + TONE_SHIFT, target.a, target.b);
+                let xyz = reference_model().jmh_to_xyz(ucs_to_jmh(moved, UcsSpace::Ucs));
+                let linear = space.xyz_to_rgb_linear(xyz);
+                [
+                    soft_clip(linear.r, CLIP_K) as f32,
+                    soft_clip(linear.g, CLIP_K) as f32,
+                    soft_clip(linear.b, CLIP_K) as f32,
+                ]
+            })
+            .collect();
+        let mut header = image.samples.header().clone();
+        header.n = shifted.len() as u32;
+        image.samples = SampleSet::new(
+            header,
+            image.samples.in_rgb().to_vec(),
+            shifted,
+            image.samples.density_w().to_vec(),
+            image.samples.flags().to_vec(),
+        )
+        .expect("shifted samples")
+        .into();
+    }
+
+    /// Rows at the lowest code above the encoding floor, an uncensored output below the clip's
+    /// image `c(0; k)` of the floor.
+    fn append_black_rows(image: &mut FitImage, count: usize) {
+        let near_black = [RgbSpace::Srgb.decode(1.0 / 255.0) as f32; 3];
+        let mut header = image.samples.header().clone();
+        let mut in_rgb = image.samples.in_rgb().to_vec();
+        let mut out_rgb = image.samples.out_rgb().to_vec();
+        let mut density = image.samples.density_w().to_vec();
+        let mut flags = image.samples.flags().to_vec();
+        for _ in 0..count {
+            in_rgb.push([1.0e-6, 1.04e-6, 1.04e-6]);
+            out_rgb.push(near_black);
+            density.push(1.0);
+            flags.push(SampleFlags::NONE);
+        }
+        header.n = in_rgb.len() as u32;
+        image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags)
+            .expect("fixture samples")
+            .into();
+    }
+
+    fn fixture(black_rows: usize, recipe_black_rows: usize) -> (HierInput, FirmwareId) {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            seed: SEED,
+            images: 1,
+            samples_per_image: 80,
+            noise_ucs: 0.2,
+            clip_k: CLIP_K,
+            space: RgbSpace::Srgb,
+            ..crate::synth::SynthConfig::default()
+        });
+        let base = data.images[0].clone();
+        let body_id = looklab_body::BodyId::new("synth/body-0").expect("valid body id");
+        let schema_id = BodyId::new("synth/body-0").expect("valid schema body id");
+        let firmware = |version: &str| {
+            FirmwareId::new(schema_id.clone(), ControlEpochId::new(1), version)
+                .expect("firmware identity")
+        };
+        let plain = firmware("1.0");
+        let shifted = firmware("1.1");
+        let mut shifted_image = base.clone();
+        shift_targets(&mut shifted_image, RgbSpace::Srgb);
+        if black_rows > 0 {
+            append_black_rows(&mut shifted_image, black_rows);
+        }
+        let mut images = vec![
+            HierImage {
+                image: base.clone(),
+                firmware: plain,
+                wb_mode: WbModeClass(0),
+            },
+            HierImage {
+                image: shifted_image,
+                firmware: shifted.clone(),
+                wb_mode: WbModeClass(0),
+            },
+        ];
+        if recipe_black_rows > 0 {
+            let mut recipe = base.clone();
+            recipe.intent = ImageIntent::Recipe;
+            append_black_rows(&mut recipe, recipe_black_rows);
+            images.push(HierImage {
+                image: recipe,
+                firmware: shifted.clone(),
+                wb_mode: WbModeClass(0),
+            });
+        }
+        let family = LookId::new("family-0").expect("family id");
+        let target = FamilyTargetId {
+            family,
+            version: TargetVersion::new(1).expect("positive target version"),
+        };
+        let realization = RealizationData {
+            id: BodyRealizationId {
+                body: schema_id.clone(),
+                epoch: ControlEpochId::new(1),
+                native_sim: SimKey::new("native").expect("native sim"),
+            },
+            target: target.clone(),
+            model: None,
+            images,
+            warm: None,
+        };
+        let prior = BodyPrior {
+            source: A0Source::Dng,
+            a0_a: base.transform,
+            a0_d65: base.transform,
+        };
+        let body = BodyData {
+            id: schema_id.clone(),
+            transform: InputTransform::prior(body_id, TransformVersion::new(1), prior),
+            default_mode: ExposureModeId(0),
+            default_wb_mode: WbModeClass(0),
+            charts: Vec::new(),
+            warm: None,
+            realizations: vec![realization],
+        };
+        let input = HierInput {
+            families: vec![FamilyData {
+                target,
+                mode: FamilyMode::Fit,
+                previous_support: None,
+            }],
+            bodies: vec![body],
+        };
+        (input, shifted)
+    }
+
+    fn published(fit: &HierarchicalFit, id: &FirmwareId) -> [f64; FIRMWARE_PARAMETERS] {
+        fit.families
+            .iter()
+            .flat_map(|family| family.firmware.iter())
+            .find(|(candidate, _)| candidate == id)
+            .map(|(_, offset)| *offset)
+            .expect("the shifted firmware is reported")
+    }
+
+    struct Fixture {
+        input: HierInput,
+        shifted: FirmwareId,
+        state_indices: Vec<Vec<usize>>,
+        groups: Vec<Vec<usize>>,
+        gauges: Vec<ComponentGauge>,
+        realization_states: Vec<RealizationState>,
+        body_states: Vec<BodyState>,
+        contributors: Vec<ContributorId>,
+        sigma: Vec<f64>,
+        firmware: BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    }
+
+    fn fixture_parts(black_rows: usize, recipe_black_rows: usize) -> Fixture {
+        let (input, shifted) = fixture(black_rows, recipe_black_rows);
+        fixture_parts_from(input, shifted)
+    }
+
+    fn fixture_parts_from(input: HierInput, shifted: FirmwareId) -> Fixture {
+        let state_indices = state_indices(&input.bodies);
+        let groups = components(&input.bodies);
+        let gauges: Vec<ComponentGauge> = gauge_bindings(&input.bodies, &groups, &[], &[])
+            .expect("gauge bindings")
+            .iter()
+            .map(|binding| binding.gauge.clone())
+            .collect();
+        let realization_states: Vec<RealizationState> = input
+            .bodies
+            .iter()
+            .flat_map(|body| {
+                body.realizations
+                    .iter()
+                    .map(|realization| RealizationState::initial(realization, CLIP_K))
+            })
+            .collect();
+        let body_states: Vec<BodyState> = input.bodies.iter().map(BodyState::initial).collect();
+        let contributors = contributors_of(&input.bodies);
+        let sigma = initial_sigma(&contributors);
+        Fixture {
+            input,
+            shifted,
+            state_indices,
+            groups,
+            gauges,
+            realization_states,
+            body_states,
+            contributors,
+            sigma,
+            firmware: BTreeMap::new(),
+        }
+    }
+
+    fn family_pool_of<'a>(fixture: &'a Fixture, include_recipe: bool) -> FamilyPool<'a> {
+        let family = &fixture.input.families[0].target.family;
+        family_pool(
+            family,
+            None,
+            &fixture.input.bodies,
+            &fixture.state_indices,
+            &fixture.body_states,
+            &fixture.realization_states,
+            include_recipe,
+            false,
+            None,
+            &BTreeMap::new(),
+        )
+    }
+
+    fn look_map(fixture: &Fixture, look: Look) -> BTreeMap<LookId, Look> {
+        fixture
+            .input
+            .families
+            .iter()
+            .map(|family| (family.target.family.clone(), look.clone()))
+            .collect()
+    }
+
+    fn trial<'a>(
+        fixture: &'a Fixture,
+        looks: &'a BTreeMap<LookId, Look>,
+        options: &'a HierOptions,
+    ) -> TrialContext<'a> {
+        TrialContext {
+            input: &fixture.input,
+            state_indices: &fixture.state_indices,
+            realization_states: &fixture.realization_states,
+            groups: &fixture.groups,
+            gauges: &fixture.gauges,
+            firmware: &fixture.firmware,
+            look_map: looks,
+            contributors: &fixture.contributors,
+            sigma: &fixture.sigma,
+            stage: FitStage::Native,
+            options,
+        }
+    }
+
+    #[test]
+    fn a_firmware_offset_inside_the_domain_is_accepted() {
+        let (input, shifted) = fixture(0, 0);
+        let fit = fit_hierarchical(&input, &options()).expect("the component fit completes");
+        let offset = published(&fit, &shifted);
+        assert!(
+            offset[0] < -0.005 && offset[0] > TONE_SHIFT,
+            "the estimated tone offset must be kept, got {offset:?}"
+        );
+    }
+
+    #[test]
+    fn a_one_body_component_certifies_with_the_soft_delta_gauge() {
+        let options = options();
+        let mut fixture = fixture_parts(0, 0);
+        let look = Look::colorimetric_spline().expect("colorimetric spline");
+        let looks = look_map(&fixture, look.clone());
+        fixture.body_states[0].delta =
+            Delta6::new([0.01, -0.02, 0.03, -0.04, 0.05, -0.06]).expect("delta");
+        apply_component_gauge(&mut fixture.body_states, &[0], &fixture.input.bodies, false);
+        let mut remaining = f64::MAX;
+        for _ in 0..32 {
+            let outcome = fit_body(
+                &fixture.input.bodies[0],
+                &fixture.state_indices[0],
+                &mut fixture.realization_states,
+                &mut fixture.body_states[0],
+                &looks,
+                &fixture.firmware,
+                &fixture.gauges[0],
+                true,
+                false,
+                &fixture.sigma,
+                &fixture.contributors,
+                &options,
+                false,
+                &mut remaining,
+                None,
+            )
+            .expect("body fit");
+            if outcome
+                .decrement
+                .is_some_and(|value| value <= fit::STATIONARY_DECREMENT_NATS)
+            {
+                break;
+            }
+        }
+        let report = certify_bodies(
+            &fixture.input,
+            &fixture.state_indices,
+            &fixture.body_states,
+            &fixture.realization_states,
+            &looks,
+            &fixture.firmware,
+            &fixture.groups,
+            &fixture.gauges,
+            &[true],
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            false,
+            &mut remaining,
+        );
+        assert!(
+            report.certificate.is_certified_stationary(),
+            "the gauge-constrained body certificate is not stationary: {:?}",
+            report.certificate
+        );
+        assert!(
+            fixture.body_states[0]
+                .delta
+                .params()
+                .iter()
+                .all(|value| value.abs() < 1e-12),
+            "the one-body Delta is not at the gauge"
+        );
+
+        let precision = fixture.input.bodies[0]
+            .transform
+            .covariance()
+            .precision()
+            .expect("delta precision");
+        let mut states = fixture.realization_states.clone();
+        let mut body_state = fixture.body_states[0].clone();
+        let objective = build_body_objective(
+            &fixture.input.bodies[0],
+            &fixture.state_indices[0],
+            &mut states,
+            &mut body_state,
+            &fixture.gauges[0],
+            true,
+            true,
+            &options,
+            false,
+            false,
+        )
+        .expect("unconstrained body objective");
+        let passes = body_pass_objective(
+            &objective,
+            &fixture.input.bodies[0],
+            &body_state,
+            |index| &states[index],
+            &looks,
+            &fixture.firmware,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            &precision,
+            false,
+            None,
+        )
+        .expect("unconstrained body pass");
+        let layouts: Vec<BodyLayout> = objective
+            .blocks
+            .iter()
+            .map(|block| block.layout.clone())
+            .collect();
+        let (floors_shared, floors_local) = body_floors(&objective, &precision, &options, None);
+        assert!(
+            !passes.iter().any(|pass| pass.infeasible),
+            "the unconstrained pass must stay feasible"
+        );
+        let unconstrained = certify_body_pass(&passes, &layouts, &floors_shared, &floors_local);
+        assert!(
+            matches!(
+                unconstrained.certificate,
+                StationarityCertificate::CertifiedNonstationary { .. }
+            ),
+            "the unconstrained certificate at the gauge state must be nonstationary: {:?}",
+            unconstrained.certificate
+        );
+    }
+
+    #[test]
+    fn a_clip_held_on_its_lower_bound_certifies_the_body() {
+        let mut options = options();
+        options.fit.clip_prior = (0.0, 0.0005);
+        let mut fixture = fixture_parts(0, 0);
+        let looks = look_map(
+            &fixture,
+            Look::colorimetric_spline().expect("colorimetric spline"),
+        );
+        let mut remaining = f64::MAX;
+        for _ in 0..32 {
+            let outcome = fit_body(
+                &fixture.input.bodies[0],
+                &fixture.state_indices[0],
+                &mut fixture.realization_states,
+                &mut fixture.body_states[0],
+                &looks,
+                &fixture.firmware,
+                &fixture.gauges[0],
+                true,
+                false,
+                &fixture.sigma,
+                &fixture.contributors,
+                &options,
+                false,
+                &mut remaining,
+                None,
+            )
+            .expect("body fit");
+            if outcome
+                .decrement
+                .is_some_and(|value| value <= fit::STATIONARY_DECREMENT_NATS)
+            {
+                break;
+            }
+        }
+        let clips: Vec<f64> = fixture
+            .realization_states
+            .iter()
+            .map(|state| state.clip)
+            .collect();
+        assert!(
+            clips.iter().all(|clip| *clip == CLIP_K_MIN),
+            "the clip prior must hold every clip on its lower bound: {clips:?}"
+        );
+        let report = certify_bodies(
+            &fixture.input,
+            &fixture.state_indices,
+            &fixture.body_states,
+            &fixture.realization_states,
+            &looks,
+            &fixture.firmware,
+            &fixture.groups,
+            &fixture.gauges,
+            &[true],
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            false,
+            &mut remaining,
+        );
+        assert!(
+            report.certificate.is_certified_stationary(),
+            "a body whose clip is held on its bound is not stationary: {:?}",
+            report.certificate
+        );
+    }
+
+    #[test]
+    fn a_one_body_keeps_non_gauge_mode_and_wb_priors() {
+        let options = options();
+        let mut fixture = fixture_parts(0, 0);
+        let image = &mut fixture.input.bodies[0].realizations[0].images[0];
+        image.image.exposure_mode = ExposureModeId(1);
+        image.wb_mode = WbModeClass(1);
+        fixture.body_states[0].xi = vec![(ExposureModeId(1), 0.5)];
+        fixture.body_states[0].omega = vec![(WbModeClass(1), [0.3, -0.2])];
+        let look = Look::colorimetric_spline().expect("colorimetric spline");
+        let looks = look_map(&fixture, look);
+        let precision = fixture.input.bodies[0]
+            .transform
+            .covariance()
+            .precision()
+            .expect("delta precision");
+        let mut states = fixture.realization_states.clone();
+        let mut body_state = fixture.body_states[0].clone();
+        let objective = build_body_objective(
+            &fixture.input.bodies[0],
+            &fixture.state_indices[0],
+            &mut states,
+            &mut body_state,
+            &fixture.gauges[0],
+            true,
+            false,
+            &options,
+            false,
+            false,
+        )
+        .expect("one-body objective");
+        let passes = body_pass_objective(
+            &objective,
+            &fixture.input.bodies[0],
+            &body_state,
+            |index| &states[index],
+            &looks,
+            &fixture.firmware,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            &precision,
+            false,
+            None,
+        )
+        .expect("one-body pass");
+        let layouts: Vec<BodyLayout> = objective
+            .blocks
+            .iter()
+            .map(|block| block.layout.clone())
+            .collect();
+        let without_priors = body_pass_objective(
+            &objective,
+            &fixture.input.bodies[0],
+            &body_state,
+            |index| &states[index],
+            &looks,
+            &fixture.firmware,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            &precision,
+            true,
+            None,
+        )
+        .expect("one-body pass without priors");
+        let mode_sd = options.fit.exposure_mode_prior_sd;
+        let wb_sd = options.fit.wb_prior_sd;
+        let prior =
+            0.5 * (0.5 * 0.5 / (mode_sd * mode_sd) + (0.3 * 0.3 + 0.2 * 0.2) / (wb_sd * wb_sd));
+        assert!(
+            (passes[0].cost - without_priors[0].cost - prior).abs() < 1e-6,
+            "the exposure-mode and WB-class priors are missing from the cost"
+        );
+        let (floors_shared, floors_local) = body_floors(&objective, &precision, &options, None);
+        let report = certify_body_pass(&passes, &layouts, &floors_shared, &floors_local);
+        assert!(
+            matches!(
+                report.certificate,
+                StationarityCertificate::CertifiedNonstationary { .. }
+            ),
+            "a non-stationary one-body state was certified: {:?}",
+            report.certificate
+        );
+    }
+
+    #[test]
+    fn the_firmware_trial_rejects_an_offset_outside_the_domain() {
+        let fixture = fixture_parts(24, 0);
+        let pool = family_pool_of(&fixture, false);
+        let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let scales = sigma_pairs(&fixture.contributors, &fixture.sigma);
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        assert!(
+            firmware_offset_feasible(
+                &base,
+                &pool.images,
+                &pool.rows,
+                &pool.firmware,
+                &fixture.shifted,
+                [0.0; FIRMWARE_PARAMETERS],
+                CLIP_K,
+                &options().fit,
+                &scales,
+                &mut remaining,
+                &mut evaluations,
+            )
+            .expect("feasibility check"),
+            "the current offset is feasible"
+        );
+        assert!(
+            !firmware_offset_feasible(
+                &base,
+                &pool.images,
+                &pool.rows,
+                &pool.firmware,
+                &fixture.shifted,
+                [-0.5, 0.0],
+                CLIP_K,
+                &options().fit,
+                &scales,
+                &mut remaining,
+                &mut evaluations,
+            )
+            .expect("feasibility check"),
+            "an offset below the lightness wall must be rejected"
+        );
+    }
+
+    /// Set the designated exposure coordinate to `c` and compensate the per-image exposure
+    /// nuisance so the pool hint, and therefore the entry state, is unchanged.
+    fn exposure_compensated(fixture: &mut Fixture, c: f64) {
+        for (component, members) in fixture.groups.iter().enumerate() {
+            let gauge = &fixture.gauges[component];
+            for index in members {
+                fixture.body_states[*index]
+                    .xi
+                    .push((gauge.exposure_mode, c));
+            }
+        }
+        for state in &mut fixture.realization_states {
+            for nuisance in &mut state.nuisances {
+                nuisance[0] = -c;
+            }
+        }
+    }
+
+    /// The colorimetric tone raised at its top coefficient: unchanged below the
+    /// top exposure knot and past the inverse lightness limit at the saturated
+    /// highlight end.
+    fn lifted_tone(base: &Look, lift: f64) -> Look {
+        let mut out = base.clone();
+        if let Tone::Spline { c0, beta } = base.tone {
+            let mut beta = beta;
+            beta[TONE_COEFS - 1] += lift;
+            out.tone = Tone::spline(c0, beta).expect("lifted tone");
+        }
+        out
+    }
+
+    #[test]
+    fn a_pin_that_leaves_the_domain_is_rejected() {
+        let options = options();
+        let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let lifted = lifted_tone(&base, 20.0);
+        let mut found = false;
+        for c in [-8.0, -6.0, -4.0, 8.0, 6.0, 4.0] {
+            let mut fixture = fixture_parts(24, 0);
+            exposure_compensated(&mut fixture, c);
+            let looks = look_map(&fixture, lifted.clone());
+            let mut remaining = f64::MAX;
+            let mut evaluations = 0usize;
+            {
+                let trial = trial(&fixture, &looks, &options);
+                let mut work = TrialWork {
+                    remaining: &mut remaining,
+                    evaluations: &mut evaluations,
+                };
+                if !trial
+                    .states_feasible(&fixture.body_states, &fixture.groups[0], &mut work)
+                    .expect("entry state")
+                {
+                    continue;
+                }
+            }
+            let mut rejected = fixture.body_states.clone();
+            let pinned = {
+                let trial = trial(&fixture, &looks, &options);
+                let mut work = TrialWork {
+                    remaining: &mut remaining,
+                    evaluations: &mut evaluations,
+                };
+                trial
+                    .apply_pins(&mut rejected, &mut work)
+                    .expect("pin trial")
+            };
+            if !pinned {
+                assert_eq!(
+                    rejected[0]
+                        .xi
+                        .iter()
+                        .find(|(mode, _)| *mode == fixture.gauges[0].exposure_mode),
+                    Some(&(fixture.gauges[0].exposure_mode, c)),
+                    "the rejected pin is not committed"
+                );
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "no exposure pin on this fixture leaves the domain");
+        // The pin used to be rejected by the deep clip shoulder. That state is a
+        // feasible output-neutral crossing now, so the same pin is kept.
+        let mut fixture = fixture_parts(24, 0);
+        exposure_compensated(&mut fixture, -8.0);
+        let looks = look_map(&fixture, base);
+        let mut accepted = fixture.body_states.clone();
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        let pinned = {
+            let trial = trial(&fixture, &looks, &options);
+            let mut work = TrialWork {
+                remaining: &mut remaining,
+                evaluations: &mut evaluations,
+            };
+            trial
+                .apply_pins(&mut accepted, &mut work)
+                .expect("pin trial")
+        };
+        assert!(pinned, "the deep clip shoulder must stay feasible");
+    }
+
+    #[test]
+    fn a_pin_that_stays_inside_the_domain_is_kept() {
+        let mut fixture = fixture_parts(24, 0);
+        exposure_compensated(&mut fixture, 0.1);
+        let options = options();
+        let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let looks = look_map(&fixture, base);
+        let mut accepted = fixture.body_states.clone();
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        let pinned = {
+            let trial = trial(&fixture, &looks, &options);
+            let mut work = TrialWork {
+                remaining: &mut remaining,
+                evaluations: &mut evaluations,
+            };
+            trial
+                .apply_pins(&mut accepted, &mut work)
+                .expect("pin trial")
+        };
+        assert!(pinned, "the pin inside the domain is applied");
+        assert_eq!(
+            accepted[0]
+                .xi
+                .iter()
+                .find(|(mode, _)| *mode == fixture.gauges[0].exposure_mode),
+            Some(&(fixture.gauges[0].exposure_mode, 0.0)),
+            "the accepted pin zeroes the reference coordinate"
+        );
+    }
+
+    #[test]
+    fn a_recentre_that_leaves_the_domain_is_rejected() {
+        let mut fixture = fixture_parts(24, 0);
+        let delta = Delta6::new([0.01, 0.0, 0.0, 0.0, 0.0, 0.0]).expect("delta");
+        fixture.body_states[0].delta = delta;
+        let options = options();
+        let base = Look::colorimetric_spline().expect("colorimetric spline");
+        let feasible_looks = look_map(&fixture, base.clone());
+        let mut accepted = fixture.body_states.clone();
+        let mut remaining = f64::MAX;
+        let mut evaluations = 0usize;
+        let recentred = {
+            let trial = trial(&fixture, &feasible_looks, &options);
+            let mut work = TrialWork {
+                remaining: &mut remaining,
+                evaluations: &mut evaluations,
+            };
+            trial
+                .apply_recentre(&mut accepted, 0, false, &mut work)
+                .expect("recentre trial")
+        };
+        assert!(recentred, "the recentre inside the domain is applied");
+        assert_eq!(
+            accepted[0].delta,
+            Delta6::ZERO,
+            "the accepted recentre is committed"
+        );
+        let infeasible_looks = look_map(&fixture, firmware_look(&base, [-0.5, 0.0]));
+        let mut rejected = fixture.body_states.clone();
+        let rejected_recentre = {
+            let trial = trial(&fixture, &infeasible_looks, &options);
+            let mut work = TrialWork {
+                remaining: &mut remaining,
+                evaluations: &mut evaluations,
+            };
+            trial
+                .apply_recentre(&mut rejected, 0, false, &mut work)
+                .expect("recentre trial")
+        };
+        assert!(
+            !rejected_recentre,
+            "the recentre that leaves the domain is rejected"
+        );
+        assert_eq!(
+            rejected[0].delta, delta,
+            "the rejected recentre is not committed"
+        );
+    }
+
+    #[test]
+    fn the_estimator_rows_follow_the_authoritative_eligibility() {
+        let mut fixture = fixture_parts(0, 0);
+        fixture.body_states[0].delta = Delta6::new([0.5, 0.5, 0.5, 0.5, 0.5, 0.5]).expect("delta");
+        let mode = fixture.input.bodies[0].realizations[0].images[0]
+            .image
+            .exposure_mode;
+        fixture.body_states[0].xi.push((mode, 8.0));
+        let pool = family_pool_of(&fixture, false);
+        let options = options().fit;
+        let modified = Problem::new_with(&pool.images, None, &options).expect("modified rows");
+        let authoritative =
+            Problem::new_with_rows(&pool.images, &pool.rows, &options).expect("authoritative rows");
+        eprintln!(
+            "firmware estimator rows modified {} excluded {} authoritative {} excluded {}",
+            modified.samples.len(),
+            modified.excluded_samples,
+            authoritative.samples.len(),
+            authoritative.excluded_samples
+        );
+        assert!(
+            modified.samples.len() != authoritative.samples.len()
+                || modified.excluded_samples != authoritative.excluded_samples,
+            "the fixture must distinguish the two eligibility probes"
         );
     }
 }

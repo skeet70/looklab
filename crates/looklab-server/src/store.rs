@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use std::collections::{BTreeSet, HashMap};
 
-use looklab_upload::{BodyId, LookSlug, MonochromeAuthorization, Nonce, RenderClass, SimKey};
+use looklab_upload::{
+    BodyId, LookSlug, ManifestMetadata, MonochromeAuthorization, Nonce, RenderClass, SimKey,
+};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, SqlitePool};
 use webauthn_rs::prelude::Passkey;
 
@@ -35,6 +36,15 @@ impl ContributionStatus {
             _ => None,
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Quarantined => "quarantined",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -54,6 +64,15 @@ impl ImageStatus {
             "down_weighted" => Some(Self::DownWeighted),
             "quarantined" => Some(Self::Quarantined),
             _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::DownWeighted => "down_weighted",
+            Self::Quarantined => "quarantined",
         }
     }
 }
@@ -192,7 +211,6 @@ pub struct StoredCredential {
     pub id: CredentialId,
     pub passkey: Passkey,
     pub revision: CredentialRevision,
-    pub standing: CredentialStanding,
 }
 
 pub async fn issue_nonce(
@@ -258,17 +276,15 @@ pub async fn consume_nonce(db: &SqlitePool, nonce: &Nonce) -> Result<ConsumeNonc
 pub struct StoredSend {
     pub manifest_hash: [u8; 32],
     pub credential_id: Vec<u8>,
-    pub assertion_hash: [u8; 32],
     pub expires_at: i64,
     pub completed_at: Option<i64>,
     pub withdrawn_at: Option<i64>,
 }
 
 pub async fn find_send(db: &SqlitePool, nonce: &Nonce) -> Result<Option<StoredSend>, sqlx::Error> {
-    type SendRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64, Option<i64>, Option<i64>);
+    type SendRow = (Vec<u8>, Vec<u8>, i64, Option<i64>, Option<i64>);
     let row: Option<SendRow> = sqlx::query_as(
-        "SELECT manifest_hash, credential_id, assertion_hash, expires_at, completed_at,
-                withdrawn_at
+        "SELECT manifest_hash, credential_id, expires_at, completed_at, withdrawn_at
          FROM send_manifests WHERE nonce = ?",
     )
     .bind(hex(nonce.as_bytes()))
@@ -277,15 +293,12 @@ pub async fn find_send(db: &SqlitePool, nonce: &Nonce) -> Result<Option<StoredSe
     row.map(|row| {
         let manifest_hash = <[u8; 32]>::try_from(row.0)
             .map_err(|_| sqlx::Error::Protocol("send manifest hash is not 32 bytes".to_owned()))?;
-        let assertion_hash = <[u8; 32]>::try_from(row.2)
-            .map_err(|_| sqlx::Error::Protocol("assertion hash is not 32 bytes".to_owned()))?;
         Ok(StoredSend {
             manifest_hash,
             credential_id: row.1,
-            assertion_hash,
-            expires_at: row.3,
-            completed_at: row.4,
-            withdrawn_at: row.5,
+            expires_at: row.2,
+            completed_at: row.3,
+            withdrawn_at: row.4,
         })
     })
     .transpose()
@@ -374,7 +387,7 @@ pub struct NewSend<'a> {
     pub manifest_hash: &'a [u8; 32],
     pub nonce: &'a Nonce,
     pub credential_id: &'a [u8],
-    pub assertion_hash: &'a [u8; 32],
+    pub token_hash: &'a [u8; 32],
     pub batch_hashes: &'a [[u8; 32]],
     pub attestation_hashes: &'a [[u8; 32]],
 }
@@ -412,14 +425,14 @@ pub async fn establish_send(
             .await?;
         sqlx::query(
             "INSERT INTO send_manifests
-             (nonce, manifest_hash, credential_id, assertion_hash, batch_count, received_count,
+             (nonce, manifest_hash, credential_id, token_hash, batch_count, received_count,
               created_at, expires_at)
              VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
         )
         .bind(&key)
         .bind(send.manifest_hash.as_slice())
         .bind(send.credential_id)
-        .bind(send.assertion_hash.as_slice())
+        .bind(send.token_hash.as_slice())
         .bind(i64::try_from(send.batch_hashes.len()).unwrap_or(i64::MAX))
         .bind(now)
         .bind(expires_at)
@@ -520,29 +533,44 @@ pub async fn find_credential(
     db: &SqlitePool,
     raw_id: &[u8],
 ) -> Result<Option<StoredCredential>, CredentialLoadError> {
-    let row: Option<(String, String, String, f64)> = sqlx::query_as(
-        "SELECT id, webauthn_credential, tier, reputation FROM credentials
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, webauthn_credential FROM credentials
          WHERE credential_id = ? AND status = 'active'",
     )
     .bind(raw_id)
     .fetch_optional(db)
     .await
     .map_err(CredentialLoadError::Database)?;
-    let Some((id, passkey_json, tier, reputation)) = row else {
+    let Some((id, passkey_json)) = row else {
         return Ok(None);
     };
     let passkey: Passkey =
         serde_json::from_str(&passkey_json).map_err(|_| CredentialLoadError::Corrupt)?;
-    let standing = CredentialStanding {
-        tier: Tier::from_db(&tier).ok_or(CredentialLoadError::Corrupt)?,
-        reputation,
-    };
     Ok(Some(StoredCredential {
         id: CredentialId::try_from(id).map_err(|_| CredentialLoadError::Corrupt)?,
         passkey,
         revision: CredentialRevision(passkey_json),
-        standing,
     }))
+}
+
+pub async fn credential_standing(
+    db: &SqlitePool,
+    credential: &CredentialId,
+) -> Result<Option<CredentialStanding>, sqlx::Error> {
+    let row: Option<(String, f64)> = sqlx::query_as(
+        "SELECT tier, reputation FROM credentials WHERE id = ? AND status = 'active'",
+    )
+    .bind(credential.as_str())
+    .fetch_optional(db)
+    .await?;
+    row.map(|(tier, reputation)| {
+        Ok(CredentialStanding {
+            tier: Tier::from_db(&tier)
+                .ok_or_else(|| sqlx::Error::Protocol("credential tier is unknown".to_owned()))?,
+            reputation,
+        })
+    })
+    .transpose()
 }
 
 pub async fn credential_exists(db: &SqlitePool, raw_id: &[u8]) -> Result<bool, sqlx::Error> {
@@ -581,30 +609,51 @@ pub enum CredentialLoadError {
     Corrupt,
 }
 
-pub async fn credential_id_for_token(
+/// A browser session row, including revoked and expired rows so the caller can
+/// tell a revoked session from an expired one.
+#[derive(Debug, Clone)]
+pub struct SessionRow {
+    pub credential: CredentialId,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub last_used_at: Option<i64>,
+    pub public_key: Option<Vec<u8>>,
+    pub revoked_at: Option<i64>,
+}
+
+pub async fn session_for_token(
     db: &SqlitePool,
     token_hash: &TokenHash,
-) -> Result<Option<CredentialId>, sqlx::Error> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT credential_id FROM status_tokens WHERE token_hash = ? AND revoked_at IS NULL",
+) -> Result<Option<SessionRow>, sqlx::Error> {
+    type Row = (String, i64, i64, Option<i64>, Option<Vec<u8>>, Option<i64>);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT credential_id, issued_at, expires_at, last_used_at, session_public_key,
+                revoked_at
+         FROM sessions WHERE token_hash = ?",
     )
     .bind(token_hash.as_bytes().as_slice())
     .fetch_optional(db)
     .await?;
-    match row {
-        Some((id,)) => CredentialId::try_from(id)
-            .map(Some)
-            .map_err(|_| sqlx::Error::Protocol("credential id is not a UUID".to_owned())),
-        None => Ok(None),
-    }
+    row.map(|row| {
+        Ok(SessionRow {
+            credential: CredentialId::try_from(row.0)
+                .map_err(|_| sqlx::Error::Protocol("credential id is not a UUID".to_owned()))?,
+            issued_at: row.1,
+            expires_at: row.2,
+            last_used_at: row.3,
+            public_key: row.4,
+            revoked_at: row.5,
+        })
+    })
+    .transpose()
 }
 
-pub async fn revoke_tokens(
+pub async fn revoke_sessions(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     credential_id: &CredentialId,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE status_tokens SET revoked_at = ? WHERE credential_id = ? AND revoked_at IS NULL",
+        "UPDATE sessions SET revoked_at = ? WHERE credential_id = ? AND revoked_at IS NULL",
     )
     .bind(now_unix())
     .bind(credential_id.as_str())
@@ -613,17 +662,51 @@ pub async fn revoke_tokens(
     Ok(())
 }
 
-pub async fn insert_status_token(
+pub async fn revoke_session(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    token_hash: &TokenHash,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL")
+        .bind(now_unix())
+        .bind(token_hash.as_bytes().as_slice())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn touch_session(
+    db: &SqlitePool,
+    token_hash: &TokenHash,
+    expires_at: i64,
+    last_used_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE sessions SET expires_at = ?, last_used_at = ? WHERE token_hash = ?")
+        .bind(expires_at)
+        .bind(last_used_at)
+        .bind(token_hash.as_bytes().as_slice())
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn insert_session(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     credential_id: &CredentialId,
     token_hash: &TokenHash,
+    public_key: &[u8; 65],
+    expires_at: i64,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO status_tokens (token_hash, credential_id, issued_at) VALUES (?, ?, ?)",
+        "INSERT INTO sessions
+         (token_hash, credential_id, issued_at, expires_at, last_used_at, session_public_key)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(token_hash.as_bytes().as_slice())
     .bind(credential_id.as_str())
     .bind(now_unix())
+    .bind(expires_at)
+    .bind(now_unix())
+    .bind(public_key.as_slice())
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -711,6 +794,8 @@ pub struct NewImage {
     pub native_sim: Option<looklab_upload::SimKey>,
     pub family: Option<looklab_schema::LookId>,
     pub mono_filter: Option<looklab_schema::MonoFilter>,
+    pub status: ImageStatus,
+    pub status_reason: Option<String>,
 }
 
 pub struct NewContribution {
@@ -718,7 +803,7 @@ pub struct NewContribution {
     pub credential_id: CredentialId,
     pub manifest_hash: [u8; 32],
     pub send_nonce: Nonce,
-    pub signature: Vec<u8>,
+    pub session_token_hash: [u8; 32],
     pub pow: String,
     pub kind: ContributionKind,
     pub serial_hmac: Option<[u8; 32]>,
@@ -734,6 +819,7 @@ pub struct NewContribution {
     pub render_class: RenderClass,
     pub monochrome_authorization: Option<MonochromeAuthorization>,
     pub deferred_until: Option<i64>,
+    pub status: ContributionStatus,
     pub images: Vec<NewImage>,
 }
 
@@ -744,17 +830,17 @@ pub async fn insert_contribution(
     let identity_before = crate::model_events::prepare_identity_link(tx, contribution).await?;
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, send_nonce, signature, pow, kind,
+         (id, credential_id, batch_manifest_hash, send_nonce, session_token_hash, pow, kind,
           serial_hmac, intent, target_look_id, card, body_id, firmware_version, sim_key, settings,
           normalized_settings, community_snapshot_version, render_class,
           monochrome_authorization, deferred_until, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(contribution.id.as_str())
     .bind(contribution.credential_id.as_str())
     .bind(contribution.manifest_hash.as_slice())
     .bind(hex(contribution.send_nonce.as_bytes()))
-    .bind(contribution.signature.as_slice())
+    .bind(contribution.session_token_hash.as_slice())
     .bind(&contribution.pow)
     .bind(contribution.kind.as_str())
     .bind(contribution.serial_hmac.map(|hmac| hmac.to_vec()))
@@ -773,6 +859,7 @@ pub async fn insert_contribution(
     .bind(render_class_str(contribution.render_class))
     .bind(contribution.monochrome_authorization.map(authorization_str))
     .bind(contribution.deferred_until)
+    .bind(contribution.status.as_str())
     .bind(now_unix())
     .execute(&mut **tx)
     .await?;
@@ -789,8 +876,8 @@ pub async fn insert_contribution(
         sqlx::query(
             "INSERT INTO contribution_images
              (id, contribution_id, samples_hash, n_samples, meta, rerender_group, setting_source,
-              render_class, native_sim, family, mono_filter, status)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')",
+              render_class, native_sim, family, mono_filter, status, status_reason)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(id.as_str())
         .bind(contribution.id.as_str())
@@ -808,6 +895,8 @@ pub async fn insert_contribution(
         )
         .bind(image.family.as_ref().map(looklab_schema::LookId::as_str))
         .bind(image.mono_filter.map(mono_filter_str))
+        .bind(image.status.as_str())
+        .bind(image.status_reason.as_deref())
         .execute(&mut **tx)
         .await?;
     }
@@ -815,6 +904,64 @@ pub async fn insert_contribution(
     if let Some(due_at) = contribution.deferred_until {
         schedule_deferred_expiry(tx, &contribution.id, due_at).await?;
     }
+    Ok(())
+}
+
+/// Quarantines stored images whose metadata now classifies as excluded.
+///
+/// Idempotent. Withdrawn contributions and already-quarantined images are left
+/// untouched. A contribution that changes loses its scoped claims through the
+/// same exclusion event a moderator rejection uses.
+pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT i.id, i.contribution_id, i.meta FROM contribution_images i
+         JOIN contributions c ON c.id = i.contribution_id
+         WHERE i.status != 'quarantined' AND c.status != 'withdrawn'",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut changed = BTreeSet::new();
+    for (id, contribution, meta) in rows {
+        let Ok(metadata) = serde_json::from_str::<ManifestMetadata>(&meta) else {
+            continue;
+        };
+        let Some(reason) = crate::intake::Disposition::of(&metadata).reason() else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE contribution_images SET status = 'quarantined', status_reason = ?
+             WHERE id = ? AND status != 'quarantined'",
+        )
+        .bind(reason)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        changed.insert(contribution);
+    }
+    let now = now_unix();
+    for contribution in changed {
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM contribution_images
+             WHERE contribution_id = ? AND status != 'quarantined'",
+        )
+        .bind(&contribution)
+        .fetch_one(&mut *tx)
+        .await?;
+        if remaining == 0 {
+            sqlx::query(
+                "UPDATE contributions SET status = 'quarantined'
+                 WHERE id = ? AND status != 'withdrawn'",
+            )
+            .bind(&contribution)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let id = ContributionId::try_from(contribution.as_str())
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        crate::model_events::contribution_rejected(&mut tx, &id, now).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1074,17 +1221,6 @@ pub struct ActivityFeed {
     pub source: ActivitySource,
     pub created_at: i64,
     pub contributions: Vec<ContributionFeed>,
-    #[serde(skip)]
-    pub(crate) identity: ActivityIdentity,
-}
-
-#[derive(Debug)]
-pub(crate) struct ActivityIdentity(sha2::digest::Output<Sha256>);
-
-impl std::fmt::Display for ActivityIdentity {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::LowerHex::fmt(&self.0, formatter)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1225,11 +1361,10 @@ pub async fn status_feed(
             ActivityKey::Activity { .. } => ActivitySource::Activity,
         };
         let created_at = contribution.created_at;
-        let activity = groups.entry(key).or_insert_with_key(|key| ActivityFeed {
+        let activity = groups.entry(key).or_insert(ActivityFeed {
             source,
             created_at,
             contributions: Vec::new(),
-            identity: activity_identity(credential_id, key),
         });
         activity.created_at = activity.created_at.min(created_at);
         activity.contributions.push(contribution);
@@ -1319,7 +1454,7 @@ async fn scoped_uses(
                     ELSE 0 END) AS selection
          FROM model_dependencies d
          JOIN model_reports r ON r.id = d.owner_id
-         LEFT JOIN model_current_projections p
+         LEFT JOIN model_effective_projections p
                 ON p.subject_key = r.subject_key
                AND p.capability = r.capability
                AND p.applicability = 'current'
@@ -1382,26 +1517,6 @@ async fn scoped_uses(
         });
     }
     Ok(uses)
-}
-
-fn activity_identity(credential_id: &CredentialId, key: &ActivityKey) -> ActivityIdentity {
-    let mut hasher = Sha256::new();
-    hasher.update(b"looklab-activity-v1:");
-    hasher.update(credential_id.as_str().as_bytes());
-    hasher.update(b":");
-    match key {
-        ActivityKey::Send(nonce) => {
-            hasher.update(b"send:");
-            hasher.update(nonce.as_bytes());
-        }
-        ActivityKey::Activity { day, body } => {
-            hasher.update(b"activity:");
-            hasher.update(day.to_be_bytes());
-            hasher.update(b":");
-            hasher.update(body.as_str().as_bytes());
-        }
-    }
-    ActivityIdentity(hasher.finalize())
 }
 
 pub async fn withdraw(
@@ -1732,7 +1847,7 @@ mod tests {
         let mut conn = db.acquire().await.expect("connection");
         sqlx::query(
             "INSERT INTO contributions
-             (id, credential_id, batch_manifest_hash, signature, pow, kind, intent,
+             (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent,
               body_id, firmware_version, sim_key, settings, status, created_at)
              VALUES (?, ?, ?, ?, 'pow', 'library', 'native', 'fujifilm/x-t5',
                      '1.0', 'classic_chrome', '[]', 'pending', 0)",

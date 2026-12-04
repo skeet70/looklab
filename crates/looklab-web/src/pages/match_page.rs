@@ -53,9 +53,9 @@ impl Application {
 /// What the published catalog can offer the match wizard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MatchAvailability {
-    /// At least one public look has a matchable version.
+    /// At least one public look has a matchable version that permits new outputs.
     Matchable,
-    /// Public looks are published, but none has a matchable version.
+    /// Public looks are published, but none can be matched with current evidence.
     PreviewOnly,
     /// No public look has a published version.
     NoPublishedLooks,
@@ -70,7 +70,10 @@ impl MatchAvailability {
         }
         if index.looks.iter().any(|look| {
             look.visibility == looklab_publish::LookVisibility::Public
-                && crate::selection::catalog_version(look).is_some_and(|version| version.matchable)
+                && crate::selection::catalog_version(look)
+                    .is_some_and(|version| version.matchable && version.permits_new_outputs())
+                && crate::selection::catalog_scope(look, index).0
+                    != looklab_publish::SelectionScope::Unassessed
         }) {
             Self::Matchable
         } else {
@@ -237,21 +240,33 @@ pub fn MatchPage() -> impl IntoView {
             let result = async {
                 let index = data::index().await?;
                 let requested = query.get_untracked().get("version");
-                let version = index
+                let look = index
                     .looks
                     .iter()
                     .find(|look| look.slug == slug)
-                    .and_then(|look| match requested.as_deref() {
-                        Some(version) => look
-                            .versions
-                            .iter()
-                            .find(|entry| entry.version.as_str() == version),
-                        None => crate::selection::catalog_version(look),
-                    })
-                    .filter(|version| version.matchable)
-                    .ok_or("Choose a published look that can be matched.")?
-                    .version
-                    .to_string();
+                    .ok_or("This look is not in the published catalog.")?;
+                let entry = match requested.as_deref() {
+                    Some(version) => look
+                        .versions
+                        .iter()
+                        .find(|entry| entry.version.as_str() == version),
+                    None => crate::selection::catalog_version(look),
+                }
+                .ok_or("Choose a published look that can be matched.")?;
+                if !entry.matchable {
+                    return Err("This version is a preview only and cannot be matched.".to_owned());
+                }
+                if !entry.permits_new_outputs() {
+                    return Err("This version can no longer be used for matching.".to_owned());
+                }
+                let (scope, scope_blockers) =
+                    crate::selection::catalog_version_scope(look, &entry.version, &index);
+                if scope == looklab_publish::SelectionScope::Unassessed {
+                    return Err(scope_blockers.first().cloned().unwrap_or_else(|| {
+                        "This version has not been checked for these settings.".to_owned()
+                    }));
+                }
+                let version = entry.version.to_string();
                 target_version.set(Some(version.clone()));
                 let loaded = data::match_version(slug.as_str(), &version).await?;
                 let page = data::look(slug.as_str()).await?;
@@ -265,7 +280,7 @@ pub fn MatchPage() -> impl IntoView {
                     camera: &camera_id,
                     emphasis: &emphasis_value,
                     epoch: epoch_value,
-                    seed: 0x5eed_1234,
+                    seed: looklab_match::PERMALINK_SEED,
                     mode: mode_value,
                     wb_mode: wb_value,
                     firmware: fw_value,
@@ -471,8 +486,11 @@ pub fn MatchPage() -> impl IntoView {
                     }.into_any();
                 }
                 let items = index.looks.iter().filter(|look| look.visibility == looklab_publish::LookVisibility::Public).filter_map(|look| {
-                    let version = crate::selection::catalog_version(look).filter(|version| version.matchable)?;
-                    let (scope, blockers) = crate::selection::catalog_scope(look);
+                    let version = crate::selection::catalog_version(look).filter(|version| version.matchable && version.permits_new_outputs())?;
+                    let (scope, blockers) = crate::selection::catalog_scope(look, &index);
+                    if scope == looklab_publish::SelectionScope::Unassessed {
+                        return None;
+                    }
                     Some(ui::LookCardItem {
                         slug: look.slug.clone(), version: version.version.clone(), name: look.name.clone(),
                         origin: ui::LookOrigin::BuiltIn { cameras: index.bodies.iter().filter(|body| body.looks.contains(&look.slug)).map(|body| format!("{} {}", body.make, body.model)).collect() },
@@ -695,6 +713,8 @@ fn TargetOutput(
     application: Application,
     requested: Option<looklab_model::file::LookVersion>,
 ) -> impl IntoView {
+    let query = use_query_map();
+    let replay = query.get_untracked().get("export").is_some();
     let requested = RwSignal::new(requested);
     let items = index
         .looks
@@ -715,7 +735,10 @@ fn TargetOutput(
             }) {
                 return None;
             }
-            let (scope, blockers) = crate::selection::catalog_scope(look);
+            let (scope, blockers) = crate::selection::catalog_scope(look, &index);
+            if scope == looklab_publish::SelectionScope::Unassessed {
+                return None;
+            }
             Some(ui::LookCardItem {
                 slug: look.slug.clone(),
                 version: version.version.clone(),
@@ -769,6 +792,29 @@ fn TargetOutput(
                 let Some(version) = chosen else {
                     return ui::failure("That version of this look is not published.").into_any();
                 };
+                let (scope, blockers) = catalog.with_value(|index| {
+                    crate::selection::catalog_version_scope(&target, &version.version, index)
+                });
+                if scope == looklab_publish::SelectionScope::Unassessed
+                    && !(application == Application::Software
+                        && replay
+                        && requested.get().is_some())
+                {
+                    return ui::failure(
+                        blockers.first().map(String::as_str).unwrap_or(
+                            "This version has not been checked for these settings.",
+                        ),
+                    )
+                    .into_any();
+                }
+                if application == Application::Software
+                    && version.support == looklab_publish::PublishedSupport::EarlyEstimate
+                {
+                    return ui::failure(
+                        "This version is an experimental early estimate, and export validation needs a supported probe. There is no editing-app export for it.",
+                    )
+                    .into_any();
+                }
                 match application {
                     Application::Card => view! {
                         <h3>{target.name.clone()}</h3>
@@ -875,6 +921,7 @@ fn MatchResult(
         }
     ));
     let message = RwSignal::new(None::<String>);
+    let card_error = RwSignal::new(None::<String>);
     let settings = reply
         .results
         .first()
@@ -882,7 +929,7 @@ fn MatchResult(
         .unwrap_or_default();
     let copy_settings = settings.clone();
     let copy_card = reply.card.clone();
-    let save = permalink.clone();
+    let save = pin_recipe(&permalink, &settings);
     let card = reply.card.clone();
     let card_experimental = reply.card.experimental;
     let export_slug = reply.target_slug.to_string();
@@ -910,24 +957,29 @@ fn MatchResult(
     let save_profile = move |_| {
         let save = save.clone();
         spawn_local(async move {
-            message.set(Some(match save_recipe(session, &save).await {
+            let saved = match save {
+                Ok(text) => save_recipe(session, &text).await,
+                Err(error) => Err(error),
+            };
+            message.set(Some(match saved {
                 Ok(()) => "Saved to your profile on this device.".to_owned(),
                 Err(error) => error,
             }));
         });
     };
+    let card_name = crate::files::card_filename(&export_slug);
+    let card_button_name = card_name.clone();
     let download_card = move |_| {
         let slug = export_slug.clone();
         let version = export_version.clone();
+        let card_name = card_name.clone();
         spawn_local(async move {
             let result = data::card(&slug, &version, data::CardUse::Download)
                 .await
                 .and_then(|bytes| {
-                    crate::files::download("LOOK0001.LLK", &bytes, "application/octet-stream")
+                    crate::files::download(&card_name, &bytes, "application/octet-stream")
                 });
-            if let Err(error) = result {
-                message.set(Some(error));
-            }
+            card_error.set(result.err());
         });
     };
     view! {
@@ -1005,10 +1057,14 @@ fn MatchResult(
                     <a href=crate::base::site_url("/developers")>
                         "Compatible firmware and installation help"
                     </a>
-                    <button on:click=download_card>"Download LOOK0001.LLK"</button>
+                    <p class="muted">{format!("File name: {card_button_name}")}</p>
+                    <button on:click=download_card>{format!("Download {card_button_name}")}</button>
+                    {move || card_error.get().map(|error| view! {
+                        <p role="alert">{error}</p>
+                    })}
                 </section>
             })}
-            {(application == Application::Software).then(|| view! {
+            {(application == Application::Software && card_experimental.is_none()).then(|| view! {
                 <section class="match-download">
                     <h3>"Editing-app export"</h3>
                     <p>"Choose a published pipeline to build and validate an export for this target version."</p>
@@ -1090,12 +1146,41 @@ fn recipe_text(
     }
     for entry in &card.entries {
         text.push_str(&format!(
-            "{}: {}\n",
+            "{}: {}",
             menu_name(entry.key.as_str()),
             menu_entry_value(entry, body, settings)
         ));
+        if let Some(label) = entry.coverage.label() {
+            text.push_str(&format!(", {label}"));
+        }
+        text.push('\n');
+    }
+    for line in equivalent_lines(card) {
+        text.push_str(&format!("Equally close: {line}\n"));
     }
     text
+}
+
+fn equivalent_lines(card: &looklab_wasm::dto::CardDto) -> Vec<String> {
+    card.equivalent
+        .iter()
+        .map(|alternative| {
+            let mut parts: Vec<String> = Vec::new();
+            if alternative.sim != card.sim {
+                parts.push(format!(
+                    "Film simulation {}",
+                    data::sim_name(&alternative.sim)
+                ));
+            }
+            parts.extend(
+                alternative
+                    .changes
+                    .iter()
+                    .map(|change| format!("{} {}", menu_name(change.key.as_str()), change.value)),
+            );
+            parts.join(", ")
+        })
+        .collect()
 }
 
 #[component]
@@ -1170,6 +1255,19 @@ pub fn Card(
         ),
         None => "Historical pre-clip metric; no output context was recorded.".to_owned(),
     };
+    let equivalent = equivalent_lines(&card);
+    let equivalent_detail = (!card.equivalent.is_empty()).then(|| {
+        let medians: Vec<String> = card
+            .equivalent
+            .iter()
+            .map(|alternative| format!("{:.2}", alternative.median_delta_e))
+            .collect();
+        format!(
+            "Equally close settings predict a median ΔE within {:.1} of this recipe's: {}.",
+            looklab_match::EQUIVALENCE_TOLERANCE_DE,
+            medians.join(", ")
+        )
+    });
     view! {
         <article class="recipe-card">
             <header>
@@ -1209,7 +1307,7 @@ pub fn Card(
                         });
                         view! {
                             <dt>{menu_name(entry.key.as_str())}</dt>
-                            <dd>{value}</dd>
+                            <dd>{value}{entry.coverage.label().map(|label| view! { " " <span class="badge muted">{label}</span> })}</dd>
                         }
                     }).collect_view()
                 }}
@@ -1231,6 +1329,11 @@ pub fn Card(
             <p>{reachability}</p>
             <p>"Lighting and scene colors can change the match. The split preview shows the differences predicted at these settings."</p>
             <p>{regions_text}</p>
+            {(!equivalent.is_empty()).then(|| view! {
+                <h4>"Equally close settings"</h4>
+                <p>"These settings are predicted to match just as closely. The checks can't tell them apart from the recipe above."</p>
+                <ul>{equivalent.into_iter().map(|line| view! { <li>{line}</li> }).collect_view()}</ul>
+            })}
             <p class="muted">{match card.confidence {
                 looklab_wasm::dto::ConfidenceDto::High => "The model has stronger support for these settings.",
                 looklab_wasm::dto::ConfidenceDto::Medium => "This is an estimate. Check a few of your own shots.",
@@ -1243,6 +1346,7 @@ pub fn Card(
                 <p>{joint_uncertainty_text(card.joint_uncertainty)}</p>
                 {card.exposure_note.map(|note| view! { <p>{note}</p> })}
                 <p>{card.residual_summary}</p>
+                {equivalent_detail.map(|detail| view! { <p>{detail}</p> })}
                 <p>{card.confidence_reason}</p>
             </ui::Disclosure>
         </article>
@@ -1279,7 +1383,8 @@ pub fn MatchResultPage() -> impl IntoView {
                 let text =
                     String::from_utf8(bytes).map_err(|_| "This share link is not readable.")?;
                 let pinned = Permalink::parse(&text).map_err(|error| error.to_string())?;
-                let replay = query.get().get("replay").as_deref() == Some("1");
+                let replay =
+                    pinned.recipe.is_some() || query.get().get("replay").as_deref() == Some("1");
                 let scoped = if replay {
                     match_data::replay_inputs_from_permalink(&pinned).await?
                 } else {
@@ -1316,14 +1421,14 @@ pub fn MatchResultPage() -> impl IntoView {
                             .into(),
                     );
                 }
-                if replay && reply.permalink != pinned.canonical() {
-                    return Err("The saved versions no longer reproduce this recipe.".into());
-                }
+                let notice = replay_notice(&pinned, replay, &reply.permalink)?;
                 let mut blockers = scoped.blockers;
                 if replay {
                     blockers.insert(
                         0,
-                        "This replays the saved calculation as it was recorded.".to_owned(),
+                        notice
+                            .unwrap_or("This replays the saved calculation as it was recorded.")
+                            .to_owned(),
                     );
                 }
                 Ok((
@@ -1473,6 +1578,33 @@ fn InlineVerification(inputs: MatchInputs) -> impl IntoView {
     }
 }
 
+const RERUN_NOTICE: &str = "This saved recipe was computed by an earlier search and could not be reproduced exactly; showing the current result.";
+
+/// A query link reruns silently; a link with recorded settings must reproduce exactly.
+fn replay_notice(
+    pinned: &Permalink,
+    replay: bool,
+    recomputed: &str,
+) -> Result<Option<&'static str>, String> {
+    if !replay || recomputed == pinned.canonical() {
+        return Ok(None);
+    }
+    if pinned.recipe.is_some() {
+        return Err("The saved versions no longer reproduce this recipe.".into());
+    }
+    Ok(Some(RERUN_NOTICE))
+}
+
+/// `permalink` with `settings` recorded, so replaying it shows them without searching.
+fn pin_recipe(
+    permalink: &str,
+    settings: &looklab_model::realization::Settings,
+) -> Result<String, String> {
+    let mut pinned = Permalink::parse(permalink).map_err(|error| error.to_string())?;
+    pinned.recipe = Some(settings.clone());
+    Ok(pinned.canonical())
+}
+
 async fn save_recipe(session: crate::session::SessionContext, text: &str) -> Result<(), String> {
     let pinned = Permalink::parse(text).map_err(|error| error.to_string())?;
     session
@@ -1529,7 +1661,7 @@ pub fn SavedRecipes() -> impl IntoView {
                     <ul>
                         {recipes.get().into_iter().map(|recipe| view! {
                             <li>
-                                <a href=crate::base::site_url(&format!("/match/r/{}",
+                                <a href=crate::base::site_url(&format!("/match/r/{}?replay=1",
                                     encode_base64url(recipe.canonical().as_bytes())))>
                                     {format!("{} on {}", recipe.target_slug, recipe.body)}
                                 </a>
@@ -1670,28 +1802,31 @@ fn TargetCardDownload(
                         approximated.set(entry.approximated);
                         experimental
                             .set(entry.support == looklab_publish::PublishedSupport::EarlyEstimate);
-                        scope.set(Some(crate::selection::catalog_version_scope(
-                            look, &version,
-                        )));
-                        entry.card_eligible && entry.permits_new_outputs()
+                        let (computed, blockers) =
+                            crate::selection::catalog_version_scope(look, &version, &index);
+                        scope.set(Some((computed, blockers)));
+                        entry.card_eligible
+                            && entry.permits_new_outputs()
+                            && computed != looklab_publish::SelectionScope::Unassessed
                     }),
                 Err(_) => false,
             };
             available.set(Some(ready));
         });
     });
+    let card_name = crate::files::card_filename(slug.as_str());
+    let card_button_name = card_name.clone();
     let download = Callback::new(move |()| {
         let slug = slug.clone();
         let version = version.clone();
+        let card_name = card_name.clone();
         spawn_local(async move {
             let result = data::card(slug.as_str(), version.as_str(), data::CardUse::Download)
                 .await
                 .and_then(|bytes| {
-                    crate::files::download("LOOK0001.LLK", &bytes, "application/octet-stream")
+                    crate::files::download(&card_name, &bytes, "application/octet-stream")
                 });
-            if let Err(error) = result {
-                message.set(Some(error));
-            }
+            message.set(result.err());
         });
     });
     view! {
@@ -1701,7 +1836,8 @@ fn TargetCardDownload(
         })}
         {move || (available.get() == Some(true)).then(|| view! {
             <p>"Custom firmware can load this look's firmware card. It does not use a camera settings model."</p>
-            <button on:click=move |_| download.run(())>"Download the firmware card (.LLK)"</button>
+            <p class="muted">{format!("File name: {card_button_name}")}</p>
+            <button on:click=move |_| download.run(())>{format!("Download {card_button_name}")}</button>
             <p class="muted">"Checked against the version's file list. This download does not use a camera settings model or a matching result."</p>
         })}
         {move || (available.get() == Some(true) && experimental.get()).then(|| view! {
@@ -1758,5 +1894,144 @@ impl MenuUnit {
             Self::Scalar => "",
             Self::ExposureStops => " EV",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use looklab_match::{Emphasis, PreparedTarget, Suggestion, TargetSpec, settings_card, synth};
+    use looklab_model::realization::{ControlSupport, Settings, Support};
+
+    fn rendered_link(optimizer: &str) -> Permalink {
+        Permalink {
+            target_slug: "target".to_owned(),
+            target_version: "1.0.0".to_owned(),
+            base_slug: "base".to_owned(),
+            base_version: "1.0.0".to_owned(),
+            body: "fujifilm/x-t5".to_owned(),
+            epoch: 1,
+            sim: "classic_chrome".to_owned(),
+            crm_version: 1,
+            input_transform_version: 1,
+            realization_params_version: 1,
+            epoch_map_version: 0,
+            probe_set: looklab_model::ProbeSetVersion::V1,
+            optimizer: optimizer.to_owned(),
+            metric: looklab_match::ScoringMetric::RenderedPostClipV1,
+            output: Some(looklab_match::OutputContext {
+                target: looklab_match::OutputPin::new(looklab_schema::OutputEncoding::Srgb, 0.03)
+                    .expect("pin"),
+                camera: looklab_match::OutputPin::new(looklab_schema::OutputEncoding::Srgb, 0.03)
+                    .expect("pin"),
+            }),
+            emphasis: Emphasis::Balanced,
+            seed: 7,
+            sources: looklab_match::PermalinkSources::default(),
+            calibration: looklab_match::Calibration::default(),
+            selection: None,
+            recipe: None,
+        }
+    }
+
+    #[test]
+    fn a_superseded_saved_link_reruns_with_the_notice() {
+        let saved = Permalink::parse(
+            &rendered_link(looklab_match::SUPERSEDED_OPTIMIZER_VERSION).canonical(),
+        )
+        .expect("a looklab-match/2 link decodes");
+        let rerun = rendered_link(looklab_match::OPTIMIZER_VERSION).canonical();
+        assert_eq!(replay_notice(&saved, true, &rerun), Ok(Some(RERUN_NOTICE)));
+    }
+
+    #[test]
+    fn a_superseded_query_link_reruns_silently() {
+        let query = rendered_link(looklab_match::SUPERSEDED_OPTIMIZER_VERSION);
+        let rerun = rendered_link(looklab_match::OPTIMIZER_VERSION).canonical();
+        assert_eq!(replay_notice(&query, false, &rerun), Ok(None));
+    }
+
+    #[test]
+    fn a_pinned_recipe_link_keeps_its_recorded_settings() {
+        let current = rendered_link(looklab_match::OPTIMIZER_VERSION).canonical();
+        let settings = Settings::new().with(
+            looklab_schema::ControlKey::new("highlight_tone").expect("key"),
+            looklab_model::realization::ControlValue::Step(3),
+        );
+        let pinned_text = pin_recipe(&current, &settings).expect("pin");
+        let pinned = Permalink::parse(&pinned_text).expect("pinned link");
+        assert_eq!(pinned.recipe, Some(settings));
+        assert_eq!(replay_notice(&pinned, true, &pinned_text), Ok(None));
+        assert!(replay_notice(&pinned, true, &current).is_err());
+    }
+
+    #[test]
+    fn copied_settings_label_an_uncovered_control_as_prior_driven() {
+        let plan = synth::plan();
+        let probes = synth::probes();
+        let mut body = synth::body(4).expect("synthetic body");
+        let target_function = body.target();
+        let target = PreparedTarget::new(TargetSpec {
+            probes: &probes,
+            function: &target_function,
+            uncertainty: None,
+            emphasis: Emphasis::Balanced,
+            tau: 1.0,
+            support_sigma: 1.5,
+            density_floor: None,
+            appearance: body.appearance(),
+        })
+        .expect("target");
+        let domain = plan
+            .domains
+            .iter()
+            .find(|domain| {
+                domain.values.len() >= 2
+                    && body
+                        .model
+                        .crm
+                        .controls
+                        .iter()
+                        .any(|control| control.key == domain.key)
+            })
+            .expect("a fitted control");
+        let default = domain.values[domain.default].clone();
+        let chosen = domain
+            .values
+            .iter()
+            .find(|value| **value != default)
+            .expect("a non-default value")
+            .clone();
+        body.model.crm.support = Support {
+            controls: vec![ControlSupport {
+                key: domain.key.clone(),
+                default: default.clone(),
+                observed: vec![default],
+            }],
+        };
+        let settings = Settings::new().with(domain.key.clone(), chosen);
+        let suggestion = Suggestion {
+            sim: body.model.sim().clone(),
+            settings: settings.clone(),
+            objective: 0.0,
+            median_delta_e: 0.0,
+            p95_delta_e: 0.0,
+            max_delta_e: 0.0,
+            sigma_band: None,
+            metric: target.metric(),
+            output: None,
+        };
+        let card = settings_card(&target, &plan, &body.model, &suggestion).expect("card");
+        let text = recipe_text(
+            &looklab_wasm::dto::CardDto::from_card(&card),
+            None,
+            &settings,
+        );
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("{}:", menu_name(domain.key.as_str()))))
+            .expect("control line");
+        assert!(line.ends_with(", prior-driven (no coverage)"), "{text}");
+        assert_eq!(text.matches("prior-driven").count(), 1, "{text}");
     }
 }

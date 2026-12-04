@@ -7,8 +7,8 @@ use looklab_model::file::LookDocument;
 use looklab_model::realization::decode_crm;
 use looklab_publish::RELEASE_ARTIFACT;
 use looklab_schema::{
-    ArtifactBinding, ArtifactRole, BodyRealizationVersionId, MatchParams, MatchRealizationParams,
-    OutputEncoding,
+    ArtifactBinding, ArtifactRole, BodyRealizationVersionId, FirmwareId, FirmwareOffset,
+    MatchParams, MatchParamsFormat, MatchRealizationParams, OutputEncoding,
 };
 use looklab_server::model_store::{self, StoredRealizationRevision};
 use sqlx::SqlitePool;
@@ -61,9 +61,6 @@ pub(crate) async fn load_realization(
             revision.body_state_version.get()
         )
     })?;
-    let native = is_native_revision(&mut conn, &revision)
-        .await
-        .map_err(|error| error.to_string())?;
     drop(conn);
 
     let transform: InputTransform = serde_json::from_slice(&read_binding(
@@ -95,7 +92,8 @@ pub(crate) async fn load_realization(
     };
     let look = LookDocument::decode(&look_bytes)
         .map_err(|error| format!("realization Look does not decode: {error}"))?
-        .look;
+        .layers
+        .ok_or_else(|| "realization Look has no layers".to_owned())?;
     let crm = match revision
         .artifacts
         .iter()
@@ -109,32 +107,36 @@ pub(crate) async fn load_realization(
             )?)
             .map_err(|error| format!("control response does not decode: {error}"))?,
         ),
-        None if native => None,
-        None => {
-            return Err("realization revision has no control-response artifact".to_owned());
-        }
+        None => None,
     };
-    let realization_binding = revision
+    let crm_version = crm.as_ref().map_or(0, |crm| crm.version);
+    if revision.control_response_version != crm_version {
+        return Err("control response does not bind the candidate revision".to_owned());
+    }
+    let realization_params: MatchRealizationParams = match revision
         .artifacts
         .iter()
         .find(|artifact| artifact.role == ArtifactRole::RealizationParams)
-        .ok_or_else(|| "realization revision has no realization-params artifact".to_owned())?;
-    let realization_params: MatchRealizationParams = serde_json::from_slice(&read_binding(
-        config,
-        realization_binding,
-        ArtifactRole::RealizationParams,
-    )?)
-    .map_err(|error| format!("realization params are not valid JSON: {error}"))?;
-    if native {
-        realization_params.validate_native()
-    } else {
+    {
+        Some(binding) => serde_json::from_slice(&read_binding(
+            config,
+            binding,
+            ArtifactRole::RealizationParams,
+        )?)
+        .map_err(|error| format!("realization params are not valid JSON: {error}"))?,
+        None if crm.is_none() => reference_params(pool, config, candidate, &revision).await?,
+        None => return Err("realization revision has no realization-params artifact".to_owned()),
+    };
+    if crm.is_some() {
         realization_params.validate()
+    } else {
+        realization_params.validate_native()
     }
     .map_err(|error| format!("realization params are invalid: {error}"))?;
     if realization_params.realization != *candidate
         || realization_params.family != candidate.target
         || realization_params.version != candidate.version.get()
-        || realization_params.control_response_version != crm.as_ref().map_or(0, |crm| crm.version)
+        || realization_params.control_response_version != crm_version
         || (realization_params.clip_k - revision.clip_k).abs() > 1e-12
     {
         return Err("realization params do not bind the candidate revision".to_owned());
@@ -163,6 +165,58 @@ pub(crate) async fn load_realization(
         model,
         release,
         output_encoding,
+    })
+}
+
+async fn reference_params(
+    pool: &SqlitePool,
+    config: &WorkerConfig,
+    candidate: &BodyRealizationVersionId,
+    revision: &StoredRealizationRevision,
+) -> Result<MatchRealizationParams, String> {
+    let mut conn = pool.acquire().await.map_err(|error| error.to_string())?;
+    let artifacts = model_store::artifacts(&mut conn, "realization_revision", revision.id.as_str())
+        .await
+        .map_err(|error| error.to_string())?;
+    drop(conn);
+    if artifacts
+        .iter()
+        .any(|artifact| artifact.role == ArtifactRole::NativeWarmState)
+    {
+        return Err("native realization revision has no realization-params artifact".to_owned());
+    }
+    // Recipe-stage revisions without a CRM store firmware offsets only in the private fit.
+    let fit = artifacts
+        .iter()
+        .find(|artifact| artifact.role == ArtifactRole::FitResume)
+        .ok_or_else(|| "reference realization has no fit artifact".to_owned())?;
+    let bytes = read_binding(config, fit, ArtifactRole::FitResume)?;
+    let firmware = crate::model_fit::decode_fit_firmware(&bytes)
+        .map_err(|error| format!("reference realization firmware does not decode: {error}"))?
+        .into_iter()
+        .filter(|(id, _)| {
+            id.family == candidate.target.family
+                && id.firmware.body == candidate.realization.body
+                && id.firmware.epoch == candidate.realization.epoch
+        })
+        .map(|(id, [t_shift, log_g_shift])| FirmwareOffset {
+            firmware: FirmwareId {
+                body: id.firmware.body,
+                epoch: id.firmware.epoch,
+                version: id.firmware.version,
+            },
+            t_shift,
+            log_g_shift,
+        })
+        .collect();
+    Ok(MatchRealizationParams {
+        format: MatchParamsFormat::V1,
+        realization: candidate.clone(),
+        family: candidate.target.clone(),
+        version: candidate.version.get(),
+        control_response_version: 0,
+        clip_k: revision.clip_k,
+        firmware,
     })
 }
 
@@ -226,7 +280,7 @@ pub(crate) fn output_encoding(space: RgbSpace) -> OutputEncoding {
     }
 }
 
-/// Whether a revision carries the native-stage warm state, which only that stage writes.
+/// The native-stage marker is written only for native revisions.
 pub(crate) async fn is_native_revision(
     conn: &mut sqlx::SqliteConnection,
     revision: &StoredRealizationRevision,

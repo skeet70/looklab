@@ -157,46 +157,13 @@ fn rejects_too_many_images() {
 }
 
 #[test]
-fn rejects_empty_credential_id() {
+fn rejects_a_version_four_body() {
     let fixture = Fixture::new();
     let mut bytes = fixture.bytes();
-    bytes[fixture.offsets().credential_len] = 0;
+    write_u16(&mut bytes, fixture.offsets().version, 4);
     assert!(matches!(
         parse_error(&bytes, &compact_limits()),
-        EnvelopeError::CredentialIdEmpty
-    ));
-}
-
-#[test]
-fn rejects_oversized_authenticator_data() {
-    let fixture = Fixture::new();
-    let mut bytes = fixture.bytes();
-    write_u16(&mut bytes, fixture.offsets().authenticator_len, 513);
-    assert!(matches!(
-        parse_error(&bytes, &compact_limits()),
-        EnvelopeError::AuthenticatorDataTooLong { len: 513, .. }
-    ));
-}
-
-#[test]
-fn rejects_oversized_client_data() {
-    let fixture = Fixture::new();
-    let mut bytes = fixture.bytes();
-    write_u16(&mut bytes, fixture.offsets().client_len, 1025);
-    assert!(matches!(
-        parse_error(&bytes, &compact_limits()),
-        EnvelopeError::ClientDataJsonTooLong { len: 1025, .. }
-    ));
-}
-
-#[test]
-fn rejects_oversized_signature() {
-    let fixture = Fixture::new();
-    let mut bytes = fixture.bytes();
-    write_u16(&mut bytes, fixture.offsets().signature_len, 513);
-    assert!(matches!(
-        parse_error(&bytes, &compact_limits()),
-        EnvelopeError::SignatureTooLong { len: 513, .. }
+        EnvelopeError::UnsupportedVersion(4)
     ));
 }
 

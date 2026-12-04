@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use looklab_fit::{ContributorId, FitImage, ImageIntent, ImageWeights, StageImageWeights};
+use looklab_schema::BodyRealizationId;
 use looklab_trust::{
     EffectiveContributorId, EvidenceGrid, ImageRef, LookWeightInput, Region, Standing, TrustParams,
     WeightImage, coverage_gain, evidence, weight_body, weight_look,
@@ -14,10 +16,15 @@ use crate::error::Result;
 use crate::pool::{EvidenceRole, EvidenceStage, LookPool, PoolImage};
 pub use crate::roots::RootWeights;
 
-/// Image verdicts from one qualified subject/candidate/scope.
+/// The consistency verdicts one fit applies (docs/05 §8.2).
 #[derive(Debug, Clone, Default)]
 pub struct ConsistencyScores {
     verdicts: HashMap<ImageId, ImageOutcome>,
+    /// Realizations fitted against a qualified version: their native images enter only
+    /// with a verdict in `verdicts` from that version.
+    verdict_required: BTreeSet<BodyRealizationId>,
+    /// Only experimental fits load these.
+    diagnostic_quarantines: HashSet<ImageId>,
 }
 
 impl ConsistencyScores {
@@ -33,6 +40,14 @@ impl ConsistencyScores {
         self.verdicts.get(image).copied()
     }
 
+    pub fn require_verdicts(&mut self, realization: BodyRealizationId) {
+        self.verdict_required.insert(realization);
+    }
+
+    pub fn insert_diagnostic_quarantine(&mut self, image: ImageId) {
+        self.diagnostic_quarantines.insert(image);
+    }
+
     /// Legacy acceptance carries no scoped evidence.
     pub fn effective(&self, image: &ImageId, legacy: Option<ImageOutcome>) -> Option<ImageOutcome> {
         match (self.get(image), legacy) {
@@ -45,6 +60,16 @@ impl ConsistencyScores {
             (Some(ImageOutcome::Accepted), _) => Some(ImageOutcome::Accepted),
             (None, None | Some(ImageOutcome::Accepted)) => None,
         }
+    }
+
+    /// Whether the fit leaves `image` out of weighting, roots and contributor noise.
+    pub fn excludes(&self, image: &PoolImage) -> bool {
+        let id = &image.image.id;
+        self.effective(id, image.outcome) == Some(ImageOutcome::Quarantined)
+            || self.diagnostic_quarantines.contains(id)
+            || (image.role == EvidenceRole::Native
+                && self.verdict_required.contains(&image.realization)
+                && self.get(id).is_none())
     }
 }
 
@@ -215,7 +240,7 @@ pub fn weigh_family(
                     "card renders cannot enter a weighting pool".to_owned(),
                 ));
             }
-            if scores.effective(&image.image.id, image.outcome) == Some(ImageOutcome::Quarantined) {
+            if scores.excludes(image) {
                 continue;
             }
             if image.is_eligible() && seen.insert(image.image.id) {
@@ -527,10 +552,7 @@ pub fn family_contributor_index(
     let mut recipe: BTreeSet<EffectiveContributorId> = BTreeSet::new();
     for pool in pools {
         for image in &pool.images {
-            if !image.is_eligible()
-                || scores.effective(&image.image.id, image.outcome)
-                    == Some(ImageOutcome::Quarantined)
-            {
+            if !image.is_eligible() || scores.excludes(image) {
                 continue;
             }
             match image.role {
@@ -578,7 +600,7 @@ pub fn fit_images(
             let image = &pool.images[index];
             let entry = weighted.get(&image.image.id);
             let mut fit = base_image(pool, index, contributors);
-            let shares = entry.map(|entry| region_shares(image, entry));
+            let shares: Option<Arc<[f32]>> = entry.map(|entry| region_shares(image, entry));
             fit.trust_weight = weight;
             fit.sample_trust = shares.clone();
             fit.stage_weights.native_look = Some(ImageWeights {
@@ -602,7 +624,7 @@ pub fn stage_fit_image(
     let image = &pool.images[index];
     let mut fit = base_image(pool, index, contributors);
     if let Some(entry) = weighted.get(&image.image.id) {
-        let shares = (image.contribution.intent == ContributionIntent::Native
+        let shares: Option<Arc<[f32]>> = (image.contribution.intent == ContributionIntent::Native
             && entry.look_weight > 0.0
             && !entry.per_region.is_empty())
         .then(|| region_shares(image, entry));
@@ -664,7 +686,7 @@ fn sample_regions(image: &PoolImage) -> Vec<Option<Region>> {
         .samples
         .in_rgb()
         .iter()
-        .zip(&image.admitted)
+        .zip(image.admitted.iter())
         .map(|(rgb, admitted)| {
             if !admitted {
                 return None;
@@ -684,7 +706,7 @@ fn sample_regions(image: &PoolImage) -> Vec<Option<Region>> {
 
 /// Per-sample multipliers of `trust_weight`; regional totals follow `per_region` and
 /// the mean over admitted samples is 1.
-fn region_shares(image: &PoolImage, entry: &WeightedImage) -> Vec<f32> {
+fn region_shares<T: FromIterator<f32>>(image: &PoolImage, entry: &WeightedImage) -> T {
     let total = entry.look_weight;
     let admitted = image.admitted.iter().filter(|admitted| **admitted).count();
     let mut counts: HashMap<Region, usize> = HashMap::new();

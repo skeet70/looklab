@@ -4,6 +4,7 @@
 mod common;
 
 use looklab_export::{BakeIlluminant, Baker, CctK, in_gamut, perceptual_clip, validate};
+use looklab_model::Target;
 use looklab_schema::InterfaceProfile;
 
 fn profile(point: &str, primaries: &str, handling: &str) -> InterfaceProfile {
@@ -46,11 +47,17 @@ fn single_illuminant_bakes_round_trip_at_every_bake_cct() {
     for (point, primaries) in insertion_points() {
         let profile = profile(point, primaries, "single");
         for cct in [CctK::D65, CctK::DAYLIGHT, CctK::TUNGSTEN] {
-            let output = Baker::new(&profile, &base_look, &body)
+            let output = Baker::new(&profile, &Target::Layered(&base_look), &body)
                 .bake(BakeIlluminant::Single { cct })
                 .expect("bake");
-            let report =
-                validate(&output, &base_look, &body, &common::probes(), None).expect("validation");
+            let report = validate(
+                &output,
+                &Target::Layered(&base_look),
+                &body,
+                &common::probes(),
+                None,
+            )
+            .expect("validation");
             assert_eq!(report.primary.cct, cct);
             assert_eq!(report.others.len(), 2, "{point}");
             let eligible = probes.probes.len() - report.primary.unsupported;
@@ -75,11 +82,18 @@ fn dual_illuminant_bakes_round_trip_at_both_endpoints() {
     let look = common::look();
     for (point, primaries) in insertion_points() {
         let profile = profile(point, primaries, "dual_interpolated");
-        let output = Baker::new(&profile, &look, &body)
+        let output = Baker::new(&profile, &Target::Layered(&look), &body)
             .bake(BakeIlluminant::DualInterpolated)
             .expect("bake");
         assert_eq!(output.artifacts.len(), 2);
-        let report = validate(&output, &look, &body, &common::probes(), None).expect("validation");
+        let report = validate(
+            &output,
+            &Target::Layered(&look),
+            &body,
+            &common::probes(),
+            None,
+        )
+        .expect("validation");
         let probes = common::probes();
         for cct in [CctK::STD_A, CctK::D65] {
             let at = report.at(cct).expect("endpoint report");
@@ -129,10 +143,17 @@ fn display_encoded_post_tone_reports_the_tone_it_loses() {
     let body = common::body();
     let look = common::look();
     let profile = profile("display_encoded_post_tone", "srgb", "single");
-    let output = Baker::new(&profile, &look, &body)
+    let output = Baker::new(&profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("bake");
-    let report = validate(&output, &look, &body, &common::probes(), None).expect("validation");
+    let report = validate(
+        &output,
+        &Target::Layered(&look),
+        &body,
+        &common::probes(),
+        None,
+    )
+    .expect("validation");
     let mismatch = report.tone_mismatch.expect("tone mismatch is reported");
     assert!(mismatch.count > 100);
     assert!(mismatch.median > 0.0, "{mismatch:?}");
@@ -144,10 +165,17 @@ fn a_colorimetric_look_loses_no_tone() {
     let mut look = common::look();
     look.tone = looklab_model::Tone::Colorimetric;
     let profile = profile("display_encoded_post_tone", "srgb", "single");
-    let output = Baker::new(&profile, &look, &body)
+    let output = Baker::new(&profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("bake");
-    let report = validate(&output, &look, &body, &common::probes(), None).expect("validation");
+    let report = validate(
+        &output,
+        &Target::Layered(&look),
+        &body,
+        &common::probes(),
+        None,
+    )
+    .expect("validation");
     assert!(report.tone_mismatch.is_none());
 }
 
@@ -156,7 +184,7 @@ fn support_mask_excludes_masked_probes() {
     let body = common::body();
     let look = common::look();
     let profile = profile("scene_linear_rec2020", "rec2020", "single");
-    let output = Baker::new(&profile, &look, &body)
+    let output = Baker::new(&profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("bake");
     let probes = common::probes();
@@ -166,7 +194,14 @@ fn support_mask_excludes_masked_probes() {
             *value = false;
         }
     }
-    let report = validate(&output, &look, &body, &probes, Some(&mask)).expect("validation");
+    let report = validate(
+        &output,
+        &Target::Layered(&look),
+        &body,
+        &probes,
+        Some(&mask),
+    )
+    .expect("validation");
     let dropped = probes.probes.len().div_ceil(2);
     assert!(report.primary.unsupported >= dropped);
 }
@@ -198,10 +233,17 @@ fn a_coarse_dual_bake_flags_the_failing_endpoint() {
         "[cube]",
         1 << 22,
     ));
-    let output = Baker::new(&profile, &look, &body)
+    let output = Baker::new(&profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::DualInterpolated)
         .expect("bake");
-    let report = validate(&output, &look, &body, &common::probes(), None).expect("validation");
+    let report = validate(
+        &output,
+        &Target::Layered(&look),
+        &body,
+        &common::probes(),
+        None,
+    )
+    .expect("validation");
     let std_a = report.at(CctK::STD_A).expect("StdA report");
     let d65 = report.at(CctK::D65).expect("D65 report");
     assert_eq!(
@@ -222,7 +264,7 @@ fn an_oversized_lut_side_is_refused_before_the_grid_is_allocated() {
             with_shaper: false,
         },
     )];
-    let error = Baker::new(&profile, &common::look(), &common::body())
+    let error = Baker::new(&profile, &Target::Layered(&common::look()), &common::body())
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect_err("an unbounded grid side");
     assert!(matches!(

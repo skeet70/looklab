@@ -33,7 +33,6 @@ const USAGE = `usage: node site/checks/e2e.mjs [options]
   --verify-module FILE         served prep module for HAR checks
   --count N                    files for the flatness run (default 100)
   --expected FILE              canonical permalink to compare against
-  --status TOKEN               status token for the /status screenshot
   --permalink BASE64URL        pinned match result for the pages flow
   --wanted FILE                bounties.json payload for the pages flow
 
@@ -69,7 +68,6 @@ const options = {
   'verify-module': 'target-ui/dist/generated/wasm/looklab_prep_module.wasm',
   count: 100,
   expected: 'target-ui/dist/data/looks/synthetic-match/1.0.0/match.permalink',
-  status: '',
   permalink: '',
   wanted: '',
   'fail-draft-blobs': false,
@@ -280,7 +278,7 @@ async function open(viewport, harPath) {
           recordHar: {
             path: harPath,
             content: 'embed',
-            urlFilter: /\/api\/(nonce|passkey\/[^/?]+|session(?:\/[^/?]+)?|upload)|\/status\/[A-Za-z0-9_-]+$/,
+            urlFilter: /\/api\/(nonce|passkey\/[^/?]+|session(?:\/[^/?]+)?|upload|manual-confirmations|withdraw|mod\/[^/?]+)/,
           },
         }
       : {}),
@@ -311,7 +309,7 @@ async function open(viewport, harPath) {
   await page.route('**/dev-build-stamp.txt', route => route.fulfill({ status: 200, contentType: 'text/plain', body: '' }));
   const bodies = new Map();
   page.on('request', (request) => {
-    if (!/\/api\/|\/status\//.test(request.url())) {
+    if (!/\/api\//.test(request.url())) {
       return;
     }
     const data = request.postDataBuffer();
@@ -323,17 +321,21 @@ async function open(viewport, harPath) {
     }
   });
   const problems = [];
-  const expectedMissingResources = new Set();
   page.on('pageerror', (error) => problems.push(String(error)));
   page.on('console', (message) => {
-    const expectedNetworkFailure = expectedMissingResources.has(message.location().url) && message.args().length === 0;
-    if (message.type() === 'error' && !expectedNetworkFailure) {
-      const detail = `${message.text()} (${message.location().url})`;
-      problems.push(detail.replace(/(\/status\/)[A-Za-z0-9_-]+(?:\.rss)?/g, '$1[private]'));
+    if (message.type() !== 'error') {
+      return;
     }
+    // A revoked or expired session restores as 404, which the page treats as
+    // signed out; the browser still logs the failed resource.
+    const resource = message.location().url;
+    if (message.text().startsWith('Failed to load resource') && /\/api\/session(\?|$)/.test(resource)) {
+      return;
+    }
+    problems.push(`${message.text()} (${message.location().url})`);
   });
   const authenticator = await addVirtualAuthenticator(page);
-  return { browser, context, page, problems, bodies, authenticator, expectedMissingResources };
+  return { browser, context, page, problems, bodies, authenticator };
 }
 
 async function close(session) {
@@ -862,12 +864,33 @@ async function contribute(size) {
     summary.seeds = `${options.out}/seeds-${size}.json`;
     await seedDownload.saveAs(summary.seeds);
     await page.getByRole('button', { name: 'Sign in', exact: true }).first().click();
+    const signInRequest = page.waitForRequest(
+      (request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/session',
+      { timeout: 60_000 },
+    );
     await page.getByRole('button', { name: 'Create a profile', exact: true }).click();
     await page
       .getByRole('dialog', { name: 'Sign in to looklab' })
       .waitFor({ state: 'hidden', timeout: 60_000 });
+    const signInBody = (await signInRequest).postDataJSON();
     await page.locator('.account-menu summary').waitFor({ timeout: 60_000 });
-    await page.evaluate(() => { window.__looklabWebauthnGets = 0; });
+    const signInGets = await page.evaluate(() => window.__looklabWebauthnGets);
+    check(signInGets === 1, `${size}: sign-in uses exactly one WebAuthn get (${signInGets})`);
+    const signInCredential = session.authenticator
+      ? (await session.authenticator.cdp.send('WebAuthn.getCredentials', {
+          authenticatorId: session.authenticator.authenticatorId,
+        })).credentials[0]
+      : null;
+    const signCountAfterSignIn = signInCredential?.signCount ?? null;
+    if (session.authenticator) {
+      check(signCountAfterSignIn !== null, `${size}: the virtual authenticator reports a sign counter`);
+    }
+    const credentialId = signInCredential
+      ? Buffer.from(signInCredential.credentialId, 'base64').toString('base64url')
+      : signInBody.credential_id ?? null;
+    if (signInCredential) {
+      check(credentialId === signInBody.credential_id, `${size}: the sign-in credential id matches the virtual authenticator`);
+    }
     const uploads = [];
     const onUpload = (response) => {
       if (response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/upload') {
@@ -887,7 +910,7 @@ async function contribute(size) {
     const contributionId = uploadBodies[0].contribution_id;
     check(Boolean(contributionId), `${size}: every batch returns a contribution id`);
     const gets = await page.evaluate(() => window.__looklabWebauthnGets);
-    check(gets === 1, `${size}: exactly one WebAuthn get for ${expectedBatches} batches (${gets})`);
+    check(gets === 1, `${size}: the send adds no WebAuthn get after sign-in (${gets})`);
     await capture('contribute-4-upload');
     const done = page.locator('.contribution-done');
     const doneText = await done.textContent();
@@ -902,7 +925,7 @@ async function contribute(size) {
     const feed = page.waitForResponse(
       (response) =>
         response.request().method() === 'GET' &&
-        /^\/status\/[A-Za-z0-9_-]+$/.test(new URL(response.url()).pathname),
+        new URL(response.url()).pathname === '/api/session/status',
       { timeout: 60_000 },
     );
     await page.getByRole('main').getByRole('link', { name: 'Your contributions', exact: true }).click();
@@ -911,6 +934,7 @@ async function contribute(size) {
     const feedResponse = await feed;
     check(feedResponse.ok(), `${size}: contribution feed loads`);
     const feedBody = await feedResponse.json();
+    check(typeof feedBody.credential === 'string' && feedBody.credential.length > 0, `${size}: contribution feed names the signed-in credential`);
     check(Array.isArray(feedBody.activities), `${size}: contribution feed returns activities`);
     check(feedBody.activities.length === 1 && feedBody.activities[0].source === 'send', `${size}: one send reads as one submission`);
     const contributions = feedBody.activities.flatMap((activity) => activity.contributions);
@@ -931,6 +955,77 @@ async function contribute(size) {
       monochromeContributions.every((contribution) => typeof contribution.deferred_until === 'number'),
       `${size}: every monochrome batch carries its deferred deadline`,
     );
+    if (size === 'desktop') {
+      // The second send is a camera confirmation: its own nonce and send manifest,
+      // signed by the session key, with no WebAuthn get.
+      await page.goto(`${options.origin}/cameras/${options.body}`);
+      await page.getByRole('heading', { name: 'Confirm these settings on your camera', exact: true }).waitFor({ timeout: 60_000 });
+      const slug = options.body.replaceAll('/', '-');
+      await page.fill(`#firmware-${slug}`, options.firmware);
+      const answer = page.locator(`select[id^="confirm-${slug}-"]`).first();
+      await answer.waitFor({ timeout: 60_000 });
+      await answer.selectOption({ index: 1 });
+      const confirmationRequest = page.waitForRequest(
+        (request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/manual-confirmations',
+        { timeout: 60_000 },
+      );
+      const confirmationResponse = page.waitForResponse(
+        (response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/manual-confirmations',
+        { timeout: 60_000 },
+      );
+      await page.getByRole('button', { name: 'Confirm checked settings', exact: true }).click();
+      const confirmation = (await confirmationRequest).postDataJSON();
+      check(
+        typeof confirmation.nonce === 'string' &&
+          typeof confirmation.send_manifest === 'string' &&
+          typeof confirmation.session_signature === 'string',
+        `${size}: the camera confirmation send carries its own nonce, send manifest and session signature`,
+      );
+      const confirmed = await confirmationResponse;
+      check(confirmed.ok(), `${size}: the camera confirmation send is accepted`);
+      await page.getByText(/check\(s\) recorded/).waitFor({ timeout: 60_000 });
+      check(await page.evaluate(() => window.__looklabWebauthnGets) === 0, `${size}: the second send asks for no passkey prompt`);
+      await capture('contribute-5-camera-confirmation');
+
+      // Grant the role on the credential this flow already read, reload so the
+      // client sees it, then record a camera-control decision on the page the
+      // second send already opened. No proposal needs to be queued for this.
+      check(Boolean(credentialId), `${size}: the sign-in credential id is available for the moderator grant`);
+      const grant = await page.request.post(`${options.origin}/api/__stub/moderator/${credentialId}`);
+      check(grant.ok(), `${size}: the stub grants moderator to the contributor profile`);
+      await page.reload();
+      await page.locator('.account-menu summary').waitFor({ timeout: 60_000 });
+      const editor = page.locator('.manual-moderation-editor').first();
+      await editor.waitFor({ timeout: 120_000 });
+      const decisionRequest = page.waitForRequest(
+        (request) => request.method() === 'POST' && /\/moderate$/.test(new URL(request.url()).pathname),
+        { timeout: 60_000 },
+      );
+      await editor.locator('select[id^="moderation-decision-"]').selectOption('confirm');
+      await editor.locator('select[id^="moderation-kind-"]').selectOption('physical');
+      await editor
+        .locator('textarea[id^="moderation-description-"]')
+        .fill('The documented control is confirmed by the session-key browser check.');
+      await editor.locator('.manual-moderation-actions button').click();
+      const decision = (await decisionRequest).postDataJSON();
+      check(
+        typeof decision.nonce === 'string' && typeof decision.session_signature === 'string',
+        `${size}: the moderation decision carries a nonce and a session signature`,
+      );
+      await page.getByText(/Moderator confirmation recorded/).waitFor({ timeout: 60_000 });
+      check(await page.evaluate(() => window.__looklabWebauthnGets) === 0, `${size}: the moderation decision asks for no passkey prompt`);
+      if (signCountAfterSignIn !== null) {
+        const finalCredential = (await session.authenticator.cdp.send('WebAuthn.getCredentials', {
+          authenticatorId: session.authenticator.authenticatorId,
+        })).credentials[0];
+        check(
+          finalCredential?.signCount === signCountAfterSignIn,
+          `${size}: sign-in is the only passkey use across both sends and the decision (${signCountAfterSignIn} -> ${finalCredential?.signCount})`,
+        );
+      }
+      await page.goto(`${options.origin}/me`);
+      await page.getByRole('heading', { name: 'Your contributions', exact: true }).waitFor({ timeout: 60_000 });
+    }
     const activity = page.locator('.contribution-activity');
     await activity.waitFor({ timeout: 60_000 });
     check(await activity.count() === 1, `${size}: history shows one submission card`);
@@ -953,9 +1048,18 @@ async function contribute(size) {
     const withdrawn = await withdrawalResponse;
     check(withdrawn.ok() && (await withdrawn.json()).status === 'withdrawn', `${size}: submission withdrawal succeeds`);
     check(
-      (await page.evaluate(() => window.__looklabWebauthnGets)) - getsBeforeWithdrawal === 1,
-      `${size}: withdrawing all photos uses one passkey confirmation`,
+      (await page.evaluate(() => window.__looklabWebauthnGets)) - getsBeforeWithdrawal === 0,
+      `${size}: withdrawing all photos asks for no passkey confirmation`,
     );
+    if (signCountAfterSignIn !== null) {
+      const withdrawalCredential = (await session.authenticator.cdp.send('WebAuthn.getCredentials', {
+        authenticatorId: session.authenticator.authenticatorId,
+      })).credentials[0];
+      check(
+        withdrawalCredential?.signCount === signCountAfterSignIn,
+        `${size}: sign-in is the only passkey use through withdrawal (${signCountAfterSignIn} -> ${withdrawalCredential?.signCount})`,
+      );
+    }
     const reloadedFeed = page.waitForResponse(
       (response) => response.request().method() === 'GET' && response.url() === feedResponse.url(),
       { timeout: 60_000 },
@@ -970,6 +1074,7 @@ async function contribute(size) {
     await page.locator('.contribution-activity').waitFor({ timeout: 60_000 });
     check(await page.getByRole('button', { name: 'Withdraw these photos', exact: true }).count() === 0, `${size}: withdrawn submission has no active withdrawal action`);
     await page.screenshot({ path: `${options.out}/contributions-withdrawn-${size}.png`, fullPage: true });
+    check(problems.length === 0, `${options.browser} ${size}: no page errors through the second send, decision and withdrawal`);
     summary.contribution_id = contributionId;
     return summary;
   } catch (error) {
@@ -1218,6 +1323,9 @@ async function verifyContributionPayload(size, summary) {
   await writeFile(`${snapshot}/bodies/${filename}.body.yaml`, JSON.stringify(entity));
   await writeFile(`${snapshot}/bodies/${filename}.yaml`, schema);
   await cp(`${options.state}/community`, `${snapshot}/community`, { recursive: true });
+  // The HAR now carries a camera confirmation and a moderator decision, so the
+  // verifier needs the documented manual catalog to resolve the camera.
+  await cp(`${REPO_ROOT}/data/manuals`, `${snapshot}/manuals`, { recursive: true });
   const args = [
     'verify-payload',
     '--seeds', summary.seeds,
@@ -1496,14 +1604,100 @@ async function pages() {
       await page.goto(`${options.origin}/looks/${firstLook.slug}?version=99.0.0`);
       await page.locator('main [role=alert]:visible').first().waitFor();
       check(await page.locator('main canvas:visible').evaluateAll(canvases => canvases.every(canvas => canvas.getContext('2d').getImageData(0, 0, 1, 1).data[3] === 0)), `${size}: an unavailable pinned version never shows the latest preview`);
+      check(await page.getByRole('heading', { name: 'Get this look on your camera', exact: true }).count() === 0, `${size}: an unknown pinned version offers no match section`);
+      check(await page.getByRole('link', { name: 'Find my settings', exact: true }).count() === 0, `${size}: an unknown pinned version offers no match link`);
+      check(await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).count() === 0, `${size}: an unknown pinned version offers no card download`);
       await page.getByRole('tab', { name: 'Measurements', exact: true }).click();
       await page.locator('[role=tabpanel] [role=alert]:visible').first().waitFor();
       await page.getByRole('tab', { name: 'History', exact: true }).click();
       await page.getByLabel('Published version').selectOption(publishedVersion);
       await page.waitForURL(url => url.searchParams.get('version') === publishedVersion);
       check(new URL(page.url()).searchParams.get('version') === publishedVersion, `${size}: History version selection updates the shareable URL`);
+      const selectedSummary = firstLook.selected;
+      const selectedVersion = selectedSummary
+        ? firstLook.versions.find(entry => entry.version === selectedSummary.version)
+        : firstLook.versions.find(entry => entry.version === publishedVersion);
+      if (selectedVersion && selectedVersion.version !== publishedVersion) {
+        await page.getByLabel('Published version').selectOption(selectedVersion.version);
+        await page.waitForURL(url => url.searchParams.get('version') === selectedVersion.version);
+      }
+      const displayVersion = selectedVersion?.version ?? publishedVersion;
+      const manifest = await (await page.request.get(`${options.origin}/data/looks/${firstLook.slug}/${displayVersion}/manifest.json`)).json();
+      const artifactTable = page.locator('table.data-table').filter({ hasText: `Artifacts in version ${displayVersion}` });
+      await artifactTable.waitFor();
+      const artifactStatuses = await artifactTable.locator('tbody tr').evaluateAll(rows => rows.map(row => ({
+        name: row.querySelector('th')?.textContent?.trim(),
+        status: row.querySelector('td:last-child')?.textContent?.trim(),
+      })));
+      for (const artifact of manifest.artifacts) {
+        const row = artifactStatuses.find(entry => entry.name === artifact.name);
+        check(Boolean(row), `${size}: the artifact table lists ${artifact.name}`);
+        if (!row) continue;
+        if (artifact.name === 'card.llk' || artifact.name === 'release.json') {
+          check(row.status === 'not downloaded for this view', `${size}: browsing does not claim ${artifact.name} was verified`);
+        }
+        if (artifact.name === 'look.looklab' || artifact.name === 'preview.lut33') {
+          check(row.status === 'matches version manifest', `${size}: browsing verifies ${artifact.name}`);
+        }
+      }
       await page.getByRole('tab', { name: 'Overview', exact: true }).click();
       await page.locator('main canvas:visible').first().waitFor();
+      const currentVersion = selectedSummary
+        && selectedSummary.applicability?.state === 'current'
+        && selectedVersion
+        && selectedVersion.applicability?.state === 'current'
+        && (selectedVersion.eligibility_status === undefined || selectedVersion.eligibility_status === 'eligible');
+      const reportCurrent = Boolean(firstLook.head?.report)
+        && (catalog.reports ?? []).some(entry => entry.report === firstLook.head.report && entry.applicability?.state === 'current');
+      const targetProof = firstLook.kind === 'native_family'
+        ? Boolean(firstLook.head
+            && firstLook.head.version === selectedSummary?.version
+            && firstLook.head.applicability?.state === 'current'
+            && (reportCurrent || (firstLook.head.source_limited && !firstLook.head.report)))
+        : Boolean(selectedSummary?.eligibility
+            && (catalog.eligibility ?? []).some(entry => entry.id === selectedSummary.eligibility && entry.status === 'eligible'));
+      const newOutputs = Boolean(selectedSummary && selectedVersion && currentVersion && targetProof && selectedVersion.matchable);
+      const cardOutputs = newOutputs && Boolean(selectedVersion?.card_eligible);
+      const qualified = newOutputs
+        && !selectedVersion?.approximated
+        && selectedVersion.support !== 'early_estimate'
+        && (firstLook.kind === 'native_family' ? reportCurrent : true);
+      const expectedScope = newOutputs ? (qualified ? 'Measured for these settings' : 'Experimental') : 'Not checked';
+      check(await page.getByText(expectedScope, { exact: true }).count() >= 1, `${size}: ${displayVersion} is labelled ${expectedScope}`);
+      if (newOutputs) {
+        check(await page.getByRole('link', { name: 'Find my settings', exact: true }).count() === 1, `${size}: an eligible version offers matching`);
+      } else {
+        check(await page.getByRole('link', { name: 'Find my settings', exact: true }).count() === 0, `${size}: an unassessed version offers no matching`);
+      }
+      if (cardOutputs) {
+        check(await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).count() === 1, `${size}: an eligible target offers its card`);
+        const cardStem = firstLook.slug.replace(/[^a-z0-9]/gi, '').toUpperCase().slice(0, 8) || 'LOOK';
+        const expectedCardName = `${cardStem}.LLK`;
+        check(await page.getByText(`File name: ${expectedCardName}`, { exact: true }).count() === 1, `${size}: the card shows its 8.3 file name`);
+        if (selectedVersion.support === 'early_estimate') {
+          check(await page.getByText(/This card is experimental/).count() >= 1, `${size}: an early-estimate card stays labelled experimental`);
+        }
+        const cardPath = `**/data/looks/${firstLook.slug}/${displayVersion}/card.llk`;
+        await page.route(cardPath, route => route.fulfill({ status: 503, body: 'Unavailable for this browser check' }));
+        await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).click();
+        await page.locator('main [role=alert]').filter({ hasText: /card\.llk|HTTP 503/i }).waitFor();
+        await page.unroute(cardPath);
+        const [download] = await Promise.all([
+          page.waitForEvent('download'),
+          page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).click(),
+        ]);
+        check(download.suggestedFilename() === expectedCardName, `${size}: the card download uses ${expectedCardName}`);
+      } else {
+        check(await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).count() === 0, `${size}: an unassessed version offers no card`);
+      }
+      const historicalVersion = firstLook.versions.find(entry => entry.version !== selectedSummary?.version);
+      if (historicalVersion) {
+        await page.goto(`${options.origin}/looks/${firstLook.slug}?version=${historicalVersion.version}`);
+        await page.locator('main canvas:visible').first().waitFor();
+        check(await page.getByText('Not checked', { exact: true }).count() >= 1, `${size}: a historical version is labelled not checked`);
+        check(await page.getByRole('link', { name: 'Find my settings', exact: true }).count() === 0, `${size}: a historical version offers no matching`);
+        check(await page.getByRole('button', { name: 'Download the firmware card (.LLK)', exact: true }).count() === 0, `${size}: a historical version offers no card`);
+      }
       const publicLooks = catalog.looks.filter(look => look.visibility === undefined || look.visibility === 'public');
       const builtInPublished = cameras.some(camera => camera.looks.some(slug => publishedLooks.some(look => look.slug === slug)));
       for (const theme of ['dark', 'light']) {
@@ -1591,12 +1785,61 @@ async function pages() {
         await page.goto(`${options.origin}/match/r/${options.permalink}`);
         await page.waitForSelector('h1');
         await page.screenshot({ path: `${options.out}/match-result-${size}.png`, fullPage: true });
+        const pinned = Buffer.from(options.permalink, 'base64url').toString('utf8');
+        const lookField = pinned.split('|').find(field => field.startsWith('look='));
+        check(Boolean(lookField), `${size}: the pinned result names its target look and version`);
+        const [targetSlug, targetVersion] = decodeURIComponent(lookField?.slice('look='.length) ?? '').split('@');
+        const targetLook = catalog.looks.find(look => look.slug === targetSlug);
+        const targetEntry = targetLook?.versions.find(entry => entry.version === targetVersion);
+        const targetSelected = targetLook?.selected?.version === targetVersion;
+        const targetCurrent = Boolean(targetSelected
+          && targetLook?.selected?.applicability?.state === 'current'
+          && targetEntry?.applicability?.state === 'current'
+          && (targetEntry?.eligibility_status === undefined || targetEntry.eligibility_status === 'eligible'));
+        const targetReportCurrent = Boolean(targetLook?.head?.report)
+          && (catalog.reports ?? []).some(entry => entry.report === targetLook.head.report && entry.applicability?.state === 'current');
+        const targetProof = targetLook?.kind === 'native_family'
+          ? Boolean(targetLook.head
+              && targetLook.head.target?.family === targetLook.slug
+              && targetLook.head.version === targetVersion
+              && targetLook.head.applicability?.state === 'current'
+              && (targetReportCurrent || (targetLook.head.source_limited && !targetLook.head.report)))
+          : Boolean(targetLook?.selected?.eligibility
+              && (catalog.eligibility ?? []).some(entry => entry.id === targetLook.selected.eligibility && entry.status === 'eligible'));
+        const targetCard = Boolean(targetCurrent && targetProof && targetEntry?.matchable && targetEntry?.card_eligible);
+        let cardRequests = 0;
+        const cardPath = `**/data/looks/${targetSlug}/${targetVersion}/card.llk`;
+        if (!targetCard) {
+          await page.route(cardPath, route => {
+            cardRequests += 1;
+            return route.fulfill({ status: 503, body: 'Unavailable for this browser check' });
+          });
+        }
+        await page.goto(`${options.origin}/match/r/${options.permalink}?apply=card&replay=1`);
+        const cardSection = page.getByRole('heading', { name: 'Card file', exact: true });
+        const replayFailed = page.locator('main [role=alert]').filter({ hasText: 'This recipe could not be replayed.' });
+        await cardSection.or(replayFailed).first().waitFor({ timeout: 600_000 });
+        if (await cardSection.count()) {
+          const downloadCard = page.getByRole('button', { name: /^Download .*\.LLK$/ });
+          check(await downloadCard.count() === 1, `${size}: the pinned result offers its card file`);
+          if (targetCard) {
+            const [download] = await Promise.all([
+              page.waitForEvent('download'),
+              downloadCard.click(),
+            ]);
+            check(download.suggestedFilename().endsWith('.LLK'), `${size}: a pinned current target downloads its card`);
+          } else {
+            await downloadCard.click();
+            await page.locator('main [role=alert]').filter({ hasText: /older version|not been checked|no firmware card|cannot be used|no longer valid|not listed in the site index|card\.llk|HTTP \d{3}/i }).first().waitFor({ timeout: 60_000 });
+            check(cardRequests === 0, `${size}: a pinned historical or ineligible target is refused before its card is requested`);
+          }
+        } else {
+          check(await replayFailed.count() === 1, `${size}: the pinned result either offers its card or explains why it cannot replay`);
+        }
+        await page.unroute(cardPath);
+        await page.screenshot({ path: `${options.out}/match-result-card-${size}.png`, fullPage: true });
       }
 
-      if (options.status) {
-        await page.goto(`${options.origin}/status/${options.status}`);
-        await page.screenshot({ path: `${options.out}/status-direct-${size}.png`, fullPage: true });
-      }
       console.log(`ok ${options.browser} ${size}: pages captured`);
     } finally {
       await close(session);
@@ -1691,7 +1934,7 @@ async function propose(size) {
     await page.goto(`${options.origin}/review`);
     await page.getByText('This area is for community moderators.', { exact: true }).waitFor();
     check(await page.locator('header').getByRole('link', { name: /Review/ }).count() === 0, `${size}: visitor header has no review entry`);
-    check(await page.locator('#mod-open-session').count() === 0, `${size}: visitor cannot open a moderator session`);
+    check(await page.locator('#mod-queue').count() === 0, `${size}: visitor cannot see the moderator queue`);
     await page.screenshot({ path: `${options.out}/review-visitor-${size}.png`, fullPage: true });
     await page.goto(`${options.origin}/community/propose`);
     await page.waitForSelector('#kind', { timeout: 60_000 });
@@ -1732,24 +1975,9 @@ async function propose(size) {
 
     const grant = await page.request.post(`${options.origin}/api/__stub/moderator/${profileCredential}`);
     check(grant.ok(), `${size}: stub grants moderator to the test profile`);
-    await page.locator('.account-menu summary').click();
-    await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-    await page.getByRole('button', { name: 'Sign in', exact: true }).first().click();
-    await page.getByRole('button', { name: 'Continue with passkey', exact: true }).click();
-    await page.locator('dialog').waitFor({ state: 'hidden', timeout: 60_000 });
+    await page.reload();
+    await page.locator('.account-menu summary').waitFor({ timeout: 60_000 });
     await page.goto(`${options.origin}/review`);
-    await page.waitForSelector('#mod-open-session', { timeout: 60_000 });
-    await page.route('**/api/mod/session', async (route) => {
-      const response = await route.fetch();
-      const reply = await response.json();
-      await route.fulfill({ response, json: { ...reply, expires_in_seconds: 1 } });
-    });
-    await page.click('#mod-open-session');
-    await page.waitForSelector('#mod-queue', { timeout: 60_000 });
-    await page.waitForSelector('#mod-open-session', { timeout: 10_000 });
-    check(await page.locator('#mod-queue').count() === 0, `${size}: expired moderator session returns to confirmation`);
-    await page.unroute('**/api/mod/session');
-    await page.click('#mod-open-session');
     await page.waitForSelector('#mod-queue', { timeout: 60_000 });
     await page.locator('[aria-label="Proposal queue, use j and k to navigate"]').focus();
     await page.keyboard.press('j');
@@ -2220,14 +2448,13 @@ async function account() {
     throw new Error('the account flow needs the Chromium CDP authenticator; use --browser chromium');
   }
   const session = await open(VIEWPORTS.desktop);
-  const { page, context, browser: engineBrowser, problems, expectedMissingResources } = session;
+  const { page, browser: engineBrowser, problems } = session;
   const { cdp, authenticatorId } = session.authenticator;
   const signInDialog = page.getByRole('dialog', { name: 'Sign in to looklab', exact: true });
   const accountMenu = page.getByRole('button', { name: 'River Photographer', exact: true });
   await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
   let second;
   try {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: options.origin });
     await page.goto(`${options.origin}/me`);
     await page.getByRole('button', { name: 'Sign in', exact: true }).first().focus();
     await page.keyboard.press('Enter');
@@ -2259,7 +2486,7 @@ async function account() {
     const created = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/session');
     const activation = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/session');
     await page.getByRole('button', { name: 'Create a profile', exact: true }).click();
-    const firstProfile = await (await created).json();
+    await created;
     const activationRequest = (await activation).postDataJSON();
     check(Array.isArray(activationRequest.pow) && activationRequest.pow.length === 16, 'New profile activation sends the server-required work proof');
     await signInDialog.waitFor({ state: 'hidden' });
@@ -2277,54 +2504,12 @@ async function account() {
     await accountMenu.click();
     check(await page.getByRole('link', { name: 'Review', exact: true }).count() === 0, 'Ordinary profile has no Review link');
     await page.getByRole('button', { name: 'Sign out', exact: true }).click();
-    await page.goto(`${options.origin}/status/${firstProfile.status_token}`);
-    await page.waitForURL(`${options.origin}/me`);
-    await page.getByRole('button', { name: 'Private status link', exact: true }).waitFor();
-    check(await accountMenu.isVisible(), 'Private status link signs this browser in and opens /me');
-    check(await page.getByRole('dialog', { name: 'Private status link', exact: true }).count() === 0, 'Private link details stay closed until requested');
-    check(await page.locator('main a[href$="/help/passkeys"]').count() === 0, 'Signed-in /me does not repeat sign-in help');
-    await page.getByRole('button', { name: 'Private status link', exact: true }).click();
-    const linkDialog = page.getByRole('dialog', { name: 'Private status link', exact: true });
-    await linkDialog.waitFor();
-    check(page.url() === `${options.origin}/me`, 'Private link dialog opens without leaving /me');
-    const privateLink = await linkDialog.getByLabel('Private status link').inputValue();
-    check(privateLink === `${options.origin}/status/${firstProfile.status_token}`, 'Private link dialog shows the full capability URL');
-    await linkDialog.getByRole('button', { name: 'Copy link', exact: true }).click();
-    const copied = await page.waitForFunction((expected) => navigator.clipboard.readText().then((text) => text === expected), privateLink).then(() => true, () => false);
-    check(copied, 'Copy link puts the private URL on the clipboard');
-    await page.keyboard.press('Escape');
-    await linkDialog.waitFor({ state: 'hidden' });
-    check(page.url() === `${options.origin}/me`, 'Closing the private link dialog leaves /me open');
-    check(await page.getByRole('heading', { name: 'Your contributions', exact: true }).isVisible(), 'Closing the private link dialog leaves /me usable');
-    const rssLink = page.getByRole('link', { name: 'Subscribe with RSS', exact: true });
-    const rssHref = await rssLink.getAttribute('href');
-    const rssResponse = page.waitForResponse((response) => new URL(response.url()).pathname === `/status/${firstProfile.status_token}.rss`).catch(() => null);
-    const rssDownload = page.waitForEvent('download').catch(() => null);
-    await rssLink.evaluate((anchor) => anchor.click());
-    check((await Promise.race([rssResponse, rssDownload])) !== null, 'RSS link navigates to the feed instead of the SPA status route');
-    const feed = await page.request.get(new URL(rssHref, options.origin).href);
-    check(feed.status() === 200, 'RSS feed responds');
-    check((feed.headers()['content-type'] ?? '').startsWith('application/rss+xml'), 'RSS feed uses the feed media type');
-    check((await feed.text()).includes('<rss version="2.0">'), 'RSS feed returns feed data');
-    await page.goto(`${options.origin}/me`);
-    await page.getByRole('button', { name: 'Private status link', exact: true }).waitFor();
-    const independent = await engineBrowser.newContext({ viewport: VIEWPORTS.mobile });
-    const independentPage = await independent.newPage();
-    const independentFeed = independentPage.waitForResponse((response) => new URL(response.url()).pathname === `/status/${firstProfile.status_token}` && (response.headers()['content-type'] ?? '').startsWith('application/json'));
-    await independentPage.goto(privateLink);
-    await independentPage.waitForURL(`${options.origin}/me`);
-    await independentPage.getByRole('heading', { name: 'Your contributions', exact: true }).waitFor();
-    check(await independentPage.locator('.account-menu summary').isVisible(), 'Copied private link signs in a separate browser');
-    check((await independentFeed).ok(), 'Copied private link loads the contribution feed in a separate browser');
-    await independent.close();
-    await accountMenu.click();
-    await page.getByRole('button', { name: 'Sign out', exact: true }).click();
     await page.getByRole('button', { name: 'Sign in', exact: true }).first().click();
     const resumed = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/session');
     await page.getByRole('button', { name: 'Continue with passkey', exact: true }).click();
-    const resumedProfile = await (await resumed).json();
+    await resumed;
     await signInDialog.waitFor({ state: 'hidden' });
-    check((await page.request.get(`${options.origin}/status/${firstProfile.status_token}`)).ok(), 'Local sign-out preserves existing status link');
+    check(await page.locator('main a[href$="/help/passkeys"]').count() === 0, 'Signed-in /me does not repeat sign-in help');
     const credentials = await cdp.send('WebAuthn.getCredentials', { authenticatorId });
     const credential = credentials.credentials[0];
     check(Boolean(credential), 'Profile stores a discoverable passkey');
@@ -2340,10 +2525,14 @@ async function account() {
     await other.getByRole('button', { name: 'Sign in', exact: true }).first().click();
     const otherResponse = other.waitForResponse((response) => new URL(response.url()).pathname === '/api/session');
     await other.getByRole('button', { name: 'Continue with passkey', exact: true }).click();
-    const otherProfile = await (await otherResponse).json();
+    await otherResponse;
     await other.getByRole('dialog', { name: 'Sign in to looklab', exact: true }).waitFor({ state: 'hidden' });
-    check((await page.request.get(`${options.origin}/status/${resumedProfile.status_token}`)).ok(), 'Second browser leaves first session signed in');
-    check((await other.request.get(`${options.origin}/status/${otherProfile.status_token}`)).ok(), 'Second browser has its own valid session');
+    await page.reload();
+    await accountMenu.waitFor({ timeout: 60_000 });
+    check(await accountMenu.isVisible(), 'Second browser leaves first session signed in');
+    await other.reload();
+    await other.locator('.account-menu summary').waitFor({ timeout: 60_000 });
+    check(await other.locator('.account-menu summary').isVisible(), 'Second browser has its own valid session');
     // Virtual authenticators do not share signature counters.
     const updatedCredentials = await otherCdp.send('WebAuthn.getCredentials', { authenticatorId: otherAuthenticator.authenticatorId });
     await cdp.send('WebAuthn.removeCredential', { authenticatorId, credentialId: credential.credentialId });
@@ -2374,24 +2563,34 @@ async function account() {
         }
       }
     }
+    await page.goto(`${options.origin}/review`);
+    await page
+      .locator('#mod-queue')
+      .or(page.getByText('Nothing is waiting for moderation.', { exact: true }))
+      .first()
+      .waitFor({ timeout: 60_000 });
+    check(
+      (await page.getByText(/Confirm it's you|review session ended/i).count()) === 0,
+      'The review queue opens with no re-confirmation prompt',
+    );
+    await page.setViewportSize(VIEWPORTS.desktop);
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.screenshot({ path: `${options.out}/account-review-queue-desktop.png`, fullPage: true });
+    await page.setViewportSize(VIEWPORTS.mobile);
+    await page.screenshot({ path: `${options.out}/account-review-queue-mobile.png`, fullPage: true });
+    await page.setViewportSize(VIEWPORTS.desktop);
     await accountMenu.click();
     await page.getByRole('button', { name: 'Sign out everywhere', exact: true }).click();
     await page.getByRole('button', { name: 'Sign in', exact: true }).first().waitFor();
-    check((await other.request.get(`${options.origin}/status/${otherProfile.status_token}`)).status() === 404, 'Sign out everywhere revokes second browser');
-    check((await page.request.get(`${options.origin}/status/${resumedProfile.status_token}`)).status() === 404, 'Sign out everywhere revokes first browser');
-    const revokedLink = `${options.origin}/status/${firstProfile.status_token}`;
+    check(await page.getByRole('button', { name: 'Sign in', exact: true }).first().isVisible(), 'Sign out everywhere leaves the first browser signed out');
     const restoreUrl = `${options.origin}/api/session`;
-    expectedMissingResources.add(restoreUrl);
-    const revokedRestore = page.waitForResponse((response) => response.url() === restoreUrl && response.request().method() === 'GET');
-    await page.goto(revokedLink);
-    check((await revokedRestore).status() === 404, 'Revoked capability cannot restore a session');
-    await page.getByRole('alert').waitFor();
-    check(page.url() === `${options.origin}/status/${firstProfile.status_token}`, 'Revoked status link does not sign the browser in');
-    check(await page.getByRole('button', { name: 'Sign in', exact: true }).first().isVisible(), 'Revoked status link leaves the browser signed out');
+    const revokedRestore = other.waitForResponse((response) => response.url() === restoreUrl && response.request().method() === 'GET');
     await other.reload();
+    check((await revokedRestore).status() === 404, 'Sign out everywhere revokes the second browser session');
     await other.getByRole('button', { name: 'Sign in', exact: true }).first().waitFor();
+    check(await other.getByRole('button', { name: 'Sign in', exact: true }).first().isVisible(), 'A revoked session cannot restore');
     check(problems.length === 0, `Account browser console: ${problems.join('; ')}`);
-    return { created: true, signedInAgain: true, independentSessions: true, revokedEverywhere: true, moderatorMenu: true };
+    return { created: true, signedInAgain: true, secondBrowser: true, revokedEverywhere: true, moderatorMenu: true };
   } finally {
     await second?.close();
     await close(session);

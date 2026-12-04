@@ -7,6 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+replay = []
+
 [dependencies]
 libm.workspace = true
 looklab-color.workspace = true

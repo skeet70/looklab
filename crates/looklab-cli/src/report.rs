@@ -21,7 +21,7 @@ pub struct ReportArgs {
 pub fn run(args: &ReportArgs) -> Result<()> {
     let document = util::load_document(&args.look)?;
     let probes = probes::v1();
-    let diagnostics = look_diagnostics(&document.look, &probes);
+    let diagnostics = look_diagnostics(&document.target()?, &probes);
     let source = ReportSource::from_document(&document);
     let page = look_page(&source, &diagnostics);
     let written = crate::write(&args.out, page.as_bytes())?;

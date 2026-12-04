@@ -27,7 +27,7 @@ pub struct WbModeClass(pub u32);
 
 /// One designated body fixes `ξ = 0` in its default mode and `ω = 1` in its
 /// default WB mode class.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ComponentGauge {
     pub designated: BodyId,
     pub exposure_mode: ExposureModeId,

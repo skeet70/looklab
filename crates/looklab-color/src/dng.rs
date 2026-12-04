@@ -495,10 +495,10 @@ mod tests {
         let matrix = spec.camera_to_xyz_d65(6_500.0).expect("matrix");
         let inverse = matrix.inverse().expect("inverse");
         let product = matrix.mul(&inverse);
-        for row in 0..3 {
-            for column in 0..3 {
+        for (row, values) in product.0.iter().enumerate() {
+            for (column, value) in values.iter().enumerate() {
                 let expected = if row == column { 1.0 } else { 0.0 };
-                assert!((product.0[row][column] - expected).abs() < 1.0e-12);
+                assert!((*value - expected).abs() < 1.0e-12);
             }
         }
         let source = xy_to_xyz(cct_to_xy_robertson(6_500.0));

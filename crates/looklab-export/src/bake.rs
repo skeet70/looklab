@@ -8,7 +8,7 @@
 
 use looklab_color::{Mat3, Rgb, RgbSpace, Xyz};
 use looklab_model::probes;
-use looklab_model::{Look, Residual, Tone};
+use looklab_model::{Look, Residual, Target, Tone};
 use looklab_schema::{
     AcceptedArtifact, InsertionPoint, InterfaceProfile, Interpolation, Precision, Primaries,
     TransferFunction,
@@ -373,6 +373,22 @@ pub fn baked_look(look: &Look, point: InsertionPoint) -> Look {
     }
 }
 
+/// [`baked_look`] of a layered target; `None` for a composition, which a bake
+/// realizes whole.
+///
+/// # Errors
+/// [`ExportError::PostToneComposition`] for a composition at
+/// `display_encoded_post_tone`.
+pub fn baked_layers(target: &Target<'_>, point: InsertionPoint) -> Result<Option<Look>> {
+    match target.layers() {
+        Some(look) => Ok(Some(baked_look(look, point))),
+        None if point == InsertionPoint::DisplayEncodedPostTone => {
+            Err(ExportError::PostToneComposition)
+        }
+        None => Ok(None),
+    }
+}
+
 struct LutPlan {
     size: u32,
     interpolation: Interpolation,
@@ -382,7 +398,7 @@ struct LutPlan {
 
 pub struct Baker<'a> {
     profile: &'a InterfaceProfile,
-    look: &'a Look,
+    target: &'a Target<'a>,
     transform: &'a dyn InputTransform,
     custom_curve: Option<&'a [f64]>,
 }
@@ -390,12 +406,12 @@ pub struct Baker<'a> {
 impl<'a> Baker<'a> {
     pub fn new(
         profile: &'a InterfaceProfile,
-        look: &'a Look,
+        target: &'a Target<'a>,
         transform: &'a dyn InputTransform,
     ) -> Self {
         Self {
             profile,
-            look,
+            target,
             transform,
             custom_curve: None,
         }
@@ -407,23 +423,29 @@ impl<'a> Baker<'a> {
     }
 
     /// # Errors
-    /// [`ExportError::InvalidClip`] for out-of-range clip settings, plus the
-    /// selection errors of [`Self::bake_artifact`].
+    /// [`ExportError::InvalidClip`] for out-of-range clip settings of a layered
+    /// target, plus the errors of [`baked_layers`] and the selection errors of
+    /// [`Self::bake_artifact`].
     pub fn bake(&self, illuminant: BakeIlluminant) -> Result<BakeOutput> {
-        if !self.look.clip.validate() {
+        if let Some(look) = self.target.layers()
+            && !look.clip.validate()
+        {
             return Err(ExportError::InvalidClip);
         }
         let insertion = InsertionSpec::from_profile(self.profile, self.custom_curve)?;
         let downstream = DownstreamModel::from_profile(self.profile)?;
-        let look = baked_look(self.look, insertion.point);
-        self.bake_artifact(&insertion, &downstream, &look, illuminant)
+        let layers = baked_layers(self.target, insertion.point)?;
+        let target = layers
+            .as_ref()
+            .map_or_else(|| self.target.clone(), Target::Layered);
+        self.bake_artifact(&insertion, &downstream, &target, illuminant)
     }
 
     fn bake_artifact(
         &self,
         insertion: &InsertionSpec,
         downstream: &DownstreamModel,
-        look: &Look,
+        target: &Target<'_>,
         illuminant: BakeIlluminant,
     ) -> Result<BakeOutput> {
         let luts: Vec<(&looklab_schema::Lut3d, u32)> = self
@@ -457,7 +479,7 @@ impl<'a> Baker<'a> {
                         && insertion.transfer != TransferFunction::Log2Shaper)
                         .then(|| insertion.shaper_params()),
                 };
-                let artifacts = self.bake_luts(&plan, insertion, downstream, look, illuminant)?;
+                let artifacts = self.bake_luts(&plan, insertion, downstream, target, illuminant)?;
                 let output = self.assemble(
                     insertion,
                     downstream,
@@ -499,7 +521,7 @@ impl<'a> Baker<'a> {
             })
             .ok_or(ExportError::NoAcceptedArtifact)?;
 
-        let artifacts = self.bake_fit(&kind, insertion, downstream, look, illuminant)?;
+        let artifacts = self.bake_fit(&kind, insertion, downstream, target, illuminant)?;
         let output = self.assemble(insertion, downstream, illuminant, None, None, artifacts);
         let bytes = self.measure(&output)?;
         if bytes > self.profile.limits.max_bytes {
@@ -537,7 +559,7 @@ impl<'a> Baker<'a> {
         plan: &LutPlan,
         insertion: &InsertionSpec,
         downstream: &DownstreamModel,
-        look: &Look,
+        target: &Target<'_>,
         illuminant: BakeIlluminant,
     ) -> Result<Vec<ArtifactAtCct>> {
         let shaper = plan.shaper.map(|params| {
@@ -566,8 +588,8 @@ impl<'a> Baker<'a> {
                             None => at.map(|value| insertion.decode_channel(value)),
                         };
                         let xyz = insertion.to_xyz(linear, camera)?;
-                        let target = downstream.target(look, xyz);
-                        let value = downstream.decode(target.codes).map(|channel| {
+                        let codes = downstream.target(target, xyz).codes;
+                        let value = downstream.decode(codes).map(|channel| {
                             let channel = if channel.is_finite() { channel } else { 0.0 };
                             crate::quantize::quantize(channel as f32, plan.precision)
                         });
@@ -588,7 +610,7 @@ impl<'a> Baker<'a> {
         kind: &ArtifactKind,
         insertion: &InsertionSpec,
         downstream: &DownstreamModel,
-        look: &Look,
+        target: &Target<'_>,
         illuminant: BakeIlluminant,
     ) -> Result<Vec<ArtifactAtCct>> {
         let probe_set = probes::v1();
@@ -598,8 +620,7 @@ impl<'a> Baker<'a> {
             let mut samples: Vec<(f64, [f64; 3], [f64; 3])> = Vec::new();
             for probe in &probe_set.probes {
                 let linear = insertion.from_xyz(probe.xyz, camera)?;
-                let target = downstream.target(look, probe.xyz);
-                let output = downstream.decode(target.codes);
+                let output = downstream.decode(downstream.target(target, probe.xyz).codes);
                 if linear.iter().all(|value| value.is_finite())
                     && output.iter().all(|value| value.is_finite())
                 {

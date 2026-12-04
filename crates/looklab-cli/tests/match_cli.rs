@@ -86,20 +86,13 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
     let permalink_path = temp.path().join("match.permalink");
 
     let output = flat_match(&target_path, &crm_path, &base_path, &transform_path)
-        .args(["--emphasis", "skin", "--seed", "7"])
+        .args(["--emphasis", "skin"])
         .output()
         .expect("run");
     let failed = !output.status.success();
     assert!(failed, "match accepted a missing realization version");
     let output = flat_match(&target_path, &crm_path, &base_path, &transform_path)
-        .args([
-            "--emphasis",
-            "skin",
-            "--seed",
-            "7",
-            "--realization-version",
-            "0",
-        ])
+        .args(["--emphasis", "skin", "--realization-version", "0"])
         .output()
         .expect("run");
     let failed = !output.status.success();
@@ -109,20 +102,18 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
     command.arg("--permalink").arg(&permalink_path).args([
         "--emphasis",
         "skin",
-        "--seed",
-        "7",
         "--realization-version",
         "1",
     ]);
     ok(command);
     let permalink_text = std::fs::read_to_string(&permalink_path).expect("permalink");
     let permalink = looklab_match::Permalink::parse(&permalink_text).expect("permalink");
-    assert_eq!(permalink.seed, 7);
+    assert_eq!(permalink.seed, looklab_match::PERMALINK_SEED);
     assert_eq!(
         permalink.metric,
         looklab_match::ScoringMetric::RenderedPostClipV1
     );
-    assert_eq!(permalink.optimizer, "looklab-match/2");
+    assert_eq!(permalink.optimizer, looklab_match::OPTIMIZER_VERSION);
     let observed_dir = temp.path().join("observed");
     std::fs::create_dir_all(&observed_dir).expect("observed dir");
     let samples = synth::observed(&body.model, &body.settings, &probes, 200).expect("observed");
@@ -131,7 +122,7 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
     let bad_permalink = temp.path().join("bad.permalink");
     std::fs::write(
         &bad_permalink,
-        permalink_text.replace("optimizer=looklab-match/2", "optimizer=other/1"),
+        permalink_text.replace("optimizer=looklab-match/3", "optimizer=other/1"),
     )
     .expect("bad permalink");
     let output = looklab()
@@ -250,24 +241,29 @@ fn a_lut_target_prints_its_declared_base_and_destination_scope() {
         superseded_by: None,
         notes: Vec::new(),
     };
-    let identity = looklab_model::file::identity("lut-target", "1.0.0").expect("identity");
-    let document = LookDocument::from_lut_definition(
+    let base_document = LookDocument::from_look(
+        looklab_model::file::identity("base", "1.0.0").expect("identity"),
+        body.model.base_look.clone(),
+    )
+    .expect("base document");
+    let document = LookDocument::from_composition(
         looklab_model::file::LookIdentity::new(
-            identity.slug.as_str(),
-            identity.version.as_str(),
+            "lut-target",
+            "1.0.0",
             LookKind::LutDefined,
             WbPolicy::Adaptive,
         )
         .expect("identity"),
-        looklab_model::Look::colorimetric(),
         definition,
         lut,
+        Some(base_document.clone()),
+        looklab_model::ClipSettings::default_v1(),
     )
     .expect("lut document");
     let target_path = temp.path().join("target.looklab");
     std::fs::write(&target_path, document.encode().expect("encode")).expect("write target");
     let base_path = temp.path().join("base.looklab");
-    write_document(&base_path, "base", &body.model.base_look);
+    std::fs::write(&base_path, base_document.encode().expect("encode")).expect("write base");
     let crm_path = temp.path().join("crm.json");
     std::fs::write(&crm_path, encode_crm(&body.model.crm).expect("encode crm")).expect("write crm");
     let transform = looklab_cli::TransformFile {

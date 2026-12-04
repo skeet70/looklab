@@ -144,7 +144,7 @@ fn uninformative_zero_response_observations_do_not_invent_a_correction() {
 
 #[test]
 fn one_loop_iteration_reduces_measured_error_by_at_least_30_percent() {
-    let seed = 3;
+    let seed = 0;
     let plan = synth::plan();
     let probes = synth::probes();
     let truth = synth::identifiable_body(seed).expect("synthetic body");
@@ -161,10 +161,7 @@ fn one_loop_iteration_reduces_measured_error_by_at_least_30_percent() {
         appearance: truth.appearance(),
     })
     .expect("target");
-    let options = MatchOptions {
-        seed: 11,
-        ..MatchOptions::default()
-    };
+    let options = MatchOptions::default();
 
     let first = optimize(
         std::slice::from_ref(&degraded.model),

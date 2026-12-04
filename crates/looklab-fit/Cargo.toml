@@ -10,11 +10,24 @@ publish = false
 [features]
 default = []
 # `synth` is reused by the trust red-team harness and by report/export tests.
-synth = ["dep:rand_chacha"]
+synth = ["dep:rand_chacha", "dep:serde_json"]
 # Long recovery cases; ordinary CI runs only tests that finish within 120 s solo.
 long-tests = ["synth"]
 # Full-scale studies run the complete recovery inventory, including the long cases.
 full-scale = ["long-tests"]
+# Runs per-family solves and joint-refinement row evaluation on native threads; wasm32 stays serial.
+parallel = []
+replay = [
+    "dep:ciborium",
+    "dep:libc",
+    "dep:tempfile",
+    "looklab-body/replay",
+    "looklab-color/replay",
+    "looklab-model/replay",
+    "looklab-samples/replay",
+    "parallel",
+    "serde/rc",
+]
 
 [dependencies]
 looklab-body.workspace = true
@@ -25,12 +38,29 @@ looklab-schema.workspace = true
 libm.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 rand_chacha = { workspace = true, optional = true }
+postcard.workspace = true
+sha2.workspace = true
+serde_json = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ciborium = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+anyhow.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+
+[[example]]
+name = "hier_replay"
+required-features = ["replay"]
 
 [[bench]]
 name = "fit"

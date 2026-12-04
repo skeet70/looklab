@@ -3,9 +3,9 @@
 //! gates an export (docs/04 §7).
 
 use looklab_color::ucs::delta_e_ucs;
-use looklab_model::{Look, ProbeSet};
+use looklab_model::{ProbeSet, Target};
 
-use crate::bake::{BakeIlluminant, BakeOutput, baked_look};
+use crate::bake::{BakeIlluminant, BakeOutput, baked_layers};
 use crate::camera::InputTransform;
 use crate::cct::CctK;
 use crate::downstream::checked_appearance;
@@ -114,10 +114,10 @@ pub type Support<'a> = Option<&'a [bool]>;
 /// # Errors
 /// [`ExportError::ProbeMask`] when the mask length differs from the probe count,
 /// [`ExportError::TransformUndefined`] when the body transform is undefined at a
-/// reported CCT.
+/// reported CCT, and the errors of [`baked_layers`].
 pub fn validate(
     output: &BakeOutput,
-    look: &Look,
+    target: &Target<'_>,
     transform: &dyn InputTransform,
     probes: &ProbeSet,
     support: Support<'_>,
@@ -130,14 +130,17 @@ pub fn validate(
             expected: probes.probes.len(),
         });
     }
-    let look_used = baked_look(look, output.insertion.point);
+    let layers = baked_layers(target, output.insertion.point)?;
+    let used = layers
+        .as_ref()
+        .map_or_else(|| target.clone(), Target::Layered);
     let mut feasible = Vec::with_capacity(probes.probes.len());
     let targets: Vec<_> = probes
         .probes
         .iter()
         .map(|probe| {
-            feasible.push(checked_appearance(&look_used, probe.xyz).is_ok());
-            let target = output.downstream.target(&look_used, probe.xyz);
+            feasible.push(renderable(&used, probe.xyz));
+            let target = output.downstream.target(&used, probe.xyz);
             (target, output.downstream.appearance(target.codes))
         })
         .collect();
@@ -147,21 +150,26 @@ pub fn validate(
         .filter(|((target, _), feasible)| **feasible && target.clipped)
         .count();
 
-    let tone_mismatch = (output.insertion.point
-        == looklab_schema::InsertionPoint::DisplayEncodedPostTone
-        && !look.tone.is_colorimetric())
-    .then(|| {
-        let mut values = Vec::with_capacity(probes.probes.len());
-        for (index, (probe, (_, partial))) in probes.probes.iter().zip(targets.iter()).enumerate() {
-            if !feasible[index] || checked_appearance(look, probe.xyz).is_err() {
-                continue;
+    let tone_mismatch = target
+        .layers()
+        .filter(|look| {
+            output.insertion.point == looklab_schema::InsertionPoint::DisplayEncodedPostTone
+                && !look.tone.is_colorimetric()
+        })
+        .map(|look| {
+            let mut values = Vec::with_capacity(probes.probes.len());
+            for (index, (probe, (_, partial))) in
+                probes.probes.iter().zip(targets.iter()).enumerate()
+            {
+                if !feasible[index] || checked_appearance(look, probe.xyz).is_err() {
+                    continue;
+                }
+                let full = output.downstream.target(&Target::Layered(look), probe.xyz);
+                let full = output.downstream.appearance(full.codes);
+                values.push(delta_e_ucs(full, *partial));
             }
-            let full = output.downstream.target(look, probe.xyz);
-            let full = output.downstream.appearance(full.codes);
-            values.push(delta_e_ucs(full, *partial));
-        }
-        DeltaStats::from_values(values)
-    });
+            DeltaStats::from_values(values)
+        });
 
     let primary_cct = output.bake.primary();
     let mut primary = None;
@@ -185,6 +193,13 @@ pub fn validate(
         target_clipped,
         tone_mismatch,
     })
+}
+
+fn renderable(target: &Target<'_>, xyz: looklab_color::Xyz) -> bool {
+    match target.layers() {
+        Some(look) => checked_appearance(look, xyz).is_ok(),
+        None => target.appearance(xyz).is_ok(),
+    }
 }
 
 fn evaluate_cct(

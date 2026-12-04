@@ -11,7 +11,7 @@ use looklab_fit::synth::{
 };
 use looklab_fit::{ControlValue, FitImage, FitOptions, ImageIntent, Settings, fit_controlled};
 use looklab_model::output_encode_clip;
-use looklab_model::realization::realize;
+use looklab_model::realization::{ExposureInput, realize};
 use looklab_model::solve::ucs_of_xyz;
 use looklab_schema::{ControlKey, SimKey, validate_control_schema};
 use rand_chacha::rand_core::SeedableRng;
@@ -150,7 +150,8 @@ fn prediction_error(
     exposure: f64,
     wb: [f64; 2],
 ) -> Vec<f64> {
-    let realization = realize(look, model, settings).expect("realizes");
+    let realization =
+        realize(look, Some(model), settings, ExposureInput::CapturedRaw).expect("realizes");
     let space = match image.samples.header().output_space {
         looklab_samples::OutputSpace::Srgb => RgbSpace::Srgb,
         looklab_samples::OutputSpace::AdobeRgb => RgbSpace::AdobeRgb,
@@ -767,8 +768,9 @@ fn random_settings_round_trip_through_realize() {
         let settings = random_settings(&model, &mut rng, 0.5);
         let realization = realize(
             &looklab_model::Look::colorimetric_spline().expect("spline"),
-            &model,
+            Some(&model),
             &settings,
+            ExposureInput::Scene(&model.exposure.steps),
         )
         .expect("realizes");
         assert!(realization.wb_gain.iter().all(|value| value.is_finite()));

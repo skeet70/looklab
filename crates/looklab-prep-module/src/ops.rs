@@ -6,10 +6,6 @@ use looklab_prep::{
 };
 use looklab_raw::{DecodedRaw, RawDecoder, RawlerDecoder};
 use looklab_samples::{PriorTransformVersion, encode};
-use looklab_upload::webauthn::{
-    MAX_AUTHENTICATOR_DATA, MAX_CLIENT_DATA_JSON, MAX_CREDENTIAL_ID, MAX_SIGNATURE,
-    WebAuthnAssertion,
-};
 use looklab_upload::{
     Challenge, DEFAULT_MAX_BATCHES, Envelope, EnvelopeParts, ManifestImage, PowParams,
     PowSolutions, RerenderGroupId, SendManifest, canonical_manifest_bytes,
@@ -21,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ModuleError;
 use crate::types::{
-    AlignmentSummary, AssertionFields, BlobSummary, BuildManifestRequest, BuildManifestResponse,
+    AlignmentSummary, BlobSummary, BuildManifestRequest, BuildManifestResponse,
     BuildSendManifestRequest, BuildSendManifestResponse, EncodeEnvelopeRequest,
     EncodeEnvelopeResponse, ParseEnvelopeRequest, ParseEnvelopeResponse, PrepareResponse,
     PreparedImageView, PriorTransformSpec, SolvePowRequest, SolvePowResponse,
@@ -273,7 +269,6 @@ pub(crate) fn encode_envelope(
                 message: error.to_string(),
             })?;
     }
-    check_assertion(&request.assertion)?;
     if request.blobs.len() > usize::from(u16::MAX) {
         return Err(ModuleError::EncodeEnvelope {
             message: format!("{} blobs exceed the envelope limit", request.blobs.len()),
@@ -285,18 +280,12 @@ pub(crate) fn encode_envelope(
         .map(RawSerial::from_envelope_ascii)
         .transpose()
         .map_err(ModuleError::encode_envelope)?;
-    let assertion = WebAuthnAssertion {
-        credential_id: request.assertion.credential_id,
-        authenticator_data: request.assertion.authenticator_data,
-        client_data_json: request.assertion.client_data_json,
-        signature: request.assertion.signature,
-    };
     let pow = PowSolutions::new(request.pow);
     let parts = EnvelopeParts {
         nonce: request.nonce,
         send_manifest: &send_manifest,
         manifest: &manifest,
-        assertion: &assertion,
+        session_signature: &request.session_signature,
         pow: &pow,
         serial: serial.as_ref(),
         blobs: &request.blobs,
@@ -308,37 +297,6 @@ pub(crate) fn encode_envelope(
         send_manifest_hash: send_hash,
         challenge: Challenge::for_send(&request.nonce, &send_hash),
     })
-}
-
-fn check_assertion(assertion: &AssertionFields) -> Result<(), ModuleError> {
-    let checks = [
-        (
-            assertion.credential_id.is_empty(),
-            "credential id is empty".to_owned(),
-        ),
-        (
-            assertion.credential_id.len() > MAX_CREDENTIAL_ID,
-            "credential id is over the envelope limit".to_owned(),
-        ),
-        (
-            assertion.authenticator_data.len() > MAX_AUTHENTICATOR_DATA,
-            "authenticator data is over the envelope limit".to_owned(),
-        ),
-        (
-            assertion.client_data_json.len() > MAX_CLIENT_DATA_JSON,
-            "client_data_json is over the envelope limit".to_owned(),
-        ),
-        (
-            assertion.signature.len() > MAX_SIGNATURE,
-            "signature is over the envelope limit".to_owned(),
-        ),
-    ];
-    for (exceeded, message) in checks {
-        if exceeded {
-            return Err(ModuleError::EncodeEnvelope { message });
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn solve_pow(request: SolvePowRequest) -> Result<SolvePowResponse, ModuleError> {
@@ -366,7 +324,7 @@ pub(crate) fn parse_envelope(
         send_manifest_hash,
         manifest,
         manifest_bytes,
-        assertion,
+        session_signature,
         pow,
         serial,
         blobs,
@@ -393,12 +351,7 @@ pub(crate) fn parse_envelope(
         manifest_bytes,
         manifest_hash: hash,
         challenge: Challenge::new(&nonce, &hash),
-        assertion: AssertionFields {
-            credential_id: assertion.credential_id,
-            authenticator_data: assertion.authenticator_data,
-            client_data_json: assertion.client_data_json,
-            signature: assertion.signature,
-        },
+        session_signature,
         pow: *pow.as_array(),
         serial_present: serial.is_some(),
         blobs: summaries,

@@ -2,15 +2,12 @@
 //! Canonical owner withdrawal request bodies.
 
 use looklab_schema::BodyId;
-use looklab_upload::ManualWithdrawalRequest;
+use looklab_upload::{ManualWithdrawalRequest, SessionSignature};
 
 fn withdrawal() -> ManualWithdrawalRequest {
     ManualWithdrawalRequest {
         nonce: "bm9uY2U".to_owned(),
-        credential_id: "Y3JlZGVudGlhbA".to_owned(),
-        authenticator_data: "YXV0aGVudGljYXRvcg".to_owned(),
-        client_data_json: "Y2xpZW50".to_owned(),
-        signature: "c2lnbmF0dXJl".to_owned(),
+        session_signature: SessionSignature::from_bytes([0xcc; 64]),
         camera: BodyId::new("fujifilm/x-t5").expect("a body id"),
     }
 }

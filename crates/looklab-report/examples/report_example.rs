@@ -49,9 +49,9 @@ impl LookFunction for SyntheticLook {
     fn layer_covariance(&self, input: &looklab_model::LookInput) -> Option<LayerCovariance> {
         let hue = input.h_in * core::f64::consts::PI / 180.0;
         Some(LayerCovariance {
-            t: 0.04,
-            n_a: 0.02,
-            n_b: 0.02,
+            j: 0.04,
+            a: 0.02,
+            b: 0.02,
             log_g: 0.004 + 0.002 * libm::sin(hue),
             r: 0.5,
             lambda: 0.02,

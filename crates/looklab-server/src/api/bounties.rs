@@ -14,7 +14,8 @@ use looklab_schema::{
 };
 use looklab_trust::{
     Bounty, BountyReason, BountyStatus, EpochOrdinal, ModelVersions, OutputContext, OutputPin,
-    RecipeKey, RecipeScore, RecipeSource, ScoringMetric, VersionId,
+    RecipeKey, RecipeScore, RecipeScoreStatus, RecipeSource, ScoringMetric, UnassessedRecipeReason,
+    VersionId,
 };
 use looklab_upload::{BodyId, ControlSettings, LookSlug, SimKey};
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,35 @@ fn includes(filter: &Filter, look: &LookSlug, body: &BodyId) -> bool {
         && filter.body.as_ref().is_none_or(|value| value == body)
 }
 
+/// Whether `look@version` is the look's selected target.
+async fn target_current(
+    conn: &mut SqliteConnection,
+    target_look: &LookSlug,
+    look_version: i64,
+) -> ApiResult<bool> {
+    let version = u32::try_from(look_version).map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let look = LookId::new(target_look.as_str()).map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let published = PublishedTargetId {
+        look: look.clone(),
+        version: TargetVersion::new(version).ok_or_else(|| ApiError::new(ErrorCode::Internal))?,
+    };
+    Ok(
+        match model_store::family_head(&mut *conn, &look)
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?
+        {
+            Some(head) => head.applicability.is_current() && head.target.version.get() == version,
+            None => model_store::target_eligibility(&mut *conn, &published)
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Internal))?
+                .is_some_and(|eligibility| {
+                    eligibility.status == TargetEligibilityStatus::Eligible
+                        && eligibility.basis == TargetBasis::LutComposition
+                }),
+        },
+    )
+}
+
 async fn current_recipe_authority(
     conn: &mut SqliteConnection,
     body: &BodyId,
@@ -62,7 +92,6 @@ async fn current_recipe_authority(
     source: &RecipeSource,
 ) -> ApiResult<bool> {
     let epoch = u32::try_from(epoch).map_err(|_| ApiError::new(ErrorCode::Internal))?;
-    let version = u32::try_from(look_version).map_err(|_| ApiError::new(ErrorCode::Internal))?;
     let subject = ModelSubject::BodyRealization {
         realization: BodyRealizationId {
             body: looklab_schema::BodyId::new(body.as_str())
@@ -73,25 +102,7 @@ async fn current_recipe_authority(
         },
     }
     .key();
-    let look = LookId::new(target_look.as_str()).map_err(|_| ApiError::new(ErrorCode::Internal))?;
-    let published = PublishedTargetId {
-        look: look.clone(),
-        version: TargetVersion::new(version).ok_or_else(|| ApiError::new(ErrorCode::Internal))?,
-    };
-    let target_current = match model_store::family_head(&mut *conn, &look)
-        .await
-        .map_err(|_| ApiError::new(ErrorCode::Internal))?
-    {
-        Some(head) => head.applicability.is_current() && head.target.version.get() == version,
-        None => model_store::target_eligibility(&mut *conn, &published)
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Internal))?
-            .is_some_and(|eligibility| {
-                eligibility.status == TargetEligibilityStatus::Eligible
-                    && eligibility.basis == TargetBasis::LutComposition
-            }),
-    };
-    if !target_current {
+    if !target_current(&mut *conn, target_look, look_version).await? {
         return Ok(false);
     }
     let use_ = match source.scope {
@@ -158,15 +169,16 @@ pub async fn recipes(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<
     public_read(&state)?;
     let filter = parse_query(&uri)?;
     let rows = sqlx::query(
-        "SELECT body_id, epoch, base_sim, settings, target_look, metric, predicted_de,
-                predicted_sigma, measured_de, measured_sigma, raw_gap, signed_residual,
-                n_verifications, input_transform_version, control_response_version,
-                look_version, target_encoding, target_clip, output_encoding,
-                realization_clip, source_realization, source_body_state, source_report,
-                source_scope
+        "SELECT body_id, epoch, base_sim, settings, target_look, metric, status, status_reason,
+                predicted_de, predicted_sigma, measured_de, measured_sigma, raw_gap,
+                signed_residual, n_verifications, input_transform_version,
+                control_response_version, look_version, target_encoding, target_clip,
+                output_encoding, realization_clip, source_realization, source_body_state,
+                source_report, source_scope
          FROM recipe_scores
-         WHERE source_realization IS NOT NULL AND source_body_state IS NOT NULL
-           AND source_scope IS NOT NULL AND metric = ?
+         WHERE (status = 'unassessed' OR (source_realization IS NOT NULL
+                AND source_body_state IS NOT NULL AND source_scope IS NOT NULL))
+           AND metric = ?
          ORDER BY target_look, body_id, epoch, base_sim, settings",
     )
     .bind(looklab_trust::scoring_metric_name(
@@ -216,20 +228,35 @@ pub async fn recipes(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<
             }),
             _ => None,
         };
-        let Some(source) = source else {
-            continue;
+        let status = match row.get::<String, _>("status").as_str() {
+            "assessed" => RecipeScoreStatus::Assessed,
+            "unassessed" => RecipeScoreStatus::Unassessed(
+                row.get::<Option<String>, _>("status_reason")
+                    .as_deref()
+                    .and_then(UnassessedRecipeReason::parse)
+                    .ok_or_else(|| ApiError::new(ErrorCode::Internal))?,
+            ),
+            _ => return Err(ApiError::new(ErrorCode::Internal)),
         };
-        if !current_recipe_authority(
-            &mut conn,
-            &body,
-            epoch,
-            &base_sim,
-            &look,
-            look_version,
-            &source,
-        )
-        .await?
-        {
+        let current = match (&status, &source) {
+            (RecipeScoreStatus::Assessed, Some(source)) => {
+                current_recipe_authority(
+                    &mut conn,
+                    &body,
+                    epoch,
+                    &base_sim,
+                    &look,
+                    look_version,
+                    source,
+                )
+                .await?
+            }
+            (RecipeScoreStatus::Assessed, None) => false,
+            (RecipeScoreStatus::Unassessed(_), _) => {
+                target_current(&mut conn, &look, look_version).await?
+            }
+        };
+        if !current {
             continue;
         }
         let settings: ControlSettings = serde_json::from_str(&row.get::<String, _>("settings"))
@@ -255,6 +282,7 @@ pub async fn recipes(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<
                 settings,
                 target_look: look,
             },
+            status,
             predicted_de: row.get("predicted_de"),
             predicted_sigma: row.get("predicted_sigma"),
             measured_de: row.get("measured_de"),
@@ -267,7 +295,7 @@ pub async fn recipes(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<
                 control_response: u32::try_from(control_response).unwrap_or(0),
                 look: VersionId::new(u32::try_from(look_version).unwrap_or(0)),
             },
-            source: Some(source),
+            source,
         });
     }
     Ok(Json(looklab_trust::leaderboards(scores)).into_response())

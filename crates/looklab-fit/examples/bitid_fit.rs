@@ -5,7 +5,7 @@
 use looklab_color::ucs::{UcsSpace, ucs_to_jmh};
 use looklab_color::{Mat3, RgbSpace, Xyz};
 use looklab_fit::{FitImage, FitOptions, fit};
-use looklab_model::basis::{RESIDUAL_COEFS, TINT_COEFS};
+use looklab_model::basis::TINT_COEFS;
 use looklab_model::look::{ColorLayer, Residual, Tint};
 use looklab_model::solve::{reference_model, reference_white};
 use looklab_model::{ClipSettings, Look, Tone};
@@ -71,9 +71,8 @@ fn truth_look(rng: &mut SplitMix64) -> Look {
             *coefficient = rng.range(-0.02, 0.02);
         }
     }
-    let residual = Residual {
-        values: vec![0.0; RESIDUAL_COEFS],
-    };
+    color.lambda.plane.fill(0.0);
+    let residual = Residual::zeros();
     Look::new(tone, tint, color, residual, ClipSettings::default_v1()).expect("valid clip")
 }
 

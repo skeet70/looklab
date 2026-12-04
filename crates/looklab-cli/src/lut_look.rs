@@ -6,14 +6,15 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use looklab_export::{
-    LutLookOptions, definition_delta, import_lut_look, lut_data_from_cube, read_cube,
+    ExplanationOptions, LutLookOptions, definition_delta, explain_lut_look, import_lut_look,
+    lut_data_from_cube, read_cube,
 };
 use looklab_model::file::{
     BaseReference, BaseStatus, DeclaredEncoding, DynamicRange, Gamut, LicenseRecord, LogTransfer,
-    LookVersion, LutDefinition, LutEmulation, LutRecord, NEUTRAL_BASELINE_SLUG, OutputEncoding,
-    Renderer, Slug,
+    LookFile, LookVersion, LutDefinition, LutEmulation, LutRecord, NEUTRAL_BASELINE_SLUG,
+    OutputEncoding, Renderer, Slug,
 };
-use looklab_model::{LookDocument, LookIdentity, LookKind, WbPolicy};
+use looklab_model::{Look, LookDocument, LookIdentity, LookKind, WbPolicy};
 use looklab_schema::{BodyId, SimKey, validate_control_schema};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -51,8 +52,10 @@ pub struct LutLookArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum LutLookCommand {
-    /// Fit a layered approximation from a `.cube` and write a `.looklab`.
-    Import(ImportArgs),
+    /// Store a `.cube` as its composition and write a `.looklab`.
+    Import(Box<ImportArgs>),
+    /// Project an imported Look onto the layered Look and write the explanation.
+    Explain(ExplainArgs),
 }
 
 #[derive(Debug, Args)]
@@ -131,9 +134,22 @@ pub struct ImportArgs {
     pub seed: u64,
 }
 
+#[derive(Debug, Args)]
+pub struct ExplainArgs {
+    /// Imported `.looklab` to explain; it is not modified.
+    #[arg(long)]
+    pub look: PathBuf,
+    /// Output layered `.looklab` holding the explanation.
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long, default_value_t = 0x6c75_742d_6c6f_6f6b)]
+    pub seed: u64,
+}
+
 pub fn run(args: &LutLookArgs) -> Result<()> {
     match &args.command {
         LutLookCommand::Import(args) => import(args),
+        LutLookCommand::Explain(args) => explain(args),
     }
 }
 
@@ -197,24 +213,13 @@ fn import(args: &ImportArgs) -> Result<()> {
             ..LutLookOptions::default()
         },
     )?;
-    if !imported.converged {
-        bail!("the LUT fit did not converge; no look document written");
-    }
     let bytes = imported.document.encode()?;
     crate::write(&args.out, &bytes)?;
-    let report = imported.approximation;
     println!(
-        "{} {}: approximation median {:.3}, p95 {:.3}, max {:.3} ΔE on {} probes",
-        args.slug, args.version, report.median, report.p95, report.max, report.probes
-    );
-    for (group, stats) in &imported.by_group {
-        println!(
-            "  {:?}: median {:.3}, p95 {:.3}, max {:.3} on {} probes",
-            group, stats.median, stats.p95, stats.max, stats.probes
-        );
-    }
-    println!(
-        "matchable: {}; base: {}",
+        "{} {}: {} supported probes; matchable: {}; base: {}",
+        args.slug,
+        args.version,
+        imported.supported,
         if imported.document.is_matchable() {
             "yes"
         } else {
@@ -241,6 +246,59 @@ fn import(args: &ImportArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn explain(args: &ExplainArgs) -> Result<()> {
+    let document = crate::util::load_document(&args.look)?;
+    if document.file.definition.is_none() {
+        bail!("{} is not a lut_defined Look", args.look.display());
+    }
+    let explanation = explain_lut_look(
+        &document,
+        ExplanationOptions {
+            seed: args.seed,
+            ..ExplanationOptions::default()
+        },
+    )?;
+    let report = explanation.approximation;
+    println!(
+        "{} {}: explanation median {:.3}, p95 {:.3}, max {:.3} ΔE on {} probes ({} iterations)",
+        document.file.look.slug,
+        document.file.look.version,
+        report.median,
+        report.p95,
+        report.max,
+        report.probes,
+        explanation.iterations
+    );
+    for (group, stats) in &explanation.by_group {
+        println!(
+            "  {:?}: median {:.3}, p95 {:.3}, max {:.3} on {} probes",
+            group, stats.median, stats.p95, stats.max, stats.probes
+        );
+    }
+    let bytes = explanation_document(&document, explanation.look)?.encode()?;
+    crate::write(&args.out, &bytes)?;
+    Ok(())
+}
+
+/// `document`'s identity, definition and LUT with `look` as its layers and no
+/// embedded base.
+fn explanation_document(document: &LookDocument, look: Look) -> Result<LookDocument> {
+    let layered = LookFile::from_look(document.file.look.clone(), &look)?;
+    let mut file = document.file.clone();
+    file.format = layered.format;
+    file.layers = layered.layers;
+    file.output_clip = layered.output_clip;
+    let explained = LookDocument {
+        file,
+        layers: Some(look),
+        uncertainty: document.uncertainty.clone(),
+        lut: document.lut.clone(),
+        base: None,
+    };
+    explained.validate()?;
+    Ok(explained)
 }
 
 fn emulation(args: &ImportArgs) -> Result<Option<LutEmulation>> {
@@ -419,7 +477,9 @@ mod tests {
     use looklab_model::file::{
         BaseField, BaseStatus, LicenseRecord, LutData, LutDefinition, LutRecord, OutputEncoding,
     };
-    use looklab_model::{Look, LookDocument, LookIdentity, LookKind, WbPolicy};
+    use looklab_model::{
+        ClipFunction, ClipSettings, Look, LookDocument, LookIdentity, LookKind, WbPolicy,
+    };
 
     fn identity(slug: &str, version: &str) -> LookIdentity {
         LookIdentity::new(slug, version, LookKind::NativeFamily, WbPolicy::Adaptive)
@@ -434,7 +494,11 @@ mod tests {
         LutData::new(2, [0.0; 3], [1.0; 3], vec![0.0; 24]).expect("lut")
     }
 
-    fn display_document(base: BaseReference, status: BaseStatus) -> LookDocument {
+    fn display_document(
+        base: BaseReference,
+        status: BaseStatus,
+        base_document: Option<LookDocument>,
+    ) -> LookDocument {
         let lut = lut();
         let definition = LutDefinition {
             name: "Display".to_string(),
@@ -457,12 +521,16 @@ mod tests {
             superseded_by: None,
             notes: Vec::new(),
         };
-        LookDocument::from_lut_definition(
+        LookDocument::from_composition(
             LookIdentity::new("display", "1.0.0", LookKind::LutDefined, WbPolicy::Adaptive)
                 .expect("identity"),
-            Look::colorimetric(),
             definition,
             lut,
+            base_document,
+            ClipSettings {
+                function: ClipFunction::TanhSoftV1,
+                k: 0.005,
+            },
         )
         .expect("document")
     }
@@ -486,6 +554,7 @@ mod tests {
             BaseStatus::BaseIncomplete {
                 missing: BaseField::FilmSimulation,
             },
+            None,
         );
         assert!(validate_base_document(&document, &base).is_err());
     }
@@ -496,11 +565,32 @@ mod tests {
             slug: Slug::new("base").expect("slug"),
             version: LookVersion::new("2.0.0").expect("version"),
         };
-        let document = display_document(base.clone(), BaseStatus::Pinned);
+        let document = display_document(
+            base.clone(),
+            BaseStatus::Pinned,
+            Some(base_look("base", "2.0.0")),
+        );
         let provided = base_look("base", "2.0.0");
         assert!(resolve_base_document(&document, Some(&provided)).is_ok());
         assert!(resolve_base_document(&document, None).is_err());
         let wrong = base_look("other", "2.0.0");
         assert!(resolve_base_document(&document, Some(&wrong)).is_err());
+    }
+
+    #[test]
+    fn an_explanation_is_a_layered_copy_without_the_embedded_base() {
+        let base = BaseReference::Look {
+            slug: Slug::new("base").expect("slug"),
+            version: LookVersion::new("2.0.0").expect("version"),
+        };
+        let document = display_document(base, BaseStatus::Pinned, Some(base_look("base", "2.0.0")));
+        let look = Look::colorimetric_spline().expect("look");
+        let explained = explanation_document(&document, look.clone()).expect("explanation");
+        let decoded = LookDocument::decode(&explained.encode().expect("encode")).expect("decode");
+        assert_eq!(decoded.layers, Some(look));
+        assert!(decoded.base.is_none());
+        assert_eq!(decoded.file.look, document.file.look);
+        assert_eq!(decoded.file.definition, document.file.definition);
+        assert_eq!(decoded.lut, document.lut);
     }
 }

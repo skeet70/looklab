@@ -1,16 +1,61 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Variable-metric Steihaug truncated conjugate gradients for the final refinement.
+//! Preconditioned Steihaug truncated conjugate gradients for the final refinement.
 //!
-//! Minimizes `q(d) = g^T d + 0.5 d^T H d` subject to `||d||_D <= radius`, where `D` is a
-//! strictly positive diagonal metric and `H` is an indefinite symmetric operator supplied
-//! only through analytic Hessian-vector products. The callback owns the full Hessian,
-//! including every penalty; this module adds no regularization. The trust norm and the
-//! boundary root use `D`. The conjugate-gradient preconditioner is a separate caller-supplied
-//! SPD operator, so an existing positive-GN factorization can be reused without eliminating
-//! the indefinite `H`. `Stationary` is decided by the Euclidean relative residual
-//! `||g + H d|| / ||g||` of the returned step, recomputed from a fresh Hessian-vector product.
+//! Minimizes `q(d) = g^T d + 0.5 d^T H d` subject to `||d||_M <= radius`, where `H` is an
+//! indefinite symmetric operator supplied only through analytic Hessian-vector products. The
+//! callback owns the full Hessian, including every penalty; this module adds no
+//! regularization. The conjugate-gradient preconditioner is a caller-supplied SPD operator
+//! `M^-1`, so an existing positive-GN factorization can be reused without eliminating the
+//! indefinite `H`. The trust norm is `M` itself (Steihaug–Toint), whose norms of the iterates
+//! follow from the conjugate-gradient recurrences without applying `M`. `Stationary` is
+//! decided by the `M^-1`-norm relative residual `||g + H d|| / ||g||` of the returned step,
+//! recomputed from a fresh Hessian-vector product.
 
+use crate::layout::Bound;
 use core::fmt;
+
+/// `M`-inner products of the step `s` and the direction `p` (Conn, Gould & Toint,
+/// *Trust-Region Methods*, 2000, §7.5.1).
+#[derive(Clone, Copy, Debug, Default)]
+struct PreconditionedNorms {
+    /// `s^T M s`.
+    step: f64,
+    /// `s^T M p`.
+    cross: f64,
+    /// `p^T M p`.
+    direction: f64,
+}
+
+impl PreconditionedNorms {
+    fn step_norm(self) -> f64 {
+        libm::sqrt(self.step.max(0.0))
+    }
+
+    /// `||s + tau p||_M`.
+    fn combination(self, tau: f64) -> f64 {
+        if !tau.is_finite() {
+            return f64::INFINITY;
+        }
+        libm::sqrt((self.step + tau * (2.0 * self.cross + tau * self.direction)).max(0.0))
+    }
+
+    /// After `s += tau p`.
+    fn advance(&mut self, tau: f64) {
+        self.step += tau * (2.0 * self.cross + tau * self.direction);
+        self.cross += tau * self.direction;
+    }
+
+    fn roots(self, radius: f64) -> Option<BoundaryRoots> {
+        let step_norm = self.step_norm();
+        let direction_norm = libm::sqrt(self.direction.max(0.0));
+        let cosine = if step_norm == 0.0 || direction_norm == 0.0 {
+            0.0
+        } else {
+            (self.cross / step_norm / direction_norm).clamp(-1.0, 1.0)
+        };
+        roots_from_norms(step_norm, direction_norm, cosine, radius)
+    }
+}
 
 /// A positive finite trust-region radius.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, serde::Serialize)]
@@ -57,7 +102,7 @@ impl<'de> serde::Deserialize<'de> for TrustRadius {
 /// Why the truncated solve stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustRegionTermination {
-    /// The fresh Euclidean residual `||g + H d|| / ||g||` met `relative_tolerance`.
+    /// The fresh relative residual of `g + H d` met `relative_tolerance`.
     ///
     /// This is stationary in the explored Krylov subspace; it does not certify a minimum of
     /// an indefinite model.
@@ -78,13 +123,13 @@ pub struct TrustRegionSolution<'a> {
     pub step: &'a [f64],
     /// `q(0) - q(step)` for the returned step.
     pub predicted_decrease: f64,
-    /// `sqrt(step^T D step)`.
+    /// The trust norm of the step.
     pub metric_norm: f64,
     /// Number of Hessian-vector products applied.
     pub iterations: usize,
-    /// Euclidean norm of `g + H step`.
+    /// `M^-1` norm of `g + H step`.
     pub residual_norm: f64,
-    /// `residual_norm / ||g||`; zero for a zero gradient.
+    /// `residual_norm` over the same norm of `g`; zero for a zero gradient.
     pub relative_residual: f64,
     pub termination: TrustRegionTermination,
 }
@@ -92,9 +137,9 @@ pub struct TrustRegionSolution<'a> {
 /// Typed solver failure.
 #[derive(Debug)]
 pub enum TrustRegionError<E, P> {
-    /// `gradient.len()` and `metric_diagonal.len()` differ.
+    /// `gradient.len()` differs from the length of the held metric or the coordinates.
     DimensionMismatch { gradient: usize, metric: usize },
-    /// The metric diagonal has a non-positive or non-finite entry at `index`.
+    /// The held metric has a non-positive or non-finite entry at `index`.
     InvalidMetric { index: usize },
     /// The relative residual tolerance must be finite and in `[0, 1)`.
     InvalidTolerance { tolerance: f64 },
@@ -179,175 +224,10 @@ impl TrustRegionScratch {
     }
 }
 
-#[cfg(feature = "synth")]
-impl TrustRegionScratch {
-    /// The step, including the finite partial iterate left by `WorkLimit`.
-    pub fn diagnostic_step(&self) -> &[f64] {
-        &self.step
-    }
-
-    /// Recursively maintained `H step` for the current step.
-    pub fn diagnostic_hessian_step(&self) -> &[f64] {
-        &self.hessian_step
-    }
-}
-
-#[cfg(feature = "synth")]
-#[derive(Clone, Copy, Debug)]
-pub struct DiagnosticTrustRegionInput<'a> {
-    pub gradient: &'a [f64],
-    pub metric_diagonal: &'a [f64],
-    pub radius: TrustRadius,
-    pub work_limit: usize,
-    pub relative_tolerance: f64,
-}
-
-/// Euclidean residual norm and its ratio to the initial gradient norm.
-#[cfg(feature = "synth")]
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct TrustRegionResidualProgress {
-    /// `||r||`.
-    pub residual_norm: f64,
-    /// `||r|| / ||g||`.
-    pub relative_residual: f64,
-}
-
-/// Why the solver recomputed the residual from a fresh Hessian-vector product.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrustRegionRefreshReason {
-    /// Nonpositive curvature drove the step to the metric boundary.
-    NegativeCurvatureBoundary,
-    /// A positive-curvature step reached the metric boundary.
-    Boundary,
-    /// The preconditioned or recursive residual met the tolerance.
-    StationarityCheck,
-}
-
-/// One completed Hessian refresh.
-#[cfg(feature = "synth")]
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct TrustRegionRefresh {
-    /// Inner Hessian-vector products charged when this refresh completed.
-    pub hessian_products: usize,
-    pub reason: TrustRegionRefreshReason,
-    /// Fresh Euclidean residual after the refresh, when finite.
-    pub fresh_residual: Option<TrustRegionResidualProgress>,
-}
-
-/// Progress after one applied conjugate-gradient step.
-#[cfg(feature = "synth")]
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct TrustRegionIterationProgress {
-    /// Inner Hessian-vector products charged when this step was applied.
-    pub hessian_products: usize,
-    /// `sqrt(rho / rho_0)` from the preconditioned residual.
-    pub preconditioned_relative_residual: f64,
-    /// Euclidean residual from the recursively updated residual, when finite.
-    pub recursive_residual: Option<TrustRegionResidualProgress>,
-}
-
-#[cfg(feature = "synth")]
-#[derive(Clone, Debug, Default, serde::Serialize)]
-pub struct TrustRegionTrace {
-    /// `||g||`.
-    pub initial_residual_norm: f64,
-    /// `rho_0 = g^T M^-1 g`.
-    pub initial_preconditioned_rho: f64,
-    /// Total inner Hessian-vector products, including every refresh.
-    pub hessian_products: usize,
-    pub iterations: Vec<TrustRegionIterationProgress>,
-    pub refreshes: Vec<TrustRegionRefresh>,
-    /// Conjugate-gradient direction resets after a refresh missed the fresh tolerance.
-    pub restarts: usize,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ResidualProgress {
     residual_norm: f64,
     relative_residual: f64,
-}
-
-trait TrustRegionObserver {
-    #[inline]
-    fn initial(&mut self, _residual_norm: f64, _preconditioned_rho: f64) {}
-
-    #[inline]
-    fn iteration(
-        &mut self,
-        _hessian_products: usize,
-        _preconditioned_rho: f64,
-        _initial_preconditioned_rho: f64,
-        _recursive_residual: Option<ResidualProgress>,
-    ) {
-    }
-
-    #[inline]
-    fn refresh(&mut self, _hessian_products: usize, _reason: TrustRegionRefreshReason) {}
-
-    #[inline]
-    fn fresh_residual(&mut self, _progress: Option<ResidualProgress>) {}
-
-    #[inline]
-    fn restart(&mut self) {}
-}
-
-struct NoObserver;
-
-impl TrustRegionObserver for NoObserver {}
-
-#[cfg(feature = "synth")]
-impl From<ResidualProgress> for TrustRegionResidualProgress {
-    fn from(progress: ResidualProgress) -> Self {
-        Self {
-            residual_norm: progress.residual_norm,
-            relative_residual: progress.relative_residual,
-        }
-    }
-}
-
-#[cfg(feature = "synth")]
-impl TrustRegionObserver for TrustRegionTrace {
-    fn initial(&mut self, residual_norm: f64, preconditioned_rho: f64) {
-        self.initial_residual_norm = residual_norm;
-        self.initial_preconditioned_rho = preconditioned_rho;
-    }
-
-    fn iteration(
-        &mut self,
-        hessian_products: usize,
-        preconditioned_rho: f64,
-        initial_preconditioned_rho: f64,
-        recursive_residual: Option<ResidualProgress>,
-    ) {
-        self.hessian_products = hessian_products;
-        self.iterations.push(TrustRegionIterationProgress {
-            hessian_products,
-            preconditioned_relative_residual: libm::sqrt(
-                preconditioned_rho / initial_preconditioned_rho,
-            ),
-            recursive_residual: recursive_residual.map(Into::into),
-        });
-    }
-
-    fn refresh(&mut self, hessian_products: usize, reason: TrustRegionRefreshReason) {
-        self.hessian_products = hessian_products;
-        self.refreshes.push(TrustRegionRefresh {
-            hessian_products,
-            reason,
-            fresh_residual: None,
-        });
-    }
-
-    fn fresh_residual(&mut self, progress: Option<ResidualProgress>) {
-        if let Some(refresh) = self.refreshes.last_mut() {
-            refresh.fresh_residual = progress.map(Into::into);
-        }
-    }
-
-    fn restart(&mut self) {
-        self.restarts += 1;
-    }
 }
 
 fn prepare_buffer(buffer: &mut Vec<f64>, dim: usize) {
@@ -358,95 +238,24 @@ fn prepare_buffer(buffer: &mut Vec<f64>, dim: usize) {
 /// Solve the trust-region subproblem.
 ///
 /// `hessian_product` applies the full symmetric `H`; `precondition` applies an SPD
-/// preconditioner `M^-1` to a residual. `D` defines only the trust norm and boundary. The
-/// caller owns acceptance, ratio updates and radius policy. `relative_tolerance` bounds the
-/// Euclidean relative residual reported with `Stationary`.
+/// preconditioner `M^-1` to a residual, and `M` is the trust norm. The caller owns
+/// acceptance, ratio updates and radius policy. `relative_tolerance` bounds the `M^-1`-norm
+/// relative residual reported with `Stationary`.
 ///
 /// Returns `Err(WorkLimit)` rather than a partial step when the product budget is exhausted.
 /// The final Hessian-vector product used for the returned diagnostics is charged to
 /// `work_limit`.
 /// `ZeroGradient` returns an unchanged zero step and is not a minimum certificate.
-#[allow(clippy::too_many_arguments)]
-pub fn solve<'s, E, P>(
+pub(crate) fn solve<'s, E, P>(
     gradient: &[f64],
-    metric_diagonal: &[f64],
-    radius: TrustRadius,
-    work_limit: usize,
-    relative_tolerance: f64,
-    hessian_product: impl FnMut(&[f64], &mut [f64]) -> Result<(), E>,
-    precondition: impl FnMut(&[f64], &mut [f64]) -> Result<(), P>,
-    scratch: &'s mut TrustRegionScratch,
-) -> Result<TrustRegionSolution<'s>, TrustRegionError<E, P>> {
-    solve_observed(
-        gradient,
-        metric_diagonal,
-        radius,
-        work_limit,
-        relative_tolerance,
-        hessian_product,
-        precondition,
-        scratch,
-        &mut NoObserver,
-    )
-}
-
-/// Solve as [`solve`] does, recording preconditioned, recursive and fresh residual progress.
-#[cfg(feature = "synth")]
-pub fn solve_diagnostic<'s, E, P>(
-    input: DiagnosticTrustRegionInput<'_>,
-    mut hessian_product: impl FnMut(&[f64], &mut [f64]) -> Result<(), E>,
-    precondition: impl FnMut(&[f64], &mut [f64]) -> Result<(), P>,
-    scratch: &'s mut TrustRegionScratch,
-    trace: &mut TrustRegionTrace,
-) -> Result<TrustRegionSolution<'s>, TrustRegionError<E, P>> {
-    *trace = TrustRegionTrace::default();
-    let mut products = 0usize;
-    let outcome = solve_observed(
-        input.gradient,
-        input.metric_diagonal,
-        input.radius,
-        input.work_limit,
-        input.relative_tolerance,
-        |direction, out| {
-            products += 1;
-            hessian_product(direction, out)
-        },
-        precondition,
-        scratch,
-        trace,
-    );
-    trace.hessian_products = products;
-    outcome
-}
-
-#[allow(clippy::too_many_arguments)]
-fn solve_observed<'s, E, P, O>(
-    gradient: &[f64],
-    metric_diagonal: &[f64],
     radius: TrustRadius,
     work_limit: usize,
     relative_tolerance: f64,
     mut hessian_product: impl FnMut(&[f64], &mut [f64]) -> Result<(), E>,
     mut precondition: impl FnMut(&[f64], &mut [f64]) -> Result<(), P>,
     scratch: &'s mut TrustRegionScratch,
-    observer: &mut O,
-) -> Result<TrustRegionSolution<'s>, TrustRegionError<E, P>>
-where
-    O: TrustRegionObserver,
-{
+) -> Result<TrustRegionSolution<'s>, TrustRegionError<E, P>> {
     let dim = gradient.len();
-    if metric_diagonal.len() != dim {
-        return Err(TrustRegionError::DimensionMismatch {
-            gradient: dim,
-            metric: metric_diagonal.len(),
-        });
-    }
-    if let Some(index) = metric_diagonal
-        .iter()
-        .position(|value| !(value.is_finite() && *value > 0.0))
-    {
-        return Err(TrustRegionError::InvalidMetric { index });
-    }
     if !(0.0..1.0).contains(&relative_tolerance) {
         return Err(TrustRegionError::InvalidTolerance {
             tolerance: relative_tolerance,
@@ -474,23 +283,24 @@ where
             termination: TrustRegionTermination::ZeroGradient,
         });
     }
-
-    residual.copy_from_slice(gradient);
-    let initial_residual = euclidean_norm(residual);
-    if !initial_residual.is_finite() {
+    if gradient.iter().any(|value| !value.is_finite()) {
         return Err(TrustRegionError::Nonfinite);
     }
 
+    residual.copy_from_slice(gradient);
     let mut rho =
         precondition_residual::<E, P>(&residual[..], &mut precondition, &mut preconditioned[..])?;
     if rho <= 0.0 {
         return Err(TrustRegionError::InvalidPreconditioner);
     }
     let rho0 = rho;
-    observer.initial(initial_residual, rho0);
     for (p, z) in direction.iter_mut().zip(preconditioned.iter()) {
         *p = -*z;
     }
+    let mut norms = PreconditionedNorms {
+        direction: rho,
+        ..PreconditionedNorms::default()
+    };
     let mut iterations = 0usize;
 
     loop {
@@ -518,7 +328,7 @@ where
         }
 
         if curvature <= 0.0 {
-            let Some(roots) = boundary_roots(metric_diagonal, step, direction, radius.get()) else {
+            let Some(roots) = norms.roots(radius.get()) else {
                 return Err(TrustRegionError::Nonfinite);
             };
             let (Some(positive_scale), Some(negative_scale)) = (roots.positive, roots.negative)
@@ -564,6 +374,7 @@ where
             ) {
                 return Err(TrustRegionError::Nonfinite);
             }
+            norms.advance(scale / roots.direction_norm);
             refresh_hessian::<E, P>(
                 gradient,
                 &mut hessian_product,
@@ -573,17 +384,18 @@ where
                 &mut iterations,
                 work_limit,
             )?;
-            observer.refresh(
-                iterations,
-                TrustRegionRefreshReason::NegativeCurvatureBoundary,
-            );
-            let fresh = euclidean_residual(&residual[..], initial_residual);
-            observer.fresh_residual(fresh);
+            let fresh = fresh_progress::<E, P>(
+                &residual[..],
+                rho0,
+                &mut precondition,
+                &mut preconditioned[..],
+            )?;
             return finish(
                 &step[..],
                 gradient,
                 &hessian_step[..],
-                metric_diagonal,
+                // The step lies on the boundary; its recurrence norm can underflow.
+                radius.get(),
                 fresh,
                 iterations,
                 TrustRegionTermination::NegativeCurvature,
@@ -602,11 +414,11 @@ where
         let boundary = if alpha.is_infinite() {
             true
         } else {
-            let candidate = combination_metric_norm(metric_diagonal, step, direction, alpha);
+            let candidate = norms.combination(alpha);
             !candidate.is_finite() || candidate >= radius.get()
         };
         if boundary {
-            let Some(roots) = boundary_roots(metric_diagonal, step, direction, radius.get()) else {
+            let Some(roots) = norms.roots(radius.get()) else {
                 return Err(TrustRegionError::Nonfinite);
             };
             let Some(scale) = roots.positive else {
@@ -623,6 +435,7 @@ where
             ) {
                 return Err(TrustRegionError::Nonfinite);
             }
+            norms.advance(scale / roots.direction_norm);
             refresh_hessian::<E, P>(
                 gradient,
                 &mut hessian_product,
@@ -632,14 +445,17 @@ where
                 &mut iterations,
                 work_limit,
             )?;
-            observer.refresh(iterations, TrustRegionRefreshReason::Boundary);
-            let fresh = euclidean_residual(&residual[..], initial_residual);
-            observer.fresh_residual(fresh);
+            let fresh = fresh_progress::<E, P>(
+                &residual[..],
+                rho0,
+                &mut precondition,
+                &mut preconditioned[..],
+            )?;
             return finish(
                 &step[..],
                 gradient,
                 &hessian_step[..],
-                metric_diagonal,
+                radius.get(),
                 fresh,
                 iterations,
                 TrustRegionTermination::Boundary,
@@ -650,6 +466,7 @@ where
         if !apply_step(step, hessian_step, residual, direction, product, alpha) {
             return Err(TrustRegionError::Nonfinite);
         }
+        norms.advance(alpha);
         let rho_next = precondition_residual::<E, P>(
             &residual[..],
             &mut precondition,
@@ -658,11 +475,7 @@ where
         if rho_next == 0.0 && residual.iter().any(|value| *value != 0.0) {
             return Err(TrustRegionError::InvalidPreconditioner);
         }
-        let recursive_residual = euclidean_residual(&residual[..], initial_residual);
-        let accumulated_candidate = recursive_residual
-            .is_some_and(|progress| progress.relative_residual <= relative_tolerance);
-        observer.iteration(iterations, rho_next, rho0, recursive_residual);
-        if preconditioned_candidate(rho_next, rho0, relative_tolerance) || accumulated_candidate {
+        if preconditioned_candidate(rho_next, rho0, relative_tolerance) {
             refresh_hessian::<E, P>(
                 gradient,
                 &mut hessian_product,
@@ -672,7 +485,6 @@ where
                 &mut iterations,
                 work_limit,
             )?;
-            observer.refresh(iterations, TrustRegionRefreshReason::StationarityCheck);
             let rho_refreshed = precondition_residual::<E, P>(
                 &residual[..],
                 &mut precondition,
@@ -681,14 +493,13 @@ where
             if rho_refreshed == 0.0 && residual.iter().any(|value| *value != 0.0) {
                 return Err(TrustRegionError::InvalidPreconditioner);
             }
-            let fresh = euclidean_residual(&residual[..], initial_residual);
-            observer.fresh_residual(fresh);
+            let fresh = preconditioned_progress(rho_refreshed, rho0);
             if fresh.is_some_and(|progress| progress.relative_residual <= relative_tolerance) {
                 return finish(
                     &step[..],
                     gradient,
                     &hessian_step[..],
-                    metric_diagonal,
+                    norms.step_norm(),
                     fresh,
                     iterations,
                     TrustRegionTermination::Stationary,
@@ -698,7 +509,8 @@ where
             for (p, z) in direction.iter_mut().zip(preconditioned.iter()) {
                 *p = -*z;
             }
-            observer.restart();
+            norms.cross = -dot(step, residual);
+            norms.direction = rho_refreshed;
             rho = rho_refreshed;
             continue;
         }
@@ -706,6 +518,10 @@ where
         if !beta.is_finite() {
             return Err(TrustRegionError::Nonfinite);
         }
+        // `p' = -z' + beta p`, with `<s', z'>_M = s'^T r'` and `<z', p>_M = r'^T p`.
+        let residual_direction = dot(residual, direction);
+        norms.cross = beta * norms.cross - dot(step, residual);
+        norms.direction = rho_next + beta * (beta * norms.direction - 2.0 * residual_direction);
         for (p, z) in direction.iter_mut().zip(preconditioned.iter()) {
             *p = -*z + beta * *p;
         }
@@ -716,60 +532,38 @@ where
     }
 }
 
-/// Euclidean Cauchy ray with a fixed coordinate cap.
+/// Cauchy ray `-alpha v` for a descent direction `v`, bounded by the trust radius.
 /// Nocedal & Wright, *Numerical Optimization*, 2nd ed., §4.1.
 #[derive(Clone, Copy)]
 pub(crate) struct CauchyRay {
+    /// The trust norm of `v`.
     metric_gradient_norm: f64,
     maximum_length: f64,
 }
 
 impl CauchyRay {
-    pub(crate) fn new(
+    /// The ray along `v = M^-1 g` in the norm of `M`, given `v` and `H v`.
+    pub(crate) fn preconditioned(
         gradient: &[f64],
-        metric_diagonal: &[f64],
-        max_step: f64,
-        hessian_gradient: &[f64],
+        preconditioned: &[f64],
+        hessian_preconditioned: &[f64],
     ) -> Option<Self> {
-        let dim = gradient.len();
-        if metric_diagonal.len() != dim || hessian_gradient.len() != dim {
-            return None;
-        }
-        if !(max_step.is_finite() && max_step > 0.0) {
-            return None;
-        }
-        let mut gradient_squared = 0.0_f64;
-        let mut metric_squared = 0.0_f64;
-        let mut curvature = 0.0_f64;
-        let mut largest = 0.0_f64;
-        for ((value, metric), product) in gradient.iter().zip(metric_diagonal).zip(hessian_gradient)
-        {
-            if !(value.is_finite() && metric.is_finite() && *metric > 0.0 && product.is_finite()) {
-                return None;
-            }
-            gradient_squared += value * value;
-            metric_squared += metric * value * value;
-            curvature += value * product;
-            largest = largest.max(value.abs());
-        }
-        if !(gradient_squared.is_finite()
-            && gradient_squared > 0.0
-            && metric_squared.is_finite()
-            && metric_squared > 0.0
-            && curvature.is_finite()
-            && largest.is_finite()
-            && largest > 0.0)
+        if preconditioned.len() != gradient.len() || hessian_preconditioned.len() != gradient.len()
         {
             return None;
         }
-        let cap = max_step / largest;
+        let slope = dot(gradient, preconditioned);
+        let curvature = dot(preconditioned, hessian_preconditioned);
+        if !(slope.is_finite() && slope > 0.0 && curvature.is_finite()) {
+            return None;
+        }
         let maximum_length = if curvature > 0.0 {
-            cap.min(gradient_squared / curvature)
+            slope / curvature
         } else {
-            cap
+            f64::INFINITY
         };
         Some(Self {
-            metric_gradient_norm: libm::sqrt(metric_squared),
+            metric_gradient_norm: libm::sqrt(slope),
             maximum_length,
         })
     }
@@ -777,6 +571,11 @@ impl CauchyRay {
     pub(crate) fn step_length(self, radius: TrustRadius) -> Option<f64> {
         let alpha = (radius.get() / self.metric_gradient_norm).min(self.maximum_length);
         (alpha.is_finite() && alpha > 0.0).then_some(alpha)
+    }
+
+    /// The trust norm of `alpha v`.
+    pub(crate) fn metric_length(self, alpha: f64) -> f64 {
+        alpha * self.metric_gradient_norm
     }
 }
 
@@ -792,17 +591,288 @@ pub fn predicted_decrease(gradient: &[f64], step: &[f64], hessian_step: &[f64]) 
     value.is_finite().then_some(value)
 }
 
+/// Current values and box bounds of the coordinates a bounded step moves.
+#[derive(Clone, Copy)]
+pub(crate) struct BoxedCoordinates<'a> {
+    pub values: &'a [f64],
+    pub bounds: &'a [Option<Bound>],
+}
+
+/// Buffers of [`solve_bounded`], reused across solves.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BoundedScratch {
+    solver: TrustRegionScratch,
+    held: Vec<bool>,
+    step: Vec<f64>,
+    gradient: Vec<f64>,
+    product: Vec<f64>,
+}
+
+/// A feasible step of [`solve_bounded`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BoundedSolution<'a> {
+    pub step: &'a [f64],
+    /// `sqrt(||d_H||^2 + ||d_F||^2)` over the held and free parts of the step.
+    pub metric_norm: f64,
+    /// Hessian-vector products over every subspace solve and gradient shift.
+    pub iterations: usize,
+    /// Relative residual of the last subspace solve, against its shifted gradient.
+    pub relative_residual: f64,
+    pub termination: TrustRegionTermination,
+}
+
+/// Trust-region step for `q(d) = gᵀd + ½dᵀHd` subject to `lower ≤ x + d ≤ upper`, by an
+/// active-set iteration over [`solve`].
+///
+/// The held set starts with the coordinates on a bound that `g` pushes outward, at zero step.
+/// Each pass solves on the free coordinates from the held step `d_H`: gradient `P(g + H d_H)`,
+/// operator `PHP`, preconditioner `P M⁻¹ P` and radius `√(Δ² − ‖d_H‖²)`, with `P` zeroing
+/// held coordinates. `‖d_H‖` is measured in the diagonal `held_metric` and the free step over
+/// the masked preconditioner. A free coordinate the pass carries past its bound joins the held
+/// set at that bound and the pass repeats. Each repeat holds at least one more coordinate, a
+/// held coordinate moves no farther than the pass that held it proposed, and the returned step
+/// is feasible with `√(‖d_H‖² + ‖d_F‖²) ≤ Δ`. A pass whose crossings would put `‖d_H‖` at or
+/// past `Δ` instead returns that pass's step cut at the first bound it crosses.
+/// `ZeroGradient` is returned only when the first pass has no free gradient. `work_limit`
+/// bounds the products over all passes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_bounded<'s, E, P>(
+    gradient: &[f64],
+    held_metric: &[f64],
+    radius: TrustRadius,
+    work_limit: usize,
+    relative_tolerance: f64,
+    coordinates: BoxedCoordinates<'_>,
+    mut hessian_product: impl FnMut(&[f64], &mut [f64]) -> Result<(), E>,
+    mut precondition: impl FnMut(&[f64], &mut [f64]) -> Result<(), P>,
+    scratch: &'s mut BoundedScratch,
+) -> Result<BoundedSolution<'s>, TrustRegionError<E, P>> {
+    let dim = gradient.len();
+    for length in [
+        held_metric.len(),
+        coordinates.values.len(),
+        coordinates.bounds.len(),
+    ] {
+        if length != dim {
+            return Err(TrustRegionError::DimensionMismatch {
+                gradient: dim,
+                metric: length,
+            });
+        }
+    }
+    if let Some(index) = held_metric
+        .iter()
+        .position(|value| !(value.is_finite() && *value > 0.0))
+    {
+        return Err(TrustRegionError::InvalidMetric { index });
+    }
+    let BoundedScratch {
+        solver,
+        held,
+        step,
+        gradient: shifted,
+        product,
+    } = scratch;
+    held.clear();
+    held.extend(
+        coordinates
+            .bounds
+            .iter()
+            .zip(coordinates.values)
+            .zip(gradient)
+            .map(|((bound, value), slope)| bound.is_some_and(|bound| bound.binds(*value, *slope))),
+    );
+    prepare_buffer(step, dim);
+    prepare_buffer(shifted, dim);
+    prepare_buffer(product, dim);
+    let mut iterations = 0usize;
+    let mut first = true;
+    loop {
+        if step.iter().any(|value| *value != 0.0) {
+            if iterations >= work_limit {
+                return Err(TrustRegionError::WorkLimit { iterations });
+            }
+            hessian_product(&step[..], &mut product[..]).map_err(TrustRegionError::Hessian)?;
+            iterations += 1;
+        } else {
+            product.fill(0.0);
+        }
+        for index in 0..dim {
+            shifted[index] = if held[index] {
+                0.0
+            } else {
+                gradient[index] + product[index]
+            };
+        }
+        if shifted.iter().any(|value| !value.is_finite()) {
+            return Err(TrustRegionError::Nonfinite);
+        }
+        let spent = metric_norm(held_metric, step);
+        let remaining = if spent == 0.0 {
+            Some(radius)
+        } else {
+            TrustRadius::checked(libm::sqrt(
+                ((radius.get() - spent) * (radius.get() + spent)).max(0.0),
+            ))
+        };
+        let Some(remaining) = remaining else {
+            return Ok(BoundedSolution {
+                step: &step[..],
+                metric_norm: spent,
+                iterations,
+                relative_residual: 0.0,
+                termination: TrustRegionTermination::Boundary,
+            });
+        };
+        let held_view = &held[..];
+        let solution = solve(
+            &shifted[..],
+            remaining,
+            work_limit.saturating_sub(iterations),
+            relative_tolerance,
+            |direction, out| {
+                hessian_product(direction, out)?;
+                mask(out, held_view);
+                Ok(())
+            },
+            |residual, out| {
+                precondition(residual, out)?;
+                mask(out, held_view);
+                Ok(())
+            },
+            solver,
+        )
+        .map_err(|failure| match failure {
+            TrustRegionError::WorkLimit { iterations: inner } => TrustRegionError::WorkLimit {
+                iterations: iterations + inner,
+            },
+            other => other,
+        })?;
+        iterations += solution.iterations;
+        let relative_residual = solution.relative_residual;
+        let termination = match solution.termination {
+            TrustRegionTermination::ZeroGradient if first => {
+                return Ok(BoundedSolution {
+                    step: &step[..],
+                    metric_norm: spent,
+                    iterations,
+                    relative_residual: 0.0,
+                    termination: TrustRegionTermination::ZeroGradient,
+                });
+            }
+            TrustRegionTermination::ZeroGradient => TrustRegionTermination::Stationary,
+            other => other,
+        };
+        for (total, (free, held)) in step.iter_mut().zip(solution.step.iter().zip(&held[..])) {
+            if !held {
+                *total = *free;
+            }
+        }
+        if let Some(fraction) =
+            box_truncation(&step[..], &held[..], coordinates, held_metric, radius.get())
+        {
+            for index in 0..dim {
+                if held[index] {
+                    continue;
+                }
+                step[index] *= fraction;
+                if let Some(bound) = coordinates.bounds[index] {
+                    let value = coordinates.values[index];
+                    step[index] = bound.project(value + step[index]) - value;
+                }
+            }
+            return Ok(BoundedSolution {
+                step: &step[..],
+                metric_norm: libm::hypot(spent, fraction * solution.metric_norm),
+                iterations,
+                relative_residual,
+                termination: TrustRegionTermination::Boundary,
+            });
+        }
+        first = false;
+        let mut crossed = false;
+        for index in 0..dim {
+            let Some(bound) = coordinates.bounds[index] else {
+                continue;
+            };
+            if held[index] {
+                continue;
+            }
+            let value = coordinates.values[index];
+            let landed = value + step[index];
+            if landed < bound.lower || landed > bound.upper {
+                held[index] = true;
+                step[index] = bound.project(landed) - value;
+                crossed = true;
+            }
+        }
+        if !crossed {
+            return Ok(BoundedSolution {
+                step: &step[..],
+                metric_norm: libm::hypot(spent, solution.metric_norm),
+                iterations,
+                relative_residual,
+                termination,
+            });
+        }
+        for (value, held) in step.iter_mut().zip(&held[..]) {
+            if !held {
+                *value = 0.0;
+            }
+        }
+    }
+}
+
+/// The largest `α ∈ (0, 1)` with `x + α d` inside the box, when holding the free coordinates
+/// `d` carries past a bound would put the held step's norm at or past `radius`.
+fn box_truncation(
+    step: &[f64],
+    held: &[bool],
+    coordinates: BoxedCoordinates<'_>,
+    metric: &[f64],
+    radius: f64,
+) -> Option<f64> {
+    let mut fraction = 1.0_f64;
+    let mut held_squared = 0.0_f64;
+    for (index, value) in step.iter().enumerate() {
+        let moved = if held[index] {
+            *value
+        } else {
+            let Some(bound) = coordinates.bounds[index] else {
+                continue;
+            };
+            let start = coordinates.values[index];
+            let landed = start + value;
+            if landed >= bound.lower && landed <= bound.upper {
+                continue;
+            }
+            let projected = bound.project(landed) - start;
+            fraction = fraction.min(projected / value);
+            projected
+        };
+        held_squared += metric[index] * moved * moved;
+    }
+    (fraction > 0.0 && libm::sqrt(held_squared) >= radius).then_some(fraction)
+}
+
+fn mask(values: &mut [f64], held: &[bool]) {
+    for (value, held) in values.iter_mut().zip(held) {
+        if *held {
+            *value = 0.0;
+        }
+    }
+}
+
 fn finish<'a>(
     step: &'a [f64],
     gradient: &[f64],
     hessian_step: &[f64],
-    metric_diagonal: &[f64],
+    metric_norm: f64,
     fresh: Option<ResidualProgress>,
     iterations: usize,
     termination: TrustRegionTermination,
 ) -> Option<TrustRegionSolution<'a>> {
     let predicted_decrease = predicted_decrease(gradient, step, hessian_step)?;
-    let metric_norm = metric_norm(metric_diagonal, step);
     if !metric_norm.is_finite() {
         return None;
     }
@@ -831,34 +901,24 @@ fn max_abs(values: &[f64]) -> f64 {
         .fold(0.0_f64, |max, value| max.max(value.abs()))
 }
 
-fn euclidean_norm(values: &[f64]) -> f64 {
-    let scale = max_abs(values);
-    if scale == 0.0 {
-        return 0.0;
-    }
-    if !scale.is_finite() {
-        return f64::INFINITY;
-    }
-    let sum: f64 = values
-        .iter()
-        .map(|value| {
-            let entry = value / scale;
-            entry * entry
-        })
-        .sum();
-    scale * libm::sqrt(sum)
-}
-
-fn euclidean_residual(residual: &[f64], initial_residual: f64) -> Option<ResidualProgress> {
-    let residual_norm = euclidean_norm(residual);
-    if !residual_norm.is_finite() {
-        return None;
-    }
-    let relative_residual = residual_norm / initial_residual;
-    relative_residual.is_finite().then_some(ResidualProgress {
+/// `sqrt(r^T M^-1 r)` and its ratio to `sqrt(g^T M^-1 g)`, from `rho = r^T M^-1 r`.
+fn preconditioned_progress(rho: f64, rho0: f64) -> Option<ResidualProgress> {
+    let residual_norm = libm::sqrt(rho.max(0.0));
+    let relative_residual = libm::sqrt(rho.max(0.0) / rho0);
+    (residual_norm.is_finite() && relative_residual.is_finite()).then_some(ResidualProgress {
         residual_norm,
         relative_residual,
     })
+}
+
+fn fresh_progress<E, P>(
+    residual: &[f64],
+    rho0: f64,
+    precondition: &mut impl FnMut(&[f64], &mut [f64]) -> Result<(), P>,
+    preconditioned: &mut [f64],
+) -> Result<Option<ResidualProgress>, TrustRegionError<E, P>> {
+    let rho = precondition_residual::<E, P>(residual, precondition, preconditioned)?;
+    Ok(preconditioned_progress(rho, rho0))
 }
 
 fn metric_norm(diagonal: &[f64], values: &[f64]) -> f64 {
@@ -888,78 +948,6 @@ fn metric_norm(diagonal: &[f64], values: &[f64]) -> f64 {
     scale * max * libm::sqrt(sum)
 }
 
-fn metric_cosine(diagonal: &[f64], a: &[f64], b: &[f64]) -> f64 {
-    let scale_a = max_abs(a);
-    let scale_b = max_abs(b);
-    if scale_a == 0.0 || scale_b == 0.0 {
-        return 0.0;
-    }
-    if !scale_a.is_finite() || !scale_b.is_finite() {
-        return f64::NAN;
-    }
-    let mut max_a = 0.0_f64;
-    let mut max_b = 0.0_f64;
-    for ((weight, left), right) in diagonal.iter().zip(a).zip(b) {
-        let root = libm::sqrt(*weight);
-        let left = root * (left / scale_a);
-        let right = root * (right / scale_b);
-        max_a = max_a.max(left.abs());
-        max_b = max_b.max(right.abs());
-    }
-    if max_a == 0.0 || max_b == 0.0 {
-        return 0.0;
-    }
-    let mut product = 0.0_f64;
-    let mut norm_a = 0.0_f64;
-    let mut norm_b = 0.0_f64;
-    for ((weight, left), right) in diagonal.iter().zip(a).zip(b) {
-        let root = libm::sqrt(*weight);
-        let left = root * (left / scale_a) / max_a;
-        let right = root * (right / scale_b) / max_b;
-        product += left * right;
-        norm_a += left * left;
-        norm_b += right * right;
-    }
-    let denominator = libm::sqrt(norm_a) * libm::sqrt(norm_b);
-    if denominator == 0.0 {
-        return 0.0;
-    }
-    (product / denominator).clamp(-1.0, 1.0)
-}
-
-fn combination_metric_norm(diagonal: &[f64], a: &[f64], b: &[f64], amount: f64) -> f64 {
-    if !amount.is_finite() {
-        return f64::INFINITY;
-    }
-    let scale = a.iter().zip(b).fold(0.0_f64, |max, (left, right)| {
-        max.max(left.abs()).max((amount * right).abs())
-    });
-    if scale == 0.0 {
-        return 0.0;
-    }
-    if !scale.is_finite() {
-        return f64::INFINITY;
-    }
-    let mut max = 0.0_f64;
-    for ((weight, left), right) in diagonal.iter().zip(a).zip(b) {
-        let entry = libm::sqrt(*weight) * (left / scale + amount * (right / scale));
-        max = max.max(entry.abs());
-    }
-    if max == 0.0 {
-        return 0.0;
-    }
-    let sum: f64 = diagonal
-        .iter()
-        .zip(a)
-        .zip(b)
-        .map(|((weight, left), right)| {
-            let entry = libm::sqrt(*weight) * (left / scale + amount * (right / scale)) / max;
-            entry * entry
-        })
-        .sum();
-    scale * max * libm::sqrt(sum)
-}
-
 #[derive(Clone, Copy, Debug)]
 struct BoundaryRoots {
     direction_norm: f64,
@@ -967,19 +955,17 @@ struct BoundaryRoots {
     negative: Option<f64>,
 }
 
-/// Both roots of `||d + tau p||_D^2 = radius^2`.
+/// Both roots of `||d + tau p||^2 = radius^2` from `||d||`, `||p||` and
+/// `c = <d,p> / (||d|| ||p||)`.
 ///
-/// With `r = ||d||_D / radius`, `w = tau ||p||_D / radius` and
-/// `c = <d,p>_D / (||d||_D ||p||_D)`, the roots are
+/// With `r = ||d|| / radius` and `w = tau ||p|| / radius`, the roots are
 /// `w = -c r +/- sqrt(1 - r^2 (1 - c^2))`.
-fn boundary_roots(
-    diagonal: &[f64],
-    step: &[f64],
-    direction: &[f64],
+fn roots_from_norms(
+    step_norm: f64,
+    direction_norm: f64,
+    cosine: f64,
     radius: f64,
 ) -> Option<BoundaryRoots> {
-    let step_norm = metric_norm(diagonal, step);
-    let direction_norm = metric_norm(diagonal, direction);
     if !(step_norm.is_finite() && direction_norm.is_finite()) || direction_norm == 0.0 {
         return None;
     }
@@ -987,7 +973,6 @@ fn boundary_roots(
         return None;
     }
     let ratio = (step_norm / radius).min(1.0);
-    let cosine = metric_cosine(diagonal, step, direction);
     if !cosine.is_finite() {
         return None;
     }
@@ -1198,7 +1183,6 @@ mod tests {
         let radius = TrustRadius::checked(radius).expect("positive test radius");
         let result = solve(
             gradient,
-            metric,
             radius,
             work_limit,
             tolerance,
@@ -1236,6 +1220,318 @@ mod tests {
             (actual - expected).abs() <= bound,
             "expected {expected:.17e}, got {actual:.17e}"
         );
+    }
+
+    const NONNEGATIVE: Option<Bound> = Some(Bound {
+        lower: 0.0,
+        upper: f64::INFINITY,
+    });
+
+    fn run_bounded(
+        gradient: &[f64],
+        matrix: &[f64],
+        radius: f64,
+        values: &[f64],
+        bounds: &[Option<Bound>],
+    ) -> (Vec<f64>, TrustRegionTermination) {
+        let dim = gradient.len();
+        let metric = vec![1.0; dim];
+        let mut scratch = BoundedScratch::default();
+        let result = solve_bounded(
+            gradient,
+            &metric,
+            TrustRadius::checked(radius).expect("positive test radius"),
+            50,
+            1e-12,
+            BoxedCoordinates { values, bounds },
+            |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
+                out.copy_from_slice(&dense_apply(matrix, dim, direction));
+                Ok(())
+            },
+            |residual: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
+                out.copy_from_slice(residual);
+                Ok(())
+            },
+            &mut scratch,
+        )
+        .expect("bounded solve");
+        (result.step.to_vec(), result.termination)
+    }
+
+    #[test]
+    fn a_step_past_a_bound_stops_there_and_minimizes_the_free_coordinates() {
+        // Unconstrained minimizer `[-3, 2]`; with `x₀ = 0.5 ≥ 0` the KKT point holds `d₀ = -0.5`
+        // and minimizes `d₁`: `-1 - 0.5 + 2 d₁ = 0`.
+        let matrix = [2.0, 1.0, 1.0, 2.0];
+        let (step, _) = run_bounded(
+            &[4.0, -1.0],
+            &matrix,
+            100.0,
+            &[0.5, 1.0],
+            &[NONNEGATIVE, None],
+        );
+        assert_eq!(0.5 + step[0], 0.0);
+        assert_close(step[1], 0.75, 1e-12);
+        let multiplier = 4.0 + dense_apply(&matrix, 2, &step)[0];
+        assert!(multiplier >= 0.0, "multiplier {multiplier}");
+    }
+
+    #[test]
+    fn a_coordinate_pushed_against_its_bound_stays_on_it() {
+        let (step, _) = run_bounded(
+            &[1.0, -1.0],
+            &[2.0, 1.0, 1.0, 2.0],
+            100.0,
+            &[0.0, 1.0],
+            &[NONNEGATIVE, None],
+        );
+        assert_eq!(step[0], 0.0);
+        assert_close(step[1], 0.5, 1e-12);
+    }
+
+    #[test]
+    fn a_bounded_step_stays_feasible_and_inside_the_radius() {
+        let matrix = [2.0, 1.0, 1.0, 2.0];
+        let values = [0.5, 0.25];
+        let (step, _) = run_bounded(
+            &[4.0, -1.0],
+            &matrix,
+            0.6,
+            &values,
+            &[NONNEGATIVE, NONNEGATIVE],
+        );
+        assert!(
+            values
+                .iter()
+                .zip(&step)
+                .all(|(value, step)| value + step >= 0.0)
+        );
+        assert!(libm::hypot(step[0], step[1]) <= 0.6 * (1.0 + 1e-12));
+        let decrease = predicted_decrease(&[4.0, -1.0], &step, &dense_apply(&matrix, 2, &step));
+        assert!(decrease.is_some_and(|value| value > 0.0));
+    }
+
+    #[test]
+    fn inactive_bounds_leave_the_trust_region_step_unchanged() {
+        let matrix = [4.0, 1.0, 1.0, 3.0];
+        let gradient = [-4.0, -3.0];
+        let free = run(&gradient, &[1.0, 1.0], &matrix, 10.0, 50, 1e-12).unwrap();
+        let (step, termination) = run_bounded(
+            &gradient,
+            &matrix,
+            10.0,
+            &[0.5, 0.5],
+            &[NONNEGATIVE, NONNEGATIVE],
+        );
+        assert_eq!(step, free.step);
+        assert_eq!(termination, free.termination);
+    }
+
+    /// `solve` with `M⁻¹` applied as the dense `inverse`.
+    fn run_with(gradient: &[f64], matrix: &[f64], inverse: &[f64], radius: f64) -> OwnedSolution {
+        let dim = gradient.len();
+        let mut scratch = TrustRegionScratch::new();
+        let result = solve(
+            gradient,
+            TrustRadius::checked(radius).expect("positive test radius"),
+            50,
+            1e-12,
+            |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
+                out.copy_from_slice(&dense_apply(matrix, dim, direction));
+                Ok(())
+            },
+            |residual: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
+                out.copy_from_slice(&dense_apply(inverse, dim, residual));
+                Ok(())
+            },
+            &mut scratch,
+        )
+        .expect("solve");
+        OwnedSolution {
+            step: result.step.to_vec(),
+            predicted_decrease: result.predicted_decrease,
+            metric_norm: result.metric_norm,
+            iterations: result.iterations,
+            residual_norm: result.residual_norm,
+            relative_residual: result.relative_residual,
+            termination: result.termination,
+        }
+    }
+
+    fn diagonal_inverse(diagonal: &[f64]) -> Vec<f64> {
+        let dim = diagonal.len();
+        let mut inverse = vec![0.0; dim * dim];
+        for (index, value) in diagonal.iter().enumerate() {
+            inverse[index * dim + index] = 1.0 / value;
+        }
+        inverse
+    }
+
+    #[test]
+    fn a_preconditioner_norm_reaches_along_a_direction_the_diagonal_norm_caps() {
+        // `(1, -1)` has curvature `2(1 - c)` while each coordinate has curvature 1.
+        let c = 0.999;
+        let matrix = [1.0, c, c, 1.0];
+        let scale = 1.0 / (1.0 - c * c);
+        let inverse = [scale, -c * scale, -c * scale, scale];
+        let gradient = [-1.0, 1.0];
+        let radius = 10.0;
+        let newton = [1.0 / (1.0 - c), -1.0 / (1.0 - c)];
+        let newton_norm = libm::sqrt(2.0 / (1.0 - c));
+        let unit = [1.0, 1.0];
+        let preconditioned = run_with(&gradient, &matrix, &inverse, radius);
+        assert_eq!(preconditioned.termination, TrustRegionTermination::Boundary);
+        for (step, newton) in preconditioned.step.iter().zip(newton) {
+            assert_close(*step, newton * radius / newton_norm, 1e-10);
+        }
+        assert_close(preconditioned.metric_norm, radius, 1e-10);
+        let diagonal = run(&gradient, &unit, &matrix, radius, 50, 1e-12).unwrap();
+        assert!(
+            preconditioned.predicted_decrease > 20.0 * diagonal.predicted_decrease,
+            "{} vs {}",
+            preconditioned.predicted_decrease,
+            diagonal.predicted_decrease
+        );
+    }
+
+    #[test]
+    fn the_preconditioner_norm_of_the_step_matches_its_direct_value() {
+        let matrix = [
+            4.0, 1.0, 0.0, 0.0, 1.0, 3.0, 1.0, 0.0, 0.0, 1.0, 2.0, 1.0, 0.0, 0.0, 1.0, 5.0,
+        ];
+        let weights = [1.0, 2.0, 0.5, 3.0];
+        let inverse = diagonal_inverse(&weights);
+        let gradient = [-1.0, 2.0, -3.0, 1.0];
+        let direct = |step: &[f64]| {
+            libm::sqrt(
+                step.iter()
+                    .zip(&weights)
+                    .map(|(value, weight)| weight * value * value)
+                    .sum::<f64>(),
+            )
+        };
+        let interior = run_with(&gradient, &matrix, &inverse, 1e6);
+        assert_eq!(interior.termination, TrustRegionTermination::Stationary);
+        assert!(interior.iterations >= 3);
+        assert_close(interior.metric_norm, direct(&interior.step), 1e-10);
+        let radius = 0.5 * interior.metric_norm;
+        let boundary = run_with(&gradient, &matrix, &inverse, radius);
+        assert_eq!(boundary.termination, TrustRegionTermination::Boundary);
+        assert!(boundary.iterations >= 2);
+        assert_close(boundary.metric_norm, radius, 1e-10);
+        assert_close(direct(&boundary.step), radius, 1e-10);
+    }
+
+    #[test]
+    fn a_bounded_preconditioner_step_measures_held_coordinates_in_their_diagonal() {
+        let matrix = [2.0, 1.0, 1.0, 2.0];
+        let held = [9.0, 1.0];
+        let weights = [2.0, 4.0];
+        let inverse = diagonal_inverse(&weights);
+        let values = [0.5, 1.0];
+        let bounds = [NONNEGATIVE, None];
+        for radius in [1.8, 100.0] {
+            let mut scratch = BoundedScratch::default();
+            let result = solve_bounded(
+                &[4.0, -1.0],
+                &held,
+                TrustRadius::checked(radius).unwrap(),
+                50,
+                1e-12,
+                BoxedCoordinates {
+                    values: &values,
+                    bounds: &bounds,
+                },
+                |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
+                    out.copy_from_slice(&dense_apply(&matrix, 2, direction));
+                    Ok(())
+                },
+                |residual: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
+                    out.copy_from_slice(&dense_apply(&inverse, 2, residual));
+                    Ok(())
+                },
+                &mut scratch,
+            )
+            .expect("bounded solve");
+            let step = result.step;
+            assert_eq!(values[0] + step[0], 0.0, "radius {radius}");
+            let expected = libm::sqrt(held[0] * step[0] * step[0] + weights[1] * step[1] * step[1]);
+            assert_close(result.metric_norm, expected, 1e-10);
+            assert!(result.metric_norm <= radius * (1.0 + 1e-12));
+        }
+    }
+
+    #[test]
+    fn a_preconditioner_step_whose_held_move_would_spend_the_radius_stops_at_the_bound() {
+        // `(1, -1)` is cheap in `M` but holding coordinate 1 at its bound alone costs 20.
+        let c = 0.999;
+        let matrix = [1.0, c, c, 1.0];
+        let scale = 1.0 / (1.0 - c * c);
+        let inverse = [scale, -c * scale, -c * scale, scale];
+        let gradient = [-1.0, 1.0];
+        let values = [0.0, 20.0];
+        let bounds = [None, NONNEGATIVE];
+        let radius = 10.0;
+        let mut scratch = BoundedScratch::default();
+        let result = solve_bounded(
+            &gradient,
+            &[1.0, 1.0],
+            TrustRadius::checked(radius).unwrap(),
+            50,
+            1e-12,
+            BoxedCoordinates {
+                values: &values,
+                bounds: &bounds,
+            },
+            |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
+                out.copy_from_slice(&dense_apply(&matrix, 2, direction));
+                Ok(())
+            },
+            |residual: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
+                out.copy_from_slice(&dense_apply(&inverse, 2, residual));
+                Ok(())
+            },
+            &mut scratch,
+        )
+        .expect("bounded solve");
+        let step = result.step.to_vec();
+        assert_eq!(values[1] + step[1], 0.0);
+        let decrease =
+            predicted_decrease(&gradient, &step, &dense_apply(&matrix, 2, &step)).unwrap();
+        assert!(decrease > 0.0, "step {step:?} decrease {decrease}");
+        let m_norm = libm::sqrt(dot(&step, &dense_apply(&matrix, 2, &step)));
+        assert_close(result.metric_norm, m_norm, 1e-10);
+        assert!(result.metric_norm <= radius);
+    }
+
+    #[test]
+    fn the_preconditioned_cauchy_ray_follows_the_preconditioned_gradient() {
+        let gradient = [1.0, 1.0];
+        let preconditioned = [0.25, 1.0];
+        let hessian_preconditioned = preconditioned;
+        let ray =
+            CauchyRay::preconditioned(&gradient, &preconditioned, &hessian_preconditioned).unwrap();
+        let minimizer = 1.25 / 1.0625;
+        let long = ray
+            .step_length(TrustRadius::checked(100.0).unwrap())
+            .unwrap();
+        assert_close(long, minimizer, 1e-15);
+        let short = ray.step_length(TrustRadius::checked(0.5).unwrap()).unwrap();
+        assert_close(short, 0.5 / libm::sqrt(1.25), 1e-15);
+        assert_close(ray.metric_length(short), 0.5, 1e-15);
+    }
+
+    #[test]
+    fn no_free_gradient_is_a_zero_gradient_step() {
+        let (step, termination) = run_bounded(
+            &[1.0, 0.0],
+            &[2.0, 0.0, 0.0, 2.0],
+            1.0,
+            &[0.0, 1.0],
+            &[NONNEGATIVE, None],
+        );
+        assert_eq!(termination, TrustRegionTermination::ZeroGradient);
+        assert_eq!(step, [0.0, 0.0]);
     }
 
     #[test]
@@ -1345,13 +1641,12 @@ mod tests {
     }
 
     #[test]
-    fn a_separate_preconditioner_does_not_change_the_interior_minimizer() {
+    fn the_interior_minimizer_does_not_depend_on_the_preconditioner() {
         let matrix = [4.0, 1.0, 1.0, 3.0];
         let gradient = [-4.0, -3.0];
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &gradient,
-            &[1.0, 1.0],
             TrustRadius::checked(10.0).unwrap(),
             10,
             1e-12,
@@ -1374,77 +1669,10 @@ mod tests {
     }
 
     #[test]
-    fn anisotropic_preconditioner_cannot_certify_a_large_euclidean_residual() {
-        // `M^-1 = diag(1, 1e-30)` drives the preconditioned ratio to 1e-15 after one step
-        // while `||g + H d|| / ||g||` is `1/sqrt(2)`.
-        let gradient = [1.0, 1.0];
-        let hessian = [1.0, 0.0, 0.0, 2.0];
-        let mut scratch = TrustRegionScratch::new();
-        let result = solve(
-            &gradient,
-            &[1.0, 1.0],
-            TrustRadius::checked(10.0).unwrap(),
-            10,
-            1e-10,
-            |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
-                out[0] = hessian[0] * direction[0] + hessian[1] * direction[1];
-                out[1] = hessian[2] * direction[0] + hessian[3] * direction[1];
-                Ok(())
-            },
-            |residual: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
-                out[0] = residual[0];
-                out[1] = 1e-30 * residual[1];
-                Ok(())
-            },
-            &mut scratch,
-        )
-        .unwrap();
-        assert_eq!(result.termination, TrustRegionTermination::Stationary);
-        assert_close(result.step[0], -1.0, 1e-12);
-        assert_close(result.step[1], -0.5, 1e-12);
-        assert_close(result.predicted_decrease, 0.75, 1e-12);
-        let hessian_step = dense_apply(&hessian, 2, result.step);
-        let residual = [gradient[0] + hessian_step[0], gradient[1] + hessian_step[1]];
-        assert_close(
-            result.residual_norm,
-            libm::hypot(residual[0], residual[1]),
-            1e-12,
-        );
-        assert!(result.relative_residual <= 1e-10);
-    }
-
-    #[test]
-    fn trust_boundary_uses_d_with_a_separate_preconditioner() {
-        let gradient = [-1.0, -1.0];
-        let metric = [4.0, 1.0];
-        let mut scratch = TrustRegionScratch::new();
-        let result = solve(
-            &gradient,
-            &metric,
-            TrustRadius::checked(1.0).unwrap(),
-            10,
-            1e-12,
-            |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
-                out.copy_from_slice(direction);
-                Ok(())
-            },
-            |residual: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
-                out.copy_from_slice(residual);
-                Ok(())
-            },
-            &mut scratch,
-        )
-        .unwrap();
-        assert_eq!(result.termination, TrustRegionTermination::Boundary);
-        assert_close(result.metric_norm, 1.0, 1e-10);
-    }
-
-    #[test]
     fn hessian_product_failure_is_reported_with_its_type() {
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &[-1.0, -1.0],
-            &[1.0, 1.0],
             TrustRadius::checked(1.0).unwrap(),
             4,
             1e-12,
@@ -1466,7 +1694,6 @@ mod tests {
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &[-1.0, -1.0],
-            &[1.0, 1.0],
             TrustRadius::checked(1.0).unwrap(),
             4,
             1e-12,
@@ -1488,7 +1715,6 @@ mod tests {
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &[-1.0, -1.0],
-            &[1.0, 1.0],
             TrustRadius::checked(1.0).unwrap(),
             4,
             1e-12,
@@ -1510,7 +1736,6 @@ mod tests {
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &[-1.0, -1.0],
-            &[1.0, 1.0],
             TrustRadius::checked(1.0).unwrap(),
             4,
             1e-12,
@@ -1537,7 +1762,6 @@ mod tests {
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &gradient,
-            &[1.0, 1.0],
             TrustRadius::checked(10.0).unwrap(),
             1,
             1e-12,
@@ -1563,7 +1787,6 @@ mod tests {
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &[-1.0],
-            &[1.0],
             TrustRadius::checked(1.0).unwrap(),
             0,
             1e-12,
@@ -1583,48 +1806,24 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn invalid_metric_is_rejected_before_solving() {
-        let cases = [
-            ([1.0, 0.0], 1usize),
-            ([1.0, -1.0], 1),
-            ([1.0, f64::NAN], 1),
-            ([1.0, f64::INFINITY], 1),
-        ];
-        for (metric, index) in cases {
-            let mut scratch = TrustRegionScratch::new();
-            let result = solve(
-                &[-1.0, -1.0],
-                &metric,
-                TrustRadius::checked(1.0).unwrap(),
-                4,
-                1e-12,
-                |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
-                    out.copy_from_slice(direction);
-                    Ok(())
-                },
-                |residual: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
-                    out.copy_from_slice(residual);
-                    Ok(())
-                },
-                &mut scratch,
-            );
-            assert!(matches!(
-                result,
-                Err(TrustRegionError::InvalidMetric { index: found }) if found == index
-            ));
-        }
-    }
-
-    #[test]
-    fn dimension_mismatch_is_rejected() {
-        let mut scratch = TrustRegionScratch::new();
-        let result = solve(
-            &[-1.0, -1.0],
-            &[1.0],
+    /// [`solve_bounded`] on `H = I` with an identity preconditioner and unbounded coordinates.
+    fn run_unbounded(
+        gradient: &[f64],
+        held_metric: &[f64],
+    ) -> Result<Vec<f64>, TrustRegionError<CallbackError, CallbackError>> {
+        let values = vec![0.0; gradient.len()];
+        let bounds = vec![None; gradient.len()];
+        let mut scratch = BoundedScratch::default();
+        solve_bounded(
+            gradient,
+            held_metric,
             TrustRadius::checked(1.0).unwrap(),
             4,
             1e-12,
+            BoxedCoordinates {
+                values: &values,
+                bounds: &bounds,
+            },
             |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
                 out.copy_from_slice(direction);
                 Ok(())
@@ -1634,9 +1833,30 @@ mod tests {
                 Ok(())
             },
             &mut scratch,
-        );
+        )
+        .map(|solution| solution.step.to_vec())
+    }
+
+    #[test]
+    fn invalid_held_metric_is_rejected_before_solving() {
+        let cases = [
+            ([1.0, 0.0], 1usize),
+            ([1.0, -1.0], 1),
+            ([1.0, f64::NAN], 1),
+            ([1.0, f64::INFINITY], 1),
+        ];
+        for (metric, index) in cases {
+            assert!(matches!(
+                run_unbounded(&[-1.0, -1.0], &metric),
+                Err(TrustRegionError::InvalidMetric { index: found }) if found == index
+            ));
+        }
+    }
+
+    #[test]
+    fn held_metric_dimension_mismatch_is_rejected() {
         assert!(matches!(
-            result,
+            run_unbounded(&[-1.0, -1.0], &[1.0]),
             Err(TrustRegionError::DimensionMismatch {
                 gradient: 2,
                 metric: 1
@@ -1650,7 +1870,6 @@ mod tests {
             let mut scratch = TrustRegionScratch::new();
             let result = solve(
                 &[-1.0],
-                &[1.0],
                 TrustRadius::checked(1.0).unwrap(),
                 4,
                 tolerance,
@@ -1748,37 +1967,20 @@ mod tests {
 
     #[test]
     fn negative_curvature_chooses_the_lower_boundary_endpoint() {
-        let matrix = [2.0, 0.0, 0.0, -1.0];
-        let gradient = [1.0, 1.0];
-        let metric = [9.0, 1.0];
-        let radius = 97.0_f64.sqrt();
-        let mut scratch = TrustRegionScratch::new();
-        let result = solve(
-            &gradient,
-            &metric,
-            TrustRadius::checked(radius).unwrap(),
-            10,
-            1e-12,
-            |direction: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
-                out[0] = matrix[0] * direction[0] + matrix[1] * direction[1];
-                out[1] = matrix[2] * direction[0] + matrix[3] * direction[1];
-                Ok(())
-            },
-            |residual: &[f64], out: &mut [f64]| -> Result<(), CallbackError> {
-                out.copy_from_slice(residual);
-                Ok(())
-            },
-            &mut scratch,
-        )
-        .unwrap();
+        // The first step is `d = (-5, -5/2)`, then `p = (-15, -15)` has curvature -225; the
+        // boundary roots along `p` are `1/3` and `-5/6`, and `-5/6` has the lower model value.
+        let matrix = [1.0, 0.0, 0.0, -2.0];
+        let gradient = [2.0, 1.0];
+        let radius = 12.5;
+        let result = run(&gradient, &[1.0, 1.0], &matrix, radius, 10, 1e-12).unwrap();
         assert_eq!(
             result.termination,
             TrustRegionTermination::NegativeCurvature
         );
-        assert_close(result.step[0], 31.0 / 13.0, 1e-10);
-        assert_close(result.step[1], 88.0 / 13.0, 1e-10);
+        assert_close(result.step[0], 7.5, 1e-10);
+        assert_close(result.step[1], 10.0, 1e-10);
         assert_close(result.metric_norm, radius, 1e-10);
-        assert_close(result.predicted_decrease, 1364.0 / 169.0, 1e-10);
+        assert_close(result.predicted_decrease, 375.0 / 8.0, 1e-10);
     }
 
     #[test]
@@ -1787,7 +1989,6 @@ mod tests {
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &gradient,
-            &[1.0],
             TrustRadius::checked(1.0).unwrap(),
             0,
             0.9,
@@ -1812,7 +2013,6 @@ mod tests {
         let mut scratch = TrustRegionScratch::new();
         let result = solve(
             &[-1.0, 0.0],
-            &[1.0, 1.0],
             TrustRadius::checked(0.5).unwrap(),
             1,
             1e-12,
@@ -1830,83 +2030,6 @@ mod tests {
             result,
             Err(TrustRegionError::WorkLimit { iterations: 1 })
         ));
-    }
-
-    #[cfg(feature = "synth")]
-    #[test]
-    fn diagnostic_boundary_work_limit_counts_the_last_direction_product() {
-        for curvature in [1.0, -1.0] {
-            let mut scratch = TrustRegionScratch::new();
-            let mut trace = TrustRegionTrace::default();
-            let mut products = 0usize;
-            let result = solve_diagnostic(
-                DiagnosticTrustRegionInput {
-                    gradient: &[-1.0, 0.0],
-                    metric_diagonal: &[1.0, 1.0],
-                    radius: TrustRadius::checked(0.5).unwrap(),
-                    work_limit: 1,
-                    relative_tolerance: 1e-12,
-                },
-                |direction, out| -> Result<(), CallbackError> {
-                    products += 1;
-                    for (product, value) in out.iter_mut().zip(direction) {
-                        *product = curvature * *value;
-                    }
-                    Ok(())
-                },
-                |residual, out| -> Result<(), CallbackError> {
-                    out.copy_from_slice(residual);
-                    Ok(())
-                },
-                &mut scratch,
-                &mut trace,
-            );
-            assert!(matches!(
-                result,
-                Err(TrustRegionError::WorkLimit { iterations: 1 })
-            ));
-            assert_eq!(products, 1);
-            assert_eq!(trace.hessian_products, 1);
-            assert_eq!(scratch.diagnostic_step(), &[0.5, 0.0]);
-        }
-    }
-
-    #[test]
-    fn cauchy_length_matches_the_feasible_euclidean_minimizer() {
-        let epsilon = 0.001;
-        let gradient = [epsilon, 1.0];
-        let metric = [epsilon * epsilon, 1.0];
-        let hessian_gradient = [epsilon * epsilon * epsilon, 1.0];
-        let alpha = CauchyRay::new(&gradient, &metric, 2.0, &hessian_gradient)
-            .unwrap()
-            .step_length(TrustRadius::checked(2.0).unwrap())
-            .unwrap();
-        let expected = (1.0 + epsilon * epsilon) / (1.0 + epsilon * epsilon * epsilon * epsilon);
-        assert_close(alpha, expected, 1e-12);
-    }
-
-    #[test]
-    fn cauchy_length_is_capped_by_the_step_limit() {
-        let gradient = [0.0, 1.0];
-        let metric = [1.0, 1.0];
-        let hessian_gradient = [0.0, 0.0];
-        let alpha = CauchyRay::new(&gradient, &metric, 2.0, &hessian_gradient)
-            .unwrap()
-            .step_length(TrustRadius::checked(100.0).unwrap())
-            .unwrap();
-        assert_close(alpha, 2.0, 1e-15);
-    }
-
-    #[test]
-    fn cauchy_length_is_capped_by_the_metric_ball() {
-        let gradient = [1.0];
-        let metric = [1.0];
-        let hessian_gradient = [1.0];
-        let alpha = CauchyRay::new(&gradient, &metric, 100.0, &hessian_gradient)
-            .unwrap()
-            .step_length(TrustRadius::checked(0.5).unwrap())
-            .unwrap();
-        assert_close(alpha, 0.5, 1e-15);
     }
 
     #[test]

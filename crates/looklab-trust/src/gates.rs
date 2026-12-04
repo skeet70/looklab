@@ -14,65 +14,12 @@ use serde::{Deserialize, Serialize};
 use crate::params::TrustParams;
 use crate::region::{EXPOSURE_MAX, EXPOSURE_MIN};
 
-/// One probe's fit output before support is decided.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProbePrediction {
-    pub id: ProbeId,
-    /// Pre-clip `J'a'b'` the Look defines.
-    pub pre_clip: [f64; 3],
-    /// `σ_ΔE` of the pre-clip prediction.
-    pub sigma_pre_clip: f64,
-    /// Post-clip `J'a'b'` in the version's reference output encoding.
-    pub post_clip: [f64; 3],
-    /// `σ_ΔE` of the post-clip prediction.
-    pub sigma_post_clip: f64,
-    /// `|b_p|`: the identity-prior-attributable bias, ΔE.
-    pub bias_de: f64,
-    /// Absolute tempered effective weight per bin at the probe.
-    pub density: f64,
-    /// Distinct images with non-negligible weight near the probe.
-    pub clusters: usize,
-    /// The soft clip at the pre-clip prediction is not saturated: its smallest
-    /// per-channel derivative is at least [`IDENTIFIED_CLIP_DERIVATIVE`].
-    pub pre_clip_identified: bool,
-}
-
 /// Smallest soft-clip derivative at which the pre-clip value counts as identified
-/// (docs/05 §8). The fit sets [`ProbePrediction::pre_clip_identified`].
+/// (docs/05 §8). The fit sets [`ProbeEstimate::pre_clip_identified`].
 pub const IDENTIFIED_CLIP_DERIVATIVE: f64 = 0.25;
 
-/// Thresholds for the four support tests (docs/05 §8). Mirror the fit's
-/// `FitOptions` support fields; a worker must configure both from the same values.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SupportThresholds {
-    /// Post-clip `σ_ΔE` at which a probe enters support.
-    pub sigma: f64,
-    /// Post-clip `σ_ΔE` at which a supported probe leaves support.
-    pub sigma_exit: f64,
-    /// `|b_p|` at which a probe enters support, as a fraction of [`Self::sigma`].
-    pub bias_fraction: f64,
-    /// Factor on the bias threshold once a probe is supported.
-    pub bias_exit_factor: f64,
-    /// Absolute tempered effective weight per bin a probe's region needs.
-    pub density_floor: f64,
-    /// Distinct-image clusters a probe needs.
-    pub min_clusters: usize,
-}
-
-impl Default for SupportThresholds {
-    fn default() -> Self {
-        Self {
-            sigma: 1.5,
-            sigma_exit: 1.65,
-            bias_fraction: 0.33,
-            bias_exit_factor: 1.1,
-            density_floor: 0.5,
-            min_clusters: 3,
-        }
-    }
-}
-
-/// The four support tests at one probe (docs/05 §8).
+/// The support causes at one probe (docs/05 §8). The fit decides each one; trust
+/// gates read them and never re-derive a threshold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeSupport {
     /// The post-clip σ passed the enter or the exit threshold.
@@ -83,12 +30,21 @@ pub struct ProbeSupport {
     pub clusters: bool,
     /// `|b_p|` passed the enter or the exit threshold.
     pub bias: bool,
+    /// Independent held-out model-error evidence exists for the probe's output
+    /// encoding and colour/exposure cell. Records written before this cause existed
+    /// deserialize as satisfied; their published support stands.
+    #[serde(default = "evidence_default")]
+    pub evidence: bool,
+}
+
+fn evidence_default() -> bool {
+    true
 }
 
 impl ProbeSupport {
     /// A probe is supported only when every cause is.
     pub fn supported(&self) -> bool {
-        self.sigma && self.density && self.clusters && self.bias
+        self.sigma && self.density && self.clusters && self.bias && self.evidence
     }
 }
 
@@ -106,49 +62,13 @@ pub struct ProbeEstimate {
     pub sigma_post_clip: f64,
     /// `|b_p|`: the identity-prior-attributable bias, ΔE.
     pub bias_de: f64,
+    /// The fit's per-cause support flags (docs/05 §8).
     pub support: ProbeSupport,
-    /// The pre-clip value is identified in this version (see [`ProbePrediction`]).
+    /// The pre-clip value is identified in this version (see [`IDENTIFIED_CLIP_DERIVATIVE`]).
     pub pre_clip_identified: bool,
 }
 
 impl ProbeEstimate {
-    /// Decides support from a fit's raw quantities, using each cause's exit
-    /// threshold where the previous published version supported it (docs/05 §8).
-    pub fn new(
-        prediction: ProbePrediction,
-        previous: Option<&ProbeEstimate>,
-        thresholds: &SupportThresholds,
-    ) -> Self {
-        let sigma_supported = previous.is_some_and(|probe| probe.support.sigma);
-        let bias_supported = previous.is_some_and(|probe| probe.support.bias);
-        let sigma_threshold = if sigma_supported {
-            thresholds.sigma_exit
-        } else {
-            thresholds.sigma
-        };
-        let bias_threshold = thresholds.bias_fraction * thresholds.sigma;
-        let bias_threshold = if bias_supported {
-            thresholds.bias_exit_factor * bias_threshold
-        } else {
-            bias_threshold
-        };
-        Self {
-            id: prediction.id,
-            pre_clip: prediction.pre_clip,
-            sigma_pre_clip: prediction.sigma_pre_clip,
-            post_clip: prediction.post_clip,
-            sigma_post_clip: prediction.sigma_post_clip,
-            bias_de: prediction.bias_de,
-            support: ProbeSupport {
-                sigma: prediction.sigma_post_clip <= sigma_threshold,
-                density: prediction.density >= thresholds.density_floor,
-                clusters: prediction.clusters >= thresholds.min_clusters,
-                bias: prediction.bias_de <= bias_threshold,
-            },
-            pre_clip_identified: prediction.pre_clip_identified,
-        }
-    }
-
     pub fn supported(&self) -> bool {
         self.support.supported()
     }
@@ -329,8 +249,24 @@ pub enum Violation {
     },
 }
 
+/// Which comparison a gate report ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateKind {
+    #[default]
+    Release,
+    /// A gauge re-anchor release ([docs/02 §2.1]): only root non-regression against the
+    /// previous version and support regressions decide `passed`; the drift reports are
+    /// recorded, and the candidate is its own anchor.
+    ///
+    /// [docs/02 §2.1]: ../../../docs/02-color-pipeline.md
+    ReAnchor,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GateReport {
+    #[serde(default)]
+    pub kind: GateKind,
     pub root_previous: RootGateReport,
     pub root_anchor: RootGateReport,
     pub drift_previous: DriftGateReport,
@@ -412,21 +348,154 @@ pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
         input_valid,
     );
 
+    let (coverage_changes, regressions) = support_changes(
+        params,
+        &candidate,
+        &[&previous, &anchor],
+        &input.gated_since_anchor,
+    );
+    let supported_regressions: Vec<ProbeId> = regressions
+        .iter()
+        .map(|(probe, _, _)| probe.clone())
+        .collect();
+
+    collect_root_violations(&root_previous, &mut violations);
+    collect_root_violations(&root_anchor, &mut violations);
+    collect_drift_violations(&drift_previous, &mut violations);
+    collect_drift_violations(&drift_anchor, &mut violations);
+    violations.extend(regression_violations(regressions));
+
+    let passed = input_valid
+        && root_previous.pass
+        && root_anchor.pass
+        && drift_previous.pass
+        && drift_anchor.pass
+        && supported_regressions.is_empty();
+
+    GateReport {
+        kind: GateKind::Release,
+        root_previous,
+        root_anchor,
+        drift_previous,
+        drift_anchor,
+        coverage_changes,
+        supported_regressions,
+        violations,
+        passed,
+    }
+}
+
+/// The gate of a gauge re-anchor release ([`GateKind::ReAnchor`]). `input.anchor` is
+/// ignored.
+pub fn gate_reanchor(params: &TrustParams, input: &GateInput) -> GateReport {
+    let mut violations = Vec::new();
+    let candidate = index(&input.candidate, VersionRole::Candidate, &mut violations);
+    let previous = index(&input.previous, VersionRole::Previous, &mut violations);
+    let all_ids: BTreeSet<ProbeId> = candidate
+        .keys()
+        .chain(previous.keys())
+        .chain(
+            input
+                .root_observations
+                .iter()
+                .map(|observation| &observation.id),
+        )
+        .cloned()
+        .collect();
+    for id in &all_ids {
+        for (role, map) in [
+            (VersionRole::Candidate, &candidate),
+            (VersionRole::Previous, &previous),
+        ] {
+            if !map.contains_key(id) {
+                violations.push(Violation::MissingProbe {
+                    role,
+                    probe: id.clone(),
+                });
+            }
+        }
+    }
+    let input_valid = violations.is_empty();
+    let root_previous = root_gate(
+        params,
+        &candidate,
+        &previous,
+        &candidate,
+        &input.root_observations,
+        GateReference::Previous,
+        input_valid,
+    );
+    let root_anchor = root_gate(
+        params,
+        &candidate,
+        &previous,
+        &candidate,
+        &input.root_observations,
+        GateReference::Anchor,
+        input_valid,
+    );
+    let restarted = GatedUnion::at_anchor(&input.candidate);
+    let drift_previous = drift_gate(
+        params,
+        &candidate,
+        &previous,
+        &restarted,
+        GateReference::Previous,
+        input_valid,
+    );
+    let drift_anchor = drift_gate(
+        params,
+        &candidate,
+        &candidate,
+        &restarted,
+        GateReference::Anchor,
+        input_valid,
+    );
+    let (coverage_changes, regressions) =
+        support_changes(params, &candidate, &[&previous], &input.gated_since_anchor);
+    let supported_regressions: Vec<ProbeId> = regressions
+        .iter()
+        .map(|(probe, _, _)| probe.clone())
+        .collect();
+    collect_root_violations(&root_previous, &mut violations);
+    violations.extend(regression_violations(regressions));
+    let passed = input_valid && root_previous.pass && supported_regressions.is_empty();
+    GateReport {
+        kind: GateKind::ReAnchor,
+        root_previous,
+        root_anchor,
+        drift_previous,
+        drift_anchor,
+        coverage_changes,
+        supported_regressions,
+        violations,
+        passed,
+    }
+}
+
+type SupportRegression = (ProbeId, f64, f64);
+
+fn support_changes(
+    params: &TrustParams,
+    candidate: &BTreeMap<ProbeId, &ProbeEstimate>,
+    references: &[&BTreeMap<ProbeId, &ProbeEstimate>],
+    gated: &GatedUnion,
+) -> (Vec<ProbeId>, Vec<SupportRegression>) {
     let mut coverage_changes: BTreeSet<ProbeId> = BTreeSet::new();
-    let mut regressions: Vec<(ProbeId, f64, f64)> = Vec::new();
+    let mut regressions: Vec<SupportRegression> = Vec::new();
     let threshold_scale = 1.0 + params.gate_support_margin;
-    for (id, probe) in &candidate {
+    for (id, probe) in candidate {
         if probe.supported() {
             continue;
         }
-        let sigma_reference = [previous.get(id), anchor.get(id)]
-            .into_iter()
-            .flatten()
+        let sigma_reference = references
+            .iter()
+            .filter_map(|reference| reference.get(id))
             .filter(|estimate| estimate.supported())
             .map(|estimate| estimate.sigma_post_clip)
             .max_by(f64::total_cmp);
         let Some(sigma_reference) = sigma_reference else {
-            if input.gated_since_anchor.contains(id) {
+            if gated.contains(id) {
                 coverage_changes.insert(id.clone());
             }
             continue;
@@ -442,41 +511,17 @@ pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
         }
         coverage_changes.insert(id.clone());
     }
-    let supported_regressions: Vec<ProbeId> = regressions
-        .iter()
-        .map(|(probe, _, _)| probe.clone())
-        .collect();
-    let coverage_changes: Vec<ProbeId> = coverage_changes.into_iter().collect();
+    (coverage_changes.into_iter().collect(), regressions)
+}
 
-    collect_root_violations(&root_previous, &mut violations);
-    collect_root_violations(&root_anchor, &mut violations);
-    collect_drift_violations(&drift_previous, &mut violations);
-    collect_drift_violations(&drift_anchor, &mut violations);
-    violations.extend(regressions.into_iter().map(|(probe, sigma, threshold)| {
-        Violation::SupportedToUnsupported {
+fn regression_violations(regressions: Vec<SupportRegression>) -> impl Iterator<Item = Violation> {
+    regressions.into_iter().map(
+        |(probe, sigma, threshold)| Violation::SupportedToUnsupported {
             probe,
             sigma,
             threshold,
-        }
-    }));
-
-    let passed = input_valid
-        && root_previous.pass
-        && root_anchor.pass
-        && drift_previous.pass
-        && drift_anchor.pass
-        && supported_regressions.is_empty();
-
-    GateReport {
-        root_previous,
-        root_anchor,
-        drift_previous,
-        drift_anchor,
-        coverage_changes,
-        supported_regressions,
-        violations,
-        passed,
-    }
+        },
+    )
 }
 
 fn index<'a>(

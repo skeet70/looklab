@@ -3,7 +3,7 @@
 
 use crate::{
     idb,
-    webauthn::{Session, SessionRole, SessionTier, StatusToken},
+    webauthn::{Session, SessionRole, SessionTier, SignInError},
 };
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
@@ -22,6 +22,8 @@ pub struct SessionContext {
     /// False until the stored token has been checked, or an explicit sign-in or
     /// sign-out supersedes that check.
     pub ready: RwSignal<bool>,
+    /// Why a stored sign-in could not be restored, when it is worth showing.
+    pub notice: RwSignal<Option<String>>,
     generation: RwSignal<u64>,
     waiters: StoredValue<Vec<js_sys::Function>, LocalStorage>,
 }
@@ -31,6 +33,7 @@ pub fn provide_session() -> SessionContext {
         state: RwSignal::new(SessionState::SignedOut),
         dialog_open: RwSignal::new(false),
         ready: RwSignal::new(false),
+        notice: RwSignal::new(None),
         generation: RwSignal::new(0),
         waiters: StoredValue::new_local(Vec::new()),
     };
@@ -45,18 +48,34 @@ pub fn provide_session() -> SessionContext {
             });
         }
     });
+    leptos::task::spawn_local(idb::remove_legacy_status_token());
     let generation = context.generation.get_untracked();
     leptos::task::spawn_local(async move {
-        let token = idb::get(idb::StorageKey::STATUS_TOKEN)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|token| StatusToken::try_from(token).ok());
-        if let Some(token) = token
-            && let Ok(session) = crate::webauthn::restore_session(&token).await
-            && context.generation.get_untracked() == generation
+        let stored_text = idb::get(idb::StorageKey::SESSION).await.ok().flatten();
+        let stored = stored_text
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Session>(text).ok());
+        if let Some(stored) = stored
+            && !stored.expired()
         {
-            context.state.set(SessionState::SignedIn(session));
+            match crate::webauthn::restore_session().await {
+                Ok(session) if context.generation.get_untracked() == generation => {
+                    let serialized = serde_json::to_string(&session).unwrap_or_default();
+                    let expected = stored_text.as_deref().unwrap_or_default();
+                    if idb::replace_if_matches(idb::StorageKey::SESSION, expected, &serialized)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        context.state.set(SessionState::SignedIn(session));
+                    }
+                }
+                Err(error @ SignInError::ClockSkew)
+                    if context.generation.get_untracked() == generation =>
+                {
+                    context.notice.set(Some(error.to_string()));
+                }
+                _ => {}
+            }
         }
         context.ready.set(true);
     });
@@ -71,27 +90,10 @@ impl SessionContext {
     pub fn can_review(self) -> bool {
         matches!(self.state.get(), SessionState::SignedIn(session) if session.tier == SessionTier::Seeder || session.roles.iter().any(|role| matches!(role, SessionRole::Moderator | SessionRole::Admin)))
     }
-    pub async fn set_signed_in(self, session: Session) -> Result<(), String> {
+    /// Adopts a session that sign-in already stored with its key.
+    pub fn adopt_signed_in(self, session: Session) {
         self.supersede_restore();
-        idb::put(idb::StorageKey::STATUS_TOKEN, session.status_token.as_str()).await?;
         self.apply_signed_in(session);
-        Ok(())
-    }
-
-    pub async fn set_status_link(self, session: Session) -> Result<(), String> {
-        if matches!(self.state.get_untracked(), SessionState::SignedIn(existing) if existing.status_token == session.status_token)
-        {
-            return self.set_signed_in(session).await;
-        }
-        self.supersede_restore();
-        idb::put_and_remove_atomically(
-            idb::StorageKey::STATUS_TOKEN,
-            session.status_token.as_str(),
-            idb::StorageKey::CREDENTIAL,
-        )
-        .await?;
-        self.apply_signed_in(session);
-        Ok(())
     }
 
     fn supersede_restore(self) {
@@ -100,19 +102,46 @@ impl SessionContext {
     }
 
     fn apply_signed_in(self, session: Session) {
-        crate::data::close_moderation_session();
         self.state.set(SessionState::SignedIn(session));
         self.dialog_open.set(false);
     }
 
     pub async fn sign_out(self) -> Result<(), String> {
+        self.end_session(false).await
+    }
+
+    pub async fn sign_out_everywhere(self) -> Result<(), String> {
+        self.end_session(true).await
+    }
+
+    async fn end_session(self, everywhere: bool) -> Result<(), String> {
         self.supersede_restore();
-        crate::data::close_moderation_session();
-        idb::remove(idb::StorageKey::STATUS_TOKEN).await?;
-        idb::remove(idb::StorageKey::SESSION).await?;
-        idb::remove(idb::StorageKey::CREDENTIAL).await?;
+        let (stored, pair) = idb::session_bundle().await?;
+        let revoked = match (stored.as_deref(), pair.as_ref()) {
+            (Some(stored), Some(pair)) => {
+                if everywhere {
+                    crate::webauthn::sign_out_everywhere(stored, pair).await
+                } else {
+                    crate::webauthn::revoke_session(stored, pair).await
+                }
+            }
+            (None, _) if everywhere => Err(SignInError::MissingCredential),
+            (None, _) => Ok(()),
+            (Some(_), None) => Err(SignInError::Storage),
+        };
+        if everywhere && let Err(error) = &revoked {
+            return Err(error.to_string());
+        }
+        idb::remove_session_if_matches(stored.as_deref()).await?;
         self.state.set(SessionState::SignedOut);
-        Ok(())
+        match revoked {
+            Ok(()) => Ok(()),
+            Err(SignInError::ClockSkew) => Err(
+                "This browser is signed out, but looklab could not end the session. Set the device clock to automatic, then sign in and use Sign out everywhere."
+                    .to_owned(),
+            ),
+            Err(_) => Ok(()),
+        }
     }
 
     pub async fn require_profile(self) -> Option<Session> {

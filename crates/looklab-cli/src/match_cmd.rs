@@ -135,8 +135,6 @@ pub struct MatchArgs {
     /// Assessment pin, `subject=<report:hex|eligibility:hex>`; repeatable.
     #[arg(long = "report")]
     pub reports: Vec<String>,
-    #[arg(long, default_value_t = 0x5eed_1234)]
-    pub seed: u64,
     /// Write the settings card text.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -261,19 +259,18 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
     }
     let requested_points = looklab_model::probes::v1().probes.len();
     let uncertainty = document.uncertainty.restrict_to(&probe_indices)?;
+    let function = document.target()?;
     let target = prepared_target(
         &probes,
         &document,
+        &function,
         &uncertainty,
         TargetAppearance::Rendered(OutputPin::from_document(&document)?),
         emphasis,
         selection.as_ref().map(|context| context.mode),
         requested_points,
     )?;
-    let options = MatchOptions {
-        seed: args.seed,
-        ..MatchOptions::default()
-    };
+    let options = MatchOptions::default();
     let outcome = if domains.is_empty() {
         optimize(&models, &target, &plan, &options)?
     } else {
@@ -319,6 +316,7 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
         .map(looklab_match::base_label);
     card.destination_scope =
         looklab_match::destination_scope(selection.as_ref().map(|context| context.mode), &[]);
+    card.equivalent = looklab_match::equivalent_settings(&plan, &outcome);
     print!("{}", card.render_text());
     match &selection {
         Some(context) => println!(
@@ -361,7 +359,7 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
         probe_set: document.file.probe_set,
         optimizer: looklab_match::OPTIMIZER_VERSION.to_string(),
         emphasis,
-        seed: args.seed,
+        seed: looklab_match::PERMALINK_SEED,
         sources: PermalinkSources {
             target_look: Some(relative_source(&args.look, base_dir)),
             base_look: winner
@@ -386,6 +384,7 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
         },
         calibration: Calibration::default(),
         selection,
+        recipe: None,
         metric: ScoringMetric::RenderedPostClipV1,
         output: Some(target.output_context(&winner.model, &best.settings)?),
     };
@@ -440,9 +439,11 @@ fn pinned_realization_version(args: &MatchArgs) -> Result<u32> {
     Ok(version)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepared_target<'a>(
     probes: &'a looklab_model::ProbeSet,
     document: &'a LookDocument,
+    function: &'a looklab_model::Target<'a>,
     uncertainty: &'a looklab_model::file::UncertaintyData,
     appearance: TargetAppearance,
     emphasis: Emphasis,
@@ -451,7 +452,7 @@ fn prepared_target<'a>(
 ) -> Result<PreparedTarget<'a>> {
     let spec = TargetSpec {
         probes,
-        function: &document.look,
+        function,
         uncertainty: Some(uncertainty),
         appearance,
         emphasis,
@@ -698,7 +699,8 @@ fn load_match_inputs(
                 (None, None)
             };
             let model = MatchModel::new(
-                base_document.look.clone(),
+                &schema,
+                base_layers(&base_document)?,
                 crm,
                 transform,
                 covariance,
@@ -780,7 +782,8 @@ fn load_match_inputs(
     };
     let realization_version = pinned_realization_version(args)?;
     let mut model = MatchModel::new(
-        base_document.look.clone(),
+        &schema,
+        base_layers(&base_document)?,
         crm,
         transform,
         covariance,
@@ -1021,7 +1024,8 @@ fn load_camera_bundle(
             ),
         };
         let mut model = MatchModel::new(
-            base_document.look.clone(),
+            &schema,
+            base_layers(&base_document)?,
             crm,
             transform,
             covariance,
@@ -1225,12 +1229,12 @@ fn read_verified(dir: &Path, manifest: &VersionManifest, name: &ArtifactName) ->
     Ok(bytes)
 }
 
-#[derive(serde::Serialize)]
-struct Replay<'a> {
-    permalink: &'a str,
-    seed: u64,
+/// `updated.result.json`. A record keeps the optimizer identity inside its `permalink`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VerificationRecord {
+    permalink: String,
     sim: String,
-    settings: &'a Settings,
+    settings: Settings,
     predicted_median_delta_e: f64,
     predicted_p95_delta_e: f64,
     first_measured_median: f64,
@@ -1251,16 +1255,8 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
     } else {
         println!("selection: legacy unassessed");
     }
-    let expected_optimizer = if permalink.metric.is_legacy() {
-        looklab_match::PRE_CLIP_OPTIMIZER_VERSION
-    } else {
-        looklab_match::OPTIMIZER_VERSION
-    };
-    if permalink.optimizer != expected_optimizer {
-        bail!(
-            "permalink optimizer {:?} is not supported by {expected_optimizer}",
-            permalink.optimizer
-        );
+    if permalink.recipe.is_some() {
+        bail!("a pinned recipe link records its settings; verify a match link instead");
     }
     let emphasis = permalink.emphasis;
     let look_path = resolve_source(
@@ -1334,10 +1330,7 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
     if let Some(context) = &permalink.output {
         looklab_match::validate_observed_encoding(&observed, context.camera.encoding)?;
     }
-    let options = MatchOptions {
-        seed: permalink.seed,
-        ..MatchOptions::default()
-    };
+    let options = MatchOptions::default();
     let sim_keys: Vec<looklab_schema::SimKey> = context
         .sims
         .iter()
@@ -1363,9 +1356,11 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
     let (first_probes, first_indices) = qualification::probes(&domains)?;
     let requested_points = looklab_model::probes::v1().probes.len();
     let first_uncertainty = document.uncertainty.restrict_to(&first_indices)?;
+    let function = document.target()?;
     let first_target = prepared_target(
         &first_probes,
         &document,
+        &function,
         &first_uncertainty,
         target_appearance(&permalink, &document)?,
         emphasis,
@@ -1434,6 +1429,7 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
     let second_target = prepared_target(
         &second_probes,
         &document,
+        &function,
         &second_uncertainty,
         target_appearance(&permalink, &document)?,
         emphasis,
@@ -1476,6 +1472,7 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
         .and_then(|definition| definition.declared_base.as_ref())
         .map(looklab_match::base_label);
     card.destination_scope = looklab_match::destination_scope(next_mode, &[]);
+    card.equivalent = looklab_match::equivalent_settings(&plan, &second_outcome);
 
     let crm_out = args
         .out_crm
@@ -1534,6 +1531,7 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
         selection.mode = mode;
     }
     if next.metric.is_rendered() {
+        next.optimizer = looklab_match::OPTIMIZER_VERSION.to_string();
         next.output = Some(second_target.output_context(card_model, &second.settings)?);
     }
     let downgraded = permalink
@@ -1543,16 +1541,15 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
         && next_mode == Some(SelectionMode::Experimental);
     let canonical = next.canonical();
     crate::write(&permalink_out, canonical.as_bytes())?;
-    let replay = Replay {
-        permalink: &canonical,
-        seed: next.seed,
+    let record = VerificationRecord {
+        permalink: canonical.clone(),
         sim: second.sim.to_string(),
-        settings: &second.settings,
+        settings: second.settings.clone(),
         predicted_median_delta_e: second.median_delta_e,
         predicted_p95_delta_e: second.p95_delta_e,
         first_measured_median: first_measured.median,
     };
-    let replay_bytes = serde_json::to_vec_pretty(&replay)?;
+    let replay_bytes = serde_json::to_vec_pretty(&record)?;
     crate::write(&result_out, &replay_bytes)?;
 
     println!(
@@ -1959,7 +1956,8 @@ fn load_bundle_context(
             None => LEGACY_REPLAY_OUTPUT,
         };
         let model = MatchModel::new(
-            base_document.look.clone(),
+            &schema,
+            base_layers(&base_document)?,
             crm,
             transform,
             covariance,
@@ -2183,7 +2181,8 @@ fn load_single_context(
         None => LEGACY_REPLAY_OUTPUT,
     };
     let mut model = MatchModel::new(
-        base_document.look.clone(),
+        &schema,
+        base_layers(&base_document)?,
         crm,
         transform,
         covariance,
@@ -2256,6 +2255,16 @@ fn decode_schema(bytes: &[u8], path: &Path) -> Result<ControlSchema> {
 fn load_crm(path: &Path) -> Result<ControlResponseModel> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     decode_crm_bytes(&bytes, path)
+}
+
+fn base_layers(document: &LookDocument) -> Result<looklab_model::Look> {
+    document.layers.clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "base Look {} {} has no layers",
+            document.file.look.slug.as_str(),
+            document.file.look.version.as_str()
+        )
+    })
 }
 
 fn decode_crm_bytes(bytes: &[u8], path: &Path) -> Result<ControlResponseModel> {
@@ -2391,9 +2400,60 @@ fn same_file(output: &Path, source: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_pinned_source, ensure_output_is_not_a_pinned_crm};
+    use super::{VerificationRecord, check_pinned_source, ensure_output_is_not_a_pinned_crm};
     use looklab_publish::ArtifactHash;
     use std::path::Path;
+
+    #[test]
+    fn a_verification_record_from_the_superseded_search_still_loads() {
+        let pin =
+            looklab_match::OutputPin::new(looklab_schema::OutputEncoding::Srgb, 0.03).expect("pin");
+        let link = looklab_match::Permalink {
+            target_slug: "target".to_owned(),
+            target_version: "1.0.0".to_owned(),
+            base_slug: "base".to_owned(),
+            base_version: "1.0.0".to_owned(),
+            body: "fujifilm/x-t5".to_owned(),
+            epoch: 1,
+            sim: "classic_chrome".to_owned(),
+            crm_version: 1,
+            input_transform_version: 1,
+            realization_params_version: 1,
+            epoch_map_version: 0,
+            probe_set: looklab_model::ProbeSetVersion::V1,
+            optimizer: looklab_match::SUPERSEDED_OPTIMIZER_VERSION.to_owned(),
+            metric: looklab_match::ScoringMetric::RenderedPostClipV1,
+            output: Some(looklab_match::OutputContext {
+                target: pin,
+                camera: pin,
+            }),
+            emphasis: looklab_match::Emphasis::Balanced,
+            seed: 7,
+            sources: looklab_match::PermalinkSources::default(),
+            calibration: looklab_match::Calibration::default(),
+            selection: None,
+            recipe: None,
+        }
+        .canonical();
+        let text = serde_json::json!({
+            "permalink": link,
+            "seed": 7,
+            "sim": "classic_chrome",
+            "settings": {"highlight_tone": {"step": 2}},
+            "predicted_median_delta_e": 0.4,
+            "predicted_p95_delta_e": 1.1,
+            "first_measured_median": 0.9,
+        })
+        .to_string();
+        let record: VerificationRecord = serde_json::from_str(&text).expect("record");
+        let permalink = looklab_match::Permalink::parse(&record.permalink).expect("permalink");
+        assert_eq!(
+            permalink.optimizer,
+            looklab_match::SUPERSEDED_OPTIMIZER_VERSION
+        );
+        assert_eq!(permalink.canonical(), record.permalink);
+        assert_eq!(record.settings.iter().count(), 1);
+    }
 
     #[test]
     fn output_crm_cannot_alias_any_pinned_model() {

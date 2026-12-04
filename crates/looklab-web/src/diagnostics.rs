@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use looklab_color::Xyz;
 use looklab_color::ucs::Ucs;
-use looklab_model::{LayerValues, Look, LookDocument, LookInput, Probe, ProbeId, ProbeSet};
+use looklab_model::{
+    CompositionError, LayerValues, Look, LookDocument, LookInput, Probe, ProbeId, ProbeSet, Target,
+};
 use looklab_report::compare::{Covariance3, LookFunction, Support};
 
 /// `σ_ΔE` above which a probe is unsupported (docs/02 §5).
@@ -13,18 +15,23 @@ pub const SUPPORT_SIGMA: f64 = 1.5;
 
 pub struct DocumentLook<'a> {
     document: &'a LookDocument,
+    target: Target<'a>,
     index: HashMap<ProbeId, usize>,
 }
 
 impl<'a> DocumentLook<'a> {
-    pub fn new(document: &'a LookDocument, probes: &ProbeSet) -> Self {
+    pub fn new(document: &'a LookDocument, probes: &ProbeSet) -> Result<Self, CompositionError> {
         let index = probes
             .probes
             .iter()
             .enumerate()
             .map(|(position, probe)| (probe.id.clone(), position))
             .collect();
-        Self { document, index }
+        Ok(Self {
+            document,
+            target: document.target()?,
+            index,
+        })
     }
 
     fn probe_position(&self, probe: &Probe) -> Option<usize> {
@@ -34,7 +41,7 @@ impl<'a> DocumentLook<'a> {
 
 impl LookFunction for DocumentLook<'_> {
     fn predict(&self, xyz: Xyz) -> Ucs {
-        self.document.look.eval(xyz)
+        self.target.eval(xyz)
     }
 
     fn covariance(&self, probe: &Probe) -> Option<Covariance3> {
@@ -89,11 +96,11 @@ impl LookFunction for DocumentLook<'_> {
     }
 
     fn layer_values(&self, input: &LookInput) -> Option<LayerValues> {
-        Some(self.document.look.layer_values(input))
+        self.target.layers().map(|look| look.layer_values(input))
     }
 
     fn look(&self) -> Option<&Look> {
-        Some(&self.document.look)
+        self.target.layers()
     }
 }
 

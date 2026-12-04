@@ -96,6 +96,8 @@ struct FileConfig {
     registration_ttl_seconds: u64,
     body_timeout_seconds: u64,
     blob_retention_days: u32,
+    session_idle_days: u64,
+    session_absolute_days: u64,
     /// Browser origins allowed to call the API.
     cors_origins: Vec<String>,
     site: SiteConfig,
@@ -157,6 +159,8 @@ impl Default for FileConfig {
             registration_ttl_seconds: 0,
             body_timeout_seconds: 30,
             blob_retention_days: 30,
+            session_idle_days: 30,
+            session_absolute_days: 365,
             cors_origins: Vec::new(),
             site: SiteConfig::default(),
             pow: PowConfig::default(),
@@ -180,6 +184,10 @@ pub struct Config {
     pub registration_ttl: Duration,
     pub body_timeout: Duration,
     pub blob_retention_days: u32,
+    /// How long a session may go unused, in seconds.
+    pub session_idle: i64,
+    /// How long a session may live in total, in seconds.
+    pub session_absolute: i64,
     pub cors_origins: Vec<CorsOrigin>,
     pub site: SiteConfig,
     pub pow: PowConfig,
@@ -266,6 +274,12 @@ impl Config {
         if let Some(value) = env("LOOKLAB_BLOB_RETENTION_DAYS") {
             self.blob_retention_days = parse_value("LOOKLAB_BLOB_RETENTION_DAYS", &value)?;
         }
+        if let Some(value) = env("LOOKLAB_SESSION_IDLE_DAYS") {
+            self.session_idle = seconds("LOOKLAB_SESSION_IDLE_DAYS", &value)?;
+        }
+        if let Some(value) = env("LOOKLAB_SESSION_ABSOLUTE_DAYS") {
+            self.session_absolute = seconds("LOOKLAB_SESSION_ABSOLUTE_DAYS", &value)?;
+        }
         if let Some(value) = env("LOOKLAB_SITE_DIST") {
             self.site.dist_dir = Some(PathBuf::from(value));
         }
@@ -323,6 +337,18 @@ impl Config {
             return Err(ConfigError::Range {
                 name: "registration_ttl_seconds",
                 value: self.registration_ttl.as_secs().to_string(),
+            });
+        }
+        if self.session_idle < 86_400 {
+            return Err(ConfigError::Range {
+                name: "session_idle_days",
+                value: self.session_idle.to_string(),
+            });
+        }
+        if self.session_absolute < self.session_idle {
+            return Err(ConfigError::Range {
+                name: "session_absolute_days",
+                value: self.session_absolute.to_string(),
             });
         }
         if self.limits.max_body_bytes == 0 {
@@ -389,12 +415,26 @@ impl FileConfig {
             registration_ttl: Duration::from_secs(registration_ttl),
             body_timeout: Duration::from_secs(self.body_timeout_seconds),
             blob_retention_days: self.blob_retention_days,
+            session_idle: days(self.session_idle_days)?,
+            session_absolute: days(self.session_absolute_days)?,
             cors_origins: parse_cors_origins_list(&self.cors_origins)?,
             site: self.site,
             pow: self.pow,
             limits,
         })
     }
+}
+
+/// A day count from the environment, in seconds.
+fn seconds(name: &'static str, value: &str) -> Result<i64, ConfigError> {
+    days(parse_value(name, value)?)
+}
+
+fn days(days: u64) -> Result<i64, ConfigError> {
+    i64::try_from(days.saturating_mul(86_400)).map_err(|_| ConfigError::Range {
+        name: "session days",
+        value: days.to_string(),
+    })
 }
 
 fn env(name: &str) -> Option<String> {

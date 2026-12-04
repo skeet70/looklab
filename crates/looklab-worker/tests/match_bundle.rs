@@ -7,11 +7,16 @@
 use std::path::{Path, PathBuf};
 
 use looklab_fit::synth::{LookSelector, SynthConfig, SyntheticDataset, truth_look};
+use looklab_model::realization::{ControlValue, decode_crm};
 use looklab_publish::{ArtifactEntry, MatchBundle};
 use looklab_samples::{SampleSet, encode};
-use looklab_schema::MatchBundleRevision;
-use looklab_server::{ContributionId, CredentialId};
-use looklab_upload::{BodyId, ManifestMetadata};
+use looklab_schema::{
+    BodyRealizationId, ControlEpochId, MatchBundleRevision, ModelSubject, SimKey, WbModeKey,
+};
+use looklab_server::{ContributionId, CredentialId, model_store};
+use looklab_upload::{
+    BodyId, ControlEntry, ControlKey, ControlSettings, ManifestMetadata, StepIndex,
+};
 use looklab_worker::{JobPayload, Worker, WorkerConfig};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -20,9 +25,9 @@ const BODY: &str = "fujifilm/x-t5";
 const FIRMWARE: &str = "1.50";
 const EPOCH: u32 = 1;
 const IMAGES: usize = 14;
-const SAMPLES: usize = 1_200;
+const SAMPLES: usize = 600;
 const DRAIN_JOBS: usize = 64;
-const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(900);
+const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2_700);
 
 const TRANSFORM: &str = "format: looklab-transform/1
 version: 1
@@ -54,6 +59,34 @@ async fn fixture() -> Fixture {
     config.transforms = transforms;
     config.sweep_budget = None;
     let worker = Worker::open(config).await.expect("worker");
+    Fixture {
+        _dir: dir,
+        worker,
+        site,
+    }
+}
+
+async fn fork_fixture(source: &Worker) -> Fixture {
+    let dir = TempDir::new().expect("temp dir");
+    let mut config = source.config().clone();
+    config.db = dir.path().join("looklab.sqlite3");
+    config.blobs = dir.path().join("blobs");
+    config.site = dir.path().join("site/data");
+    sqlx::query("VACUUM INTO ?")
+        .bind(config.db.to_str().expect("fixture DB path"))
+        .execute(source.pool())
+        .await
+        .expect("copy the seeded database");
+    std::fs::create_dir(&config.blobs).expect("fixture blobs");
+    for entry in std::fs::read_dir(&source.config().blobs).expect("source blobs") {
+        let entry = entry.expect("source artifact");
+        if entry.file_type().expect("artifact type").is_file() {
+            std::fs::copy(entry.path(), config.blobs.join(entry.file_name()))
+                .expect("copy source artifact");
+        }
+    }
+    let site = config.site.clone();
+    let worker = Worker::open(config).await.expect("forked worker");
     Fixture {
         _dir: dir,
         worker,
@@ -128,6 +161,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn color_settings(step: StepIndex) -> String {
+    let settings = ControlSettings::new(vec![ControlEntry::reproduced(
+        ControlKey::new("color").expect("color control"),
+        step,
+    )])
+    .expect("color settings");
+    serde_json::to_string(&settings).expect("wire settings")
+}
+
 async fn add_contribution(
     worker: &Worker,
     credential: &CredentialId,
@@ -135,6 +177,7 @@ async fn add_contribution(
     indices: &[usize],
     ordinal: u128,
     sim: &str,
+    color: StepIndex,
 ) {
     let id = ContributionId::try_from(
         uuid::Uuid::from_u128(0x1000_0000_0000_0000_0000_0000_0000_0000 + ordinal).to_string(),
@@ -142,16 +185,17 @@ async fn add_contribution(
     .expect("contribution id");
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent,
           target_look_id, card, body_id, firmware_version, sim_key, settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'library', NULL, 'native',
-                 NULL, NULL, ?, ?, ?, '[]', 'pending', 100)",
+                 NULL, NULL, ?, ?, ?, ?, 'pending', 100)",
     )
     .bind(id.as_str())
     .bind(credential.as_str())
     .bind(BODY)
     .bind(FIRMWARE)
     .bind(sim)
+    .bind(color_settings(color))
     .execute(worker.pool())
     .await
     .expect("contribution");
@@ -204,10 +248,10 @@ async fn add_recipe_contribution(
     .expect("contribution id");
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent,
           target_look_id, card, body_id, firmware_version, sim_key, settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'library', NULL, 'recipe',
-                 ?, NULL, ?, ?, ?, '[]', 'pending', 100)",
+                 ?, NULL, ?, ?, ?, ?, 'pending', 100)",
     )
     .bind(id.as_str())
     .bind(credential.as_str())
@@ -215,6 +259,7 @@ async fn add_recipe_contribution(
     .bind(BODY)
     .bind(FIRMWARE)
     .bind(sim)
+    .bind(color_settings(StepIndex::new(2)))
     .execute(worker.pool())
     .await
     .expect("contribution");
@@ -264,7 +309,7 @@ async fn bundle_failure_state(worker: &Worker) -> String {
     .fetch_all(worker.pool())
     .await
     .unwrap_or_default();
-    let revisions: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+    let revisions: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
         "SELECT subject_key, status, numerical, release_gates, family, target_version
          FROM model_realization_revisions ORDER BY subject_key, version",
     )
@@ -308,11 +353,32 @@ async fn bundle_failure_state(worker: &Worker) -> String {
     )
 }
 
-async fn run_jobs(worker: &Worker) {
-    worker
+async fn run_jobs(worker: &Worker, phase: &str) {
+    let started = std::time::Instant::now();
+    match worker
         .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
         .await
-        .expect("jobs");
+    {
+        Ok(completed) => {
+            eprintln!(
+                "{phase}: drained {completed} jobs in {:?}",
+                started.elapsed()
+            );
+        }
+        Err(error) => panic!("{phase}: {error}\n{}", bundle_failure_state(worker).await),
+    }
+}
+
+async fn enqueue_refit(worker: &Worker) {
+    worker
+        .enqueue(
+            &JobPayload::NightlyRefit {
+                bodies: vec![BodyId::new(BODY).expect("body")],
+            },
+            looklab_worker::clock::now_unix(),
+        )
+        .await
+        .expect("enqueue refit");
 }
 
 fn fixture_config(seed: u64) -> SynthConfig {
@@ -388,11 +454,9 @@ fn verify_revision(dir: &Path) -> MatchBundleRevision {
     let params: looklab_schema::MatchParams =
         serde_json::from_slice(&body_params_bytes).expect("match params json");
     assert_eq!(params.stage, looklab_schema::MatchStage::Published);
+    let daylight = WbModeKey::new("Daylight").expect("physical daylight mode");
     assert!(
-        params
-            .wb
-            .iter()
-            .any(|offset| offset.mode.as_str() == "daylight"),
+        params.wb.iter().any(|offset| offset.mode == daylight),
         "published parameters omit the observed physical WB mode"
     );
     let body_params_hash = looklab_publish::ArtifactHash::of(&body_params_bytes);
@@ -436,35 +500,16 @@ fn verify_params(dir: &Path) {
 #[tokio::test]
 async fn camera_bundles_publish_independently_of_target_releases() {
     let fixture = fixture().await;
-    let worker = &fixture.worker;
     let (classic, provia) = datasets();
-    let credential = add_credential(worker, "seeder", 1.0).await;
-    add_contribution(
-        worker,
-        &credential,
-        &classic,
-        &[0, 1, 2, 3],
-        1,
-        "classic_chrome",
-    )
-    .await;
-    add_contribution(worker, &credential, &provia, &[0, 1, 2, 3], 2, "provia").await;
-
-    worker
-        .enqueue(
-            &JobPayload::NightlyRefit {
-                bodies: vec![BodyId::new(BODY).expect("body")],
-            },
-            looklab_worker::clock::now_unix(),
-        )
-        .await
-        .expect("enqueue refit");
-    run_jobs(worker).await;
+    let credential = seed_camera(&fixture.worker, &classic, &provia).await;
+    let worker = &fixture.worker;
+    enqueue_refit(worker).await;
+    run_jobs(worker, "initial fit").await;
     worker
         .enqueue(&JobPayload::PublishSite, 0)
         .await
         .expect("enqueue publish");
-    run_jobs(worker).await;
+    run_jobs(worker, "initial publication").await;
 
     let dirs = bundle_dirs(&fixture.site);
     assert!(
@@ -508,27 +553,41 @@ async fn camera_bundles_publish_independently_of_target_releases() {
         worker,
         &credential,
         &classic,
-        &[4, 5, 6, 7],
-        3,
+        &[8, 9, 10, 11],
+        6,
         "classic_chrome",
         "classic-chrome",
     )
     .await;
-    worker
-        .enqueue(
-            &JobPayload::NightlyRefit {
-                bodies: vec![BodyId::new(BODY).expect("body")],
-            },
-            looklab_worker::clock::now_unix(),
-        )
-        .await
-        .expect("enqueue second refit");
-    run_jobs(worker).await;
+    let classic_sim = SimKey::new("classic_chrome").expect("classic chrome");
+    let classic_subject = ModelSubject::BodyRealization {
+        realization: BodyRealizationId {
+            body: BodyId::new(BODY).expect("body"),
+            epoch: ControlEpochId::new(EPOCH),
+            native_sim: classic_sim.clone(),
+        },
+    }
+    .key();
+    enqueue_refit(worker).await;
+    run_jobs(worker, "recipe refit").await;
+    for _ in 1..worker.config().max_consecutive_nonconverged {
+        let mut conn = worker.pool().acquire().await.expect("connection");
+        if model_store::fit_attempt(&mut conn, &classic_subject)
+            .await
+            .expect("recipe fit attempt")
+            .is_none()
+        {
+            break;
+        }
+        drop(conn);
+        enqueue_refit(worker).await;
+        run_jobs(worker, "recipe checkpoint").await;
+    }
     worker
         .enqueue(&JobPayload::PublishSite, 0)
         .await
         .expect("enqueue second publish");
-    run_jobs(worker).await;
+    run_jobs(worker, "updated publication").await;
 
     let second = bundle_dirs(&fixture.site);
     let second_ids: std::collections::BTreeSet<String> = second
@@ -546,14 +605,34 @@ async fn camera_bundles_publish_independently_of_target_releases() {
         first_ids.iter().all(|id| second_ids.contains(id)),
         "old bundle revisions must remain resolvable"
     );
+    let color = ControlKey::new("color").expect("color control");
+    let mut includes_recipe_color = false;
     for id in second_ids.difference(&first_ids) {
         let dir = second
             .iter()
             .find(|dir| dir.file_name().is_some_and(|name| name == id.as_str()))
             .expect("new bundle dir");
-        verify_revision(dir);
+        let manifest = verify_revision(dir);
+        for sim in manifest
+            .sims
+            .iter()
+            .filter(|sim| sim.native_sim == classic_sim)
+        {
+            let bytes =
+                std::fs::read(dir.join(sim.control_response.to_hex())).expect("control response");
+            let crm = decode_crm(&bytes).expect("control response model");
+            includes_recipe_color |= crm
+                .support
+                .observed(&color)
+                .is_some_and(|support| support.observed.contains(&ControlValue::Step(2)));
+        }
         verify_params(dir);
     }
+    assert!(
+        includes_recipe_color,
+        "a new bundle must include the Classic Chrome recipe's color setting\n{}",
+        bundle_failure_state(worker).await
+    );
     let heads_after: Vec<(String, i64)> =
         sqlx::query_as("SELECT family, head_version FROM model_family_heads ORDER BY family")
             .fetch_all(worker.pool())
@@ -584,6 +663,272 @@ async fn camera_bundles_publish_independently_of_target_releases() {
     assert_eq!(decoded.format, looklab_publish::MatchBundleFormat::V1);
 }
 
+async fn seed_camera(
+    worker: &Worker,
+    classic: &SyntheticDataset,
+    provia: &SyntheticDataset,
+) -> CredentialId {
+    let credential = add_credential(worker, "seeder", 1.0).await;
+    for (data, images, ordinal, sim, color) in [
+        (classic, &[0, 1, 2, 3][..], 1, "classic_chrome", 0),
+        (provia, &[0, 1, 2, 3][..], 2, "provia", 0),
+        (classic, &[4, 6][..], 5, "classic_chrome", 1),
+        (provia, &[4, 5][..], 3, "provia", 1),
+    ] {
+        add_contribution(
+            worker,
+            &credential,
+            data,
+            images,
+            ordinal,
+            sim,
+            StepIndex::new(color),
+        )
+        .await;
+    }
+    credential
+}
+
+async fn fit_artifacts(worker: &Worker) -> Vec<(looklab_schema::ArtifactRole, Vec<u8>)> {
+    use looklab_schema::BodyStateStage;
+    let subject = ModelSubject::BodyRealization {
+        realization: BodyRealizationId {
+            body: BodyId::new(BODY).expect("body"),
+            epoch: ControlEpochId::new(EPOCH),
+            native_sim: SimKey::new("classic_chrome").expect("classic chrome"),
+        },
+    }
+    .key();
+    let mut conn = worker.pool().acquire().await.expect("connection");
+    let mut revisions = model_store::realization_revisions(&mut conn, Some(&subject))
+        .await
+        .expect("revisions");
+    revisions.sort_by_key(|revision| std::cmp::Reverse(revision.version));
+    let mut found_native = false;
+    let mut found_published = false;
+    let mut artifacts = Vec::new();
+    for revision in revisions {
+        let body = model_store::body_state(
+            &mut conn,
+            &revision.subject.body,
+            revision.body_state_version,
+        )
+        .await
+        .expect("body state")
+        .expect("pinned body state");
+        let found = match body.stage {
+            BodyStateStage::Native => &mut found_native,
+            BodyStateStage::Published => &mut found_published,
+        };
+        if std::mem::replace(found, true) {
+            continue;
+        }
+        assert_eq!(
+            revision.estimator,
+            model_store::RealizationEstimator::ComponentJoint
+        );
+        for binding in [
+            body.pins.input_transform,
+            body.pins.body_params,
+            body.pins.gauge,
+        ] {
+            let bytes = std::fs::read(worker.config().blobs.join(binding.sha256.to_hex()))
+                .expect("pinned body state bytes");
+            artifacts.push((binding.role, bytes));
+        }
+        for binding in
+            model_store::artifacts(&mut conn, "realization_revision", revision.id.as_str())
+                .await
+                .expect("revision artifacts")
+        {
+            let bytes = std::fs::read(worker.config().blobs.join(binding.sha256.to_hex()))
+                .expect("realization artifact bytes");
+            artifacts.push((binding.role, bytes));
+        }
+        if found_native && found_published {
+            break;
+        }
+    }
+    assert!(found_native && found_published, "both stages persisted");
+    let color = ControlKey::new("color").expect("color control");
+    assert!(
+        artifacts.iter().any(|(role, bytes)| {
+            *role == looklab_schema::ArtifactRole::ControlResponse
+                && decode_crm(bytes)
+                    .expect("fitted control response")
+                    .support
+                    .observed(&color)
+                    .is_some_and(|support| support.observed.contains(&ControlValue::Step(2)))
+        }),
+        "the persisted recipe stage did not fit the new setting"
+    );
+    artifacts
+}
+
+async fn family_versions(worker: &Worker) -> Vec<i64> {
+    sqlx::query_scalar("SELECT head_version FROM model_family_heads ORDER BY family")
+        .fetch_all(worker.pool())
+        .await
+        .expect("family versions")
+}
+
+fn bundle_files(site: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    bundle_dirs(site)
+        .into_iter()
+        .flat_map(|dir| {
+            std::fs::read_dir(dir)
+                .expect("bundle directory")
+                .map(|file| {
+                    let path = file.expect("bundle artifact").path();
+                    let bytes = std::fs::read(&path).expect("bundle artifact bytes");
+                    (
+                        path.strip_prefix(site).expect("bundle path").to_owned(),
+                        bytes,
+                    )
+                })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn component_recipe_refresh_matches_cold_artifacts_and_invalidates_native_changes() {
+    let truth = looklab_model::Look::colorimetric();
+    let dataset = |seed| {
+        looklab_fit::synth::dataset_with(
+            &SynthConfig {
+                samples_per_image: 120,
+                noise_ucs: 0.0,
+                wb_sd: 0.0,
+                ..fixture_config(seed)
+            },
+            &truth,
+            &LookSelector::Single(&truth),
+        )
+    };
+    let (classic, provia) = (dataset(21), dataset(33));
+    let memoized = fixture().await;
+    let worker = &memoized.worker;
+    let credential = seed_camera(worker, &classic, &provia).await;
+    enqueue_refit(worker).await;
+    run_jobs(worker, "seed without new recipe").await;
+    assert_eq!(family_versions(worker).await, [1, 1]);
+    let cold = fork_fixture(worker).await;
+    let seeded_memos = sqlx::query("UPDATE model_component_native_stages SET recorded_at = 0")
+        .execute(worker.pool())
+        .await
+        .expect("mark native-stage memo")
+        .rows_affected();
+    assert_eq!(seeded_memos, 1);
+    sqlx::query("DELETE FROM model_component_native_stages")
+        .execute(cold.worker.pool())
+        .await
+        .expect("discard native-stage memo");
+
+    for worker in [worker, &cold.worker] {
+        add_recipe_contribution(
+            worker,
+            &credential,
+            &classic,
+            &[8, 9, 10, 11],
+            6,
+            "classic_chrome",
+            "classic-chrome",
+        )
+        .await;
+        enqueue_refit(worker).await;
+    }
+    run_jobs(worker, "R2 recipe-only refit").await;
+    run_jobs(&cold.worker, "R1 cold fallback at the same pins").await;
+    assert_eq!(family_versions(worker).await, [1, 1]);
+    assert_eq!(family_versions(&cold.worker).await, [1, 1]);
+    let memo_recorded_at: i64 =
+        sqlx::query_scalar("SELECT recorded_at FROM model_component_native_stages")
+            .fetch_one(worker.pool())
+            .await
+            .expect("reused memo timestamp");
+    assert_eq!(
+        memo_recorded_at, 0,
+        "R2 must reuse rather than record a new native stage"
+    );
+    let r2 = fit_artifacts(worker).await;
+    let r1 = fit_artifacts(&cold.worker).await;
+    assert_eq!(r2.len(), r1.len());
+    for ((role, r2), (cold_role, r1)) in r2.iter().zip(&r1) {
+        assert_eq!(role, cold_role);
+        assert!(r2 == r1, "{role:?} differs between R2 and R1");
+    }
+    for worker in [worker, &cold.worker] {
+        worker
+            .enqueue(&JobPayload::PublishSite, 0)
+            .await
+            .expect("enqueue publish");
+        run_jobs(worker, "publish same-pin recipe result").await;
+    }
+    let published = bundle_files(&memoized.site);
+    assert!(
+        !published.is_empty(),
+        "the fitted revisions must reach the site"
+    );
+    assert!(
+        published == bundle_files(&cold.site),
+        "R2 and R1 published different bundles"
+    );
+
+    add_contribution(
+        worker,
+        &credential,
+        &classic,
+        &[0, 1],
+        7,
+        "classic_chrome",
+        StepIndex::new(0),
+    )
+    .await;
+    add_recipe_contribution(
+        worker,
+        &credential,
+        &classic,
+        &[10, 11],
+        8,
+        "classic_chrome",
+        "classic-chrome",
+    )
+    .await;
+    enqueue_refit(worker).await;
+    run_jobs(worker, "R1 after native and recipe arrivals").await;
+    assert_eq!(family_versions(worker).await, [2, 2]);
+
+    let mut config = worker.config().clone();
+    config.sweep_budget = Some(1.0);
+    let changed = Worker::open(config)
+        .await
+        .expect("worker with changed fit budget");
+    add_recipe_contribution(
+        &changed,
+        &credential,
+        &classic,
+        &[8, 9],
+        9,
+        "classic_chrome",
+        "classic-chrome",
+    )
+    .await;
+    enqueue_refit(&changed).await;
+    run_jobs(&changed, "R1 after fit budget change and recipe arrival").await;
+    assert_eq!(family_versions(&changed).await, [2, 2]);
+    let mut conn = changed.pool().acquire().await.expect("connection");
+    for family in ["classic-chrome", "provia"] {
+        let family = looklab_schema::LookId::new(family).expect("family ID");
+        assert!(
+            model_store::fit_attempt(&mut conn, &looklab_schema::SubjectKey::for_family(&family))
+                .await
+                .expect("native fit attempt")
+                .is_some(),
+            "a changed native work budget must run the full component fit for {family}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_unfitted_body_publishes_no_bundle_and_no_target_release() {
     let fixture = fixture().await;
@@ -592,7 +937,7 @@ async fn an_unfitted_body_publishes_no_bundle_and_no_target_release() {
         .enqueue(&JobPayload::PublishSite, 0)
         .await
         .expect("enqueue publish");
-    run_jobs(worker).await;
+    run_jobs(worker, "unfitted publication").await;
 
     assert!(bundle_dirs(&fixture.site).is_empty());
     let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM look_versions")

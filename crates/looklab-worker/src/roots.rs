@@ -44,15 +44,16 @@ pub fn load(pool: &LookPool, scores: &crate::weights::ConsistencyScores) -> Resu
 }
 
 /// Root sessions and observations over the eligible realization pools.
-pub fn load_family(
-    pools: &[LookPool],
+pub fn load_family<'a>(
+    pools: impl IntoIterator<Item = &'a LookPool> + Clone,
     scores: &crate::weights::ConsistencyScores,
 ) -> Result<RootData> {
-    if pools.is_empty() {
+    let mut observations = pools.clone().into_iter().peekable();
+    if observations.peek().is_none() {
         return Ok(RootData::default());
     }
     let active =
-        crate::pool::EvidenceObservation::merge(pools.iter().map(|pool| &pool.observation))?
+        crate::pool::EvidenceObservation::merge(observations.map(|pool| &pool.observation))?
             .root_admissions;
     if active.is_empty() {
         return Ok(RootData::default());
@@ -74,7 +75,7 @@ pub fn load_family(
     let mut measured: BTreeMap<_, Vec<[f64; 3]>> = BTreeMap::new();
     let mut seen_pools = BTreeSet::new();
 
-    for pool in pools {
+    for pool in pools.clone() {
         if !seen_pools.insert((pool.body.clone(), pool.realization.clone())) {
             continue;
         }
@@ -82,8 +83,7 @@ pub fn load_family(
             if image.role != EvidenceRole::Native
                 || !image.is_eligible()
                 || image.contribution.intent != ContributionIntent::Native
-                || scores.effective(&image.image.id, image.outcome)
-                    == Some(crate::db::ImageOutcome::Quarantined)
+                || scores.excludes(image)
             {
                 continue;
             }
@@ -139,13 +139,10 @@ pub fn load_family(
         }
     }
     let supported: BTreeSet<Region> = pools
-        .iter()
+        .into_iter()
         .flat_map(|pool| pool.images.iter())
         .filter(|image| {
-            image.role == EvidenceRole::Native
-                && image.is_eligible()
-                && scores.effective(&image.image.id, image.outcome)
-                    != Some(crate::db::ImageOutcome::Quarantined)
+            image.role == EvidenceRole::Native && image.is_eligible() && !scores.excludes(image)
         })
         .flat_map(|image| {
             image

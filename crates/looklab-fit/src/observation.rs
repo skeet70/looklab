@@ -1,0 +1,1125 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! How one stored output enters the likelihood (docs/02 §4.1): a point observation, a
+//! quantization interval, or a channel censored at an encoding bound.
+//!
+//! A slab observation splits the residual frame into an interval direction `u`, `d` observed
+//! directions orthogonal to it and `2 − d` marginalized directions. Under the spherical
+//! Student-t noise model the observed directions have the `d`-variate marginal and `u` has the
+//! conditional `t_{ν+d}` with scale `s² = (νσ² + |r_O|²)/(ν + d)` (Kotz & Nadarajah,
+//! *Multivariate t Distributions*, 2004, §1.11), so the term is
+//! `((ν+d)/2)·ln(1 + |r_O|²/(νσ²)) + d·ln σ − ln P(a < T_{ν+d} < b)` with
+//! `a = (A − u·r)/s`, `b = (B − u·r)/s`.
+
+use looklab_color::{Mat3, Rgb, RgbSpace, Xyz};
+use looklab_model::solve::ucs_of_xyz;
+
+use crate::predict::{EvalOutput, Jac};
+use crate::student_t::StudentT;
+
+/// Largest quantization variance, as a fraction of the reference noise variance, at which a
+/// sample stays a point observation.
+pub(crate) const POINT_VARIANCE_FRACTION: f64 = 1e-3;
+
+/// Encoding bound a stored output channel sits at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) enum ChannelBound {
+    Floor,
+    Ceiling,
+}
+
+impl ChannelBound {
+    fn code(self) -> f64 {
+        match self {
+            Self::Floor => 0.0,
+            Self::Ceiling => 1.0,
+        }
+    }
+}
+
+/// Per-channel bound of a stored output. Prep stores the decoded code value, so a channel
+/// whose whole footprint sat at code 0 or 255 holds exactly `decode(0)` or `decode(1)`.
+pub(crate) fn channel_bounds(out: [f32; 3], space: RgbSpace) -> [Option<ChannelBound>; 3] {
+    let floor = space.decode(0.0) as f32;
+    let ceiling = space.decode(1.0) as f32;
+    out.map(|value| {
+        if value == floor {
+            Some(ChannelBound::Floor)
+        } else if value == ceiling {
+            Some(ChannelBound::Ceiling)
+        } else {
+            None
+        }
+    })
+}
+
+/// How a sample's stored output enters the likelihood.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) enum Observation {
+    Point,
+    Slab(Box<Slab>),
+}
+
+impl Observation {
+    /// Builds the observation of `out` (linear `space` RGB) at target `target`.
+    ///
+    /// `reference_k` places the bound directions; `reference_sigma` decides when a
+    /// quantization interval is wide enough to differ from a point.
+    pub(crate) fn of(
+        out: [f32; 3],
+        space: RgbSpace,
+        reference_k: f64,
+        reference_sigma: f64,
+    ) -> Self {
+        let bounds = channel_bounds(out, space);
+        let rgb = out.map(f64::from);
+        if bounds.iter().any(Option::is_some) {
+            return Slab::censored(rgb, bounds, space, reference_k)
+                .map_or(Self::Point, |slab| Self::Slab(Box::new(slab)));
+        }
+        Slab::interval(rgb, space, reference_sigma)
+            .map_or(Self::Point, |slab| Self::Slab(Box::new(slab)))
+    }
+
+    pub(crate) fn slab(&self) -> Option<&Slab> {
+        match self {
+            Self::Point => None,
+            Self::Slab(slab) => Some(slab),
+        }
+    }
+
+    /// At least one channel is censored at an encoding bound.
+    pub(crate) fn censored(&self) -> bool {
+        self.slab().is_some_and(|slab| slab.shift.is_some())
+    }
+}
+
+/// Interval observation along one residual direction.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Slab {
+    u: [f64; 3],
+    observed: [[f64; 3]; 2],
+    observed_dims: usize,
+    /// Interval ends along `u`, relative to the target; infinite for a censored side.
+    lower: f64,
+    upper: f64,
+    /// The finite end of a censored slab, which moves with the clip `k`.
+    shift: Option<BoundShift>,
+}
+
+/// The bound point of a censored sample: the stored output with every bound channel at the
+/// post-clip image `c(b; k)` of its encoding bound `b`.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct BoundShift {
+    rgb: [f64; 3],
+    bounds: [Option<ChannelBound>; 3],
+    space: RgbSpace,
+    target: [f64; 3],
+}
+
+/// Value and derivatives of a slab's lower end `A(k)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Endpoint {
+    pub value: f64,
+    pub first: f64,
+    pub second: f64,
+}
+
+impl Slab {
+    fn censored(
+        rgb: [f64; 3],
+        bounds: [Option<ChannelBound>; 3],
+        space: RgbSpace,
+        reference_k: f64,
+    ) -> Option<Self> {
+        let target = ucs_array(space.rgb_linear_to_xyz(Rgb::from_array(rgb)));
+        let shift = BoundShift {
+            rgb,
+            bounds,
+            space,
+            target,
+        };
+        if let [Some(bound), Some(second), Some(third)] = bounds
+            && bound == second
+            && bound == third
+        {
+            // The bound point is achromatic, where a′b′ has no derivative; the orthant's
+            // diagonal maps to the J′ axis.
+            let sign = match bound {
+                ChannelBound::Floor => -1.0,
+                ChannelBound::Ceiling => 1.0,
+            };
+            return Some(Slab {
+                u: [sign, 0.0, 0.0],
+                observed: [[0.0; 3]; 2],
+                observed_dims: 0,
+                lower: 0.0,
+                upper: f64::INFINITY,
+                shift: Some(shift),
+            });
+        }
+        let point = shift.bound_rgb(reference_k).0;
+        let (_, jacobian) =
+            looklab_model::look::ucs_xyz_jacobian(space.rgb_linear_to_xyz(Rgb::from_array(point)));
+        let to_xyz = space.to_xyz_matrix();
+        let mut direction = [0.0_f64; 3];
+        let mut censored: Vec<[f64; 3]> = Vec::new();
+        for (channel, bound) in bounds.iter().enumerate() {
+            let Some(bound) = bound else {
+                continue;
+            };
+            let along = unit(channel_direction(&jacobian, &to_xyz, channel))?;
+            let sign = match bound {
+                ChannelBound::Floor => -1.0,
+                ChannelBound::Ceiling => 1.0,
+            };
+            for axis in 0..3 {
+                direction[axis] += sign * along[axis];
+            }
+            censored.push(along);
+        }
+        let u = unit(direction)?;
+        let (observed, observed_dims) = match censored.as_slice() {
+            [_] => (complement(u), 2),
+            [first, second] => ([unit(cross(*first, *second))?, [0.0; 3]], 1),
+            _ => ([[0.0; 3]; 2], 0),
+        };
+        Some(Slab {
+            u,
+            observed,
+            observed_dims,
+            lower: 0.0,
+            upper: f64::INFINITY,
+            shift: Some(shift),
+        })
+    }
+}
+
+impl BoundShift {
+    /// The bound point's linear RGB and `d/dk` of it.
+    fn bound_rgb(&self, k: f64) -> ([f64; 3], [f64; 3]) {
+        let mut rgb = self.rgb;
+        let mut slope = [0.0_f64; 3];
+        for (channel, bound) in self.bounds.iter().enumerate() {
+            if let Some(bound) = bound {
+                let clip = looklab_model::clip::soft_clip_derivatives(bound.code(), k);
+                rgb[channel] = clip.value;
+                slope[channel] = clip.first_k;
+            }
+        }
+        (rgb, slope)
+    }
+}
+
+impl Slab {
+    /// The quantization slab of an interior sample, or `None` when its interval variance is at
+    /// most [`POINT_VARIANCE_FRACTION`] of `reference_sigma²`.
+    ///
+    /// Each channel's code interval is `[decode(e − ½/255), decode(e + ½/255)]` around its
+    /// encoded value `e`. The slab runs along the image of the box diagonal and spans the box's
+    /// extent there; the orthogonal directions are observed at the target.
+    fn interval(rgb: [f64; 3], space: RgbSpace, reference_sigma: f64) -> Option<Self> {
+        if rgb.iter().any(|value| *value <= 0.0 || *value >= 1.0) {
+            return None;
+        }
+        let (_, jacobian) =
+            looklab_model::look::ucs_xyz_jacobian(space.rgb_linear_to_xyz(Rgb::from_array(rgb)));
+        let to_xyz = space.to_xyz_matrix();
+        let mut steps = [[0.0_f64; 2]; 3];
+        let mut directions = [[0.0_f64; 3]; 3];
+        let mut diagonal = [0.0_f64; 3];
+        for channel in 0..3 {
+            let code = space.encode(rgb[channel]) * 255.0;
+            let low = space.decode(((code - 0.5) / 255.0).max(0.0));
+            let high = space.decode(((code + 0.5) / 255.0).min(1.0));
+            steps[channel] = [low - rgb[channel], high - rgb[channel]];
+            directions[channel] = channel_direction(&jacobian, &to_xyz, channel);
+            for axis in 0..3 {
+                diagonal[axis] += directions[channel][axis] * (high - low);
+            }
+        }
+        let u = if rgb[0] == rgb[1] && rgb[0] == rgb[2] {
+            // The sample is achromatic, where a′b′ has no derivative; the diagonal of its code
+            // box maps to the J′ axis.
+            [1.0, 0.0, 0.0]
+        } else {
+            unit(diagonal)?
+        };
+        let mut lower = 0.0;
+        let mut upper = 0.0;
+        for channel in 0..3 {
+            let along = along(u, directions[channel]);
+            let ends = [along * steps[channel][0], along * steps[channel][1]];
+            lower += ends[0].min(ends[1]);
+            upper += ends[0].max(ends[1]);
+        }
+        let width = upper - lower;
+        if !(width.is_finite()
+            && width * width / 12.0 > POINT_VARIANCE_FRACTION * reference_sigma * reference_sigma)
+        {
+            return None;
+        }
+        Some(Self {
+            u,
+            observed: complement(u),
+            observed_dims: 2,
+            lower,
+            upper,
+            shift: None,
+        })
+    }
+
+    pub(crate) fn direction(&self) -> [f64; 3] {
+        self.u
+    }
+
+    /// `A(k)` of a censored slab: the bound point's offset from the target along `u`.
+    pub(crate) fn endpoint(&self, k: f64) -> Option<Endpoint> {
+        let shift = self.shift.as_ref()?;
+        let (rgb, slope) = shift.bound_rgb(k);
+        let xyz = shift.space.rgb_linear_to_xyz(Rgb::from_array(rgb));
+        let value = ucs_array(xyz);
+        let (_, jacobian) = looklab_model::look::ucs_xyz_jacobian(xyz);
+        let second = looklab_model::look::ucs_xyz_second(xyz);
+        let direction = shift.space.to_xyz_matrix().mul_vec(slope);
+        let first = Mat3(jacobian).mul_vec(direction);
+        let mut curvature = [0.0_f64; 3];
+        for (slot, (a, b)) in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let weight = if a == b {
+                direction[a] * direction[b]
+            } else {
+                2.0 * direction[a] * direction[b]
+            };
+            for (channel, total) in curvature.iter_mut().enumerate() {
+                *total += weight * second[slot][channel];
+            }
+        }
+        Some(Endpoint {
+            value: along(self.u, sub(value, shift.target)),
+            first: along(self.u, first),
+            second: along(self.u, curvature),
+        })
+    }
+
+    fn scalars(&self, residual: [f64; 3]) -> (f64, f64, [f64; 3]) {
+        let along = dot(self.u, residual);
+        let mut observed = [0.0_f64; 3];
+        let mut squared = 0.0;
+        for basis in &self.observed[..self.observed_dims] {
+            let component = dot(*basis, residual);
+            squared += component * component;
+            for axis in 0..3 {
+                observed[axis] += component * basis[axis];
+            }
+        }
+        (along, squared, observed)
+    }
+
+    /// The scalars the σ update needs, for `residual` already shifted by [`Self::endpoint`].
+    pub(crate) fn sigma_sample(&self, weight: f64, residual: [f64; 3]) -> SlabSigma {
+        let (along, squared, _) = self.scalars(residual);
+        SlabSigma {
+            weight,
+            along,
+            squared,
+            lower: self.lower,
+            upper: self.upper,
+            observed_dims: self.observed_dims,
+        }
+    }
+
+    /// Value, residual gradient and exact residual Hessian at `residual`, already shifted by
+    /// [`Self::endpoint`].
+    pub(crate) fn term(&self, residual: [f64; 3], sigma: f64, nu: f64) -> SlabTerm {
+        let (along, squared, observed) = self.scalars(residual);
+        let core = Core::new(
+            along,
+            squared,
+            self.lower,
+            self.upper,
+            self.observed_dims,
+            sigma,
+            nu,
+        );
+        let u = self.u;
+        let mut gradient = [0.0_f64; 3];
+        let mut hessian = [[0.0_f64; 3]; 3];
+        for i in 0..3 {
+            gradient[i] = core.l_m * u[i] + 2.0 * core.l_q * observed[i];
+            for j in 0..3 {
+                hessian[i][j] = core.l_mm * u[i] * u[j]
+                    + 2.0 * core.l_mq * (u[i] * observed[j] + observed[i] * u[j])
+                    + 4.0 * core.l_qq * observed[i] * observed[j];
+            }
+        }
+        for basis in &self.observed[..self.observed_dims] {
+            for i in 0..3 {
+                for j in 0..3 {
+                    hessian[i][j] += 2.0 * core.l_q * basis[i] * basis[j];
+                }
+            }
+        }
+        SlabTerm {
+            value: core.value,
+            gradient,
+            hessian,
+        }
+    }
+
+    /// Orthonormal basis of the directions the term depends on: `u`, then the observed ones.
+    fn basis(&self) -> ([[f64; 3]; 3], usize) {
+        let mut basis = [[0.0_f64; 3]; 3];
+        basis[0] = self.u;
+        basis[1] = self.observed[0];
+        basis[2] = self.observed[1];
+        (basis, 1 + self.observed_dims)
+    }
+}
+
+/// [`Slab::term`] output; `value` includes the `ln σ` normalization.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlabTerm {
+    pub value: f64,
+    pub gradient: [f64; 3],
+    pub hessian: [[f64; 3]; 3],
+}
+
+/// A slab sample's contribution to the per-contributor σ update.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlabSigma {
+    weight: f64,
+    along: f64,
+    squared: f64,
+    lower: f64,
+    upper: f64,
+    observed_dims: usize,
+}
+
+impl SlabSigma {
+    /// Weighted `d(term)/d ln σ`.
+    pub(crate) fn d_log_sigma(&self, sigma: f64, nu: f64) -> f64 {
+        self.weight
+            * Core::new(
+                self.along,
+                self.squared,
+                self.lower,
+                self.upper,
+                self.observed_dims,
+                sigma,
+                nu,
+            )
+            .d_log_sigma
+    }
+}
+
+/// One sample's contribution to the per-contributor σ update.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SigmaSample {
+    Point { weight: f64, squared: f64 },
+    Slab(SlabSigma),
+}
+
+impl SigmaSample {
+    /// Weighted `d(term)/d ln σ` at `ln σ = log_sigma`.
+    pub(crate) fn d_log_sigma(&self, log_sigma: f64, nu: f64) -> f64 {
+        match self {
+            Self::Point { weight, squared } => {
+                let u = squared / (nu * libm::exp(2.0 * log_sigma));
+                weight * (3.0 - (nu + 3.0) * u / (1.0 + u))
+            }
+            Self::Slab(slab) => slab.d_log_sigma(libm::exp(log_sigma), nu),
+        }
+    }
+}
+
+/// The slab term as a function of `m = u·r` and `Q = |r_O|²`, with its derivatives.
+struct Core {
+    value: f64,
+    l_m: f64,
+    l_q: f64,
+    l_mm: f64,
+    l_mq: f64,
+    l_qq: f64,
+    d_log_sigma: f64,
+}
+
+impl Core {
+    fn new(
+        along: f64,
+        squared: f64,
+        lower: f64,
+        upper: f64,
+        observed_dims: usize,
+        sigma: f64,
+        nu: f64,
+    ) -> Self {
+        let d = observed_dims as f64;
+        let nup = nu + d;
+        let dist = StudentT::new(nup);
+        let variance = nu * sigma * sigma + squared;
+        let s = (variance / nup).sqrt();
+        let a = (lower - along) / s;
+        let b = (upper - along) / s;
+        let log_p = dist.log_interval(a, b);
+        let finite = lower.is_finite() && upper.is_finite();
+        // `ln(B − A) + ln c_{ν+d} + ½ ln((ν+d)/ν)` makes a vanishing interval the point term.
+        let normalization = if finite {
+            libm::log(upper - lower) + dist.log_norm() + 0.5 * libm::log(nup / nu)
+        } else {
+            0.0
+        };
+        let value = 0.5 * nup * libm::log1p(squared / (nu * sigma * sigma)) + d * libm::log(sigma)
+            - log_p
+            + normalization;
+        // `L = −ln P(a, b)`: `L_a = f(a)/P`, `L_b = −f(b)/P`.
+        let ratio = |t: f64| {
+            if t.is_finite() {
+                libm::exp(dist.log_density(t) - log_p)
+            } else {
+                0.0
+            }
+        };
+        let fa = ratio(a);
+        let fb = ratio(b);
+        let l_a = fa;
+        let l_b = -fb;
+        let l_aa = if a.is_finite() {
+            fa * dist.score(a) + fa * fa
+        } else {
+            0.0
+        };
+        let l_bb = if b.is_finite() {
+            -fb * dist.score(b) + fb * fb
+        } else {
+            0.0
+        };
+        let l_ab = -fa * fb;
+        // Endpoint-weighted sums; an infinite end contributes zero in the limit.
+        let times = |t: f64, value: f64| if t.is_finite() { t * value } else { 0.0 };
+        let a_la = times(a, l_a);
+        let b_lb = times(b, l_b);
+        let a_side = times(a, l_aa + l_ab);
+        let b_side = times(b, l_ab + l_bb);
+        let second_moment =
+            times(a, times(a, l_aa)) + 2.0 * times(a, times(b, l_ab)) + times(b, times(b, l_bb));
+        let l_s = -(a_la + b_lb) / s;
+        let l_ss = (2.0 * (a_la + b_lb) + second_moment) / (s * s);
+        let s_q = 1.0 / (2.0 * nup * s);
+        let s_sigma = nu * sigma / (nup * s);
+        let l_m = -(l_a + l_b) / s;
+        let l_q = 0.5 * nup / variance + l_s * s_q;
+        let l_mm = (l_aa + 2.0 * l_ab + l_bb) / (s * s);
+        let l_mq = s_q / (s * s) * (a_side + b_side + l_a + l_b);
+        let l_qq = -0.5 * nup / (variance * variance) + l_ss * s_q * s_q - l_s * s_q * s_q / s;
+        let n_sigma = -nup * squared / (sigma * variance) + d / sigma;
+        let d_log_sigma = sigma * (n_sigma + l_s * s_sigma);
+        Self {
+            value,
+            l_m,
+            l_q,
+            l_mm,
+            l_mq,
+            l_qq,
+            d_log_sigma,
+        }
+    }
+}
+
+/// A slab term recast in the row machinery's `α I + c·r rᵀ` form.
+///
+/// With a positive model `H⁺ = L Lᵀ` on the term's basis `B`, the row's residual becomes
+/// `ρ = L⁻¹ Bᵀ g` and its output map `W = Lᵀ Bᵀ`. Then `Jᵀ Wᵀ ρ = Jᵀ g`, `Jᵀ Wᵀ W J = Jᵀ H⁺ J`
+/// and a prediction-curvature contraction with `ρ` after mixing by `W` is one with `g`.
+/// The exact Hessian is `H⁺ + c·g gᵀ`; `c` is `None` when no rank-one change along `g` makes
+/// the exact Hessian positive, and the row then carries the positive model only.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Whitened {
+    pub map: [[f64; 3]; 3],
+    pub residual: [f64; 3],
+    pub robust: Option<f64>,
+}
+
+impl Whitened {
+    /// `H⁺ = H + γ g gᵀ` on the basis, with `γ ≥ 0` the larger of the Fisher floor
+    /// `ĝᵀH⁺ĝ ≥ |g|²` and twice the least positive-semidefinite shift. Without a valid shift
+    /// `H⁺` is `H` with absolute eigenvalues.
+    pub(crate) fn new(slab: &Slab, term: &SlabTerm) -> Option<Self> {
+        let (basis, n) = slab.basis();
+        let mut g = [0.0_f64; 3];
+        let mut h = [[0.0_f64; 3]; 3];
+        for i in 0..n {
+            g[i] = dot(basis[i], term.gradient);
+            for j in 0..n {
+                h[i][j] = dot(basis[i], mat_vec(&term.hessian, basis[j]));
+            }
+        }
+        let norm2: f64 = g.iter().map(|value| value * value).sum();
+        if !(norm2 > 0.0 && norm2.is_finite()) {
+            return None;
+        }
+        let (values, vectors) = symmetric_eigen(h, n);
+        let negatives = values[..n].iter().filter(|value| **value < 0.0).count();
+        let along = quadratic(&h, g, n) / norm2;
+        let fisher = ((norm2 - along) / norm2).max(0.0);
+        let mut positive = h;
+        let mut robust = None;
+        let shift = match negatives {
+            0 => Some(0.0),
+            1 => {
+                // `det(H + γ g gᵀ) = det(H)(1 + γ gᵀH⁻¹g)`.
+                let mut inverse_form = 0.0;
+                for k in 0..n {
+                    let projection = dot_n(vectors[k], g, n);
+                    inverse_form += projection * projection / values[k];
+                }
+                (inverse_form < 0.0).then(|| -1.0 / inverse_form)
+            }
+            _ => None,
+        };
+        match shift {
+            Some(least) => {
+                let gamma = fisher.max(2.0 * least);
+                for i in 0..n {
+                    for j in 0..n {
+                        positive[i][j] += gamma * g[i] * g[j];
+                    }
+                }
+                robust = Some(-gamma);
+            }
+            None => {
+                let largest = values[..n].iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
+                positive = [[0.0; 3]; 3];
+                for k in 0..n {
+                    let value = values[k].abs().max(1e-12 * largest);
+                    for i in 0..n {
+                        for j in 0..n {
+                            positive[i][j] += value * vectors[k][i] * vectors[k][j];
+                        }
+                    }
+                }
+            }
+        }
+        let lower = cholesky(positive, n)?;
+        let reduced = forward_substitute(&lower, g, n);
+        let mut map = [[0.0_f64; 3]; 3];
+        for row in 0..n {
+            for axis in 0..3 {
+                let mut value = 0.0;
+                for k in row..n {
+                    value += lower[k][row] * basis[k][axis];
+                }
+                map[row][axis] = value;
+            }
+        }
+        let residual = [reduced[0], reduced[1], reduced[2]];
+        if !map
+            .iter()
+            .flatten()
+            .chain(&residual)
+            .all(|value| value.is_finite())
+        {
+            return None;
+        }
+        Some(Self {
+            map,
+            residual,
+            robust,
+        })
+    }
+}
+
+/// A slab row prepared for the row machinery.
+pub(crate) struct SlabRow {
+    /// Term value, including its `ln σ` normalization.
+    pub value: f64,
+    /// Coefficient of `(Jᵀρ)(Jᵀρ)ᵀ` before the sample weight; zero when the row carries only
+    /// the positive model.
+    pub robust: f64,
+    pub sigma: SlabSigma,
+}
+
+/// Rewrites `out` and `jac` so the row machinery sees the slab term (see [`Whitened`]).
+///
+/// `clip_columns` are the global indices whose Jacobian entries are `∂r/∂k`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply(
+    slab: &Slab,
+    weight: f64,
+    sigma: f64,
+    nu: f64,
+    clip_k: f64,
+    clip_columns: [Option<usize>; 2],
+    out: &mut EvalOutput,
+    jac: &mut Jac,
+) -> Option<SlabRow> {
+    let u = slab.direction();
+    let mut residual = out.residual;
+    if let Some(endpoint) = slab.endpoint(clip_k) {
+        for axis in 0..3 {
+            residual[axis] -= endpoint.value * u[axis];
+        }
+        for (column, derivative) in jac.cols.iter().zip(jac.derivs.iter_mut()) {
+            if clip_columns.contains(&Some(*column as usize)) {
+                for axis in 0..3 {
+                    derivative[axis] -= endpoint.first * u[axis];
+                }
+            }
+        }
+        if let Some(curvature) = out.curvature.as_mut() {
+            curvature.shift_clip(u.map(|value| -endpoint.second * value));
+        }
+    }
+    let term = slab.term(residual, sigma, nu);
+    if !(term.value.is_finite()
+        && term.gradient.iter().all(|value| value.is_finite())
+        && term.hessian.iter().flatten().all(|value| value.is_finite()))
+    {
+        return None;
+    }
+    let whitened = Whitened::new(slab, &term)?;
+    let map = Mat3(whitened.map);
+    out.residual = whitened.residual;
+    for derivative in jac.derivs.iter_mut() {
+        *derivative = map.mul_vec(*derivative);
+    }
+    out.clip_jacobian = map.mul(&out.clip_jacobian);
+    if let Some(second) = out.second.as_mut() {
+        for index in 0..81 {
+            let mixed = map.mul_vec([
+                second.prediction[0][index],
+                second.prediction[1][index],
+                second.prediction[2][index],
+            ]);
+            for channel in 0..3 {
+                second.prediction[channel][index] = mixed[channel];
+            }
+        }
+        for slot in second.gradient.iter_mut() {
+            *slot = map.mul_vec(*slot);
+        }
+    }
+    if let Some(curvature) = out.curvature.as_mut() {
+        curvature.mix(&whitened.map);
+    }
+    Some(SlabRow {
+        value: term.value,
+        robust: whitened.robust.unwrap_or(0.0),
+        sigma: slab.sigma_sample(weight, residual),
+    })
+}
+
+/// Value-only form of [`apply`] for rows without a Jacobian.
+pub(crate) fn value(
+    slab: &Slab,
+    weight: f64,
+    residual: [f64; 3],
+    sigma: f64,
+    nu: f64,
+    clip_k: f64,
+) -> Option<SlabValue> {
+    let mut shifted = residual;
+    if let Some(endpoint) = slab.endpoint(clip_k) {
+        let u = slab.direction();
+        for axis in 0..3 {
+            shifted[axis] -= endpoint.value * u[axis];
+        }
+    }
+    let term = slab.term(shifted, sigma, nu);
+    if !term.value.is_finite() {
+        return None;
+    }
+    let whitened = Whitened::new(slab, &term)?;
+    Some(SlabValue {
+        value: term.value,
+        residual: whitened.residual,
+        sigma: slab.sigma_sample(weight, shifted),
+    })
+}
+
+pub(crate) struct SlabValue {
+    pub value: f64,
+    /// The row residual `ρ` of [`Whitened`].
+    pub residual: [f64; 3],
+    pub sigma: SlabSigma,
+}
+
+fn ucs_array(xyz: Xyz) -> [f64; 3] {
+    let ucs = ucs_of_xyz(xyz);
+    [ucs.j, ucs.a, ucs.b]
+}
+
+/// UCS image of a unit step in linear output channel `channel`.
+fn channel_direction(jacobian: &[[f64; 3]; 3], to_xyz: &Mat3, channel: usize) -> [f64; 3] {
+    let xyz = [
+        to_xyz.0[0][channel],
+        to_xyz.0[1][channel],
+        to_xyz.0[2][channel],
+    ];
+    Mat3(*jacobian).mul_vec(xyz)
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `u·v` over the axes `u` involves.
+///
+/// At an achromatic point `u` is the J′ axis and the a′b′ rows of the UCS Jacobian are
+/// non-finite or meaningless.
+fn along(u: [f64; 3], v: [f64; 3]) -> f64 {
+    (0..3)
+        .filter(|&axis| u[axis] != 0.0)
+        .map(|axis| u[axis] * v[axis])
+        .sum()
+}
+
+fn dot_n(a: [f64; 3], b: [f64; 3], n: usize) -> f64 {
+    (0..n).map(|i| a[i] * b[i]).sum()
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
+    let norm = dot(v, v).sqrt();
+    (norm > 0.0 && norm.is_finite()).then(|| v.map(|value| value / norm))
+}
+
+fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
+}
+
+fn quadratic(m: &[[f64; 3]; 3], v: [f64; 3], n: usize) -> f64 {
+    let mut total = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            total += v[i] * m[i][j] * v[j];
+        }
+    }
+    total
+}
+
+/// Orthonormal pair completing `u`, seeded by the axis least aligned with it.
+fn complement(u: [f64; 3]) -> [[f64; 3]; 2] {
+    let mut axis = 0;
+    for candidate in 1..3 {
+        if u[candidate].abs() < u[axis].abs() {
+            axis = candidate;
+        }
+    }
+    let mut seed = [0.0_f64; 3];
+    seed[axis] = 1.0;
+    let along = dot(seed, u);
+    let first = unit(sub(seed, u.map(|value| value * along))).unwrap_or([0.0; 3]);
+    [first, cross(u, first)]
+}
+
+/// Cyclic Jacobi eigen-decomposition of the leading `n × n` block; eigenvectors are rows.
+fn symmetric_eigen(mut a: [[f64; 3]; 3], n: usize) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut v = [[0.0_f64; 3]; 3];
+    for (i, row) in v.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    for _ in 0..32 {
+        let mut off = 0.0;
+        for p in 0..n {
+            for q in p + 1..n {
+                off += a[p][q] * a[p][q];
+            }
+        }
+        if off == 0.0 {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                if a[p][q] == 0.0 {
+                    continue;
+                }
+                let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let t = if theta == 0.0 { 1.0 } else { t };
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for k in 0..n {
+                    let akp = a[k][p];
+                    let akq = a[k][q];
+                    a[k][p] = c * akp - s * akq;
+                    a[k][q] = s * akp + c * akq;
+                }
+                for k in 0..n {
+                    let apk = a[p][k];
+                    let aqk = a[q][k];
+                    a[p][k] = c * apk - s * aqk;
+                    a[q][k] = s * apk + c * aqk;
+                }
+                for k in 0..n {
+                    let vkp = v[k][p];
+                    let vkq = v[k][q];
+                    v[k][p] = c * vkp - s * vkq;
+                    v[k][q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    let mut vectors = [[0.0_f64; 3]; 3];
+    for k in 0..n {
+        for i in 0..n {
+            vectors[k][i] = v[i][k];
+        }
+    }
+    ([a[0][0], a[1][1], a[2][2]], vectors)
+}
+
+/// Lower Cholesky factor of the leading `n × n` block, `None` unless positive definite.
+fn cholesky(a: [[f64; 3]; 3], n: usize) -> Option<[[f64; 3]; 3]> {
+    let mut l = [[0.0_f64; 3]; 3];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if sum.is_nan() || sum <= 0.0 {
+                    return None;
+                }
+                l[i][i] = sum.sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    Some(l)
+}
+
+fn forward_substitute(l: &[[f64; 3]; 3], b: [f64; 3], n: usize) -> [f64; 3] {
+    let mut x = [0.0_f64; 3];
+    for i in 0..n {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i][k] * x[k];
+        }
+        x[i] = sum / l[i][i];
+    }
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NU: f64 = 4.0;
+    const SIGMA: f64 = 1.3;
+    const K: f64 = 0.03;
+
+    fn slab(out: [f32; 3]) -> Slab {
+        match Observation::of(out, RgbSpace::Srgb, K, 1.06) {
+            Observation::Slab(slab) => *slab,
+            Observation::Point => panic!("{out:?} is a point observation"),
+        }
+    }
+
+    fn slabs() -> Vec<(&'static str, Slab)> {
+        vec![
+            ("one floor", slab([0.0, 0.2, 0.3])),
+            ("two floors", slab([0.0, 0.0, 0.3])),
+            ("black", slab([0.0, 0.0, 0.0])),
+            ("ceiling", slab([1.0, 0.5, 0.2])),
+            ("red", slab([1.0, 0.0, 0.0])),
+            ("white", slab([1.0, 1.0, 1.0])),
+            ("toe interval", slab([0.0008, 0.0012, 0.0010])),
+            ("neutral toe interval", slab([0.0010, 0.0010, 0.0010])),
+        ]
+    }
+
+    const RESIDUALS: [[f64; 3]; 4] = [
+        [0.4, -0.3, 0.2],
+        [-3.0, 1.5, -0.7],
+        [6.0, 0.1, 2.0],
+        [-0.05, 0.02, 0.01],
+    ];
+
+    fn relative(a: f64, b: f64, scale: f64) -> f64 {
+        (a - b).abs() / (a.abs().max(b.abs()).max(scale))
+    }
+
+    #[test]
+    fn bounds_are_read_from_exact_stored_values() {
+        for space in [RgbSpace::Srgb, RgbSpace::AdobeRgb] {
+            assert_eq!(
+                channel_bounds([0.0, 1.0, 0.5], space),
+                [Some(ChannelBound::Floor), Some(ChannelBound::Ceiling), None]
+            );
+            let one_code_up = space.decode(1.0 / 255.0) as f32;
+            let one_code_down = space.decode(254.0 / 255.0) as f32;
+            assert_eq!(
+                channel_bounds([one_code_up, one_code_down, 0.5], space),
+                [None, None, None]
+            );
+        }
+        assert!(Observation::of([0.0, 0.2, 0.3], RgbSpace::Srgb, K, 1.06).censored());
+        assert!(!Observation::of([0.0008, 0.3, 0.2], RgbSpace::Srgb, K, 1.06).censored());
+    }
+
+    #[test]
+    fn slab_gradient_and_hessian_match_differences() {
+        let h = 1e-5;
+        for (name, slab) in slabs() {
+            for residual in RESIDUALS {
+                let term = slab.term(residual, SIGMA, NU);
+                for axis in 0..3 {
+                    let mut plus = residual;
+                    let mut minus = residual;
+                    plus[axis] += h;
+                    minus[axis] -= h;
+                    let up = slab.term(plus, SIGMA, NU);
+                    let down = slab.term(minus, SIGMA, NU);
+                    let numeric = (up.value - down.value) / (2.0 * h);
+                    assert!(
+                        relative(term.gradient[axis], numeric, 1e-3) < 1e-6,
+                        "{name} {residual:?} gradient {axis}: {} vs {numeric}",
+                        term.gradient[axis]
+                    );
+                    for other in 0..3 {
+                        let numeric = (up.gradient[other] - down.gradient[other]) / (2.0 * h);
+                        assert!(
+                            relative(term.hessian[axis][other], numeric, 1e-3) < 1e-5,
+                            "{name} {residual:?} hessian {axis},{other}: {} vs {numeric}",
+                            term.hessian[axis][other]
+                        );
+                    }
+                }
+                let log_sigma = libm::log(SIGMA);
+                let sample = SigmaSample::Slab(slab.sigma_sample(1.0, residual));
+                let numeric = (slab.term(residual, libm::exp(log_sigma + h), NU).value
+                    - slab.term(residual, libm::exp(log_sigma - h), NU).value)
+                    / (2.0 * h);
+                assert!(
+                    relative(sample.d_log_sigma(log_sigma, NU), numeric, 1e-3) < 1e-6,
+                    "{name} {residual:?} d/dlogσ"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_interval_is_the_point_likelihood() {
+        let u = unit([0.6, 0.3, -0.2]).unwrap();
+        let slab = Slab {
+            u,
+            observed: complement(u),
+            observed_dims: 2,
+            lower: -1e-4,
+            upper: 1e-4,
+            shift: None,
+        };
+        for residual in RESIDUALS {
+            let squared: f64 = residual.iter().map(|value| value * value).sum();
+            let point = 0.5 * (NU + 3.0) * libm::log1p(squared / (NU * SIGMA * SIGMA))
+                + 3.0 * libm::log(SIGMA);
+            let term = slab.term(residual, SIGMA, NU);
+            assert!(
+                (term.value - point).abs() < 1e-8,
+                "{} vs {point}",
+                term.value
+            );
+            let alpha = (NU + 3.0) / (NU * SIGMA * SIGMA + squared);
+            for axis in 0..3 {
+                assert!((term.gradient[axis] - alpha * residual[axis]).abs() < 1e-7);
+            }
+        }
+    }
+
+    #[test]
+    fn a_censored_channel_stops_pulling_once_the_prediction_is_past_its_bound() {
+        let slab = slab([0.0, 0.2, 0.3]);
+        let u = slab.direction();
+        let at = |distance: f64| slab.term(u.map(|value| distance * value), SIGMA, NU);
+        let beyond = at(10.0 * SIGMA);
+        let further = at(20.0 * SIGMA);
+        let short = at(-2.0 * SIGMA);
+        assert!((beyond.value - further.value).abs() < 1e-3);
+        assert!(short.value - beyond.value > 2.0);
+        assert!(dot(short.gradient, u) < 0.0);
+        assert!(dot(beyond.gradient, u).abs() < 1e-3 * dot(short.gradient, u).abs());
+    }
+
+    #[test]
+    fn the_bound_endpoint_matches_differences_in_k() {
+        let h = 1e-6;
+        for (name, slab) in slabs().into_iter().take(6) {
+            let endpoint = slab.endpoint(K).unwrap();
+            let up = slab.endpoint(K + h).unwrap();
+            let down = slab.endpoint(K - h).unwrap();
+            let first = (up.value - down.value) / (2.0 * h);
+            let second = (up.first - down.first) / (2.0 * h);
+            assert!(
+                relative(endpoint.first, first, 1e-3) < 1e-6,
+                "{name}: {} vs {first}",
+                endpoint.first
+            );
+            assert!(
+                relative(endpoint.second, second, 1.0) < 1e-5,
+                "{name}: {} vs {second}",
+                endpoint.second
+            );
+        }
+    }
+
+    #[test]
+    fn whitened_rows_reproduce_the_gradient_and_hessian() {
+        for (name, slab) in slabs() {
+            for residual in RESIDUALS {
+                let term = slab.term(residual, SIGMA, NU);
+                let whitened = Whitened::new(&slab, &term).expect("whitened");
+                let map = whitened.map;
+                let rho = whitened.residual;
+                let mut gradient = [0.0_f64; 3];
+                let mut positive = [[0.0_f64; 3]; 3];
+                for i in 0..3 {
+                    for row in 0..3 {
+                        gradient[i] += map[row][i] * rho[row];
+                        for j in 0..3 {
+                            positive[i][j] += map[row][i] * map[row][j];
+                        }
+                    }
+                }
+                for i in 0..3 {
+                    assert!(
+                        relative(gradient[i], term.gradient[i], 1e-6) < 1e-10,
+                        "{name}"
+                    );
+                }
+                if let Some(robust) = whitened.robust {
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            let exact =
+                                positive[i][j] + robust * term.gradient[i] * term.gradient[j];
+                            assert!(
+                                relative(exact, term.hessian[i][j], 1e-6) < 1e-9,
+                                "{name} {residual:?} ({i},{j})"
+                            );
+                        }
+                    }
+                }
+                let (values, _) = symmetric_eigen(positive, 3);
+                assert!(values.iter().all(|value| *value >= -1e-12), "{name}");
+            }
+        }
+    }
+}

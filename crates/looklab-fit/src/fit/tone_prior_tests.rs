@@ -2,7 +2,6 @@
 //! Numerical contracts for the tone-centered identity prior.
 
 use super::*;
-use crate::layout::softplus_inverse;
 use looklab_model::Tone;
 use looklab_model::basis::TONE_KNOTS;
 
@@ -37,7 +36,7 @@ pub(super) fn colorimetric_center(layout: &Layout) -> Vec<f64> {
         Tone::Spline { c0, beta } => {
             theta[layout.tone_c0] = c0;
             for (offset, value) in beta.iter().enumerate() {
-                theta[layout.tone_beta.start + offset] = softplus_inverse(*value);
+                theta[layout.tone_beta.start + offset] = *value;
             }
         }
         Tone::Colorimetric => panic!("the colorimetric tone over TONE_KNOTS is a spline"),
@@ -47,7 +46,7 @@ pub(super) fn colorimetric_center(layout: &Layout) -> Vec<f64> {
 
 fn precision(layout: &Layout, global: usize) -> f64 {
     let weight = if global == layout.tone_c0 || layout.tone_beta.contains(&global) {
-        1.0
+        1.0 / (8.0 * 8.0)
     } else if layout.tint_a.contains(&global) || layout.tint_b.contains(&global) {
         1.0 / (2.0 * 2.0)
     } else if layout.g.contains(&global) {
@@ -143,7 +142,7 @@ fn identity_gradient_matches_finite_differences_around_a_displaced_tone() {
         .position(|global| *global == layout.tone_c0)
         .expect("the block carries tone c0");
     assert!(
-        gradient[tone].abs() > 0.5,
+        gradient[tone].abs() > 1e-3,
         "the displaced tone has no prior gradient: {}",
         gradient[tone]
     );

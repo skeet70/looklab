@@ -80,7 +80,7 @@ Use the canonical [hierarchical fit](02-color-pipeline.md#43-global-hierarchical
 
 ## 6. Isolation before computation
 
-The normative influence and stage boundaries are in [05 §8.2](05-trust-and-integrity.md#82-experimental-isolation) and [02 §4.3](02-color-pipeline.md#43-global-hierarchical-fit-multi-body). Enforce them before graph, loss, contributor-noise and normalized weight construction, not just at publication. Test indirect paths through gauges, reputation and warm starts as well as direct Look weights.
+The normative influence and stage boundaries are in [05 §8.2](05-trust-and-integrity.md#82-experimental-isolation) and [02 §4.3](02-color-pipeline.md#43-global-hierarchical-fit-multi-body). Enforce them before graph, loss, contributor-noise and normalized weight construction, not just at publication. Test indirect paths through gauges, reputation and contributor noise as well as direct Look weights.
 
 The inspected hierarchical interface's single CRM/clip state per body and D65-only transform uses require reconciliation with the canonical realization-keyed parameters and per-image illuminant handling. This is an integration requirement, not authorization for a solver or colour-model rewrite.
 
@@ -128,7 +128,7 @@ Permanent checks must assert caller-visible outcomes, not helper wiring or copie
 7. Promotion requires applicable evidence and gates, then occurs automatically. Cohort admission schedules a qualified fit instead of copying experimental coefficients.
 8. Failed, nonconverged and gate-rejected replacements preserve valid predecessors and expose diagnostics without publishing accepted artifacts.
 9. Contrary new data assesses the active model; withdrawal of the final qualifying group removes its current assertion even with an empty pool.
-10. Root revocation, schema/profile/rule reinterpretation and identity merges invalidate exactly the affected assertions and fence affected in-flight commits. Append-only arrivals queue successors without starving otherwise valid publication or rolling back a newer selection.
+10. Root revocation and identity merges invalidate exactly the affected assertions and fence affected in-flight commits. Schema/profile/rule reinterpretation fences affected in-flight commits and queues recomputation while published versions stay served. Append-only arrivals queue successors without starving otherwise valid publication or rolling back a newer selection.
 11. Reports/status changes trigger publication even without a newly published Look. All UI/download consumers preserve scope and experimental status; permalink assessment context survives later qualification while current invalidation remains visible. Body-agnostic cards remain downloadable without an unused camera CRM. Manifests/hashes remain verifiable and old pins remain historical, not silently requalified.
 12. Missing evidence produces specific wanted shots; missing authoritative resources produce explicit blockers. Neither creates invented calibration, extra uploaded data, automated trust grants or routine camera-promotion moderation.
 

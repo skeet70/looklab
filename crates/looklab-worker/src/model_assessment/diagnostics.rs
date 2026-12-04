@@ -8,8 +8,13 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use crate::config::WorkerConfig;
+use crate::refit::HeldOutRefit;
 
 pub(crate) const DIAGNOSTIC_FORMAT: &str = "looklab-camera-local-diagnostics/1";
+
+/// Identity of the diagnostic fitting procedure; a change that can move its
+/// result changes this value and reruns stored diagnostics.
+pub(crate) const DIAGNOSTIC_FIT_FORMAT: &str = "looklab-camera-local-fit/1";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CameraLocalDiagnostics {
@@ -26,6 +31,11 @@ pub(crate) struct CameraLocalDiagnostics {
     pub groups: Vec<EvidenceGroupId>,
     pub probes: Vec<DiagnosticProbe>,
     pub budget: DiagnosticBudget,
+    /// Input identity of the fit that produced this record; absent on older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "HeldOutRefit::is_unflagged")]
+    pub held_out_refit: HeldOutRefit,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -433,6 +433,66 @@ fn repeated_fits_are_bit_identical() {
     }
 }
 
+/// The input at `Y = 0.18·2^s` with `n = r = 0` exactly.
+fn neutral_input(s: f64) -> looklab_model::LookInput {
+    use looklab_model::look::{BlendWeights, NeutralChroma, ResidualWeights};
+    let white = looklab_model::solve::reference_white();
+    let mut input = looklab_model::LookInput::new(white.scale(0.18 * libm::pow(2.0, s)));
+    input.neutral = NeutralChroma { a: 0.0, b: 0.0 };
+    input.blend = BlendWeights::new(input.neutral);
+    input.residual_a = 0.0;
+    input.residual_b = 0.0;
+    let (indices, weights) = looklab_model::basis::residual_weights(input.s_lookup, 0.0, 0.0);
+    input.residual = ResidualWeights { indices, weights };
+    input
+}
+
+#[test]
+fn a_lowered_white_plateau_is_carried_by_t() {
+    use looklab_model::basis::{TONE_KNOTS, ToneBasis};
+    use looklab_model::{Look, Tone};
+    let Ok(Tone::Spline { c0, beta }) = Tone::colorimetric(&TONE_KNOTS) else {
+        panic!("colorimetric spline");
+    };
+    let started = ToneBasis::new().values(-3.0);
+    let beta = core::array::from_fn(|k| if started[k] > 0.0 { beta[k] } else { 0.0 });
+    let mut truth = Look::colorimetric();
+    truth.tone = Tone::spline(c0, beta).expect("monotone tone");
+    let truth_t = |s: f64| truth.layer_values(&neutral_input(s)).t;
+    let plateau = truth_t(6.0);
+    let start = (0..=100)
+        .map(|step| -2.0 + 0.05 * step as f64)
+        .find(|s| truth_t(*s) == plateau)
+        .expect("the fixture plateaus");
+    let colorimetric = Look::colorimetric_spline().expect("colorimetric spline");
+    let white = colorimetric.layer_values(&neutral_input(6.0)).t;
+    assert!(
+        start <= 1.0 && plateau < white - 5.0,
+        "start {start} plateau {plateau}"
+    );
+
+    let config = SynthConfig {
+        seed: 73,
+        images: 12,
+        samples_per_image: 1200,
+        ..SynthConfig::default()
+    };
+    let data = synth::dataset_with(&config, &truth, &LookSelector::Single(&truth));
+    let result = fit(&data.images, &options(19)).expect("fit");
+    assert!(result.look.owns_neutral_axis());
+    let shift = gauge(&result, &data);
+    for step in 0..=10 {
+        let s = start + (2.0 - start) * step as f64 / 10.0;
+        let values = result.look.layer_values(&neutral_input(s + shift));
+        assert_eq!(values.t + values.lambda + values.residual[0], values.t);
+        assert!(
+            (values.t - plateau).abs() < 1.0,
+            "T({s}) = {} against the plateau {plateau}",
+            values.t
+        );
+    }
+}
+
 #[cfg(feature = "full-scale")]
 #[test]
 #[ignore = "release-mode timing measurement"]

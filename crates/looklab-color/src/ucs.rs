@@ -17,7 +17,7 @@ const PI: f64 = core::f64::consts::PI;
 const C1: f64 = 0.007;
 
 /// A point in one of the CAM16 uniform spaces, on the 0-100 reference scale.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Ucs {
     pub j: f64,
     pub a: f64,

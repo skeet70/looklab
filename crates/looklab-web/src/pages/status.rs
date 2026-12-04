@@ -1,25 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Per-image status from the capability token ([docs/06 §4](../../../docs/06-privacy-and-payload.md)).
+//! Per-image status for the signed-in browser ([docs/06 §4](../../../docs/06-privacy-and-payload.md)).
 
-use gloo_net::http::Request;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::hooks::use_params_map;
 use serde::Deserialize;
-use wasm_bindgen_futures::JsFuture;
 
 use crate::data::Load;
 use crate::ui;
 
-#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
-export function copyStatusLink(text) {
-    if (!navigator.clipboard) return Promise.reject(new Error('clipboard unavailable'));
-    return navigator.clipboard.writeText(text);
+#[derive(Clone, Debug)]
+enum FeedError {
+    Ended,
+    Message(String),
 }
-"#)]
-extern "C" {
-    #[wasm_bindgen::prelude::wasm_bindgen(js_name = copyStatusLink)]
-    fn copy_status_link(text: &str) -> js_sys::Promise;
+
+impl From<String> for FeedError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -244,70 +242,48 @@ impl ImageStatus {
 }
 
 #[component]
-pub fn StatusPage(#[prop(optional)] token_override: Option<String>) -> impl IntoView {
-    let params = use_params_map();
+pub fn MyContributions() -> impl IntoView {
     let session = crate::session::use_session();
-    let navigate = leptos_router::hooks::use_navigate();
-    let from_link = token_override.is_none();
-    let link_token = token_override
-        .as_deref()
-        .and_then(|token| crate::webauthn::StatusToken::try_from(token.to_owned()).ok());
-    let token = Signal::derive(move || {
-        token_override
-            .clone()
-            .unwrap_or_else(|| params.get().get("token").unwrap_or_default())
-    });
     let state = RwSignal::new(Load::<StatusResponse>::Loading);
-
+    let ended = RwSignal::new(false);
     let available = crate::base::server_available();
 
     Effect::new(move |_| {
         if !available {
             return;
         }
-        let requested = token.get();
-        let navigate = navigate.clone();
         spawn_local(async move {
-            if from_link {
-                let result = async {
-                    let status_token = crate::webauthn::StatusToken::try_from(requested.clone())?;
-                    crate::webauthn::restore_session(&status_token)
-                        .await
-                        .map_err(|error| error.to_string())
-                }
-                .await;
-                if token.get_untracked() != requested {
-                    return;
-                }
-                match result {
-                    Ok(profile) => {
-                        match session.set_status_link(profile).await {
-                            Ok(()) => navigate("/me", Default::default()),
-                            Err(_) => state.set(Load::Failed("This browser couldn't save the sign-in link. Allow site storage and try again.".to_owned())),
-                        }
-                    }
-                    Err(_) => state.set(Load::Failed("This status link no longer works. Your existing sign-in has not changed. Sign in with your passkey to see your contributions.".to_owned())),
-                }
-                return;
-            }
             let result = async {
-                let response = Request::get(&crate::base::api_url(&format!("/status/{requested}")))
-                    .send().await.map_err(|error| error.to_string())?;
-                if !response.ok() {
-                    if matches!(response.status(), 401 | 403 | 404)
-                        && matches!(session.state.get_untracked(), crate::session::SessionState::SignedIn(profile) if profile.status_token.as_str() == requested)
-                    {
-                        session.sign_out().await?;
-                    }
-                    return Err("Couldn't load your contributions. Try signing in again.".to_owned());
+                let request = crate::webauthn::signed_get(
+                    "/api/session/status",
+                    looklab_upload::RequestDomain::ContributionFeed,
+                )
+                .await?;
+                let response = request.send().await.map_err(|error| error.to_string())?;
+                if crate::webauthn::clock_skew(&response).await {
+                    return Err(FeedError::Message(
+                        crate::webauthn::SignInError::ClockSkew.to_string(),
+                    ));
                 }
-                response.json::<StatusResponse>().await.map_err(|error| error.to_string())
-            }.await;
-            if token.get_untracked() == requested {
-                state.set(match result {
-                    Ok(response) => Load::Ready(response),
-                    Err(error) => Load::Failed(error),
-                });
+                if crate::webauthn::session_ended(response.status()) {
+                    return Err(FeedError::Ended);
+                }
+                if !response.ok() {
+                    return Err(FeedError::Message(format!(
+                        "Couldn't load your contributions (HTTP {}). Try again.",
+                        response.status()
+                    )));
+                }
+                response
+                    .json::<StatusResponse>()
+                    .await
+                    .map_err(|error| FeedError::Message(error.to_string()))
+            }
+            .await;
+            match result {
+                Ok(response) => state.set(Load::Ready(response)),
+                Err(FeedError::Ended) => ended.set(true),
+                Err(FeedError::Message(error)) => state.set(Load::Failed(error)),
             }
         });
     });
@@ -315,10 +291,17 @@ pub fn StatusPage(#[prop(optional)] token_override: Option<String>) -> impl Into
     view! {
         <h1>"Your contributions"</h1>
         {(!available).then(ui::preview_notice)}
-        {move || link_token.clone().filter(|_| available).map(|token| view! { <PrivateStatusLinks token/> })}
         {move || {
             if !available {
                 return ().into_any();
+            }
+            if ended.get() {
+                return view! {
+                    <section class="account-intro">
+                        <p role="alert">"Your sign-in has ended."</p>
+                        <button on:click=move |_| session.dialog_open.set(true)>"Sign in again"</button>
+                    </section>
+                }.into_any();
             }
             match state.get() {
                 Load::Loading => ui::loading().into_any(),
@@ -328,82 +311,6 @@ pub fn StatusPage(#[prop(optional)] token_override: Option<String>) -> impl Into
                 }.into_any(),
             }
         }}
-    }
-}
-
-fn absolute_url(path: &str) -> Option<String> {
-    let base = web_sys::window()?.location().href().ok()?;
-    web_sys::Url::new_with_base(path, &base)
-        .ok()
-        .map(|url| url.href())
-}
-
-#[component]
-fn PrivateStatusLinks(token: crate::webauthn::StatusToken) -> impl IntoView {
-    let open = RwSignal::new(false);
-    let message = RwSignal::new(None::<String>);
-    let field = NodeRef::<leptos::html::Input>::new();
-    let link = absolute_url(&crate::base::site_url(&format!(
-        "/status/{}",
-        token.as_str()
-    )));
-    let feed = absolute_url(&crate::base::api_url(&format!(
-        "/status/{}.rss",
-        token.as_str()
-    )));
-    view! {
-        <p class="status-links">
-            <button type="button" on:click=move |_| {
-                message.set(None);
-                open.set(true);
-            }>"Private status link"</button>
-            {match feed {
-                Some(href) => view! {
-                    <a href=href rel="external" type="application/rss+xml">"Subscribe with RSS"</a>
-                }.into_any(),
-                None => ().into_any(),
-            }}
-        </p>
-        <ui::Dialog title="Private status link".to_owned() open=open>
-            <ui::Notice
-                message="Anyone you give this link to can read your contributions. Share it only with people you choose.".to_owned()
-                kind=ui::NoticeKind::Warning
-            />
-            {match link {
-                Some(address) => {
-                    let copied = address.clone();
-                    let copy = move |_| {
-                        let address = copied.clone();
-                        spawn_local(async move {
-                            match JsFuture::from(copy_status_link(&address)).await {
-                                Ok(_) => message.set(Some("Link copied.".to_owned())),
-                                Err(_) => {
-                                    if let Some(input) = field.get_untracked() {
-                                        input.select();
-                                    }
-                                    message.set(Some(
-                                        "Could not access the clipboard. The link is selected for copying."
-                                            .to_owned(),
-                                    ));
-                                }
-                            }
-                        });
-                    };
-                    view! {
-                        <label>"Private status link"
-                            <input node_ref=field type="text" readonly prop:value=address/>
-                        </label>
-                        <div class="field-row">
-                            <button type="button" on:click=copy>"Copy link"</button>
-                        </div>
-                    }.into_any()
-                },
-                None => view! {
-                    <p role="alert">"This browser could not prepare the link."</p>
-                }.into_any(),
-            }}
-            {move || message.get().map(|message| view! { <p role="status">{message}</p> })}
-        </ui::Dialog>
     }
 }
 
@@ -823,11 +730,31 @@ fn Withdrawal(contribution_ids: Vec<ContributionId>) -> impl IntoView {
                     canonical.push_str(&id.0);
                 }
                 let result = async {
-                    let signed = crate::webauthn::sign_request(crate::request_digest::RequestDomain::Withdraw, canonical.as_bytes(), None).await?;
+                    let signed = crate::webauthn::authorized_json(
+                        looklab_upload::RequestDomain::Withdraw,
+                        canonical.as_bytes(),
+                    )
+                    .await?;
                     #[derive(serde::Serialize)]
-                    struct RequestBody<'a> { #[serde(flatten)] signed: &'a crate::webauthn::SignedFields, contribution_ids: &'a [ContributionId] }
-                    let response = Request::post(&crate::base::api_url("/api/withdraw")).json(&RequestBody { signed: &signed.fields, contribution_ids: ids.as_slice() }).map_err(|error| error.to_string())?.send().await.map_err(|error| error.to_string())?;
-                    if !response.ok() { return Err("Withdrawal did not finish. Try again with the profile that shared these photos.".to_owned()); }
+                    struct RequestBody<'a> {
+                        nonce: &'a str,
+                        session_signature: looklab_upload::SessionSignature,
+                        contribution_ids: &'a [ContributionId],
+                    }
+                    let body = RequestBody {
+                        nonce: &signed.nonce,
+                        session_signature: signed.session_signature,
+                        contribution_ids: ids.as_slice(),
+                    };
+                    let response = signed
+                        .post(&crate::base::api_url("/api/withdraw"), &body)
+                        .await?
+                        .send()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !response.ok() {
+                        return Err("Withdrawal did not finish. Try again with the profile that shared these photos.".to_owned());
+                    }
                     Ok(())
                 }.await;
                 match result {

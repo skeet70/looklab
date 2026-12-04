@@ -4,16 +4,18 @@ use std::collections::BTreeSet;
 
 use looklab_fit::{FitOptions, OutlierReason, Verdict, score_controlled};
 use looklab_schema::{
-    ContributorRef, ImageRef, ModelSubject, ModelVersionId, QualificationCapability,
-    RealizationRevisionId, ScopeKey,
+    BodyRealizationId, ContributorRef, ImageRef, ModelReportId, ModelSubject, ModelVersionId,
+    ProjectionUse, QualificationCapability, RealizationRevisionId, ScopeKey, SubjectKey,
 };
+use looklab_server::ContributionId;
 use looklab_trust::TrustParams;
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::assessment::PinnedModes;
 use crate::config::WorkerConfig;
 use crate::db::{self, ContributionIntent, ImageId, ImageOutcome};
 use crate::error::Result;
+use crate::jobs::{JobKind, JobPayload};
 use crate::pool::{self, EvidenceScope};
 use crate::roots;
 use crate::weights;
@@ -37,7 +39,7 @@ pub enum ConsistencyOutcome {
 pub async fn run(
     db_pool: &SqlitePool,
     config: &WorkerConfig,
-    contribution_id: &looklab_server::ContributionId,
+    contribution_id: &ContributionId,
     scope: &ScopeKey,
     job: &crate::jobs::JobId,
     attempts: i64,
@@ -220,6 +222,13 @@ pub async fn run(
         {
             return Ok(ConsistencyOutcome::Superseded);
         }
+        let Some((candidate, report_id, server_job, snapshot)) = qualified_write.as_ref() else {
+            return Ok(ConsistencyOutcome::Superseded);
+        };
+        let mut conn = db_pool.acquire().await?;
+        let quarantined =
+            model_store::prior_qualified_quarantines(&mut conn, &subject, candidate, scope).await?;
+        drop(conn);
         for ((index, stats), position) in indices
             .iter()
             .copied()
@@ -231,20 +240,14 @@ pub async fn run(
             }
             let image = &pool.images[index];
             let entry = weighted.get(&image.image.id);
-            let Some((candidate, report_id, server_job, snapshot)) = qualified_write.as_ref()
-            else {
-                return Ok(ConsistencyOutcome::Superseded);
-            };
+            let image_ref = ImageRef::new(image.image.id.as_str())
+                .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?;
+            let verdict = Verdict::from_z(stats.z, quarantined.contains(&image_ref));
             let qualified_stats = QualifiedImageStats {
-                image: ImageRef::new(image.image.id.as_str())
-                    .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?,
+                image: image_ref,
                 rms_de: stats.rms_de,
                 z: stats.z,
-                verdict: match stats.verdict {
-                    Verdict::Accept => DiagnosticVerdict::Accepted,
-                    Verdict::DownWeight => DiagnosticVerdict::DownWeighted,
-                    Verdict::Quarantine => DiagnosticVerdict::Quarantined,
-                },
+                verdict: diagnostic_verdict(verdict),
                 reason: stats.reason.map(reason_name),
                 weight_components: DiagnosticWeightComponents {
                     look: entry.map(|entry| entry.look_weight).unwrap_or(0.0),
@@ -295,9 +298,24 @@ pub async fn run(
                 return Ok(ConsistencyOutcome::Superseded);
             }
         }
+        let mut conn = db_pool.acquire().await?;
+        // Releases a qualified fit held while this scoring was pending.
+        model_store::note_evidence_arrival(&mut conn, &subject, now).await?;
         return Ok(ConsistencyOutcome::Qualified);
     }
 
+    let mut tx = model_store::begin_immediate(db_pool).await?;
+    // Rows that predate the model store reach scoring before any refit registered them.
+    model_store::register_subject(&mut tx, &ModelSubject::BodyRealization { realization }, now)
+        .await?;
+    let quarantined = |stats: &[DiagnosticImageStats]| -> BTreeSet<ImageRef> {
+        stats
+            .iter()
+            .filter(|stat| stat.verdict == DiagnosticVerdict::Quarantined)
+            .map(|stat| stat.image.clone())
+            .collect()
+    };
+    let previous = quarantined(&model_store::diagnostic_image_stats(&mut tx, &subject).await?);
     let mut stats = Vec::new();
     for ((index, image_stats), position) in indices
         .iter()
@@ -310,16 +328,14 @@ pub async fn run(
         }
         let image = &pool.images[index];
         let entry = weighted.get(&image.image.id);
+        let image_ref = ImageRef::new(image.image.id.as_str())
+            .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?;
+        let verdict = Verdict::from_z(image_stats.z, previous.contains(&image_ref));
         stats.push(DiagnosticImageStats {
-            image: ImageRef::new(image.image.id.as_str())
-                .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?,
+            image: image_ref,
             rms_de: image_stats.rms_de,
             z: image_stats.z,
-            verdict: match image_stats.verdict {
-                Verdict::Accept => DiagnosticVerdict::Accepted,
-                Verdict::DownWeight => DiagnosticVerdict::DownWeighted,
-                Verdict::Quarantine => DiagnosticVerdict::Quarantined,
-            },
+            verdict: diagnostic_verdict(verdict),
             reason: image_stats.reason.map(reason_name),
             weight_components: DiagnosticWeightComponents {
                 look: entry.map(|entry| entry.look_weight).unwrap_or(0.0),
@@ -329,16 +345,255 @@ pub async fn run(
             },
         });
     }
-    let mut tx = model_store::begin_immediate(db_pool).await?;
-    // Rows that predate the model store reach scoring before any refit registered them.
-    model_store::register_subject(&mut tx, &ModelSubject::BodyRealization { realization }, now)
-        .await?;
     model_store::clear_diagnostic_image_stats(&mut tx, &subject).await?;
     for stat in &stats {
         model_store::write_diagnostic_image_stats(&mut tx, &subject, stat, now).await?;
     }
+    // Experimental fits leave out diagnostic quarantines, so a changed set schedules a refit.
+    if quarantined(&stats) != previous {
+        model_store::note_evidence_arrival(&mut tx, &subject, now).await?;
+    }
     tx.commit().await?;
     Ok(ConsistencyOutcome::Experimental)
+}
+
+/// The scorable contributions of `realization`.
+pub async fn realization_contributions(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    realization: &BodyRealizationId,
+) -> Result<Vec<ContributionId>> {
+    let data = crate::body::published_data_dir(db_pool, config).await?;
+    let mut resources = None;
+    let mut contributions = Vec::new();
+    for contribution in db::all_contributions(db_pool).await? {
+        if contribution.body.as_str() != realization.body.as_str()
+            || contribution.intent == ContributionIntent::Card
+            || contribution.render_class == looklab_upload::RenderClass::Monochrome
+        {
+            continue;
+        }
+        if resources.is_none() {
+            resources = Some(data.load(&contribution.body)?);
+        }
+        let Some(resources) = &resources else {
+            continue;
+        };
+        if pool::realization_scope(resources, &contribution)?
+            .is_some_and(|(scope, _)| &scope == realization)
+        {
+            contributions.push(contribution.id);
+        }
+    }
+    Ok(contributions)
+}
+
+/// Applies [`note_native_selection`] to every current native qualified selection that
+/// holds no verdict, covering selections made before selection queued its own rescoring.
+pub async fn enqueue_unscored_selections(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    now: i64,
+) -> Result<()> {
+    let mut conn = db_pool.acquire().await?;
+    let subjects = model_store::subjects(&mut conn).await?;
+    drop(conn);
+    for subject in subjects {
+        let ModelSubject::BodyRealization { realization } = subject else {
+            continue;
+        };
+        let key = ModelSubject::BodyRealization {
+            realization: realization.clone(),
+        }
+        .key();
+        let mut conn = db_pool.acquire().await?;
+        let mut unscored = Vec::new();
+        for projection in
+            model_store::current_projections(&mut conn, &key, ProjectionUse::QualifiedMatch).await?
+        {
+            if projection.capability != QualificationCapability::NativePrediction
+                || !projection.applicability.is_current()
+            {
+                continue;
+            }
+            let (Some(candidate), Some(report)) =
+                (projection.selected_candidate, projection.selected_report)
+            else {
+                continue;
+            };
+            if model_store::qualified_image_stats(
+                &mut conn,
+                &key,
+                &candidate,
+                &projection.scope_key,
+            )
+            .await?
+            .is_empty()
+            {
+                unscored.push((projection.scope_key, candidate, report));
+            }
+        }
+        drop(conn);
+        if unscored.is_empty() {
+            continue;
+        }
+        let contributions = match realization_contributions(db_pool, config, &realization).await {
+            Ok(contributions) => contributions,
+            Err(error) => {
+                tracing::warn!(body = %realization.body, %error, "skipping qualified rescoring");
+                continue;
+            }
+        };
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        for (scope_key, candidate, report) in &unscored {
+            note_native_selection(
+                &mut tx,
+                &key,
+                scope_key,
+                candidate,
+                report,
+                &contributions,
+                now,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// What a qualified native selection did about rescoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionRescoring {
+    /// A qualification event: the selection becomes the subject's rescoring pass and its
+    /// pool is queued for rescoring.
+    Queued,
+    /// The selection's inputs match the pass's, so it changed only in verdicts. It takes
+    /// the pass's verdicts and queues nothing.
+    Inherited,
+    /// The selection is the pass's own and already holds its verdicts.
+    Scored,
+}
+
+/// Records the selection of `candidate` under `report` for qualified native prediction in
+/// `scope_key`. Only a selection whose inputs differ from those of the subject's latest
+/// rescoring pass queues rescoring of `contributions`.
+pub async fn note_native_selection(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    scope_key: &ScopeKey,
+    candidate: &ModelVersionId,
+    report: &ModelReportId,
+    contributions: &[ContributionId],
+    now: i64,
+) -> Result<SelectionRescoring> {
+    let inputs = model_store::selection_inputs(conn, report).await?;
+    let pass = model_store::rescoring_pass(conn, subject, scope_key).await?;
+    let pass_candidate = match &pass {
+        Some(pass) => model_store::report(conn, &pass.report)
+            .await?
+            .map(|stored| stored.report.candidate),
+        None => None,
+    };
+    if let Some(pass) = &pass
+        && pass.inputs == inputs
+    {
+        if let Some(source) = &pass_candidate
+            && source != candidate
+            && model_store::inherit_qualified_image_stats(
+                conn, subject, scope_key, source, candidate, report,
+            )
+            .await?
+                > 0
+        {
+            return Ok(SelectionRescoring::Inherited);
+        }
+        if !model_store::qualified_image_stats(conn, subject, candidate, scope_key)
+            .await?
+            .is_empty()
+        {
+            return Ok(SelectionRescoring::Scored);
+        }
+        // The pass has written no verdict yet.
+        enqueue_rescoring(conn, contributions, now).await?;
+        return Ok(SelectionRescoring::Queued);
+    }
+    let prior = match (&pass, &pass_candidate) {
+        (Some(pass), Some(source))
+            if !model_store::qualified_image_stats(conn, subject, source, scope_key)
+                .await?
+                .is_empty() =>
+        {
+            Some(pass.report)
+        }
+        (Some(pass), _) => pass.prior,
+        (None, _) => None,
+    };
+    model_store::record_rescoring_pass(
+        conn,
+        subject,
+        scope_key,
+        &model_store::RescoringPass {
+            report: *report,
+            inputs,
+            prior,
+        },
+        now,
+    )
+    .await?;
+    enqueue_rescoring(conn, contributions, now).await?;
+    Ok(SelectionRescoring::Queued)
+}
+
+/// Queues one job rescoring the pool `contributions` share, unless one is already queued.
+async fn enqueue_rescoring(
+    conn: &mut SqliteConnection,
+    contributions: &[ContributionId],
+    now: i64,
+) -> Result<()> {
+    let Some(first) = contributions.first() else {
+        return Ok(());
+    };
+    if scoring_jobs_for(conn, contributions, false).await? {
+        return Ok(());
+    }
+    let (kind, payload) = JobPayload::ConsistencyScore {
+        contribution_id: first.clone(),
+    }
+    .encode()?;
+    crate::jobs::insert(conn, &kind, &payload, now).await?;
+    Ok(())
+}
+
+/// Whether a consistency job for one of `contributions` is queued or running.
+pub async fn scoring_pending(
+    conn: &mut SqliteConnection,
+    contributions: &[ContributionId],
+) -> Result<bool> {
+    scoring_jobs_for(conn, contributions, true).await
+}
+
+async fn scoring_jobs_for(
+    conn: &mut SqliteConnection,
+    contributions: &[ContributionId],
+    include_running: bool,
+) -> Result<bool> {
+    let sql = if include_running {
+        "SELECT payload FROM jobs WHERE kind = ? AND status IN ('queued', 'running')"
+    } else {
+        "SELECT payload FROM jobs WHERE kind = ? AND status = 'queued'"
+    };
+    let payloads: Vec<String> = sqlx::query_scalar(sql)
+        .bind(JobKind::ConsistencyScore.as_str())
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(payloads.iter().any(|payload| {
+        matches!(
+            JobPayload::decode(&JobKind::ConsistencyScore, payload),
+            Ok(JobPayload::ConsistencyScore { contribution_id })
+                if contributions.contains(&contribution_id)
+        )
+    }))
 }
 
 fn reason_name(reason: OutlierReason) -> String {
@@ -347,5 +602,356 @@ fn reason_name(reason: OutlierReason) -> String {
         OutlierReason::HueUniformCast => "hue-uniform cast".to_owned(),
         OutlierReason::ShoulderOnly => "shoulder-only".to_owned(),
         OutlierReason::ContentCorrelated => "content-correlated".to_owned(),
+    }
+}
+
+fn diagnostic_verdict(verdict: Verdict) -> DiagnosticVerdict {
+    match verdict {
+        Verdict::Accept => DiagnosticVerdict::Accepted,
+        Verdict::DownWeight => DiagnosticVerdict::DownWeighted,
+        Verdict::Quarantine => DiagnosticVerdict::Quarantined,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use looklab_schema::{
+        AssessedPoint, AssessmentOutcome, BodyId, BodyRealizationVersionId, CellId,
+        CombinationBasis, ControlEpochId, DependencyKind, DependencyRef, DependencyTarget,
+        DomainId, FamilyTargetId, GaugeId, LookId, MetricKey, ModelReport, OutputEncoding,
+        ProbeSetId, RealizationVersion, ReportMetrics, ReportProvenance, ReportScope, RuleRevision,
+        SettingCombination, Sha256Hex, SimKey, SupportedMask, TargetVersion,
+    };
+    use looklab_server::model_store::EvidenceMembership;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        pool: SqlitePool,
+        realization: BodyRealizationId,
+        scope: ReportScope,
+        contributions: Vec<ContributionId>,
+    }
+
+    struct Selected {
+        candidate: ModelVersionId,
+        report: ModelReportId,
+        rescoring: SelectionRescoring,
+    }
+
+    impl Fixture {
+        fn subject(&self) -> SubjectKey {
+            ModelSubject::BodyRealization {
+                realization: self.realization.clone(),
+            }
+            .key()
+        }
+
+        fn family(&self) -> LookId {
+            LookId::new("classic-chrome").expect("family")
+        }
+    }
+
+    async fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = looklab_server::open_database(&dir.path().join("looklab.sqlite3"))
+            .await
+            .expect("database");
+        model_store::sync_active_numerical_sources_fenced(
+            &pool,
+            &crate::source_identity::sources().storage(),
+            0,
+        )
+        .await
+        .expect("sources");
+        Fixture {
+            _dir: dir,
+            pool,
+            realization: BodyRealizationId {
+                body: BodyId::new("fujifilm/x-t5").expect("body"),
+                epoch: ControlEpochId::new(1),
+                native_sim: SimKey::new("classic-chrome").expect("sim"),
+            },
+            scope: ReportScope {
+                points: vec![AssessedPoint {
+                    settings: SettingCombination::new(),
+                    firmware: None,
+                    wb_mode: None,
+                }],
+                combination_basis: CombinationBasis::Enumerated,
+                defaults_assessed: true,
+                output_encoding: OutputEncoding::Srgb,
+                colour_cells: Vec::new(),
+                exposure_cells: Vec::new(),
+                assessed_bodies: vec![BodyId::new("fujifilm/x-t5").expect("body")],
+                assessed_domain: DomainId::new("qualified-control").expect("domain"),
+            },
+            contributions: vec![ContributionId::new()],
+        }
+    }
+
+    async fn record_edges(
+        conn: &mut SqliteConnection,
+        owner_kind: &str,
+        owner_id: &str,
+        dependencies: &[DependencyRef],
+    ) {
+        for dependency in dependencies {
+            model_store::register_dependency(conn, dependency, 0)
+                .await
+                .expect("generation");
+            sqlx::query(
+                "INSERT INTO model_dependencies
+                 (owner_kind, owner_id, kind, target, required, generation)
+                 VALUES (?, ?, ?, ?, 1, 0)",
+            )
+            .bind(owner_kind)
+            .bind(owner_id)
+            .bind(dependency.kind.as_str())
+            .bind(dependency.target.as_str())
+            .execute(&mut *conn)
+            .await
+            .expect("edge");
+        }
+    }
+
+    fn image_edges(images: &[&str]) -> Vec<DependencyRef> {
+        images
+            .iter()
+            .map(|image| {
+                DependencyRef::required(
+                    DependencyKind::Image,
+                    DependencyTarget::image(&ImageRef::new(*image).expect("image")),
+                )
+            })
+            .collect()
+    }
+
+    /// Selects realization `version`, fitted from `images` against family target `target`
+    /// with a gauge of its own.
+    async fn select(fixture: &Fixture, version: u32, target: u32, images: &[&str]) -> Selected {
+        let target = FamilyTargetId {
+            family: fixture.family(),
+            version: TargetVersion::new(target).expect("target"),
+        };
+        let realization = BodyRealizationVersionId {
+            realization: fixture.realization.clone(),
+            version: RealizationVersion::new(version).expect("version"),
+            target: target.clone(),
+        };
+        let candidate = ModelVersionId::BodyRealization {
+            realization: realization.clone(),
+        };
+        let mut conn = fixture.pool.acquire().await.expect("connection");
+        record_edges(
+            &mut conn,
+            "family_head",
+            &target.to_key(),
+            &image_edges(images),
+        )
+        .await;
+        let mut revision_edges = image_edges(images);
+        revision_edges.push(DependencyRef::required(
+            DependencyKind::FamilyVersion,
+            DependencyTarget::family_version(&target),
+        ));
+        revision_edges.push(DependencyRef::required(
+            DependencyKind::Gauge,
+            DependencyTarget::gauge(&GaugeId::new(format!("gauge-{version}")).expect("gauge")),
+        ));
+        record_edges(
+            &mut conn,
+            "realization_revision",
+            RealizationRevisionId::for_version(&realization).as_str(),
+            &revision_edges,
+        )
+        .await;
+        let sources = crate::source_identity::sources();
+        let mut metrics = ReportMetrics::new();
+        metrics.insert(MetricKey::SupportedCells, 1.0);
+        metrics.insert(MetricKey::AssessedCells, 1.0);
+        metrics.insert(MetricKey::Coverage, 1.0);
+        metrics.insert(MetricKey::MedianDe, 1.0);
+        let mut supported_mask = SupportedMask::new();
+        supported_mask.insert(CellId::new("cell-0").expect("cell"));
+        let report = model_store::insert_report(
+            &mut conn,
+            &ModelReport {
+                subject: ModelSubject::BodyRealization {
+                    realization: fixture.realization.clone(),
+                },
+                candidate: candidate.clone(),
+                capability: QualificationCapability::NativePrediction,
+                scope: fixture.scope.clone(),
+                provenance: ReportProvenance {
+                    rule_revision: RuleRevision::new("rule/1").expect("rule"),
+                    fitter: sources.fitter.clone(),
+                    evaluator: sources.evaluator.clone(),
+                    model: sources.model.clone(),
+                    probe_set: ProbeSetId::new("v1").expect("probes"),
+                    effective_options: Sha256Hex::from_bytes([0; 32]),
+                    partition_policy: Sha256Hex::from_bytes([1; 32]),
+                    assessment_seeds: vec![1],
+                },
+                outcome: AssessmentOutcome::Pass,
+                metrics,
+                supported_mask,
+                limitations: Vec::new(),
+                evidence_requests: Vec::new(),
+            },
+            &[],
+            &[],
+            &EvidenceMembership::default(),
+            0,
+        )
+        .await
+        .expect("report");
+        drop(conn);
+        let mut tx = model_store::begin_immediate(&fixture.pool)
+            .await
+            .expect("transaction");
+        let rescoring = note_native_selection(
+            &mut tx,
+            &fixture.subject(),
+            &fixture.scope.key(),
+            &candidate,
+            &report,
+            &fixture.contributions,
+            0,
+        )
+        .await
+        .expect("selection");
+        tx.commit().await.expect("commit");
+        Selected {
+            candidate,
+            report,
+            rescoring,
+        }
+    }
+
+    async fn queued_scoring(fixture: &Fixture) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'queued'")
+            .bind(JobKind::ConsistencyScore.as_str())
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("jobs")
+    }
+
+    /// Completes the queued rescoring of `selected` with `verdicts`.
+    async fn complete_rescoring(
+        fixture: &Fixture,
+        selected: &Selected,
+        verdicts: &[(&str, DiagnosticVerdict)],
+    ) {
+        let ModelVersionId::BodyRealization { realization } = &selected.candidate else {
+            unreachable!("realization candidate");
+        };
+        let components = serde_json::to_string(&DiagnosticWeightComponents {
+            look: 1.0,
+            body: 1.0,
+            contributor: ContributorRef::new("contributor").expect("contributor"),
+        })
+        .expect("components");
+        for (image, verdict) in verdicts {
+            sqlx::query(
+                "INSERT INTO model_qualified_image_stats
+                 (subject_key, candidate_kind, candidate_id, candidate_target, scope_key,
+                  image_id, rms_de, z, verdict, reason, weight_components, report_id,
+                  computed_at)
+                 VALUES (?, 'body_realization', ?, ?, ?, ?, 1.0, 0.0, ?, NULL, ?, ?, 0)",
+            )
+            .bind(fixture.subject().as_str())
+            .bind(RealizationRevisionId::for_version(realization).as_str())
+            .bind(realization.target.to_key())
+            .bind(fixture.scope.key().as_str())
+            .bind(image)
+            .bind(verdict.as_str())
+            .bind(&components)
+            .bind(selected.report.to_hex())
+            .execute(&fixture.pool)
+            .await
+            .expect("verdict");
+        }
+        sqlx::query("UPDATE jobs SET status = 'done' WHERE status = 'queued'")
+            .execute(&fixture.pool)
+            .await
+            .expect("job done");
+    }
+
+    async fn verdicts(
+        fixture: &Fixture,
+        candidate: &ModelVersionId,
+    ) -> Vec<(String, DiagnosticVerdict)> {
+        let mut conn = fixture.pool.acquire().await.expect("connection");
+        model_store::qualified_image_stats(
+            &mut conn,
+            &fixture.subject(),
+            candidate,
+            &fixture.scope.key(),
+        )
+        .await
+        .expect("verdicts")
+        .into_iter()
+        .map(|stat| (stat.image.as_str().to_owned(), stat.verdict))
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn a_qualification_event_rescores_once_and_a_verdict_only_refit_not_at_all() {
+        let fixture = fixture().await;
+        let first = select(&fixture, 1, 1, &["a", "b"]).await;
+        assert_eq!(first.rescoring, SelectionRescoring::Queued);
+        assert_eq!(queued_scoring(&fixture).await, 1);
+        complete_rescoring(
+            &fixture,
+            &first,
+            &[
+                ("a", DiagnosticVerdict::Quarantined),
+                ("b", DiagnosticVerdict::Accepted),
+            ],
+        )
+        .await;
+
+        // The refit that applied those verdicts made a new family target and gauge from the
+        // same evidence.
+        let second = select(&fixture, 2, 2, &["a", "b"]).await;
+        assert_eq!(second.rescoring, SelectionRescoring::Inherited);
+        assert_eq!(queued_scoring(&fixture).await, 0);
+        assert_eq!(
+            verdicts(&fixture, &second.candidate).await,
+            verdicts(&fixture, &first.candidate).await
+        );
+
+        let third = select(&fixture, 3, 3, &["a", "b", "c"]).await;
+        assert_eq!(third.rescoring, SelectionRescoring::Queued);
+        assert_eq!(queued_scoring(&fixture).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_rescoring_reads_the_previous_pass_verdicts_as_prior_state() {
+        let fixture = fixture().await;
+        let first = select(&fixture, 1, 1, &["a", "b"]).await;
+        complete_rescoring(
+            &fixture,
+            &first,
+            &[
+                ("a", DiagnosticVerdict::Quarantined),
+                ("b", DiagnosticVerdict::Accepted),
+            ],
+        )
+        .await;
+        let second = select(&fixture, 2, 2, &["a", "b", "c"]).await;
+        assert_eq!(second.rescoring, SelectionRescoring::Queued);
+
+        let mut conn = fixture.pool.acquire().await.expect("connection");
+        let prior = model_store::prior_qualified_quarantines(
+            &mut conn,
+            &fixture.subject(),
+            &second.candidate,
+            &fixture.scope.key(),
+        )
+        .await
+        .expect("prior");
+        assert_eq!(prior, BTreeSet::from([ImageRef::new("a").expect("image")]));
     }
 }

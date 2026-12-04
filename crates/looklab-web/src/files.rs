@@ -357,6 +357,22 @@ pub(crate) async fn read_draft_file(
     Ok(LocalFile::from_blob(file.name.clone(), blob))
 }
 
+/// The 8.3 download name suggested for a look's card file.
+pub fn card_filename(slug: &str) -> String {
+    let stem: String = slug
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_uppercase())
+        .take(8)
+        .collect();
+    let stem = if stem.is_empty() {
+        "LOOK".to_owned()
+    } else {
+        stem
+    };
+    format!("{stem}.LLK")
+}
+
 /// # Errors
 /// Reports a browser that cannot create a download.
 pub fn download(name: &str, bytes: &[u8], media_type: &str) -> Result<(), String> {
@@ -378,4 +394,17 @@ pub fn download(name: &str, bytes: &[u8], media_type: &str) -> Result<(), String
     anchor.set_download(name);
     anchor.click();
     Url::revoke_object_url(&url).map_err(|error| format!("{error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::card_filename;
+
+    #[test]
+    fn a_card_name_is_an_8_3_derivative_of_the_slug() {
+        assert_eq!(card_filename("provia"), "PROVIA.LLK");
+        assert_eq!(card_filename("cold-steel"), "COLDSTEE.LLK");
+        assert_eq!(card_filename("classic-negative"), "CLASSICN.LLK");
+        assert_eq!(card_filename("!!!"), "LOOK.LLK");
+    }
 }

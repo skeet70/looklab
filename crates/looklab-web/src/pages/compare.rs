@@ -10,6 +10,7 @@ use looklab_publish::{
     LookPage, LookSummary, LookVisibility, PreparedScene, SceneKind, SceneName, SelectionScope,
     SiteIndex, VersionSummary,
 };
+use looklab_report::PriorDrivenSplit;
 use looklab_report::compare::{Comparison, ComparisonInput, FunctionName, LayerId, compare};
 use looklab_report::svg::{
     delta_e_histogram_svg, grl_svg, region_map_svg, tint_comparison_svg, tone_comparison_svg,
@@ -600,7 +601,7 @@ fn ComparisonView(ready: CompareReady) -> impl IntoView {
         .filter(|look| look.visibility == looklab_publish::LookVisibility::Public)
         .filter_map(|look| {
             let version = crate::selection::browsable_version(look)?;
-            let (scope, blockers) = crate::selection::browsable_scope(look);
+            let (scope, blockers) = crate::selection::browsable_scope(look, &ready.index);
             let cameras = ready
                 .index
                 .bodies
@@ -708,8 +709,18 @@ fn ComparisonView(ready: CompareReady) -> impl IntoView {
                 }
             };
             let probes = looklab_model::probes::v1();
-            let a_look = crate::diagnostics::DocumentLook::new(&a_layered.document, &probes);
-            let b_look = crate::diagnostics::DocumentLook::new(&b_layered.document, &probes);
+            let looks = crate::diagnostics::DocumentLook::new(&a_layered.document, &probes)
+                .and_then(|a| {
+                    crate::diagnostics::DocumentLook::new(&b_layered.document, &probes)
+                        .map(|b| (a, b))
+                });
+            let (a_look, b_look) = match looks {
+                Ok(looks) => looks,
+                Err(error) => {
+                    let _ = comparison.try_set(Load::Failed(error.to_string()));
+                    return;
+                }
+            };
             let result = compare(&ComparisonInput {
                 a: &a_look,
                 b: &b_look,
@@ -803,6 +814,14 @@ fn ComparisonView(ready: CompareReady) -> impl IntoView {
     }
 }
 
+/// Zero when `values` is empty.
+fn mean_magnitude(values: impl Iterator<Item = f64>) -> f64 {
+    let (sum, count) = values.fold((0.0, 0_usize), |(sum, count), value| {
+        (sum + value.abs(), count + 1)
+    });
+    sum / count.max(1) as f64
+}
+
 #[component]
 fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String) -> impl IntoView {
     let has_measurements =
@@ -842,11 +861,17 @@ fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String
     ]
     .into_iter()
     .map(|(layer, label, description)| {
-        let contribution = comparison
-            .attribution
-            .iter()
-            .find(|row| row.layer == layer)
-            .map_or(0.0, |row| row.contribution.abs());
+        let contribution = match layer {
+            LayerId::Tone => mean_magnitude(comparison.tone.points.iter().map(|point| point.delta)),
+            LayerId::Tint => mean_magnitude(comparison.tint.points.iter().map(|point| {
+                (point.delta_a * point.delta_a + point.delta_b * point.delta_b).sqrt()
+            })),
+            _ => comparison
+                .attribution
+                .iter()
+                .find(|row| row.layer == layer)
+                .map_or(0.0, |row| row.contribution.abs()),
+        };
         let closeness =
             ui::closeness_level(ui::DeltaE::new(contribution).expect("finite layer contribution"))
                 .label()
@@ -957,12 +982,13 @@ fn ComparisonMeasurements(comparison: Arc<Comparison>) -> impl IntoView {
                 <thead><tr><th>"Metric"</th><th>"Median"</th><th>"p95"</th><th>"Max"</th><th>"Weighted mean"</th><th>"Samples"</th></tr></thead>
                 <tbody>{measurement_rows}</tbody>
             </table></div>
-            <ui::Plot title="Contrast and brightness overlays".to_owned() svg=tone/>
-            <ui::Plot title="Neutral tint overlays".to_owned() svg=tint/>
+            <ui::Plot title="Contrast and brightness overlays: complete neutral response".to_owned() svg=tone split=PriorDrivenSplit::ExposureTone/>
+            <ui::Plot title="Neutral tint overlays: complete neutral response".to_owned() svg=tint split=PriorDrivenSplit::WbTint/>
             {grl.map(|svg| view! { <ui::Plot title="Saturation, hue and colour brightness".to_owned() svg/> })}
             {has_measurements.then(|| view! { <ui::Plot title="ΔE distribution".to_owned() svg=histogram/><ui::Plot title="CIEDE2000 distribution".to_owned() svg=ciede/> })}
             <ui::Plot title="Region map".to_owned() svg=region/>
             <table class="data-table" hidden=!has_measurements><caption>"Layer attribution"</caption><thead><tr><th>"Layer"</th><th>"Mean ΔE reduction"</th></tr></thead><tbody>{attribution}</tbody></table>
+            <p class="muted prior-driven" hidden=!has_measurements>{PriorDrivenSplit::WbTint.note()}</p>
         </ui::Disclosure>
     }
 }

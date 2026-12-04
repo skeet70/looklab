@@ -22,7 +22,7 @@ use crate::transform::InputTransform;
 pub const DEFAULT_SIGMA: f64 = 0.02;
 pub const DEFAULT_NU: f64 = 4.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AnchorOptions {
     nu: f64,
     sigma: f64,
@@ -74,7 +74,8 @@ impl Default for AnchorOptions {
 
 /// One chart session: white-balanced camera RGB means at a known CCT, with the
 /// reference tristimulus values they should map to.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[cfg_attr(feature = "replay", derive(serde::Deserialize))]
 pub struct ChartSession {
     cct: Cct,
     rgb: Vec<[f64; 3]>,

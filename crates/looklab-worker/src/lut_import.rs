@@ -3,16 +3,13 @@
 
 use looklab_color::RgbSpace;
 use looklab_export::card::{CardMeta, CardOptions, write_card};
-use looklab_export::{
-    CubeFile, LutLookOptions, approximation_publishable, import_lut_look, lut_data_from_cube,
-    read_cube,
-};
+use looklab_export::{LutLookOptions, import_lut_look, lut_data_from_cube, read_cube};
 use looklab_model::baseline::is_neutral_baseline;
 use looklab_model::file::{
     BaseReference, BaseStatus, DeclaredEncoding, Gamut, LicenseRecord, LogTransfer, LutDefinition,
-    LutEmulation, LutRecord, OutputEncoding,
+    LutEmulation, OutputEncoding,
 };
-use looklab_model::{LookDocument, LookIdentity, LookKind, WbPolicy};
+use looklab_model::{LookDocument, LookIdentity, LookKind, LutData, WbPolicy};
 use looklab_publish::{
     ArtifactEntry, ArtifactHash, ArtifactName, CARD_ARTIFACT, LookArtifact, PREVIEW_LUT_ARTIFACT,
     PreviewBaseline, ProvenanceSummary, RELEASE_ARTIFACT, SOURCE_CUBE_ARTIFACT,
@@ -38,7 +35,9 @@ use crate::db;
 use crate::error::{Result, WorkerError};
 use crate::jobs::JobOwnership;
 use crate::lut_rebase::{definition_name, document_probes, load_document};
-use crate::refit::{GaugeConvention, LOOK_ARTIFACT, ReleaseRecord, StoredProbe};
+use crate::refit::{
+    GaugeConvention, HeldOutRefit, LOOK_ARTIFACT, ReleaseRecord, ReleaseTarget, StoredProbe,
+};
 
 pub async fn run(
     pool: &SqlitePool,
@@ -145,9 +144,8 @@ async fn import(
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| WorkerError::Data("the LUT is not text".to_owned()))?;
     let cube = read_cube(text).map_err(|error| WorkerError::Data(error.to_string()))?;
-    let record = lut_data_from_cube(&cube)
-        .map_err(|error| WorkerError::Data(error.to_string()))?
-        .record();
+    let lut = lut_data_from_cube(&cube).map_err(|error| WorkerError::Data(error.to_string()))?;
+    let record = lut.record();
 
     let (base, base_status, base_document, base_pin) =
         base_reference(pool, config, &payload.encoding).await?;
@@ -230,10 +228,7 @@ async fn import(
                 seed: config.seed,
                 ..LutLookOptions::default()
             },
-        ) && imported.converged
-            && approximation_publishable(&imported.approximation)
-        {
-            let approximation_p95 = imported.approximation.p95;
+        ) {
             let document = imported.document;
             if document.is_matchable() {
                 let candidate = document_probes(&document);
@@ -253,36 +248,11 @@ async fn import(
                         created: rfc3339(now),
                         software: format!("looklab-worker {}", env!("CARGO_PKG_VERSION")),
                     };
-                    let release = ReleaseRecord {
-                        version: 1,
-                        gauge: 1.0,
-                        gauge_convention: GaugeConvention::Relative,
-                        anchor: 1,
-                        clip_k: document.look.clip.k,
-                        output_space: RgbSpace::Srgb,
-                        probes: candidate
-                            .probes
-                            .iter()
-                            .map(|probe| StoredProbe {
-                                id: probe.id.clone(),
-                                sigma: probe.sigma_pre_clip,
-                                sigma_post: probe.sigma_post_clip,
-                                bias_de: probe.bias_de,
-                                pre_clip_identified: probe.pre_clip_identified,
-                                support: probe.support,
-                            })
-                            .collect(),
-                        gated_since_anchor: GatedUnion::at_anchor(&candidate),
-                        converged: true,
-                        gate: None,
-                        approximation_p95: Some(approximation_p95),
-                        provenance,
-                        created_at: now,
-                    };
+                    let release = composition_release(&document, &candidate, provenance, now);
                     let short: String = look.as_str().chars().take(27).collect();
                     fitted_rendered = Some(vec![
                         (LOOK_ARTIFACT, document.encode()?),
-                        (PREVIEW_LUT_ARTIFACT, bake_preview_lut(&document)),
+                        (PREVIEW_LUT_ARTIFACT, preview_lut(&document)?),
                         (RELEASE_ARTIFACT, serde_json::to_vec(&release)?),
                         (
                             CARD_ARTIFACT,
@@ -328,7 +298,7 @@ async fn import(
     let fallback_license = license.clone();
     let fallback_encoding = encoding.clone();
     let fallback_emulates = emulates.clone();
-    let approximate_fit = fitted_rendered.is_some();
+    let fitted_representation = fitted_rendered.is_some();
 
     let rendered: Vec<(&str, Vec<u8>)> = if let Some(fitted) = fitted_rendered {
         fitted
@@ -340,8 +310,7 @@ async fn import(
             preview_encoding,
             preview_emulates,
             &bytes,
-            &cube,
-            &record,
+            &lut,
             approximation.as_ref(),
         )?;
         preview_base_record = preview.preview_base;
@@ -368,18 +337,6 @@ async fn import(
                 ..LutLookOptions::default()
             },
         )?;
-        if !imported.converged {
-            return Err(WorkerError::Data(
-                "the LUT fit did not converge; no version was written".to_owned(),
-            ));
-        }
-        if !approximation_publishable(&imported.approximation) {
-            return Err(WorkerError::Data(
-                "the LUT fit exceeds the LUT publication accuracy gate; no version was written"
-                    .to_owned(),
-            ));
-        }
-        let approximation_p95 = imported.approximation.p95;
         let document = imported.document;
         if !document.is_matchable() {
             return Err(WorkerError::Data(
@@ -392,7 +349,6 @@ async fn import(
                 "the LUT import has no supported probes; no version was written".to_owned(),
             ));
         }
-        let gated = GatedUnion::at_anchor(&candidate);
         let now = now_unix();
         let (snapshot_version, _) = crate::body::published_snapshot(pool, config).await?;
         let snapshot_version = u32::try_from(snapshot_version).map_err(|_| {
@@ -407,36 +363,11 @@ async fn import(
             created: rfc3339(now),
             software: format!("looklab-worker {}", env!("CARGO_PKG_VERSION")),
         };
-        let release = ReleaseRecord {
-            version: 1,
-            gauge: 1.0,
-            gauge_convention: GaugeConvention::Relative,
-            anchor: 1,
-            clip_k: document.look.clip.k,
-            output_space: RgbSpace::Srgb,
-            probes: candidate
-                .probes
-                .iter()
-                .map(|probe| StoredProbe {
-                    id: probe.id.clone(),
-                    sigma: probe.sigma_pre_clip,
-                    sigma_post: probe.sigma_post_clip,
-                    bias_de: probe.bias_de,
-                    pre_clip_identified: probe.pre_clip_identified,
-                    support: probe.support,
-                })
-                .collect(),
-            gated_since_anchor: gated,
-            converged: true,
-            gate: None,
-            approximation_p95: Some(approximation_p95),
-            provenance,
-            created_at: now,
-        };
+        let release = composition_release(&document, &candidate, provenance, now);
         let short: String = look.as_str().chars().take(27).collect();
         vec![
             (LOOK_ARTIFACT, document.encode()?),
-            (PREVIEW_LUT_ARTIFACT, bake_preview_lut(&document)),
+            (PREVIEW_LUT_ARTIFACT, preview_lut(&document)?),
             (RELEASE_ARTIFACT, serde_json::to_vec(&release)?),
             (
                 CARD_ARTIFACT,
@@ -482,7 +413,7 @@ async fn import(
     )
     .await
     {
-        if approximate_fit && matches!(&error, WorkerError::Data(_)) {
+        if fitted_representation && matches!(&error, WorkerError::Data(_)) {
             let preview = match render_source_preview(
                 fallback_identity,
                 &payload.name,
@@ -490,8 +421,7 @@ async fn import(
                 fallback_encoding,
                 fallback_emulates,
                 &bytes,
-                &cube,
-                &record,
+                &lut,
                 approximation.as_ref(),
             ) {
                 Ok(preview) => preview,
@@ -710,8 +640,7 @@ fn render_source_preview(
     encoding: DeclaredEncoding,
     emulates: Option<LutEmulation>,
     source_bytes: &[u8],
-    cube: &CubeFile,
-    record: &LutRecord,
+    lut: &LutData,
     approximation: Option<&crate::lut_rebase::PreviewTarget>,
 ) -> Result<PreviewRender> {
     let (baseline, preview_base, base_look) = match approximation {
@@ -729,10 +658,9 @@ fn render_source_preview(
         ),
     };
     let preview = bake_lut_preview(
-        &cube.lut,
+        lut,
         &encoding,
         OutputEncoding::Srgb,
-        record,
         &preview_base,
         base_look,
     )
@@ -777,6 +705,48 @@ fn render_source_preview(
         ],
         preview_base: descriptor.preview.baseline.approximation().cloned(),
     })
+}
+
+/// Version 1 of an imported LUT composition.
+fn composition_release(
+    document: &LookDocument,
+    candidate: &looklab_trust::VersionProbes,
+    provenance: ProvenanceSummary,
+    now: i64,
+) -> ReleaseRecord {
+    ReleaseRecord {
+        version: 1,
+        gauge: 1.0,
+        gauge_convention: GaugeConvention::Relative,
+        anchor: 1,
+        clip_k: document.file.output_clip.k,
+        output_space: RgbSpace::Srgb,
+        probes: candidate
+            .probes
+            .iter()
+            .map(|probe| StoredProbe {
+                id: probe.id.clone(),
+                sigma: probe.sigma_pre_clip,
+                sigma_post: probe.sigma_post_clip,
+                bias_de: probe.bias_de,
+                pre_clip_identified: probe.pre_clip_identified,
+                support: probe.support,
+            })
+            .collect(),
+        gated_since_anchor: GatedUnion::at_anchor(candidate),
+        converged: false,
+        gate: None,
+        approximation_p95: None,
+        target: ReleaseTarget::LutComposition,
+        held_out_refit: HeldOutRefit::Unflagged,
+        gauge_designation: None,
+        provenance,
+        created_at: now,
+    }
+}
+
+pub(crate) fn preview_lut(document: &LookDocument) -> Result<Vec<u8>> {
+    bake_preview_lut(document).map_err(|error| WorkerError::Data(format!("preview LUT: {error}")))
 }
 
 fn emulation(value: &LutEmulationDecl) -> LutEmulation {
@@ -1553,12 +1523,11 @@ mod tests {
                 missing: looklab_model::file::BaseField::FilmSimulation,
             },
         };
-        let record = lut_data_from_cube(&cube).expect("lut").record();
+        let lut = lut_data_from_cube(&cube).expect("lut");
         let preview = bake_lut_preview(
-            &cube.lut,
+            &lut,
             &encoding,
             OutputEncoding::Srgb,
-            &record,
             &BaseReference::neutral_baseline(),
             None,
         )

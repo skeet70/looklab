@@ -47,6 +47,11 @@ p {
   color: var(--muted);
 }
 
+.prior-driven {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
 .summary {
   background: var(--panel);
   border-left: 4px solid var(--ok);

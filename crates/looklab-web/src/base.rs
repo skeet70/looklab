@@ -60,6 +60,13 @@ pub fn api_url(path: &str) -> String {
     }
 }
 
+/// The API path a request signature covers, never the deployment's absolute
+/// URL. A split-origin build sends the request to another origin, but the
+/// server still authorizes the raw path it routes.
+pub fn api_path(path: &str) -> String {
+    join("/", path)
+}
+
 /// Where the running deployment advertises its current publication root.
 pub fn site_root_url() -> String {
     match server() {

@@ -23,9 +23,8 @@ pub fn PasskeysPage() -> impl IntoView {
             <h2>"If a prompt doesn't finish"</h2>
             <p>"Try Continue with passkey again and choose the device where you saved it. A cancelled prompt doesn't create a profile. Create a profile only if you want a new, separate contribution history."</p>
             <h2>"What's stored"</h2>
-            <p>"Your device or password manager keeps the private part of your passkey. looklab stores the public part to check that a request came from you. Your fingerprint, face scan and device unlock code are never sent to looklab."</p>
-            <p>"This browser remembers your sign-in in its local storage. Sign out removes it here without affecting your other browsers. Sign out everywhere asks for your passkey and ends all of your profile's sessions."</p>
-            <p>"Your private status link opens your contributions without a passkey. Bookmark it somewhere private. Anyone with that link can read your contributions. Signing in on another device creates another link, without breaking the old one."</p>
+            <p>"Your device or password manager keeps the private part of your passkey. looklab stores the public part to check that a sign-in came from you. Your fingerprint, face scan and device unlock code are never sent to looklab."</p>
+            <p>"This browser remembers your sign-in in its local storage. Sign out removes it here without affecting your other browsers. Sign out everywhere ends all of your profile's sessions."</p>
             <p>
                 <a href=crate::base::site_url("/about/privacy")>"Read about photo privacy"</a>
             </p>

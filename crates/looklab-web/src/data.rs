@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Fetching site data and checking every artifact against its version manifest.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gloo_net::http::Request;
 use looklab_model::LookDocument;
@@ -27,9 +27,9 @@ use wasm_bindgen::JsValue;
 
 use crate::base::{api_url, publication_url};
 use crate::proposal_form::FixtureFile;
-use crate::request_digest::{RequestDomain, challenge, request_digest};
-use crate::webauthn::{self, PowParameters, SignedFields};
+use crate::webauthn::{self, ActionSignature, PowParameters};
 use crate::worker;
+use looklab_upload::{RequestDomain, SessionSignature, bind};
 
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
 export function looklabNow() { return performance.now(); }
@@ -640,10 +640,13 @@ pub async fn card(slug: &str, version: &str, purpose: CardUse) -> Result<Vec<u8>
         CardUse::Download => fetch_index().await?,
         CardUse::VerifyRenderTag => index().await?,
     };
+    let look = index
+        .looks
+        .iter()
+        .find(|look| look.slug.as_str() == slug)
+        .ok_or_else(|| format!("{slug} is not listed in the site index"))?;
     let summary = version_summary(&index, slug, version)?;
-    if purpose == CardUse::Download && (!summary.card_eligible || !summary.permits_new_outputs()) {
-        return Err("No firmware card is available for this version.".to_owned());
-    }
+    crate::selection::card_request_scope(look, summary, &index, purpose)?;
     let manifest = verified_manifest(slug, version, summary).await?;
     if look_shape(&manifest).map_err(|error| format!("{slug} {version}: {error}"))?
         == VersionLookShape::SourcePreview
@@ -730,7 +733,13 @@ pub async fn export_target(
         .iter()
         .find(|look| look.slug == *slug)
         .ok_or("This look is not in the published catalog.")?;
-    let (scope, blockers) = crate::selection::catalog_version_scope(look, version);
+    let (scope, blockers) = crate::selection::catalog_version_scope(look, version, &index);
+    if expected_manifest.is_none() && scope == SelectionScope::Unassessed {
+        return Err(blockers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "This version cannot be exported to an editing app.".to_owned()));
+    }
     Ok(ExportTarget {
         manifest_sha256: summary.manifest_sha256.clone(),
         bytes,
@@ -870,7 +879,8 @@ async fn load_version(
                 return Err("This version is a preview only and cannot be matched.".to_owned());
             }
             let probes = looklab_model::probes::v1();
-            let adapter = crate::diagnostics::DocumentLook::new(&document, &probes);
+            let adapter = crate::diagnostics::DocumentLook::new(&document, &probes)
+                .map_err(|error| format!("{slug} {version}: {error}"))?;
             let diagnostics = looklab_report::look_diagnostics(&adapter, &probes);
             VersionContent::Layered(Box::new(LayeredVersion {
                 document,
@@ -1231,6 +1241,7 @@ fn invalidation_reason_label(reason: looklab_schema::InvalidationReason) -> &'st
         InvalidationReason::RuleReinterpretation => "a rule changed",
         InvalidationReason::ModelSourceChange => "a model source changed",
         InvalidationReason::StandingReinterpretation => "contributor standing changed",
+        InvalidationReason::StandingRevocation => "a contributor's standing was revoked",
         InvalidationReason::CohortReinterpretation => "its evidence group changed",
         InvalidationReason::GaugeReinterpretation => "the exposure gauge changed",
         InvalidationReason::RootWeightingChange => "root weighting changed",
@@ -1353,6 +1364,16 @@ pub enum Decision {
     RequestInfo,
 }
 
+impl Decision {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::RequestInfo => "request_info",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct SnapshotRecord {
     pub version: u64,
@@ -1372,19 +1393,15 @@ pub struct Submitted {
 }
 
 #[derive(Deserialize)]
-struct SessionReply {
-    session_token: String,
-    expires_in_seconds: ModeratorLifetimeSeconds,
-}
-
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct ModeratorLifetimeSeconds(u64);
-
-#[derive(Deserialize)]
 struct ThreadReply {
     #[serde(default)]
     messages: Vec<ProposalMessage>,
+}
+
+#[derive(Serialize)]
+struct SessionFields<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
 }
 
 #[derive(Serialize)]
@@ -1395,10 +1412,10 @@ struct ConfirmationSigningBody<'a> {
 
 #[derive(Serialize)]
 struct ConfirmRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     proposal_id: &'a str,
     tags: &'a [LabeledTag],
-    #[serde(flatten)]
-    signed: &'a SignedFields,
 }
 
 #[derive(Serialize)]
@@ -1408,9 +1425,9 @@ struct ThreadSigningBody<'a> {
 
 #[derive(Serialize)]
 struct ThreadRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     proposal_id: &'a str,
-    #[serde(flatten)]
-    signed: &'a SignedFields,
 }
 
 #[derive(Serialize)]
@@ -1421,14 +1438,16 @@ struct ProposerMessageSigningBody<'a> {
 
 #[derive(Serialize)]
 struct ProposerMessageRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     proposal_id: &'a str,
     body: &'a str,
-    #[serde(flatten)]
-    signed: &'a SignedFields,
 }
 
 #[derive(Serialize)]
 struct ModerationDecisionRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     proposal_id: &'a str,
     decision: Decision,
     reason: &'a str,
@@ -1436,18 +1455,24 @@ struct ModerationDecisionRequest<'a> {
 
 #[derive(Serialize)]
 struct ModerationMessageRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     proposal_id: &'a str,
     body: &'a str,
 }
 
 #[derive(Serialize)]
 struct LookListingRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     look: &'a str,
     reason: &'a str,
 }
 
 #[derive(Serialize)]
 struct RevertLookRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     look: &'a str,
     target_version: u32,
     rejected_contributions: &'a [String],
@@ -1456,12 +1481,16 @@ struct RevertLookRequest<'a> {
 
 #[derive(Serialize)]
 struct IntakeBlockRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     credential: &'a str,
     reason: &'a str,
 }
 
 #[derive(Serialize)]
 struct ReAnchorLookRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
     look: &'a str,
     version: u32,
     reason: &'a str,
@@ -1537,202 +1566,175 @@ impl core::fmt::Display for LookListingAction {
     }
 }
 
-#[derive(Clone)]
-struct ModeratorToken(String);
-
-impl std::fmt::Debug for ModeratorToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ModeratorToken(..)")
-    }
-}
-
-struct ModeratorSession {
-    token: ModeratorToken,
-    expires_at: ModeratorExpiry,
-}
-
-struct ModeratorExpiry(f64);
-
-static MODERATION_SESSION: Mutex<Option<ModeratorSession>> = Mutex::new(None);
-
-pub fn moderation_session_remaining() -> Option<std::time::Duration> {
-    let mut slot = MODERATION_SESSION.lock().ok()?;
-    let remaining = slot.as_ref()?.expires_at.0 - js_sys::Date::now();
-    if remaining <= 0.0 {
-        *slot = None;
-        return None;
-    }
-    Some(std::time::Duration::from_secs_f64(remaining / 1000.0))
-}
-
-pub fn moderation_session_open() -> bool {
-    moderation_session_remaining().is_some()
-}
-
-pub fn close_moderation_session() {
-    if let Ok(mut slot) = MODERATION_SESSION.lock() {
-        *slot = None;
-    }
-}
-
 /// # Errors
-/// Reports a WebAuthn failure or a missing moderator role.
-pub async fn open_moderation_session(
-    session: crate::session::SessionContext,
-) -> Result<std::time::Duration, String> {
-    let credential = webauthn::profile_credential(session).await?;
-    let signed = webauthn::sign_request(RequestDomain::ModSession, &[], Some(&credential)).await?;
-    let path = api_url("/api/mod/session");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&signed.fields)?))
-        .map_err(|error| error.to_string())?;
-    let reply: SessionReply = api_send(&path, request).await?;
-    let lifetime = std::time::Duration::from_secs(reply.expires_in_seconds.0);
-    if let Ok(mut slot) = MODERATION_SESSION.lock() {
-        *slot = Some(ModeratorSession {
-            token: ModeratorToken(reply.session_token),
-            expires_at: ModeratorExpiry(js_sys::Date::now() + lifetime.as_secs_f64() * 1000.0),
-        });
-    }
-    Ok(lifetime)
-}
-
-/// # Errors
-/// Reports a closed session or a server failure.
+/// Reports a missing session or a server failure.
 pub async fn moderation_queue() -> Result<ReviewQueue, String> {
-    let token = moderation_token()?;
     let path = api_url("/api/mod/queue");
-    let request = Request::get(&path)
-        .header("Authorization", &format!("Bearer {}", token.0))
-        .build()
-        .map_err(|error| error.to_string())?;
-    moderation_send(&path, request).await
+    let request = webauthn::signed_get("/api/mod/queue", RequestDomain::ModQueue).await?;
+    api_send(&path, request).await
 }
 
 /// # Errors
-/// Reports a closed session or a server failure.
+/// Reports a missing session or a server failure.
 pub async fn moderator_proposal(id: &ProposalRef) -> Result<ModeratorProposal, String> {
-    let token = moderation_token()?;
-    let path = api_url(&format!("/api/mod/proposal/{}", id.as_str()));
-    let request = Request::get(&path)
-        .header("Authorization", &format!("Bearer {}", token.0))
-        .build()
-        .map_err(|error| error.to_string())?;
-    moderation_send(&path, request).await
+    let proposal = format!("/api/mod/proposal/{}", id.as_str());
+    let path = api_url(&proposal);
+    let request = webauthn::signed_get(&proposal, RequestDomain::ModProposal).await?;
+    api_send(&path, request).await
 }
 
 /// # Errors
-/// Reports a closed session, a missing reason or a server failure.
+/// Reports a missing session, a missing reason or a server failure.
 pub async fn decide(
     id: &ProposalRef,
     decision: Decision,
     reason: &str,
 ) -> Result<DecisionReceipt, String> {
-    let token = moderation_token()?;
+    let signed = webauthn::authorized_json(
+        RequestDomain::ModDecision,
+        &bind(&[
+            id.as_str().as_bytes(),
+            decision.as_str().as_bytes(),
+            reason.as_bytes(),
+        ]),
+    )
+    .await?;
     let body = ModerationDecisionRequest {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
         proposal_id: id.as_str(),
         decision,
         reason,
     };
     let path = api_url("/api/mod/decision");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", token.0))
-        .body(Some(json_body(&body)?))
-        .map_err(|error| error.to_string())?;
-    moderation_send(&path, request).await
+    let request = signed.post(&path, &body).await?;
+    api_send(&path, request).await
 }
 
 /// # Errors
-/// Reports a closed session or a server failure.
+/// Reports a missing session or a server failure.
 pub async fn set_look_listing(
     action: LookListingAction,
     look: &str,
     reason: &str,
 ) -> Result<(), String> {
-    let token = moderation_token()?;
+    let signed = webauthn::authorized_json(
+        RequestDomain::ModLook,
+        &bind(&[
+            action.to_string().as_bytes(),
+            look.as_bytes(),
+            reason.as_bytes(),
+        ]),
+    )
+    .await?;
+    let body = LookListingRequest {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        look,
+        reason,
+    };
     let path = api_url(&action.path());
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", token.0))
-        .body(Some(json_body(&LookListingRequest { look, reason })?))
-        .map_err(|error| error.to_string())?;
-    let _: EmptyReply = moderation_send(&path, request).await?;
+    let request = signed.post(&path, &body).await?;
+    let _: EmptyReply = api_send(&path, request).await?;
     Ok(())
 }
 
 /// # Errors
-/// Reports a closed session, an unpublished target, or a server rejection.
+/// Reports a missing session, an unpublished target, or a server rejection.
 pub async fn revert_look(
     look: &str,
     target_version: u32,
     rejected_contributions: &[String],
     reason: &str,
 ) -> Result<RevertReceipt, String> {
-    let token = moderation_token()?;
+    let version = target_version.to_string();
+    let mut parts: Vec<&[u8]> = vec![b"revert", look.as_bytes(), version.as_bytes()];
+    parts.extend(
+        rejected_contributions
+            .iter()
+            .map(|id| id.as_str().as_bytes()),
+    );
+    parts.push(reason.as_bytes());
+    let signed = webauthn::authorized_json(RequestDomain::ModLook, &bind(&parts)).await?;
+    let body = RevertLookRequest {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        look,
+        target_version,
+        rejected_contributions,
+        reason,
+    };
     let path = api_url("/api/mod/look/revert");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", token.0))
-        .body(Some(json_body(&RevertLookRequest {
-            look,
-            target_version,
-            rejected_contributions,
-            reason,
-        })?))
-        .map_err(|error| error.to_string())?;
-    moderation_send(&path, request).await
+    let request = signed.post(&path, &body).await?;
+    api_send(&path, request).await
 }
 
 /// # Errors
-/// Reports a closed session or a server rejection.
+/// Reports a missing session or a server rejection.
 pub async fn block_intake(credential: &str, reason: &str) -> Result<IntakeBlockReceipt, String> {
-    let token = moderation_token()?;
+    let signed = webauthn::authorized_json(
+        RequestDomain::ModBlock,
+        &bind(&[credential.as_bytes(), reason.as_bytes()]),
+    )
+    .await?;
+    let body = IntakeBlockRequest {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        credential,
+        reason,
+    };
     let path = api_url("/api/mod/credential/block");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", token.0))
-        .body(Some(json_body(&IntakeBlockRequest { credential, reason })?))
-        .map_err(|error| error.to_string())?;
-    moderation_send(&path, request).await
+    let request = signed.post(&path, &body).await?;
+    api_send(&path, request).await
 }
 
 /// # Errors
-/// Reports a closed session, an unreleased version, or a server rejection.
+/// Reports a missing session, an unreleased version, or a server rejection.
 pub async fn reanchor_look(
     look: &str,
     version: u32,
     reason: &str,
 ) -> Result<ReAnchorReceipt, String> {
-    let token = moderation_token()?;
+    let version_text = version.to_string();
+    let signed = webauthn::authorized_json(
+        RequestDomain::ModLook,
+        &bind(&[
+            b"reanchor",
+            look.as_bytes(),
+            version_text.as_bytes(),
+            reason.as_bytes(),
+        ]),
+    )
+    .await?;
+    let body = ReAnchorLookRequest {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        look,
+        version,
+        reason,
+    };
     let path = api_url("/api/mod/look/reanchor");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", token.0))
-        .body(Some(json_body(&ReAnchorLookRequest {
-            look,
-            version,
-            reason,
-        })?))
-        .map_err(|error| error.to_string())?;
-    moderation_send(&path, request).await
+    let request = signed.post(&path, &body).await?;
+    api_send(&path, request).await
 }
 
 /// # Errors
-/// Reports a closed session or a server failure.
+/// Reports a missing session or a server failure.
 pub async fn moderator_message(id: &ProposalRef, body: &str) -> Result<(), String> {
-    let token = moderation_token()?;
+    let signed = webauthn::authorized_json(
+        RequestDomain::ModMessage,
+        &bind(&[id.as_str().as_bytes(), body.as_bytes()]),
+    )
+    .await?;
+    let request_body = ModerationMessageRequest {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        proposal_id: id.as_str(),
+        body,
+    };
     let path = api_url("/api/mod/proposal-message");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", token.0))
-        .body(Some(json_body(&ModerationMessageRequest {
-            proposal_id: id.as_str(),
-            body,
-        })?))
-        .map_err(|error| error.to_string())?;
-    let _: EmptyReply = moderation_send(&path, request).await?;
+    let request = signed.post(&path, &request_body).await?;
+    let _: EmptyReply = api_send(&path, request).await?;
     Ok(())
 }
 
@@ -1744,7 +1746,9 @@ pub async fn submit_manual_confirmation(
     body: &[u8],
 ) -> Result<looklab_schema::ManualConfirmationSubmission, String> {
     let path = api_url("/api/manual-confirmations");
+    let token = webauthn::stored_token().await?;
     let request = Request::post(&path)
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/json")
         .body(Some(JsValue::from(js_sys::Uint8Array::from(body))))
         .map_err(|error| error.to_string())?;
@@ -1757,24 +1761,13 @@ pub async fn submit_manual_confirmation(
 /// Reports a server rejection or a malformed request.
 pub async fn withdraw_manual_confirmation(
     camera: &looklab_schema::BodyId,
-    signed: &SignedFields,
+    signed: &ActionSignature,
 ) -> Result<(), String> {
-    let body = looklab_wasm::manual_withdraw_request(
-        camera,
-        &signed.nonce,
-        &signed.credential_id,
-        &signed.authenticator_data,
-        &signed.client_data_json,
-        &signed.signature,
-    )
-    .map_err(|error| error.to_string())?;
+    let body =
+        looklab_wasm::manual_withdraw_request(camera, &signed.nonce, signed.session_signature)
+            .map_err(|error| error.to_string())?;
     let path = api_url("/api/manual-confirmations/withdraw");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(JsValue::from(js_sys::Uint8Array::from(
-            body.as_slice(),
-        ))))
-        .map_err(|error| error.to_string())?;
+    let request = signed.post_bytes(&path, &body).await?;
     api_send_empty(&path, request).await
 }
 
@@ -1791,13 +1784,13 @@ pub async fn manual_summary(
 }
 
 /// # Errors
-/// Reports a closed moderation session, a server rejection or a malformed response.
+/// Reports a missing session, a server rejection or a malformed response.
 pub async fn moderate_manual_confirmation(
     camera: &looklab_schema::BodyId,
     key: looklab_schema::CapabilityKey,
     body: &[u8],
 ) -> Result<looklab_schema::ManualConfirmationSummary, String> {
-    let token = moderation_token()?;
+    let token = webauthn::stored_token().await?;
     let path = api_url(&format!(
         "/api/manual-confirmations/{}/{}/moderate",
         camera.as_str(),
@@ -1805,16 +1798,15 @@ pub async fn moderate_manual_confirmation(
     ));
     let request = Request::post(&path)
         .header("Content-Type", "application/json")
-        .header("Authorization", &format!("Bearer {}", token.0))
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .body(Some(JsValue::from(js_sys::Uint8Array::from(body))))
         .map_err(|error| error.to_string())?;
     let response = request
         .send()
         .await
         .map_err(|error| format!("{path}: {error}"))?;
-    if response.status() == 401 {
-        close_moderation_session();
-        return Err("Your review session ended. Confirm it's you to continue.".to_owned());
+    if webauthn::session_ended(response.status()) {
+        return Err("Sign in again to continue reviewing.".to_owned());
     }
     if response.status() == 409 {
         let text = response.text().await.unwrap_or_default();
@@ -1953,27 +1945,25 @@ pub async fn confirm_proposal(
     id: &ProposalRef,
     tags: &[LabeledTag],
 ) -> Result<looklab_schema::ProposalDetailView, String> {
-    let credential = webauthn::profile_credential(session).await?;
+    webauthn::require_signed_in(session).await?;
     let bytes = serde_json::to_vec(&ConfirmationSigningBody {
         proposal_id: id.as_str(),
         tags,
     })
     .map_err(|error| error.to_string())?;
-    let signed = webauthn::sign_request(
-        RequestDomain::ProposalConfirmation,
-        &bytes,
-        Some(&credential),
-    )
-    .await?;
+    let signed = webauthn::authorized_json(RequestDomain::ProposalConfirmation, &bytes).await?;
     let path = api_url("/api/proposals/confirm");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&ConfirmRequest {
-            proposal_id: id.as_str(),
-            tags,
-            signed: &signed.fields,
-        })?))
-        .map_err(|error| error.to_string())?;
+    let request = signed
+        .post(
+            &path,
+            &ConfirmRequest {
+                nonce: &signed.nonce,
+                session_signature: signed.session_signature,
+                proposal_id: id.as_str(),
+                tags,
+            },
+        )
+        .await?;
     let proposal: ProposalView = api_send(&path, request).await?;
     Ok(looklab_schema::ProposalDetailView {
         proposal,
@@ -1987,21 +1977,23 @@ pub async fn proposer_thread(
     session: crate::session::SessionContext,
     id: &ProposalRef,
 ) -> Result<Vec<ProposalMessage>, String> {
-    let credential = webauthn::profile_credential(session).await?;
+    webauthn::require_signed_in(session).await?;
     let bytes = serde_json::to_vec(&ThreadSigningBody {
         proposal_id: id.as_str(),
     })
     .map_err(|error| error.to_string())?;
-    let signed =
-        webauthn::sign_request(RequestDomain::ProposalThread, &bytes, Some(&credential)).await?;
+    let signed = webauthn::authorized_json(RequestDomain::ProposalThread, &bytes).await?;
     let path = api_url("/api/proposals/thread");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&ThreadRequest {
-            proposal_id: id.as_str(),
-            signed: &signed.fields,
-        })?))
-        .map_err(|error| error.to_string())?;
+    let request = signed
+        .post(
+            &path,
+            &ThreadRequest {
+                nonce: &signed.nonce,
+                session_signature: signed.session_signature,
+                proposal_id: id.as_str(),
+            },
+        )
+        .await?;
     let reply: ThreadReply = api_send(&path, request).await?;
     Ok(reply.messages)
 }
@@ -2013,23 +2005,25 @@ pub async fn proposer_message(
     id: &ProposalRef,
     body: &str,
 ) -> Result<(), String> {
-    let credential = webauthn::profile_credential(session).await?;
+    webauthn::require_signed_in(session).await?;
     let bytes = serde_json::to_vec(&ProposerMessageSigningBody {
         proposal_id: id.as_str(),
         body,
     })
     .map_err(|error| error.to_string())?;
-    let signed =
-        webauthn::sign_request(RequestDomain::ProposalThread, &bytes, Some(&credential)).await?;
+    let signed = webauthn::authorized_json(RequestDomain::ProposalThread, &bytes).await?;
     let path = api_url("/api/proposals/message");
-    let request = Request::post(&path)
-        .header("Content-Type", "application/json")
-        .body(Some(json_body(&ProposerMessageRequest {
-            proposal_id: id.as_str(),
-            body,
-            signed: &signed.fields,
-        })?))
-        .map_err(|error| error.to_string())?;
+    let request = signed
+        .post(
+            &path,
+            &ProposerMessageRequest {
+                nonce: &signed.nonce,
+                session_signature: signed.session_signature,
+                proposal_id: id.as_str(),
+                body,
+            },
+        )
+        .await?;
     let _: serde_json::Value = api_send(&path, request).await?;
     Ok(())
 }
@@ -2040,8 +2034,8 @@ struct FixtureUploadHeader<'a> {
     sha256: looklab_schema::Sha256Hex,
     size: u64,
     pow: Vec<u64>,
-    #[serde(flatten)]
-    signed: &'a SignedFields,
+    nonce: &'a str,
+    session_signature: SessionSignature,
 }
 
 #[derive(Deserialize)]
@@ -2057,7 +2051,7 @@ pub async fn upload_fixture(
     session: crate::session::SessionContext,
     file: &FixtureFile,
 ) -> Result<String, String> {
-    let credential = webauthn::profile_credential(session).await?;
+    webauthn::require_signed_in(session).await?;
     let size = u64::try_from(file.bytes.len()).map_err(|_| "file is too large".to_owned())?;
     let upload = FixtureUpload {
         file: file.name.clone(),
@@ -2072,27 +2066,27 @@ pub async fn upload_fixture(
             .join("; ")
     })?;
     let signing_bytes = serde_json::to_vec(&upload).map_err(|error| error.to_string())?;
-    let signed = webauthn::sign_request(
-        RequestDomain::FixtureUpload,
-        &signing_bytes,
-        Some(&credential),
+    let signed = webauthn::authorized_json(RequestDomain::FixtureUpload, &signing_bytes).await?;
+    let pow = solve_pow(
+        signed.challenge,
+        signed.pow.unwrap_or_else(default_parameters),
     )
     .await?;
-    let digest = request_digest(RequestDomain::FixtureUpload, &signing_bytes);
-    let challenge = challenge(&signed.nonce, &digest);
-    let pow = solve_pow(challenge, signed.pow.unwrap_or_else(default_parameters)).await?;
     let header = serde_json::to_vec(&FixtureUploadHeader {
         file: &upload.file,
         sha256: upload.sha256,
         size: upload.size,
         pow,
-        signed: &signed.fields,
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
     })
     .map_err(|error| error.to_string())?;
     let framed = looklab_schema::frame_fixture_upload(&header, &file.bytes)
         .map_err(|error| error.to_string())?;
     let path = api_url("/api/fixtures/donate");
+    let token = webauthn::stored_token().await?;
     let request = Request::post(&path)
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/octet-stream")
         .body(Some(JsValue::from(js_sys::Uint8Array::from(
             framed.as_slice(),
@@ -2116,18 +2110,29 @@ pub async fn submit_lut_proposal(
         payload,
         fixtures,
     };
-    let credential = webauthn::profile_credential(session).await?;
+    webauthn::require_signed_in(session).await?;
     let bytes =
         looklab_wasm::proposal_signing_bytes(&submission).map_err(|error| error.to_string())?;
-    let signed = webauthn::sign_request(RequestDomain::Proposal, &bytes, Some(&credential)).await?;
-    let digest = request_digest(RequestDomain::Proposal, &bytes);
-    let challenge = challenge(&signed.nonce, &digest);
-    let pow = solve_pow(challenge, signed.pow.unwrap_or_else(default_parameters)).await?;
-    let framed =
-        looklab_wasm::lut_proposal_request_bytes(&submission, &pow, &signed.fields, &file.bytes)
-            .map_err(|error| error.to_string())?;
+    let signed = webauthn::authorized_json(RequestDomain::Proposal, &bytes).await?;
+    let pow = solve_pow(
+        signed.challenge,
+        signed.pow.unwrap_or_else(default_parameters),
+    )
+    .await?;
+    let framed = looklab_wasm::lut_proposal_request_bytes(
+        &submission,
+        &pow,
+        &SessionFields {
+            nonce: &signed.nonce,
+            session_signature: signed.session_signature,
+        },
+        &file.bytes,
+    )
+    .map_err(|error| error.to_string())?;
     let path = api_url("/api/proposals/lut");
+    let token = webauthn::stored_token().await?;
     let request = Request::post(&path)
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/octet-stream")
         .body(Some(JsValue::from(js_sys::Uint8Array::from(
             framed.as_slice(),
@@ -2149,56 +2154,37 @@ pub async fn submit_proposal(
         payload,
         fixtures,
     };
-    let credential = webauthn::profile_credential(session).await?;
+    webauthn::require_signed_in(session).await?;
     let bytes =
         looklab_wasm::proposal_signing_bytes(&submission).map_err(|error| error.to_string())?;
-    let signed = webauthn::sign_request(RequestDomain::Proposal, &bytes, Some(&credential)).await?;
-    let digest = request_digest(RequestDomain::Proposal, &bytes);
-    let challenge = challenge(&signed.nonce, &digest);
-    let pow = solve_pow(challenge, signed.pow.unwrap_or_else(default_parameters)).await?;
-    let body = looklab_wasm::proposal_request_bytes(&submission, &pow, &signed.fields)
-        .map_err(|error| error.to_string())?;
+    let signed = webauthn::authorized_json(RequestDomain::Proposal, &bytes).await?;
+    let pow = solve_pow(
+        signed.challenge,
+        signed.pow.unwrap_or_else(default_parameters),
+    )
+    .await?;
+    let body = looklab_wasm::proposal_request_bytes(
+        &submission,
+        &pow,
+        &SessionFields {
+            nonce: &signed.nonce,
+            session_signature: signed.session_signature,
+        },
+    )
+    .map_err(|error| error.to_string())?;
     let text = std::str::from_utf8(&body).map_err(|error| error.to_string())?;
     let path = api_url("/api/proposals");
+    let token = webauthn::stored_token().await?;
     let request = Request::post(&path)
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/json")
         .body(Some(JsValue::from_str(text)))
         .map_err(|error| error.to_string())?;
     api_send(&path, request).await
 }
 
-fn moderation_token() -> Result<ModeratorToken, String> {
-    moderation_session_remaining()
-        .ok_or_else(|| "Confirm it's you to continue reviewing.".to_owned())?;
-    MODERATION_SESSION
-        .lock()
-        .ok()
-        .and_then(|session| session.as_ref().map(|session| session.token.clone()))
-        .ok_or_else(|| "Confirm it's you to continue reviewing.".to_owned())
-}
-
 #[derive(Deserialize)]
 struct EmptyReply {}
-
-async fn moderation_send<T: DeserializeOwned>(path: &str, request: Request) -> Result<T, String> {
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("{path}: {error}"))?;
-    if response.status() == 401 {
-        close_moderation_session();
-        return Err("Your review session ended. Confirm it's you to continue.".to_owned());
-    }
-    if !response.ok() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(api_rejection(path, status, &body));
-    }
-    response
-        .json()
-        .await
-        .map_err(|error| format!("{path}: {error}"))
-}
 
 pub(crate) fn default_parameters() -> PowParameters {
     let defaults = default_pow();
@@ -2234,12 +2220,6 @@ pub(crate) async fn solve_pow(
         .map_err(|error| error.to_string())?
         .solutions
         .to_vec())
-}
-
-fn json_body<T: Serialize>(value: &T) -> Result<JsValue, String> {
-    serde_json::to_string(value)
-        .map(|text| JsValue::from_str(&text))
-        .map_err(|error| error.to_string())
 }
 
 async fn api_send<T: DeserializeOwned>(path: &str, request: Request) -> Result<T, String> {

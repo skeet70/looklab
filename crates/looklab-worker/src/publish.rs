@@ -818,7 +818,7 @@ async fn load_output_input_transforms(
     Ok(pages)
 }
 
-async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Result<SiteData> {
+pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Result<SiteData> {
     let worker_config = config.worker_config();
     let (snapshot_version, root) = crate::body::published_snapshot(pool, &worker_config).await?;
     let resources = DataDir::new(root.clone()).bodies()?;
@@ -939,16 +939,7 @@ async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Result<SiteData
             weak_spots: Vec::new(),
             notice: None,
         };
-        let gate = release
-            .as_ref()
-            .map(|release| {
-                gate_summary(
-                    release.gate.as_ref(),
-                    release.converged,
-                    release.approximation_p95,
-                )
-            })
-            .unwrap_or_default();
+        let gate = release.as_ref().map(gate_summary).unwrap_or_default();
         let provenance = release
             .map(|release| release.provenance)
             .unwrap_or_default();
@@ -1396,7 +1387,7 @@ fn choose_card<'a>(
         else {
             return None;
         };
-        revisions.iter().find(|revision| {
+        model_store::preferred_realization_revisions(revisions).find(|revision| {
             revision.status == RealizationStatus::Candidate
                 && revision.safety.accepted()
                 && RealizationRevisionId::for_version(realization) == revision.id
@@ -1405,8 +1396,7 @@ fn choose_card<'a>(
     if let Some(revision) = qualified {
         return Some((revision, SelectionScope::Qualified));
     }
-    let experimental = revisions
-        .iter()
+    let experimental = model_store::preferred_realization_revisions(revisions)
         .filter(|revision| {
             revision.status == RealizationStatus::Candidate
                 && revision.safety.accepted()
@@ -1414,7 +1404,7 @@ fn choose_card<'a>(
                     .get(&revision.target.to_key())
                     .is_some_and(|snapshot| snapshot.status == TargetEligibilityStatus::Eligible)
         })
-        .max_by_key(|revision| revision.version);
+        .max_by_key(|revision| (revision.target.version, revision.version));
     if let Some(revision) = experimental {
         return Some((revision, SelectionScope::Experimental));
     }

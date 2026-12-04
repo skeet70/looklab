@@ -11,8 +11,10 @@ use looklab_model::file::{
 use looklab_model::{Look, LookDocument, LookIdentity, LookKind, LookPin, WbPolicy};
 use looklab_publish::{LookListing, LookPage, SiteIndex};
 use looklab_schema::{
-    ArtifactBinding, ArtifactRole, EligibilitySnapshotId, LookId, ModelSubject, PublishedTargetId,
-    Sha256Hex, TargetBasis, TargetEligibility, TargetEligibilityReason, TargetEligibilityStatus,
+    Applicability, ArtifactBinding, ArtifactRole, BodyId, CandidateSafety, DependencyKind,
+    DependencyRef, DependencyTarget, EligibilitySnapshotId, FamilyTargetId, InvalidationReason,
+    LookId, ModelSubject, PendingGeneration, PublishedTargetId, SafetyCheck, Sha256Hex, SourceRef,
+    TargetBasis, TargetEligibility, TargetEligibilityReason, TargetEligibilityStatus,
     TargetVersion,
 };
 use looklab_server::admin::{self, ManifestArtifact};
@@ -125,10 +127,16 @@ fn lut_document(slug: &str, emulation: LutEmulation) -> Vec<u8> {
     let definition = lut_definition(slug, emulation);
     let identity =
         LookIdentity::new(slug, "1.0.0", LookKind::LutDefined, WbPolicy::Adaptive).expect("id");
-    LookDocument::from_lut_definition(identity, Look::colorimetric(), definition, lut_data())
-        .expect("document")
-        .encode()
-        .expect("encode")
+    LookDocument::from_composition(
+        identity,
+        definition,
+        lut_data(),
+        None,
+        Look::colorimetric().clip,
+    )
+    .expect("document")
+    .encode()
+    .expect("encode")
 }
 
 fn preview_document(slug: &str) -> Vec<u8> {
@@ -146,10 +154,16 @@ fn preview_document(slug: &str) -> Vec<u8> {
     };
     let identity =
         LookIdentity::new(slug, "1.0.0", LookKind::LutDefined, WbPolicy::Adaptive).expect("id");
-    LookDocument::from_lut_definition(identity, Look::colorimetric(), definition, lut_data())
-        .expect("document")
-        .encode()
-        .expect("encode")
+    LookDocument::from_composition(
+        identity,
+        definition,
+        lut_data(),
+        None,
+        Look::colorimetric().clip,
+    )
+    .expect("document")
+    .encode()
+    .expect("encode")
 }
 
 fn native_document(maker: &str, name: &str) -> Vec<u8> {
@@ -164,6 +178,15 @@ fn native_document(maker: &str, name: &str) -> Vec<u8> {
 }
 
 async fn add_look(fixture: &Fixture, slug: &str, bytes: &[u8]) {
+    add_look_with(fixture, slug, bytes, &[]).await;
+}
+
+async fn add_look_with(
+    fixture: &Fixture,
+    slug: &str,
+    bytes: &[u8],
+    dependencies: &[looklab_schema::DependencyRef],
+) {
     let sha256 = hex(&Sha256::digest(bytes));
     std::fs::write(fixture.blobs.join(&sha256), bytes).expect("blob");
     let version = VersionId::new(1);
@@ -214,7 +237,7 @@ async fn add_look(fixture: &Fixture, slug: &str, bytes: &[u8]) {
                     } else {
                         vec![TargetEligibilityReason::LutImportInvalid]
                     },
-                    dependencies: Vec::new(),
+                    dependencies: dependencies.to_vec(),
                 },
                 now,
             )
@@ -1008,6 +1031,265 @@ async fn a_matchable_lut_without_eligibility_is_not_listed_as_a_target() {
     let (index, out) = publish(&fixture, "unassessed-target").await;
     assert!(!index.looks.iter().any(|look| look.slug.as_str() == OTHER));
     assert!(page(&out, OTHER).is_none());
+}
+
+#[tokio::test]
+async fn a_source_change_keeps_published_versions_downloadable_and_queues_a_refit() {
+    let fixture = fixture().await;
+    let previous = model_store::NumericalSources {
+        fitter: SourceRef::new("looklab-fit@previous").expect("fitter"),
+        evaluator: SourceRef::new("looklab-evaluator@previous").expect("evaluator"),
+        model: SourceRef::new("looklab-model@previous").expect("model"),
+    };
+    model_store::sync_active_numerical_sources_fenced(&fixture.pool, &previous, 0)
+        .await
+        .expect("previous sources");
+    add_dependent_looks(&fixture, &previous, &previous.dependencies()).await;
+
+    let site = fixture.publish_root("site");
+    let worker = fixture.worker(&site).await;
+
+    let (index, out) = publish(&fixture, "after-source-change").await;
+    assert_served(&index, &out);
+    assert!(
+        refit_queued(&fixture, &worker).await,
+        "the family needs a refit under the new sources"
+    );
+}
+
+#[tokio::test]
+async fn a_schema_reinterpretation_keeps_published_versions_downloadable_and_queues_a_refit() {
+    let fixture = fixture().await;
+    let body = looklab_schema::BodyId::new("fujifilm/x-t4").expect("body");
+    let schema =
+        DependencyRef::required(DependencyKind::Schema, DependencyTarget::schema(&body, 1));
+    add_dependent_looks(
+        &fixture,
+        &looklab_worker::source_identity::sources().storage(),
+        std::slice::from_ref(&schema),
+    )
+    .await;
+    let site = fixture.publish_root("site");
+    let worker = fixture.worker(&site).await;
+    {
+        let mut conn = fixture.pool.acquire().await.expect("connection");
+        model_store::invalidate_schema_versions(
+            &mut conn,
+            &body,
+            &[],
+            InvalidationReason::SchemaReinterpretation,
+            now_unix(),
+        )
+        .await
+        .expect("schema reinterpretation");
+        assert!(
+            matches!(
+                model_store::dependency_snapshot(&mut conn, std::slice::from_ref(&schema)).await,
+                Err(model_store::StoreError::RevokedDependency { .. })
+            ),
+            "new work must not observe the reinterpreted schema version"
+        );
+    }
+
+    let (index, out) = publish(&fixture, "after-schema-change").await;
+    assert_served(&index, &out);
+    assert!(
+        refit_queued(&fixture, &worker).await,
+        "the family needs a refit under the new schema"
+    );
+}
+
+#[tokio::test]
+async fn a_contribution_withdrawal_still_withdraws_dependent_versions() {
+    let fixture = fixture().await;
+    let contribution = DependencyRef::required(
+        DependencyKind::Contribution,
+        DependencyTarget::contribution(
+            &looklab_schema::ContributionRef::new("contribution-a").expect("contribution"),
+        ),
+    );
+    add_dependent_looks(
+        &fixture,
+        &looklab_worker::source_identity::sources().storage(),
+        std::slice::from_ref(&contribution),
+    )
+    .await;
+    {
+        let mut conn = fixture.pool.acquire().await.expect("connection");
+        model_store::invalidate(
+            &mut conn,
+            &contribution,
+            InvalidationReason::Withdrawal,
+            now_unix(),
+        )
+        .await
+        .expect("withdrawal");
+    }
+
+    let (index, _) = publish(&fixture, "after-withdrawal").await;
+    for slug in [OTHER, NATIVE] {
+        let latest = index
+            .looks
+            .iter()
+            .find(|look| look.slug.as_str() == slug)
+            .and_then(|look| look.latest())
+            .expect("listed version");
+        assert!(
+            matches!(latest.applicability, Applicability::Invalidated { .. }),
+            "{slug}"
+        );
+        assert!(!latest.permits_new_outputs(), "{slug}");
+    }
+}
+
+/// Publishes a matchable LUT and a seeded native family whose eligibility and head require
+/// `dependencies`.
+async fn add_dependent_looks(
+    fixture: &Fixture,
+    sources: &model_store::NumericalSources,
+    dependencies: &[DependencyRef],
+) {
+    {
+        let mut conn = fixture.pool.acquire().await.expect("connection");
+        model_store::observe_dependency_snapshot(&mut conn, dependencies, 0)
+            .await
+            .expect("registered dependencies");
+    }
+    add_look_with(
+        fixture,
+        OTHER,
+        &lut_document(
+            OTHER,
+            LutEmulation::FilmStock {
+                name: "Synthetic film".to_owned(),
+            },
+        ),
+        dependencies,
+    )
+    .await;
+    add_look(
+        fixture,
+        NATIVE,
+        &native_document("Fujifilm", "Classic Chrome"),
+    )
+    .await;
+    let family = LookId::new(NATIVE).expect("family");
+    let target = FamilyTargetId {
+        family: family.clone(),
+        version: TargetVersion::new(1).expect("version"),
+    };
+    let job = looklab_server::JobId::new();
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, payload, status, attempts, run_after, created_at)
+         VALUES (?, 'refit', '{}', 'running', 1, 0, 0)",
+    )
+    .bind(job.as_str())
+    .execute(&fixture.pool)
+    .await
+    .expect("job");
+    {
+        let mut conn = fixture.pool.acquire().await.expect("connection");
+        let snapshot = model_store::dependency_snapshot(&mut conn, dependencies)
+            .await
+            .expect("snapshot");
+        let seeded = model_store::seed_family_target(
+            &mut conn,
+            &model_store::FamilySeed {
+                family: &family,
+                sources,
+                expected_anchor: None,
+                target: &target,
+                safety: CandidateSafety {
+                    numerical: SafetyCheck::Passed,
+                    release_gates: SafetyCheck::Passed,
+                },
+                source_limited: true,
+                seed_bodies: &[BodyId::new("fujifilm/x-t5").expect("body")],
+                dependencies,
+                lease: model_store::JobLease {
+                    job: &job,
+                    attempts: 1,
+                },
+                snapshot: &snapshot,
+                observed_pending: PendingGeneration::new(0),
+            },
+            0,
+        )
+        .await
+        .expect("seed");
+        assert_eq!(seeded, model_store::FamilySelectionOutcome::Selected);
+        model_store::record_target_eligibility(
+            &mut conn,
+            &TargetEligibility {
+                id: EligibilitySnapshotId::from_digest([0; 32]),
+                target: PublishedTargetId::from(&target),
+                basis: TargetBasis::NativeFamily,
+                artifacts: Vec::new(),
+                base_pin: None,
+                support_uncertainty_source: None,
+                status: TargetEligibilityStatus::Eligible,
+                reasons: Vec::new(),
+                dependencies: dependencies.to_vec(),
+            },
+            0,
+        )
+        .await
+        .expect("eligibility");
+    }
+    sqlx::query("DELETE FROM jobs WHERE id = ?")
+        .bind(job.as_str())
+        .execute(&fixture.pool)
+        .await
+        .expect("settled job");
+}
+
+/// Both looks from [`add_dependent_looks`] stay current, downloadable and matchable.
+fn assert_served(index: &SiteIndex, out: &Path) {
+    for slug in [OTHER, NATIVE] {
+        let summary = index
+            .looks
+            .iter()
+            .find(|look| look.slug.as_str() == slug)
+            .expect("listed look");
+        let latest = summary.latest().expect("version");
+        assert_eq!(latest.applicability, Applicability::Current, "{slug}");
+        assert!(latest.permits_new_outputs(), "{slug}");
+        let page = page(out, slug).expect("look page");
+        assert_eq!(page.versions[0].applicability, Applicability::Current);
+        assert!(
+            out.join(format!("data/looks/{slug}/1.0.0/look.looklab"))
+                .exists()
+        );
+    }
+    let lut = index
+        .looks
+        .iter()
+        .find(|look| look.slug.as_str() == OTHER)
+        .and_then(|look| look.latest())
+        .expect("lut version");
+    assert!(lut.matchable);
+    assert_eq!(
+        lut.eligibility_status,
+        Some(TargetEligibilityStatus::Eligible)
+    );
+    let head = index
+        .looks
+        .iter()
+        .find(|look| look.slug.as_str() == NATIVE)
+        .and_then(|look| look.head.as_ref())
+        .expect("family head");
+    assert_eq!(head.applicability, Applicability::Current);
+}
+
+async fn refit_queued(fixture: &Fixture, worker: &Worker) -> bool {
+    looklab_worker::model_fit::enqueue_pending(
+        worker.pool(),
+        &WorkerConfig::new(fixture.root.join("looklab.sqlite3"), fixture.blobs.clone()),
+        now_unix(),
+    )
+    .await
+    .expect("pending refit")
+    .is_some()
 }
 
 #[tokio::test]

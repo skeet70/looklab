@@ -156,13 +156,14 @@ pub(crate) async fn root_revoked(
 pub(crate) async fn standing_changed(
     conn: &mut SqliteConnection,
     credential: &CredentialId,
+    reason: InvalidationReason,
     now: i64,
 ) -> Result<(), sqlx::Error> {
     let id = StandingRef::new(credential.as_str()).map_err(database_error)?;
     invalidate(
         conn,
         DependencyRef::required(DependencyKind::Standing, DependencyTarget::standing(&id)),
-        InvalidationReason::StandingReinterpretation,
+        reason,
         now,
     )
     .await

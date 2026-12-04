@@ -71,7 +71,7 @@ write_batch_one() {
       ('11111111-1111-4111-8111-111111111111', X'0101', '{\"v\":1,\"handle\":\"drill-alice\"}', 'drill-alice', 'new', '[]', 0.5, 1762300000, 'active'),
       ('22222222-2222-4222-8222-222222222222', X'0102', '{\"v\":1,\"handle\":\"drill-bob\"}', 'drill-bob', 'endorsed', '[]', 0.6, 1762300060, 'active'),
       ('33333333-3333-4333-8333-333333333333', X'0103', '{\"v\":1,\"handle\":\"drill-carol\"}', 'drill-carol', 'new', '[]', 0.5, 1762300120, 'active');
-    INSERT INTO contributions (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent, target_look_id, body_id, firmware_version, sim_key, settings, status, created_at) VALUES
+    INSERT INTO contributions (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent, target_look_id, body_id, firmware_version, sim_key, settings, status, created_at) VALUES
       ('a1111111-1111-4111-8111-111111111111', '11111111-1111-4111-8111-111111111111', X'aa01', X'bb01', '{\"memory_kib\":65536,\"iterations\":3}', 'library', X'cc01', 'fit', NULL, 'fujifilm-x-t4', '2.10', 'x-t4-210', '{\"film_simulation\":\"classic_chrome\"}', 'accepted', 1762300200),
       ('a2222222-2222-4222-8222-222222222222', '22222222-2222-4222-8222-222222222222', X'aa02', X'bb02', '{\"memory_kib\":65536,\"iterations\":3}', 'rerender', NULL, 'fit', NULL, 'fujifilm-x-t4', '2.10', 'x-t4-210', '{\"film_simulation\":\"pro_neg_hi\"}', 'pending', 1762300260);
     INSERT INTO contribution_images (id, contribution_id, samples_hash, n_samples, meta, rerender_group, status) VALUES
@@ -89,7 +89,7 @@ write_batch_two() {
     BEGIN IMMEDIATE;
     INSERT INTO credentials (id, credential_id, webauthn_credential, display_handle, tier, roles, reputation, created_at, status) VALUES
       ('44444444-4444-4444-8444-444444444444', X'0104', '{\"v\":1,\"handle\":\"drill-dave\"}', 'drill-dave', 'new', '[]', 0.5, 1762300400, 'active');
-    INSERT INTO contributions (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent, target_look_id, body_id, firmware_version, sim_key, settings, status, created_at) VALUES
+    INSERT INTO contributions (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent, target_look_id, body_id, firmware_version, sim_key, settings, status, created_at) VALUES
       ('a3333333-3333-4333-8333-333333333333', '33333333-3333-4333-8333-333333333333', X'aa03', X'bb03', '{\"memory_kib\":65536,\"iterations\":3}', 'chart', X'cc03', 'fit', NULL, 'fujifilm-x-t4', '2.10', 'x-t4-210', '{\"film_simulation\":\"standard\"}', 'accepted', 1762300500),
       ('a4444444-4444-4444-8444-444444444444', '44444444-4444-4444-8444-444444444444', X'aa04', X'bb04', '{\"memory_kib\":65536,\"iterations\":3}', 'library', X'cc04', 'fit', NULL, 'fujifilm-x-t4', '2.10', 'x-t4-210', '{\"film_simulation\":\"acros\"}', 'pending', 1762300560);
     INSERT INTO contribution_images (id, contribution_id, samples_hash, n_samples, meta, rerender_group, status) VALUES
@@ -106,7 +106,7 @@ write_batch_three() {
     BEGIN IMMEDIATE;
     INSERT INTO credentials (id, credential_id, webauthn_credential, display_handle, tier, roles, reputation, created_at, status) VALUES
       ('55555555-5555-4555-8555-555555555555', X'0105', '{\"v\":1,\"handle\":\"drill-erin\"}', 'drill-erin', 'new', '[]', 0.5, 1762300700, 'active');
-    INSERT INTO contributions (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent, target_look_id, body_id, firmware_version, sim_key, settings, status, created_at) VALUES
+    INSERT INTO contributions (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent, target_look_id, body_id, firmware_version, sim_key, settings, status, created_at) VALUES
       ('a5555555-5555-4555-8555-555555555555', '55555555-5555-4555-8555-555555555555', X'aa05', X'bb05', '{\"memory_kib\":65536,\"iterations\":3}', 'gradient', X'cc05', 'fit', NULL, 'fujifilm-x-t4', '2.10', 'x-t4-210', '{\"film_simulation\":\"monochrome\"}', 'pending', 1762300800);
     INSERT INTO contribution_images (id, contribution_id, samples_hash, n_samples, meta, rerender_group, status) VALUES
       ('b7777777-7777-4777-8777-777777777777', 'a5555555-5555-4555-8555-555555555555', X'dd07', 4096, '{\"kind\":\"gradient\"}', NULL, 'pending');

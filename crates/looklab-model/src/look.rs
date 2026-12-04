@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use crate::basis::{
-    CORE_COEFS, CORE_TERMS, NEUTRAL_JOIN_C, RESIDUAL_COEFS, S_COEFS, TINT_COEFS, TONE_COEFS,
-    ToneBasis, VOLUME_COEFS, c_weights, core_weights, exposure_lookup, hue_weights, outer_weight,
-    residual_weights, s_weights, tint_weights,
+    CORE_COEFS, CORE_TERMS, NEUTRAL_JOIN_C, RESIDUAL_COEFS, ResidualTaper, S_COEFS, TINT_COEFS,
+    TONE_COEFS, ToneBasis, VOLUME_COEFS, c_weights, core_weights, exposure_lookup, hue_weights,
+    outer_weight, residual_weights, s_weights, tint_weights,
 };
 use crate::clip::ClipSettings;
 use crate::error::{ModelError, Result};
@@ -676,7 +676,7 @@ pub struct ParamLayout {
     pub total: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Tint {
     pub a: Vec<f64>,
     pub b: Vec<f64>,
@@ -691,7 +691,7 @@ impl Tint {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GrlComponent {
     /// Coefficients at the `C = 0` knot, shared across hue.
     pub plane: Vec<f64>,
@@ -711,7 +711,7 @@ impl GrlComponent {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ColorLayer {
     pub g: GrlComponent,
     pub r: GrlComponent,
@@ -728,20 +728,40 @@ impl ColorLayer {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// What the residual grid does on the neutral axis `r_a = r_b = 0` (docs/02 §3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ResidualBasis {
+    /// `looklab-look/2`: the grid acts on the neutral axis.
+    Grid,
+    /// The grid times [`ResidualTaper`], zero on the neutral axis.
+    Tapered,
+}
+
+impl ResidualBasis {
+    pub fn taper(self, a: f64, b: f64) -> ResidualTaper {
+        match self {
+            Self::Grid => ResidualTaper::NONE,
+            Self::Tapered => ResidualTaper::at(a, b),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Residual {
     pub values: Vec<f64>,
+    pub basis: ResidualBasis,
 }
 
 impl Residual {
     pub fn zeros() -> Self {
         Self {
             values: vec![0.0; RESIDUAL_COEFS],
+            basis: ResidualBasis::Tapered,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Look {
     pub tone: Tone,
     pub tint: Tint,
@@ -802,6 +822,24 @@ impl Look {
         let mut look = Self::colorimetric();
         look.tone = Tone::colorimetric(&crate::basis::TONE_KNOTS)?;
         Ok(look)
+    }
+
+    /// Whether T and N own the neutral axis: Λ's `C = 0` plane is zero and the residual
+    /// is tapered.
+    pub fn owns_neutral_axis(&self) -> bool {
+        self.residual.basis == ResidualBasis::Tapered
+            && self.color.lambda.plane.iter().all(|value| *value == 0.0)
+    }
+
+    /// `self` with T and N owning the neutral axis: Λ's `C = 0` plane is dropped and the
+    /// residual grid is read as tapered. The result differs from `self` by the plane's
+    /// share of Λ and by `(1 - ρ)` times the grid; on the neutral axis that is the
+    /// plane's `Λ` plus the whole grid value.
+    pub fn with_owned_neutral_axis(&self) -> Self {
+        let mut out = self.clone();
+        out.color.lambda.plane.fill(0.0);
+        out.residual.basis = ResidualBasis::Tapered;
+        out
     }
 
     pub fn layout(&self) -> ParamLayout {
@@ -910,6 +948,12 @@ impl Look {
         }
     }
 
+    pub fn residual_taper(&self, input: &LookInput) -> ResidualTaper {
+        self.residual
+            .basis
+            .taper(input.residual_a, input.residual_b)
+    }
+
     fn residual_value(&self, input: &LookInput) -> [f64; 3] {
         let mut out = [0.0_f64; 3];
         for (node, weight) in input
@@ -922,7 +966,8 @@ impl Look {
                 *value += weight * self.residual.values[node * 3 + channel];
             }
         }
-        out
+        let taper = self.residual_taper(input).value;
+        out.map(|value| taper * value)
     }
 
     pub fn chroma_paths(&self, input: &LookInput, values: &LayerValues) -> ChromaPaths {
@@ -1368,8 +1413,9 @@ impl Look {
             }
         }
 
+        let taper = self.residual_taper(input).value;
         for (corner, index) in input.residual.indices.iter().enumerate() {
-            let weight = input.residual.weights[corner];
+            let weight = taper * input.residual.weights[corner];
             for channel in 0..3 {
                 let mut layer = [0.0_f64; 9];
                 layer[6 + channel] = weight;

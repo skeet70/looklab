@@ -364,6 +364,7 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
             output_encoding: Some(output_encoding),
             approximated_base: approximated_base(version),
             destination_scope: destination,
+            recipe: None,
         },
         scope,
         blockers,
@@ -521,12 +522,26 @@ pub async fn inputs_from_permalink(permalink: &Permalink) -> Result<ScopedInputs
     })
 }
 
-/// Replays the exact target and camera bundle a link recorded.
+/// Replays the exact target and camera bundle a link recorded, at its recorded settings
+/// when it pins a recipe.
 pub async fn replay_inputs_from_permalink(permalink: &Permalink) -> Result<ScopedInputs, String> {
-    if let Some(selection) = &permalink.selection {
-        return scoped_inputs_from_permalink(permalink, selection).await;
-    }
-    inputs_from_permalink(permalink).await
+    let mut scoped = match &permalink.selection {
+        Some(selection) => scoped_inputs_from_permalink(permalink, selection).await?,
+        None => inputs_from_permalink(permalink).await?,
+    };
+    scoped.inputs.recipe = recorded_recipe(permalink)?;
+    Ok(scoped)
+}
+
+fn recorded_recipe(permalink: &Permalink) -> Result<Option<looklab_wasm::RecipePin>, String> {
+    let Some(settings) = &permalink.recipe else {
+        return Ok(None);
+    };
+    let sim = looklab_schema::SimKey::new(&permalink.sim).map_err(|error| error.to_string())?;
+    Ok(Some(looklab_wasm::RecipePin {
+        sim,
+        settings: settings.clone(),
+    }))
 }
 
 async fn current_inputs_from_permalink(
@@ -865,6 +880,7 @@ async fn scoped_inputs_from_permalink(
             output_encoding: permalink.output.map(|context| context.camera.encoding),
             approximated_base: approximated_base(&target),
             destination_scope: destination,
+            recipe: None,
         },
         scope,
         blockers: notices,
@@ -972,6 +988,7 @@ async fn legacy_inputs_for_camera(
         output_encoding: None,
         approximated_base: approximated_base(version),
         destination_scope: destination,
+        recipe: None,
     })
 }
 
@@ -1141,6 +1158,7 @@ async fn legacy_inputs_from_permalink(
             output_encoding: permalink.output.map(|context| context.camera.encoding),
             approximated_base: approximated_base(&target),
             destination_scope: destination,
+            recipe: None,
         },
         target.manifest.camera_model_provenance(),
         target.manifest.version.clone(),

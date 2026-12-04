@@ -323,6 +323,105 @@ async fn contribution_moderation_state_is_append_only_and_sticky() {
 }
 
 #[tokio::test]
+async fn a_pre_cutover_status_token_is_read_only_and_cannot_authorize_an_action() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("memory database");
+    for sql in [
+        include_str!("../migrations/0001_init.sql"),
+        include_str!("../migrations/0002_scope_rules.sql"),
+        include_str!("../migrations/0003_proposals.sql"),
+        include_str!("../migrations/0004_publication.sql"),
+        include_str!("../migrations/0005_worker_bookkeeping.sql"),
+        include_str!("../migrations/0006_worker_proposals.sql"),
+        include_str!("../migrations/0007_fixture_uploads.sql"),
+        include_str!("../migrations/0008_bounties.sql"),
+        include_str!("../migrations/0009_card_contributions.sql"),
+        include_str!("../migrations/0010_card_verifications.sql"),
+        include_str!("../migrations/0011_browser_sessions.sql"),
+        include_str!("../migrations/0012_fit_attempts.sql"),
+        include_str!("../migrations/0013_setting_source.sql"),
+        include_str!("../migrations/0014_look_listing.sql"),
+        include_str!("../migrations/0015_publish_requests.sql"),
+        include_str!("../migrations/0016_lut_dependencies.sql"),
+        include_str!("../migrations/0017_look_reverts.sql"),
+        include_str!("../migrations/0018_look_refit_requests.sql"),
+        include_str!("../migrations/0019_send_manifests.sql"),
+        include_str!("../migrations/0020_blob_staging.sql"),
+        include_str!("../migrations/0021_deferred_monochrome.sql"),
+        include_str!("../migrations/0022_manual_catalog.sql"),
+        include_str!("../migrations/0023_manual_confirmation_withdrawal.sql"),
+        include_str!("../migrations/0024_manual_confirmation_blocked_sends.sql"),
+        include_str!("../migrations/0025_manual_confirmation_occurrences.sql"),
+        include_str!("../migrations/0026_lut_uploads.sql"),
+        include_str!("../migrations/0027_client_errors.sql"),
+        include_str!("../migrations/0028_model_qualification.sql"),
+        include_str!("../migrations/0029_pending_consumption.sql"),
+        include_str!("../migrations/0030_recipe_source_binding.sql"),
+        include_str!("../migrations/0031_snapshot_activation.sql"),
+        include_str!("../migrations/0032_artifact_fit_diagnostic.sql"),
+        include_str!("../migrations/0033_publication_history.sql"),
+        include_str!("../migrations/0034_rendered_recipe_evidence.sql"),
+        include_str!("../migrations/0035_contribution_moderation.sql"),
+        include_str!("../migrations/0036_lut_preview_base.sql"),
+        include_str!("../migrations/0037_operator_actor.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.expect("migration");
+    }
+    sqlx::query(
+        "INSERT INTO credentials (id, credential_id, webauthn_credential, created_at)
+         VALUES ('pre-cutover', x'01', '{}', 0)",
+    )
+    .execute(&pool)
+    .await
+    .expect("credential");
+    let token_hash = [0xabu8; 32];
+    sqlx::query(
+        "INSERT INTO status_tokens (token_hash, credential_id, issued_at, revoked_at)
+         VALUES (?, 'pre-cutover', 7, NULL)",
+    )
+    .bind(token_hash.as_slice())
+    .execute(&pool)
+    .await
+    .expect("pre-cutover status token");
+
+    sqlx::raw_sql(include_str!("../migrations/0038_session_keys.sql"))
+        .execute(&pool)
+        .await
+        .expect("session key migration");
+
+    let row: (i64, Option<Vec<u8>>, Option<i64>) = sqlx::query_as(
+        "SELECT issued_at, session_public_key, revoked_at FROM sessions WHERE token_hash = ?",
+    )
+    .bind(token_hash.as_slice())
+    .fetch_one(&pool)
+    .await
+    .expect("migrated session");
+    assert_eq!(row.0, 7);
+    assert!(row.1.is_none(), "a pre-cutover row has no session key");
+    assert!(row.2.is_some_and(|revoked| revoked > 0), "{row:?}");
+
+    // `store::session_for_token` reads exactly these three columns; a revoked
+    // row is what makes the extractor answer TOKEN_UNKNOWN.
+    let revoked: Option<i64> =
+        sqlx::query_scalar("SELECT revoked_at FROM sessions WHERE token_hash = ?")
+            .bind(token_hash.as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("session lookup");
+    assert!(revoked.is_some());
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'status_tokens'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("table lookup");
+    assert_eq!(count, 0, "status_tokens was renamed to sessions");
+}
+
+#[tokio::test]
 async fn operator_actor_migration_keeps_existing_rows() {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)

@@ -9,7 +9,7 @@ use looklab_export::{
     Artifact, ArtifactAtCct, BakeIlluminant, BakeOutput, Baker, CctK, DownstreamModel,
     InsertionSpec, Interpolation, Lut3d, Precision, read_cube, read_cube_1d, validate,
 };
-use looklab_model::{Look, LookDocument};
+use looklab_model::{Look, LookDocument, Target};
 use looklab_raw::{DecodedRaw, RawDecoder, RawlerDecoder};
 use serde_json::Value;
 
@@ -167,11 +167,12 @@ fn synthetic_flow_fits_reports_compares_and_attempts_export() {
             .as_ref()
             .filter(|mask| mask.values.len() == probes.probes.len())
             .map(|mask| mask.values.iter().map(|value| *value > 0.5).collect());
-        let baked = Baker::new(&profile_schema, &document.look, &body)
+        let target = document.target().expect("target");
+        let baked = Baker::new(&profile_schema, &target, &body)
             .bake(BakeIlluminant::Single { cct: CctK::D65 })
             .expect("bake");
-        let report = validate(&baked, &document.look, &body, &probes, support.as_deref())
-            .expect("validation");
+        let report =
+            validate(&baked, &target, &body, &probes, support.as_deref()).expect("validation");
 
         let first = export(&profile, &cube, false);
         let first_stderr = String::from_utf8_lossy(&first.stderr);
@@ -225,7 +226,6 @@ fn analytic_look() -> Look {
     look.color.g.plane.fill(0.04);
     look.color.g.volume.fill(0.01);
     look.color.r.plane.fill(1.5);
-    look.color.lambda.plane.fill(0.3);
     look
 }
 
@@ -331,7 +331,11 @@ fn analytic_look_exports_cleanly_and_refuses_a_coarse_grid() {
     let transform = looklab_cli::TransformFile::parse(ANALYTIC_TRANSFORM).expect("transform");
     let body = transform.input_transform().expect("input transform");
     let document = LookDocument::decode(&std::fs::read(&look_path).expect("look")).expect("decode");
-    assert_eq!(document.look, look, "the document round-trips the Look");
+    assert_eq!(
+        document.layers.as_ref(),
+        Some(&look),
+        "the document round-trips the Look"
+    );
     let artifact = BakeOutput {
         profile_id: profile.id.clone(),
         profile_version: profile.version,
@@ -346,7 +350,14 @@ fn analytic_look_exports_cleanly_and_refuses_a_coarse_grid() {
         }],
     };
     let probes = looklab_model::probes::v1();
-    let report = validate(&artifact, &document.look, &body, &probes, None).expect("validation");
+    let report = validate(
+        &artifact,
+        &document.target().expect("target"),
+        &body,
+        &probes,
+        None,
+    )
+    .expect("validation");
     assert!(
         report.primary.stats.p95 <= 1.0,
         "serialized artifact p95 {} over {} probes",
@@ -372,11 +383,11 @@ fn analytic_look_exports_cleanly_and_refuses_a_coarse_grid() {
     std::fs::write(&coarse_path, &coarse_text).expect("profile");
     let coarse_profile =
         looklab_schema::validate_interface_profile(&coarse_text).expect("coarse profile");
-    let coarse_baked = Baker::new(&coarse_profile, &look, &body)
+    let coarse_baked = Baker::new(&coarse_profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("coarse bake");
-    let coarse_report =
-        validate(&coarse_baked, &look, &body, &probes, None).expect("coarse validation");
+    let coarse_report = validate(&coarse_baked, &Target::Layered(&look), &body, &probes, None)
+        .expect("coarse validation");
     assert!(
         coarse_report.flagged(),
         "17^3 p95 {} is not flagged",

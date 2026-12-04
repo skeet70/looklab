@@ -6,8 +6,10 @@ use looklab_model::file::{BodyProvenance, LookIdentity, LookKind, Provenance, Wb
 
 use crate::ArtifactHash;
 use crate::compare::{
-    Comparison, DeltaEDistribution, LookDiagnostics, RegionMap, ToneComparison, ToneCurve,
+    Comparison, DeltaEDistribution, LookDiagnostics, RegionMap, TintComparison, TintCurve,
+    ToneComparison, ToneCurve,
 };
+use crate::split::PriorDrivenSplit;
 use crate::svg::{self, escape};
 
 const CSS: &str = include_str!("report.css");
@@ -171,10 +173,23 @@ fn source_section(source: &ReportSource<'_>) -> String {
     out
 }
 
+fn split_note(split: PriorDrivenSplit) -> String {
+    format!("<p class=\"prior-driven\">{}</p>\n", escape(split.note()))
+}
+
 fn tone_section(curve: &ToneCurve) -> String {
     format!(
-        "<section>\n<h2>Tone</h2>\n{}\n</section>\n",
-        svg::tone_curve_svg(curve)
+        "<section>\n<h2>Tone: complete neutral response</h2>\n{}\n{}</section>\n",
+        svg::tone_curve_svg(curve),
+        split_note(PriorDrivenSplit::ExposureTone)
+    )
+}
+
+fn tint_section(curve: &TintCurve) -> String {
+    format!(
+        "<section>\n<h2>Neutral tint: complete neutral response</h2>\n{}\n{}</section>\n",
+        svg::tint_curve_svg(curve),
+        split_note(PriorDrivenSplit::WbTint)
     )
 }
 
@@ -251,7 +266,9 @@ fn attribution_section(comparison: &Comparison) -> String {
             escape(&number(contribution.contribution, 2)),
         ));
     }
-    out.push_str("</tbody>\n</table>\n</section>\n");
+    out.push_str("</tbody>\n</table>\n");
+    out.push_str(&split_note(PriorDrivenSplit::WbTint));
+    out.push_str("</section>\n");
     out
 }
 
@@ -288,10 +305,7 @@ pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> St
         escape(&title)
     ));
     body.push_str(&tone_section(&diagnostics.tone));
-    body.push_str(&format!(
-        "<section>\n<h2>Neutral tint</h2>\n{}\n</section>\n",
-        svg::tint_curve_svg(&diagnostics.tint)
-    ));
+    body.push_str(&tint_section(&diagnostics.tint));
     body.push_str(&grl_section(diagnostics.grl.as_ref()));
     body.push_str(&source_section(source));
     page(&title, &body)
@@ -299,8 +313,17 @@ pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> St
 
 fn tone_comparison_section(plot: &ToneComparison) -> String {
     format!(
-        "<section>\n<h2>Tone</h2>\n{}\n</section>\n",
-        svg::tone_comparison_svg(plot)
+        "<section>\n<h2>Tone: complete neutral response</h2>\n{}\n{}</section>\n",
+        svg::tone_comparison_svg(plot),
+        split_note(PriorDrivenSplit::ExposureTone)
+    )
+}
+
+fn tint_comparison_section(plot: &TintComparison) -> String {
+    format!(
+        "<section>\n<h2>Neutral tint: complete neutral response</h2>\n{}\n{}</section>\n",
+        svg::tint_comparison_svg(plot),
+        split_note(PriorDrivenSplit::WbTint)
     )
 }
 
@@ -317,10 +340,7 @@ pub fn comparison_page(
         escape(&comparison.summary)
     ));
     body.push_str(&tone_comparison_section(&comparison.tone));
-    body.push_str(&format!(
-        "<section>\n<h2>Neutral tint</h2>\n{}\n</section>\n",
-        svg::tint_comparison_svg(&comparison.tint)
-    ));
+    body.push_str(&tint_comparison_section(&comparison.tint));
     body.push_str(&grl_section(comparison.grl.as_ref()));
     body.push_str(&distribution_section(&comparison.delta_e));
     body.push_str(&distribution_section(&comparison.ciede2000));

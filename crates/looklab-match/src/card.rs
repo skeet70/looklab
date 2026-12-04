@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::metric::{AssessmentStatus, OutputContext, ScoringMetric, TargetAppearance};
 use crate::model::MatchModel;
-use crate::optimizer::{Suggestion, quantile};
+use crate::optimizer::{EQUIVALENCE_TOLERANCE_DE, MatchOutcome, Suggestion, quantile};
+use crate::search_space::SearchSpace;
 use crate::settings::Plan;
 use crate::target::{ImageCount, PreparedTarget, TargetSupport};
 
@@ -66,6 +67,31 @@ pub struct Reachability {
     pub status: ReachabilityStatus,
 }
 
+/// What sets the response at a card entry's recommended value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlCoverage {
+    Default,
+    /// Kept at the default: no non-default value of this solve-plan control has evidence.
+    Unassessed,
+    /// No fitted coefficient, such as an exposure-compensation step of fixed EV.
+    Unfitted,
+    /// The realization's support records data at this value.
+    Observed,
+    /// No data at this value; the response penalty and priors set its coefficients.
+    PriorDriven,
+}
+
+impl ControlCoverage {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::PriorDriven => Some("prior-driven (no coverage)"),
+            Self::Unassessed => Some("default kept (no assessed alternative)"),
+            Self::Default | Self::Unfitted | Self::Observed => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlEntry {
     pub key: ControlKey,
@@ -73,6 +99,7 @@ pub struct ControlEntry {
     pub default_value: String,
     pub changed: bool,
     pub affects: Vec<String>,
+    pub coverage: ControlCoverage,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +108,48 @@ pub struct MissedRegion {
     pub layer: String,
     pub remaining_delta_e: f64,
     pub probes: usize,
+}
+
+/// A control value where an equivalent alternative departs from the recommendation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingChange {
+    pub key: ControlKey,
+    pub value: String,
+}
+
+/// Settings whose predicted median ΔE lies within [`EQUIVALENCE_TOLERANCE_DE`] of the
+/// recommendation's, so the probes do not distinguish them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EquivalentSettings {
+    pub sim: SimKey,
+    pub changes: Vec<SettingChange>,
+    pub median_delta_e: f64,
+}
+
+/// The outcome's equivalent settings, each listing the controls that differ from
+/// `outcome.results[0]`.
+pub fn equivalent_settings(plan: &Plan, outcome: &MatchOutcome) -> Vec<EquivalentSettings> {
+    let Some(best) = outcome.results.first() else {
+        return Vec::new();
+    };
+    outcome
+        .equivalent
+        .iter()
+        .map(|suggestion| EquivalentSettings {
+            sim: suggestion.sim.clone(),
+            changes: (0..plan.domains.len())
+                .filter(|control| {
+                    plan.value_index(*control, &suggestion.settings)
+                        != plan.value_index(*control, &best.settings)
+                })
+                .map(|control| SettingChange {
+                    key: plan.key(control).clone(),
+                    value: plan.current_label(control, &suggestion.settings),
+                })
+                .collect(),
+            median_delta_e: suggestion.median_delta_e,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +203,8 @@ pub struct SettingsCard {
     pub approximated_base: Option<String>,
     /// Set when the destination realization excludes or approximates the target.
     pub destination_scope: Option<String>,
+    /// Set from the search outcome with [`equivalent_settings`].
+    pub equivalent: Vec<EquivalentSettings>,
 }
 
 impl SettingsCard {
@@ -156,6 +227,9 @@ impl SettingsCard {
             out.push_str(&format!("  {}: {}", entry.key, entry.value));
             if entry.changed {
                 out.push_str(&format!(" (default {})", entry.default_value));
+            }
+            if let Some(label) = entry.coverage.label() {
+                out.push_str(&format!(" [{label}]"));
             }
             out.push('\n');
         }
@@ -199,6 +273,30 @@ impl SettingsCard {
             "confidence: {} ({})\n",
             self.confidence.level, self.confidence.reason
         ));
+        if !self.equivalent.is_empty() {
+            out.push_str(&format!(
+                "equivalent settings: {} within {:.1} ΔE of this prediction, not distinguishable on the probes\n",
+                self.equivalent.len(),
+                EQUIVALENCE_TOLERANCE_DE
+            ));
+            for alternative in &self.equivalent {
+                let changes: Vec<String> = alternative
+                    .changes
+                    .iter()
+                    .map(|change| format!("{} {}", change.key, change.value))
+                    .collect();
+                let sim = if alternative.sim == self.sim {
+                    String::new()
+                } else {
+                    format!("{} ", alternative.sim)
+                };
+                out.push_str(&format!(
+                    "  {sim}{} (median ΔE {:.2})\n",
+                    changes.join(", "),
+                    alternative.median_delta_e
+                ));
+            }
+        }
         if let Some(images) = self.experimental {
             out.push_str(&format!(
                 "support: experimental estimate resting on {} {}; no region has an independent held-out check\n",
@@ -411,6 +509,7 @@ pub fn settings_card_with_support(
         status,
     };
 
+    let space = SearchSpace::new(plan, model);
     let entries = plan
         .controls
         .iter()
@@ -423,6 +522,7 @@ pub fn settings_card_with_support(
                 default_value: plan.label(index, plan.default_index(index)),
                 changed: value != plan.default_index(index),
                 affects: control.affects.iter().map(ToString::to_string).collect(),
+                coverage: control_coverage(model, plan, &space, index, &suggestion.settings),
             }
         })
         .collect();
@@ -451,6 +551,7 @@ pub fn settings_card_with_support(
         experimental,
         approximated_base: None,
         destination_scope: None,
+        equivalent: Vec::new(),
     })
 }
 
@@ -655,6 +756,38 @@ fn exposure_note(plan: &Plan, settings: &looklab_model::realization::Settings) -
             "this body renders differently at these settings: {}.",
             parts.join(", ")
         ))
+    }
+}
+
+fn control_coverage(
+    model: &MatchModel,
+    plan: &Plan,
+    space: &SearchSpace,
+    index: usize,
+    settings: &looklab_model::realization::Settings,
+) -> ControlCoverage {
+    if plan.is_default(index, settings) {
+        return if plan.plan_controls.contains(&index) && space.is_fixed(index) {
+            ControlCoverage::Unassessed
+        } else {
+            ControlCoverage::Default
+        };
+    }
+    let key = &plan.domains[index].key;
+    if model.has_fixed_exposure(key) {
+        return ControlCoverage::Unfitted;
+    }
+    let crm = &model.crm;
+    let fitted = crm.controls.iter().any(|control| &control.key == key)
+        || crm.wb.controls.iter().any(|control| &control.key == key)
+        || crm.exposure.modes.iter().any(|mode| &mode.control == key);
+    if !fitted {
+        return ControlCoverage::Unfitted;
+    }
+    let value = plan.value(index, settings);
+    match crm.support.observed(key) {
+        Some(support) if support.observed.contains(&value) => ControlCoverage::Observed,
+        _ => ControlCoverage::PriorDriven,
     }
 }
 

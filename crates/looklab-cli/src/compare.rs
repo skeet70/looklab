@@ -8,7 +8,7 @@ use clap::Args;
 use looklab_color::Xyz;
 use looklab_color::ucs::Ucs;
 use looklab_model::probes;
-use looklab_model::{LayerValues, LookDocument, LookInput, Probe, ProbeSet};
+use looklab_model::{LayerValues, LookDocument, LookInput, Probe, ProbeSet, Target};
 use looklab_report::{
     ComparisonInput, Covariance3, FunctionName, LookFunction, ReportSource, Support, compare,
     comparison_page,
@@ -34,8 +34,8 @@ pub fn run(args: &CompareArgs) -> Result<()> {
     let b = util::load_document(&args.b)?;
     let probes = probes::v1();
 
-    let a_function = DocumentFunction::new(&a, &probes);
-    let b_function = DocumentFunction::new(&b, &probes);
+    let a_function = DocumentFunction::new(&a, &probes)?;
+    let b_function = DocumentFunction::new(&b, &probes)?;
     let comparison = compare(&ComparisonInput {
         a: &a_function,
         b: &b_function,
@@ -67,22 +67,24 @@ pub fn run(args: &CompareArgs) -> Result<()> {
 
 struct DocumentFunction<'a> {
     document: &'a LookDocument,
+    target: Target<'a>,
     probes: &'a ProbeSet,
     name: FunctionName,
 }
 
 impl<'a> DocumentFunction<'a> {
-    fn new(document: &'a LookDocument, probes: &'a ProbeSet) -> Self {
+    fn new(document: &'a LookDocument, probes: &'a ProbeSet) -> Result<Self> {
         let identity = &document.file.look;
-        Self {
+        Ok(Self {
             document,
+            target: document.target()?,
             probes,
             name: FunctionName::new(format!(
                 "{} {}",
                 identity.slug.as_str(),
                 identity.version.as_str()
             )),
-        }
+        })
     }
 
     fn name(&self) -> &FunctionName {
@@ -99,7 +101,7 @@ impl<'a> DocumentFunction<'a> {
 
 impl LookFunction for DocumentFunction<'_> {
     fn predict(&self, xyz: Xyz) -> Ucs {
-        self.document.look.eval(xyz)
+        self.target.eval(xyz)
     }
 
     fn covariance(&self, probe: &Probe) -> Option<Covariance3> {
@@ -141,10 +143,10 @@ impl LookFunction for DocumentFunction<'_> {
     }
 
     fn layer_values(&self, input: &LookInput) -> Option<LayerValues> {
-        Some(self.document.look.layer_values(input))
+        self.target.layers().map(|look| look.layer_values(input))
     }
 
     fn look(&self) -> Option<&looklab_model::Look> {
-        Some(&self.document.look)
+        self.target.layers()
     }
 }
