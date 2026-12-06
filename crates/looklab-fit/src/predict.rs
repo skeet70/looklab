@@ -3280,7 +3280,7 @@ pub(crate) mod tests {
         params.theta[image.start + 1] = 0.0;
         params.theta[image.start + 2] = 0.0;
         let white = looklab_model::solve::reference_white();
-        let rgb = [white.x * 0.18, 0.18, white.z * 0.18];
+        let rgb = [white.x * 0.001, 0.001, white.z * 0.001];
         assert_eq!(LookInput::new(Xyz::from_array(rgb)).blend.w, 0.0);
         let mut jac = Jac::default();
         let out = evaluate_sample(

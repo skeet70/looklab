@@ -19,7 +19,7 @@ use crate::{
     types::{FitImage, FitStage, ImageWeights},
 };
 
-const FORMAT_VERSION: u8 = 5;
+const FORMAT_VERSION: u8 = 6;
 
 /// Bitwise identity of the input to the native stages of a component fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -188,7 +188,7 @@ pub(super) fn digest_with_gauges(
     gauges: Result<&[ComponentGauge], &FitError>,
 ) -> NativeStageDigest {
     let mut digest = Sha256::new();
-    digest.update(b"looklab/native-stage\x07");
+    digest.update(b"looklab/native-stage\x08");
     let fit = FitOptions {
         recipe_sweeps: 0,
         ..options.fit

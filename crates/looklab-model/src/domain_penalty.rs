@@ -2,12 +2,10 @@
 //! Neutral-anchored domain penalty over the two fitting inverse paths
 //! (docs/02 §3.9).
 //!
-//! The reference tone `T` and the shared output lightness `j` carry the upper
-//! wall `-log1p(-x/limit)` and the toe-scoped lower term below the anchor
-//! `j0`: `-log(x/j0) + (x/j0 - 1) - (x/j0 - 1)^2/2`, zero at and above the
-//! anchor. Both use one fixed strength and the caller's sample weight (Fiacco &
-//! McCormick, *Nonlinear Programming*, 1968, §3). The chroma response paths
-//! carry the neutral-anchored Bregman divergence below.
+//! The reference tone `T` and shared output lightness `j` carry C2
+//! logarithmic remainders on the distance to either boundary, with zero
+//! penalty between the two anchors. The chroma response paths carry the
+//! neutral-anchored Bregman divergence below.
 // The negated comparisons reject NaN together with out-of-range values.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
@@ -125,10 +123,10 @@ fn lightness_limit() -> f64 {
 }
 
 /// `J'` anchor of the toe-scoped lower term: the reference neutral at linear
-/// output `0.03`, the clip prior mean.
+/// output `0.005`.
 static TOE_ANCHOR: LazyLock<f64> = LazyLock::new(|| {
     solve::reference_model()
-        .ucs_j_and_dj_dy(solve::reference_white(), 0.03)
+        .ucs_j_and_dj_dy(solve::reference_white(), 0.005)
         .0
 });
 
@@ -151,7 +149,7 @@ fn toe_value(x: f64) -> f64 {
         }
         u * u * u * acc
     } else {
-        -libm::log1p(-u) - u - 0.5 * u * u
+        -libm::log(x) - u - 0.5 * u * u
     }
 }
 
@@ -435,12 +433,10 @@ fn set_symmetric(
     matrix[column][row] = value;
 }
 
-/// Evaluate the penalty and its exact derivatives in the seven domain axes.
+/// Evaluate the penalty and its exact derivatives in the six domain axes.
 ///
-/// The value is `-log1p(-T/limit) - log1p(-j/limit) + toe(T/j0) + toe(j/j0)`
-/// plus the weighted path Bregman divergences. The toe term contributes
-/// `(-1/x + 2 - x)/j0` to the gradient and `(1/x^2 - 1)/j0^2` to the exact and
-/// Gauss-Newton Hessians, zero at and above the anchor.
+/// The logarithmic remainders use normalized distances to the boundaries.
+/// The upper anchor is halfway from reference white to the inverse limit.
 pub fn evaluate(
     values: &LayerValues,
     paths: &ChromaPaths,
@@ -491,23 +487,27 @@ pub fn evaluate(
     let blend = paths.blend;
     let near = 1.0 - blend;
 
-    let anchor_j = toe_anchor();
-    let tone_x = values.t / anchor_j;
-    let lightness_x = lightness / anchor_j;
-    let tone_upper_slope = 1.0 / (limit - values.t);
-    let tone_slope = tone_upper_slope + toe_slope(tone_x) / anchor_j;
-    let tone_curvature =
-        tone_upper_slope * tone_upper_slope + toe_curvature(tone_x) / (anchor_j * anchor_j);
-    let lightness_upper_slope = 1.0 / (limit - lightness);
-    let lightness_slope = lightness_upper_slope + toe_slope(lightness_x) / anchor_j;
-    let lightness_curvature = lightness_upper_slope * lightness_upper_slope
-        + toe_curvature(lightness_x) / (anchor_j * anchor_j);
+    let lower = toe_anchor();
+    let upper = (limit + 100.0) * 0.5;
+    let upper_distance = limit - upper;
+    let wall = |x: f64| {
+        let (ratio, distance, sign) = if x < lower {
+            (x / lower, lower, 1.0)
+        } else if x > upper {
+            ((limit - x) / upper_distance, upper_distance, -1.0)
+        } else {
+            return (0.0, 0.0, 0.0);
+        };
+        (
+            toe_value(ratio),
+            sign * toe_slope(ratio) / distance,
+            toe_curvature(ratio) / (distance * distance),
+        )
+    };
+    let (tone_value, tone_slope, tone_curvature) = wall(values.t);
+    let (lightness_value, lightness_slope, lightness_curvature) = wall(lightness);
 
-    let value = -libm::log1p(-values.t / limit) - libm::log1p(-lightness / limit)
-        + toe_value(tone_x)
-        + toe_value(lightness_x)
-        + near * inner.value
-        + blend * outer.value;
+    let value = tone_value + lightness_value + near * inner.value + blend * outer.value;
 
     let mut gradient = [0.0_f64; DOMAIN_AXES];
     let mut hessian = [[0.0_f64; DOMAIN_AXES]; DOMAIN_AXES];
@@ -844,24 +844,6 @@ mod tests {
                 (analytic - numerical).abs() / scale < 1e-6,
                 "x {x}: curvature {analytic:e} vs {numerical:e}"
             );
-        }
-    }
-
-    #[test]
-    fn toe_push_ratio_falls_with_the_anchor_distance() {
-        let anchor = toe_anchor();
-        for (lightness, expected) in [(10.0, 1.0 / 3.0), (15.0, 1.0 / 9.0)] {
-            let ratio = (toe_slope(lightness / anchor) / anchor) / (-1.0 / lightness);
-            let closed = (1.0 - lightness / anchor) * (1.0 - lightness / anchor);
-            assert!(
-                (ratio - closed).abs() < 1e-12,
-                "J' {lightness}: {ratio} vs {closed}"
-            );
-            assert!(
-                (ratio - expected).abs() < 0.03,
-                "J' {lightness}: ratio {ratio} vs {expected}"
-            );
-            println!("toe push ratio at J' {lightness}: {ratio:.9e} (bare-term fraction)");
         }
     }
 }
