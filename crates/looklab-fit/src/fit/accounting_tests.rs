@@ -274,6 +274,7 @@ fn interior_barrier_does_not_bias_gray_axis() {
             gray.insert(probe.id.clone(), reading);
         }
         let path = artifact_dir.join(format!("seed-{seed}.json"));
+        #[allow(clippy::disallowed_methods)]
         let file = std::fs::File::create(&path).expect("replicate artifact");
         serde_json::to_writer(
             file,
