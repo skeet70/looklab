@@ -122,11 +122,11 @@ fn lightness_limit() -> f64 {
     solve::reference_model().inverse_j_prime_limit()
 }
 
-/// `J'` anchor of the toe-scoped lower term: the reference neutral at linear
-/// output `0.005`.
+/// `J'` anchor of the lower wall: half the smallest nonzero 8-bit sRGB code.
 static TOE_ANCHOR: LazyLock<f64> = LazyLock::new(|| {
+    let floor = looklab_color::RgbSpace::Srgb.decode(0.5 / 255.0);
     solve::reference_model()
-        .ucs_j_and_dj_dy(solve::reference_white(), 0.005)
+        .ucs_j_and_dj_dy(solve::reference_white(), floor)
         .0
 });
 

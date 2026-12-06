@@ -153,7 +153,10 @@ fn mixed_direction_second_difference_matches_the_quadratic_form() {
 
 fn toe_anchor() -> f64 {
     looklab_model::solve::reference_model()
-        .ucs_j_and_dj_dy(looklab_model::solve::reference_white(), 0.005)
+        .ucs_j_and_dj_dy(
+            looklab_model::solve::reference_white(),
+            looklab_color::RgbSpace::Srgb.decode(0.5 / 255.0),
+        )
         .0
 }
 
@@ -205,7 +208,7 @@ fn toe_wall_value_matches_the_closed_form() {
             penalty.value
         );
     }
-    for lightness in [5.0, 10.0, 15.0, 20.0, 30.0, 50.0] {
+    for lightness in [anchor * 0.5, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0] {
         let paths = ChromaPaths {
             ucs: Ucs::new(lightness, 0.0, 0.0),
             internal: [0.0, 0.0],
@@ -227,7 +230,16 @@ fn toe_wall_derivatives_match_the_closed_form_at_neutral_chroma() {
     let values = layer_values();
     let anchor = toe_anchor();
     let limit = looklab_model::neutral_j_prime_max();
-    for lightness in [5.0, 10.0, 15.0, 20.0, 50.0, 0.8 * limit, 0.9 * limit] {
+    for lightness in [
+        anchor * 0.5,
+        5.0,
+        10.0,
+        15.0,
+        20.0,
+        50.0,
+        0.8 * limit,
+        0.9 * limit,
+    ] {
         let paths = ChromaPaths {
             ucs: Ucs::new(lightness, 0.0, 0.0),
             internal: [0.0, 0.0],
