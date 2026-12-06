@@ -28,9 +28,9 @@ use looklab_publish::{
     LicensePage, LookListing, LookPage, LookRef, LookStatus, LookVersionPage, MatchBundle,
     MatchSim, PREVIEW_LUT_ARTIFACT, PreparationPage, ProposalRef, ProvenanceSummary,
     RealizationNote, Role, SYNTHETIC_SAMPLE_GATE, Scene, SimExclusion, SiteData, SitePath,
-    Timestamp, TransformSource, VersionNotes, VersionRef, WeakSpot, bake_lut, bake_preview_lut,
-    body_artifact, bundle_artifact, sim_artifacts, transform_artifact, write_conformance_pack,
-    write_site,
+    Timestamp, TransformSource, VersionNotes, VersionRef, WeakSpot, bake_lut, bake_lut_preview,
+    bake_preview_lut, body_artifact, bundle_artifact, sim_artifacts, transform_artifact,
+    write_conformance_pack, write_site,
 };
 use looklab_report::compare::{ComparisonInput, FunctionName, compare};
 use looklab_schema::{BodyId, SimKey, validate_body, validate_control_schema};
@@ -388,7 +388,7 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
             source_url: None,
             attribution: DONOR_ATTRIBUTION.to_owned(),
         },
-        encoding,
+        encoding: encoding.clone(),
         declared_base: None,
         output: OutputEncoding::Srgb,
         lut: LutRecord {
@@ -410,12 +410,23 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
     document.file.provenance.created = CREATED.to_owned();
     document.file.provenance.software = "looklab-publish site_data".to_owned();
     let look_bytes = document.encode()?;
-    let preview = bake_preview_lut(&document);
+    let matchable = document.is_matchable();
+    let preview = if matchable {
+        bake_preview_lut(&document)?
+    } else {
+        bake_lut_preview(
+            &lut,
+            &encoding,
+            OutputEncoding::Srgb,
+            &BaseReference::neutral_baseline(),
+            None,
+        )?
+    };
     let mut artifacts = vec![
         ArtifactBlob::new(ArtifactName::new(DOCUMENT_ARTIFACT)?, look_bytes),
         ArtifactBlob::new(ArtifactName::new(PREVIEW_LUT_ARTIFACT)?, preview),
     ];
-    if document.is_matchable() {
+    if matchable {
         let card = write_card(
             &document,
             &CardMeta::new(name, short_name)
@@ -425,8 +436,6 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
         )?;
         artifacts.push(ArtifactBlob::new(ArtifactName::new(CARD_ARTIFACT)?, card));
     }
-    let p95 = imported.approximation.p95;
-    let approximation_ok = looklab_export::approximation_publishable(&imported.approximation);
     let mut checks = vec![
         GateCheck {
             name: "license declaration".to_owned(),
@@ -434,15 +443,17 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
             detail: Some(format!("{DONOR_LICENSE}; {DONOR_ATTRIBUTION}")),
         },
         GateCheck {
-            name: "approximation".to_owned(),
-            passed: approximation_ok,
-            detail: Some(format!(
-                "p95 {:.3} ΔE on {} probes",
-                p95, imported.approximation.probes
-            )),
+            name: "composition".to_owned(),
+            passed: matchable,
+            detail: Some(if matchable {
+                "the LUT composition is the target; nothing is approximated".to_owned()
+            } else {
+                "the declared base is not pinned; the preview composes on the neutral baseline"
+                    .to_owned()
+            }),
         },
     ];
-    if document.is_matchable() {
+    if matchable {
         checks.push(GateCheck {
             name: "declared encoding".to_owned(),
             passed: true,
@@ -455,7 +466,7 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
             detail: Some(base_note.unwrap_or("base unknown").to_owned()),
         });
     }
-    let status = if document.is_matchable() && approximation_ok {
+    let status = if matchable {
         LookStatus::Published
     } else {
         LookStatus::Provisional
@@ -466,7 +477,7 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
     if let Some(note) = base_note {
         changelog.push(note.to_owned());
     }
-    let notice = if document.is_matchable() {
+    let notice = if matchable {
         None
     } else {
         Some(format!(
@@ -610,7 +621,7 @@ fn synthetic_looks(bodies: &[BodyPage]) -> Result<Vec<LookPage>, Box<dyn Error>>
         document = document.with_uncertainty(uncertainty)?;
         document.file.provenance = provenance(&data, &result)?;
         let look_bytes = document.encode()?;
-        let lut = bake_preview_lut(&document);
+        let lut = bake_preview_lut(&document)?;
         let card = write_card(
             &document,
             &CardMeta::new(name, name)
