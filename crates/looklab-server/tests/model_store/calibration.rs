@@ -605,10 +605,6 @@ async fn report_at(
         .expect("report")
 }
 
-async fn report(conn: &mut SqliteConnection, revision: &BodyRealizationVersionId) -> ModelReportId {
-    report_at(conn, revision, Vec::new()).await
-}
-
 async fn holdout_images(conn: &mut SqliteConnection, body: &BodyId) -> [ImageRef; 3] {
     let credential =
         looklab_server::CredentialId::try_from("00000000-0000-4000-8000-000000000003").unwrap();
@@ -1742,7 +1738,76 @@ async fn calibration_migration_preserves_legacy_estimators_reports_and_bundle_by
     )
     .await
     .unwrap();
-    let report = report(&mut conn, &joint).await;
+    let legacy_report = pass_report(
+        ModelSubject::BodyRealization {
+            realization: subject.clone(),
+        },
+        ModelVersionId::BodyRealization {
+            realization: joint.clone(),
+        },
+        QualificationCapability::ControlsMatching,
+        scope("controls", vec![subject.body.clone()]),
+    );
+    let report = ModelReportId::from_digest([12; 32]);
+    sqlx::query(
+        "INSERT INTO model_reports
+         (id, subject_key, candidate_kind, candidate_id, candidate_target, candidate_version,
+          capability, scope_key, scope, rule_revision, fitter, evaluator, model, probe_set,
+          effective_options, partition_policy, assessment_seeds, evidence_membership, outcome,
+          metrics, supported_mask, limitations, evidence_requests, created_at)
+         VALUES (?, ?, 'body_realization', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+    )
+    .bind(report.to_hex())
+    .bind(key.as_str())
+    .bind(joint_id.as_str())
+    .bind(target.to_key())
+    .bind(i64::from(version.get()))
+    .bind(legacy_report.capability.as_str())
+    .bind(legacy_report.scope.key().as_str())
+    .bind(serde_json::to_string(&legacy_report.scope).unwrap())
+    .bind(legacy_report.provenance.rule_revision.as_str())
+    .bind(legacy_report.provenance.fitter.as_str())
+    .bind(legacy_report.provenance.evaluator.as_str())
+    .bind(legacy_report.provenance.model.as_str())
+    .bind(legacy_report.provenance.probe_set.as_str())
+    .bind(legacy_report.provenance.effective_options.to_hex())
+    .bind(legacy_report.provenance.partition_policy.to_hex())
+    .bind(serde_json::to_string(&legacy_report.provenance.assessment_seeds).unwrap())
+    .bind(serde_json::to_string(&EvidenceMembership::default()).unwrap())
+    .bind(legacy_report.outcome.as_str())
+    .bind(serde_json::to_string(&legacy_report.metrics).unwrap())
+    .bind(serde_json::to_string(&legacy_report.supported_mask).unwrap())
+    .bind(serde_json::to_string(&legacy_report.limitations).unwrap())
+    .bind(serde_json::to_string(&legacy_report.evidence_requests).unwrap())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    for dependency in [
+        DependencyRef::required(
+            DependencyKind::RealizationRevision,
+            DependencyTarget::realization_revision(&joint_id),
+        ),
+        DependencyRef::required(
+            DependencyKind::FamilyVersion,
+            DependencyTarget::family_version(&target),
+        ),
+    ] {
+        let generation = model_store::register_dependency(&mut conn, &dependency, 0)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO model_dependencies
+             (owner_kind, owner_id, kind, target, required, generation)
+             VALUES ('report', ?, ?, ?, 1, ?)",
+        )
+        .bind(report.to_hex())
+        .bind(dependency.kind.as_str())
+        .bind(dependency.target.as_str())
+        .bind(i64::try_from(generation).unwrap())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
     let bundle = bundle(&mut conn, &joint, state).await;
     sqlx::query(
         "INSERT INTO model_bundle_current (body, epoch, \"use\", bundle_id, applicability, updated_at)
@@ -1791,6 +1856,14 @@ async fn calibration_migration_preserves_legacy_estimators_reports_and_bundle_by
         model_store::report_applicable(&mut conn, &report)
             .await
             .unwrap()
+    );
+    assert_eq!(
+        model_store::report(&mut conn, &report)
+            .await
+            .unwrap()
+            .unwrap()
+            .report,
+        legacy_report
     );
     assert_eq!(
         model_store::bundle_revision(&mut conn, &bundle)
