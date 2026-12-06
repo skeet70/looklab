@@ -133,6 +133,31 @@ fn digest(value: &impl Serialize) -> Result<Sha256Hex> {
     ))
 }
 
+struct CalibrationFingerprint<'a> {
+    scope: Sha256Hex,
+    native: looklab_fit::hierarchical::NativeStageDigest,
+    modes: &'a BTreeMap<UploadBodyId, BodyModes>,
+    contributors: &'a BTreeMap<looklab_trust::CredentialId, EffectiveContributorId>,
+    governed: Vec<&'a DependencyGeneration>,
+    schemas: BTreeMap<&'a UploadBodyId, Sha256Hex>,
+    body_evidence: &'a BTreeMap<UploadBodyId, model_store::CalibrationBodyEvidence>,
+}
+
+impl CalibrationFingerprint<'_> {
+    fn digest(&self, designation: Option<&admin::GaugeDesignation>) -> Result<Sha256Hex> {
+        digest(&(
+            self.scope,
+            self.native.0,
+            self.modes,
+            self.contributors,
+            &self.governed,
+            &self.schemas,
+            designation.map(|designation| &designation.reference),
+            self.body_evidence,
+        ))
+    }
+}
+
 async fn scopes<'a>(
     conn: &mut sqlx::SqliteConnection,
     plans: &'a [FamilyPlan],
@@ -452,13 +477,18 @@ pub(super) async fn family_pin(
                 .bind(id.to_hex())
                 .fetch_one(&mut *conn)
                 .await?;
-                let current = component_designation_conn(
-                    conn,
-                    members.iter().map(|member| &member.realization.body),
-                )
-                .await?
-                .map(|designation| designation.id.get());
-                if current != pinned {
+                let designations = admin::gauge_designations(conn).await?;
+                let current = designations.iter().rev().find(|designation| {
+                    members
+                        .iter()
+                        .any(|member| member.realization.body == designation.reference.body)
+                });
+                let pinned = designations
+                    .iter()
+                    .find(|designation| Some(designation.id.get()) == pinned);
+                if current.map(|designation| &designation.reference)
+                    != pinned.map(|designation| &designation.reference)
+                {
                     return Ok(None);
                 }
             }
@@ -1253,16 +1283,16 @@ pub(crate) async fn calibrate(
                 .map(|sim| sim.key.clone()),
         );
     }
-    let fingerprint = digest(&(
-        request.scope,
-        native_digest.0,
-        &modes,
-        &observed.native_contributors,
+    let fingerprint = CalibrationFingerprint {
+        scope: request.scope,
+        native: native_digest,
+        modes: &modes,
+        contributors: &observed.native_contributors,
         governed,
         schemas,
-        designation.as_ref().map(|designation| designation.id),
-        &body_evidence,
-    ))?;
+        body_evidence: &body_evidence,
+    }
+    .digest(designation.as_ref())?;
     let fingerprint_hex = fingerprint.to_hex();
     let numerical_scope = NumericalScope::Calibration(request.scope);
     if numerical_scope
@@ -3303,6 +3333,93 @@ mod tests {
             .unwrap()
         );
         assert_eq!(family_pin(&mut conn, &plan).await.unwrap(), Some(new));
+        for families in [
+            vec!["classic-chrome"],
+            vec!["classic-chrome", "provia"],
+            vec!["provia"],
+        ] {
+            sqlx::query(
+                "INSERT INTO audit_log (type, payload, ts) VALUES ('gauge_designation', ?, 6)",
+            )
+            .bind(
+                serde_json::json!({
+                    "event": "gauge_designation",
+                    "actor": "cli",
+                    "body": peer,
+                    "exposure_mode": "dr100",
+                    "wb_mode": "Custom",
+                    "families": families,
+                    "reason": "Change family scope",
+                })
+                .to_string(),
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            assert_eq!(family_pin(&mut conn, &plan).await.unwrap(), Some(new));
+        }
+        sqlx::query("INSERT INTO audit_log (type, payload, ts) VALUES ('gauge_designation', ?, 7)")
+            .bind(
+                serde_json::json!({
+                    "event": "gauge_designation",
+                    "actor": "cli",
+                    "body": peer,
+                    "exposure_mode": "dr100",
+                    "wb_mode": "Daylight",
+                    "reason": "Change reference",
+                })
+                .to_string(),
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(family_pin(&mut conn, &plan).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn calibration_fingerprint_depends_on_reference_not_designation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = looklab_server::open_database(&dir.path().join("gauge-fingerprint.sqlite"))
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        for (wb_mode, families) in [
+            ("Custom", vec!["classic-chrome"]),
+            ("Custom", vec!["classic-chrome", "provia"]),
+            ("Daylight", vec!["classic-chrome", "provia"]),
+        ] {
+            sqlx::query(
+                "INSERT INTO audit_log (type, payload, ts) VALUES ('gauge_designation', ?, 5)",
+            )
+            .bind(
+                serde_json::json!({
+                    "event": "gauge_designation",
+                    "actor": "cli",
+                    "body": "fujifilm/x-t4",
+                    "exposure_mode": "dr100",
+                    "wb_mode": wb_mode,
+                    "families": families,
+                    "reason": "Designate reference",
+                })
+                .to_string(),
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        }
+        let designations = admin::gauge_designations(&mut conn).await.unwrap();
+        let input = CalibrationFingerprint {
+            scope: Sha256Hex::from_bytes([1; 32]),
+            native: looklab_fit::hierarchical::NativeStageDigest([2; 32]),
+            modes: &BTreeMap::new(),
+            contributors: &BTreeMap::new(),
+            governed: Vec::new(),
+            schemas: BTreeMap::new(),
+            body_evidence: &BTreeMap::new(),
+        };
+        let initial = input.digest(Some(&designations[0])).unwrap();
+        assert_eq!(initial, input.digest(Some(&designations[1])).unwrap());
+        assert_ne!(initial, input.digest(Some(&designations[2])).unwrap());
     }
 
     #[tokio::test]

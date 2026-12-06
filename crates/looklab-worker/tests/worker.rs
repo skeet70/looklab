@@ -1463,6 +1463,159 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
 }
 
 #[tokio::test]
+#[cfg(feature = "integration")]
+async fn widening_designation_scope_reanchors_only_the_added_family_on_the_current_calibration() {
+    use looklab_server::{admin, model_store};
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 14,
+        samples_per_image: 300,
+        ..SynthConfig::default()
+    });
+    let credential = holdout_fixture_credential(worker).await;
+    let ids = fixture_image_ids(14);
+    let (_, chrome) = add_contribution(
+        worker,
+        &credential,
+        &dataset,
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        100,
+    )
+    .await;
+    set_capture_months(worker, &chrome, 3).await;
+    assign_image_ids(worker, &chrome, &ids[..8]).await;
+    let (_, provia) = add_contribution_for_body(
+        worker,
+        &credential,
+        &dataset,
+        &[9, 10, 11, 12],
+        100,
+        BODY,
+        "provia",
+    )
+    .await;
+    set_capture_months(worker, &provia, 4).await;
+    assign_image_ids(worker, &provia, &ids[8..12]).await;
+    let bodies = looklab_server::body_schema::Bodies::load(
+        &worker.config().data.join("bodies"),
+        &worker.config().snapshot_dir,
+    )
+    .unwrap();
+    let reference = admin::GaugeReference {
+        body: BodyId::new(BODY).unwrap(),
+        exposure_mode: looklab_schema::ExposureModeKey::new("dr100").unwrap(),
+        wb_mode: looklab_schema::WbModeKey::new("Daylight").unwrap(),
+    };
+    admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        None,
+        "Set reference",
+    )
+    .await
+    .unwrap();
+    refit(worker).await;
+    assert_eq!(family_head_version(worker, LOOK).await, Some(1));
+    assert_eq!(family_head_version(worker, "provia").await, Some(1));
+    let calibration: String = sqlx::query_scalar(
+        "SELECT calibration_id FROM model_family_calibration_pins WHERE family = ? AND target_version = 1",
+    )
+    .bind(LOOK)
+    .fetch_one(worker.pool())
+    .await
+    .unwrap();
+    let calibration_jobs = count(
+        worker,
+        "SELECT COUNT(*) FROM jobs WHERE kind = 'calibration_release'",
+    )
+    .await;
+    let scope = |families: &[&str]| {
+        families
+            .iter()
+            .map(|family| LookSlug::new(family).unwrap())
+            .collect()
+    };
+    admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        Some(&scope(&[])),
+        "Limit re-anchor scope",
+    )
+    .await
+    .unwrap();
+    admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        Some(&scope(&[LOOK])),
+        "Approve Classic Chrome",
+    )
+    .await
+    .unwrap();
+    refit(worker).await;
+    assert_eq!(family_head_version(worker, LOOK).await, Some(2));
+    assert_eq!(read_release(&fixture, 2).anchor, 2);
+    assert_eq!(family_head_version(worker, "provia").await, Some(1));
+    const PROVIA_JOBS: &str = "SELECT COUNT(*) FROM jobs WHERE kind = 'family_update'
+        AND json_extract(payload, '$.family') = 'provia' AND json_extract(payload, '$.calibration') = ?";
+    let prior_jobs: i64 = sqlx::query_scalar(PROVIA_JOBS)
+        .bind(&calibration)
+        .fetch_one(worker.pool())
+        .await
+        .unwrap();
+    let widened = admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        Some(&scope(&[LOOK, "provia"])),
+        "Approve Provia",
+    )
+    .await
+    .unwrap();
+    // A new generation of the previously re-anchored family must not re-anchor it again.
+    let mut conn = worker.pool().acquire().await.unwrap();
+    model_store::note_evidence_arrival(
+        &mut conn,
+        &looklab_schema::SubjectKey::for_family(&looklab_schema::LookId::new(LOOK).unwrap()),
+        100,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    refit(worker).await;
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'calibration_release'"
+        )
+        .await,
+        calibration_jobs
+    );
+    assert_eq!(family_head_version(worker, LOOK).await, Some(2));
+    assert_eq!(family_head_version(worker, "provia").await, Some(2));
+    let provia_pin: String = sqlx::query_scalar("SELECT calibration_id FROM model_family_calibration_pins WHERE family = 'provia' AND target_version = 2")
+        .fetch_one(worker.pool()).await.unwrap();
+    assert_eq!(provia_pin, calibration);
+    let queued: i64 = sqlx::query_scalar(PROVIA_JOBS)
+        .bind(&calibration)
+        .fetch_one(worker.pool())
+        .await
+        .unwrap();
+    assert!(queued > prior_jobs);
+    let reanchored: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE type = 're_anchor' AND json_extract(payload, '$.look') = 'provia' AND json_extract(payload, '$.version') = 2 AND json_extract(payload, '$.gauge_designation') = ?)")
+        .bind(widened.id.get()).fetch_one(worker.pool()).await.unwrap();
+    assert!(reanchored);
+}
+
+#[tokio::test]
 async fn withdrawal_gc_deletes_blobs_after_retention() {
     let fixture = fixture().await;
     let worker = &fixture.worker;

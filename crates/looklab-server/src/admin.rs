@@ -2838,11 +2838,11 @@ pub async fn designate_gauge(
         {
             return Err(AdminError::UnknownWbMode);
         }
-        if families.is_some()
-            && current_component_designation(&mut conn, &reference.body)
-                .await?
-                .is_none_or(|designation| designation.reference != *reference)
-        {
+        let previous = current_component_designation(&mut conn, &reference.body).await?;
+        let same_reference = previous
+            .as_ref()
+            .is_some_and(|designation| designation.reference == *reference);
+        if families.is_some() && !same_reference {
             return Err(AdminError::ScopedGaugeReferenceChange);
         }
         let actor = actor_text(actor)?;
@@ -2860,9 +2860,46 @@ pub async fn designate_gauge(
             sqlx::query_as("SELECT seq, ts FROM audit_log WHERE seq = last_insert_rowid()")
                 .fetch_one(&mut *conn)
                 .await?;
-        crate::model_store::note_body_calibration_change(&mut conn, &reference.body, designated_at)
+        if same_reference {
+            if let Some(previous_scope) = previous
+                .as_ref()
+                .and_then(|designation| designation.families.as_ref())
+            {
+                let candidates: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT m.family FROM model_calibration_current c
+                     JOIN model_calibration_members m USING (calibration_id)
+                     JOIN model_family_heads h ON h.family = m.family
+                     WHERE c.body = ? AND c.lane != 'experimental'",
+                )
+                .bind(reference.body.as_str())
+                .fetch_all(&mut *conn)
+                .await?;
+                for family in candidates {
+                    let family = LookSlug::new(&family).map_err(|_| AdminError::Corrupt)?;
+                    if families.is_none_or(|scope| scope.contains(&family))
+                        && !previous_scope.contains(&family)
+                    {
+                        let family = LookId::new(family.as_str()).map_err(|_| AdminError::Corrupt)?;
+                        crate::model_store::note_evidence_arrival(
+                            &mut conn,
+                            &SubjectKey::for_family(&family),
+                            designated_at,
+                        )
+                        .await
+                        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+                    }
+                }
+            }
+            crate::model_events::request_refit(&mut conn, designated_at).await?;
+        } else {
+            crate::model_store::note_body_calibration_change(
+                &mut conn,
+                &reference.body,
+                designated_at,
+            )
             .await
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        }
         Ok(GaugeDesignation {
             id: GaugeDesignationId(seq),
             actor,
