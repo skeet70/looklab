@@ -811,6 +811,7 @@ fn cold_gcv_ignores_recipe_rows_and_propagates_calibration_covariance() {
     );
 }
 
+#[cfg(feature = "long-tests")]
 #[test]
 fn family_update_propagates_joint_calibration_coordinates() {
     use looklab_fit::{
