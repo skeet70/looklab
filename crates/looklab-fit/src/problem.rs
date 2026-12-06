@@ -1430,8 +1430,10 @@ impl Problem {
             let space = space_of(image.samples.header().output_space);
             let eligible_transform = rows[image_index].eligible_transform;
             let eligible_hint = rows[image_index].eligible_hint;
-            let hint_scale =
-                libm::pow(2.0, eligible_hint.clamp(-8.0, 8.0) + image.nominal_mode_offset.ev());
+            let hint_scale = libm::pow(
+                2.0,
+                eligible_hint.clamp(-8.0, 8.0) + image.nominal_mode_offset.ev(),
+            );
             for index in order {
                 let index = index as usize;
                 let rgb = in_rgb[index].map(|value| value as f64);
