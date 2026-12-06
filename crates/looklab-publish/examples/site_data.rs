@@ -568,7 +568,8 @@ fn synthetic_looks(bodies: &[BodyPage]) -> Result<Vec<LookPage>, Box<dyn Error>>
                 fit_residual: false,
                 // These captures have calibrated exposure, WB and output clipping.
                 exposure_prior_sd: 0.0001,
-                wb_prior_sd: 0.0001,
+                capture_wb_prior_sd: looklab_fit::CaptureWbPriorSd(0.0001),
+                body_wb_prior_sd: looklab_fit::BodyWbPriorSd(0.0001),
                 exposure_mode_prior_sd: 0.0001,
                 clip_prior: (data.clip_k, 0.0001),
                 ..FitOptions::default()

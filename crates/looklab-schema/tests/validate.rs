@@ -250,6 +250,32 @@ fn rejects_duplicate_exposure_mode_keys() {
 }
 
 #[test]
+fn nominal_exposure_offset_must_be_finite() {
+    let schema = |offset: &str| {
+        format!(
+            "{HEADER}    native_sims: []\n    exposure_modes:\n      - key: dr200\n        nominal_offset_ev: {offset}\n    controls: []\n    solve_plan: []\n"
+        )
+    };
+    let valid = validate_control_schema(&schema("1.0")).unwrap();
+    assert_eq!(
+        valid.epochs[0].exposure_modes[0].nominal_offset_ev.ev(),
+        1.0
+    );
+    for invalid in [".nan", ".inf", "-.inf", "unknown"] {
+        assert!(validate_control_schema(&schema(invalid)).is_err());
+    }
+}
+
+#[test]
+fn an_exposure_mode_has_one_nominal_offset_across_epochs() {
+    let first = "    native_sims: []\n    exposure_modes:\n      - key: dr200\n        nominal_offset_ev: 1\n    controls: []\n    solve_plan: []\n";
+    let second = "  - id: 2\n    firmware: { from: \"2.00\", to: \"2.99\" }\n";
+    assert!(validate_control_schema(&format!("{HEADER}{first}{second}{first}")).is_ok());
+    let changed = first.replace("nominal_offset_ev: 1", "nominal_offset_ev: 2");
+    assert!(validate_control_schema(&format!("{HEADER}{first}{second}{changed}")).is_err());
+}
+
+#[test]
 fn rejects_inverted_firmware_range() {
     let yaml = "body: test/body\nepochs:\n  - id: 1\n    firmware: { from: \"2.00\", to: \"1.00\" }\n    native_sims: []\n    exposure_modes: []\n    controls: []\n    solve_plan: []\n";
     let errors = validate_control_schema(yaml).unwrap_err();

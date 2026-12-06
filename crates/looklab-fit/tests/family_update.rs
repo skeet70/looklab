@@ -41,7 +41,8 @@ fn options() -> HierOptions {
             n_eff: 140.0,
             fit_residual: false,
             exposure_prior_sd: 0.035,
-            wb_prior_sd: 0.006,
+            capture_wb_prior_sd: looklab_fit::CaptureWbPriorSd(0.006),
+            body_wb_prior_sd: looklab_fit::BodyWbPriorSd(0.006),
             exposure_mode_prior_sd: 0.4,
             ..FitOptions::default()
         },

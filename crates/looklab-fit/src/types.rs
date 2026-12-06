@@ -227,6 +227,8 @@ pub struct FitImage {
     /// Stage-specific weights override `trust_weight`/`sample_trust` when present.
     pub stage_weights: StageImageWeights,
     pub exposure_mode: ExposureModeId,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub nominal_mode_offset: looklab_schema::NominalExposureOffset,
     pub contributor: ContributorId,
     pub settings: Settings,
     /// Per-control source of `settings`; provenance only, no weight effect in v1.
@@ -261,6 +263,7 @@ impl FitImage {
             sample_trust: None,
             stage_weights: StageImageWeights::default(),
             exposure_mode: ExposureModeId::default(),
+            nominal_mode_offset: Default::default(),
             contributor: ContributorId::default(),
             settings: Settings::default(),
             setting_source: std::collections::BTreeMap::new(),
@@ -305,7 +308,8 @@ pub struct FitOptions {
     pub sigma_prior: (f64, f64),
     pub clip_prior: (f64, f64),
     pub exposure_prior_sd: f64,
-    pub wb_prior_sd: f64,
+    pub capture_wb_prior_sd: CaptureWbPriorSd,
+    pub body_wb_prior_sd: BodyWbPriorSd,
     pub exposure_mode_prior_sd: f64,
     /// Absolute tempered effective weight per KDE bin.
     pub density_floor: f64,
@@ -331,6 +335,14 @@ pub struct FitOptions {
     pub recipe_sweeps: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct CaptureWbPriorSd(pub f64);
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct BodyWbPriorSd(pub f64);
+
 impl Default for FitOptions {
     fn default() -> Self {
         Self {
@@ -345,7 +357,8 @@ impl Default for FitOptions {
             sigma_prior: (4.0, 4.5),
             clip_prior: (0.03, 0.02),
             exposure_prior_sd: 0.3,
-            wb_prior_sd: 0.02,
+            capture_wb_prior_sd: CaptureWbPriorSd(0.02),
+            body_wb_prior_sd: BodyWbPriorSd(0.02),
             exposure_mode_prior_sd: 0.3,
             density_floor: 0.01,
             support_sigma: 1.5,

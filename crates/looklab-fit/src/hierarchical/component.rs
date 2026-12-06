@@ -71,6 +71,8 @@ struct BodyCoordinates {
 struct BodyAnchor {
     transform: looklab_body::InputTransform,
     charts: Vec<looklab_body::ChartSession>,
+    nominal_mode_offsets:
+        std::collections::BTreeMap<ExposureModeId, looklab_schema::NominalExposureOffset>,
 }
 
 struct RealizationBlock {
@@ -1061,6 +1063,12 @@ impl ComponentProblem {
                 body_data.push(BodyAnchor {
                     transform: body.transform.clone(),
                     charts: body.charts.clone(),
+                    nominal_mode_offsets: body
+                        .realizations
+                        .iter()
+                        .flat_map(|realization| &realization.images)
+                        .map(|tag| (tag.image.exposure_mode, tag.image.nominal_mode_offset))
+                        .collect(),
                 });
             }
         }
@@ -2117,14 +2125,15 @@ impl ComponentProblem {
             let mode_precision = 1.0
                 / (self.options.fit.exposure_mode_prior_sd
                     * self.options.fit.exposure_mode_prior_sd);
-            for (_, slot) in &body.xi {
-                let value = theta[*slot];
+            for (mode, slot) in &body.xi {
+                let value = theta[*slot] - body_data.nominal_mode_offsets[mode].ev();
                 fixed[*slot] += mode_precision;
                 floor[*slot] += mode_precision;
                 gradient[*slot] += mode_precision * value;
                 cost += 0.5 * mode_precision * value * value;
             }
-            let wb_precision = 1.0 / (self.options.fit.wb_prior_sd * self.options.fit.wb_prior_sd);
+            let wb_precision =
+                1.0 / (self.options.fit.body_wb_prior_sd.0 * self.options.fit.body_wb_prior_sd.0);
             for (_, slots) in &body.omega {
                 for slot in slots {
                     let value = theta[*slot];
@@ -2353,7 +2362,8 @@ impl ComponentProblem {
         }
         let exposure_precision =
             1.0 / (self.options.fit.exposure_prior_sd * self.options.fit.exposure_prior_sd);
-        let wb_precision = 1.0 / (self.options.fit.wb_prior_sd * self.options.fit.wb_prior_sd);
+        let wb_precision =
+            1.0 / (self.options.fit.capture_wb_prior_sd.0 * self.options.fit.capture_wb_prior_sd.0);
         for capture in &self.captures {
             for (channel, slot) in capture.slots.into_iter().enumerate() {
                 let (center, precision) = if let Some(pin) = capture.pin {
