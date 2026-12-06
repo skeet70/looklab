@@ -729,6 +729,8 @@ fn composition_release(
             .probes
             .iter()
             .map(|probe| StoredProbe {
+                uncertainty_method: probe.uncertainty_method,
+                calibration_covariance: probe.calibration_covariance,
                 id: probe.id.clone(),
                 sigma: probe.sigma_pre_clip,
                 sigma_post: probe.sigma_post_clip,

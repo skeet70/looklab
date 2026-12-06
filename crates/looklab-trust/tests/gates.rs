@@ -37,6 +37,8 @@ fn supported_flags() -> ProbeSupport {
 
 fn probe(id: usize, jab: [f64; 3], sigma: f64) -> ProbeEstimate {
     ProbeEstimate {
+        uncertainty_method: Default::default(),
+        calibration_covariance: Default::default(),
         id: ProbeId::new(format!("p{id}")),
         pre_clip: jab,
         sigma_pre_clip: sigma,
@@ -133,6 +135,93 @@ fn violations_contain(
     matcher: impl Fn(&Violation) -> bool,
 ) -> bool {
     report.violations.iter().any(matcher)
+}
+
+#[test]
+fn different_methods_skip_sigma_bounds_but_not_the_ceiling() {
+    use looklab_model::file::ProbeUncertaintyMethod;
+    use looklab_trust::gates::SigmaBoundSkip;
+
+    let indices: Vec<_> = (20..100).collect();
+    let mut input = with_shift(baseline(), &indices, 1.2);
+    assert!(!gate_release(&gate_params(), &input).passed);
+    for probe in &mut input.candidate.probes {
+        probe.uncertainty_method = ProbeUncertaintyMethod::Joint;
+    }
+    input.candidate.probes[50] = with_sigma(&input.candidate.probes[50], 2.8);
+    input.gated_since_anchor = GatedUnion::at_anchor(&input.anchor);
+    let report = gate_release(&gate_params(), &input);
+    assert!(report.passed);
+    assert!(report.supported_regressions.is_empty());
+    assert!(report.drift_previous.over_bound.is_empty());
+    assert!(report.drift_previous.sigma_bound_skips.contains(
+        &SigmaBoundSkip::DifferentUncertaintyMethods {
+            probe: ProbeId::new("p50"),
+            candidate: ProbeUncertaintyMethod::Joint,
+            reference: ProbeUncertaintyMethod::ConditionalRidge,
+        }
+    ));
+    let input = with_shift(input, &[50], 2.5);
+    assert!(!gate_release(&gate_params(), &input).passed);
+}
+
+#[test]
+fn method_transition_drops_the_changed_probe_from_persisted_sticky_support() {
+    use looklab_model::file::ProbeUncertaintyMethod;
+    let mut input = baseline();
+    let historical = GatedUnion::at_anchor(&input.previous);
+    input.candidate.probes[50] = unsupported(&input.candidate.probes[50], Cause::Density);
+    input.candidate.probes[50].uncertainty_method = ProbeUncertaintyMethod::Joint;
+    let mut published = historical.for_transition(&input.candidate, &input.previous);
+    published.include(&input.candidate);
+    assert!(!published.contains(&ProbeId::new("p50")));
+    assert!(published.contains(&ProbeId::new("p49")));
+}
+
+#[test]
+fn incomplete_calibration_is_a_lower_bound_not_a_sigma_gate() {
+    use looklab_model::file::{CalibrationCovarianceState, ProbeUncertaintyMethod};
+    use looklab_trust::gates::SigmaBoundSkip;
+
+    let indices: Vec<_> = (20..100).collect();
+    let mut input = with_shift(baseline(), &indices, 1.2);
+    for version in [&mut input.candidate, &mut input.previous, &mut input.anchor] {
+        for probe in &mut version.probes {
+            probe.uncertainty_method = ProbeUncertaintyMethod::Joint;
+        }
+    }
+    for probe in &mut input.candidate.probes {
+        probe.calibration_covariance = CalibrationCovarianceState::PartialDelta;
+    }
+    assert!(!input.candidate.probes[50].supported());
+    input.candidate.probes[50] = with_sigma(&input.candidate.probes[50], 2.8);
+    let report = gate_release(&gate_params(), &input);
+    assert!(report.passed);
+    assert!(report.supported_regressions.is_empty());
+    assert!(report.drift_previous.sigma_bound_skips.contains(
+        &SigmaBoundSkip::IncompleteCalibrationCovariance {
+            probe: ProbeId::new("p50"),
+            candidate: CalibrationCovarianceState::PartialDelta,
+            reference: CalibrationCovarianceState::Complete,
+        }
+    ));
+}
+
+#[test]
+fn legacy_probe_keeps_sigma_and_reports_conditional_ridge() {
+    let mut value = serde_json::to_value(probe(50, [50.0, 0.0, 0.0], 0.2)).unwrap();
+    value.as_object_mut().unwrap().remove("uncertainty_method");
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("calibration_covariance");
+    let estimate: ProbeEstimate = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        estimate.uncertainty_method,
+        looklab_model::file::ProbeUncertaintyMethod::ConditionalRidge
+    );
+    assert_eq!(estimate.sigma_post_clip, 0.2);
+    assert_eq!(estimate.sigma_pre_clip, 0.2);
 }
 
 #[test]

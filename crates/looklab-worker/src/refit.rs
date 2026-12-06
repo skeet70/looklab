@@ -18,6 +18,10 @@ pub const CRM_ARTIFACT: &str = "crm.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredProbe {
     pub id: ProbeId,
+    #[serde(default)]
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    #[serde(default)]
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     /// Pre-clip `σ_ΔE`.
     pub sigma: f64,
     /// Post-clip `σ_ΔE`.
@@ -241,4 +245,22 @@ pub fn gate_summary(release: &ReleaseRecord) -> GateSummary {
         }),
     }
     GateSummary { checks }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use looklab_model::file::ProbeUncertaintyMethod;
+
+    #[test]
+    fn legacy_stored_probe_keeps_its_estimate() {
+        let probe: StoredProbe =
+            serde_json::from_str(r#"{"id":"p0","sigma":1.1,"sigma_post":1.2}"#).unwrap();
+        assert_eq!(
+            probe.uncertainty_method,
+            ProbeUncertaintyMethod::ConditionalRidge
+        );
+        assert_eq!(probe.sigma, 1.1);
+        assert_eq!(probe.sigma_post, 1.2);
+    }
 }

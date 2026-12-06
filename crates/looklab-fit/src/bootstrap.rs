@@ -241,6 +241,14 @@ pub fn published_uncertainty(
             .map_or(0.0, |estimate| estimate.bias_de);
         probes.push(ProbeEstimate {
             id_hint: index,
+            uncertainty_method: sandwich
+                .probes
+                .get(index)
+                .map_or_else(Default::default, |probe| probe.uncertainty_method),
+            calibration_covariance: sandwich
+                .probes
+                .get(index)
+                .map_or_else(Default::default, |probe| probe.calibration_covariance),
             ucs: prediction,
             covariance,
             prior_covariance: sandwich

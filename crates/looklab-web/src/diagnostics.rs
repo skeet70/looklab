@@ -52,6 +52,19 @@ impl LookFunction for DocumentLook<'_> {
         self.document.file.uncertainty.exposure_origin_set
     }
 
+    fn probe_uncertainty_method(&self) -> Option<looklab_model::file::ProbeUncertaintyMethod> {
+        let uncertainty = &self.document.uncertainty;
+        (uncertainty.probe_cov_post.is_some() || uncertainty.probe_cov.is_some())
+            .then_some(self.document.file.uncertainty.probe_uncertainty_method)
+    }
+
+    fn calibration_covariance_state(
+        &self,
+    ) -> Option<looklab_model::file::CalibrationCovarianceState> {
+        self.probe_uncertainty_method()
+            .map(|_| self.document.file.uncertainty.calibration_covariance)
+    }
+
     fn covariance(&self, probe: &Probe) -> Option<Covariance3> {
         let position = self.probe_position(probe)?;
         let uncertainty = &self.document.uncertainty;

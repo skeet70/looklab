@@ -114,7 +114,10 @@ fn assert_within_bounds(sim: &Sim, shifts: &[ProbeShift], floor: f64, ceiling: f
             shift.sigma_reference,
             shift.sigma_new
         );
-        if shift.delta > shift.bound(params, floor, ceiling) {
+        if shift
+            .bound(params, floor, ceiling)
+            .is_some_and(|bound| shift.delta > bound)
+        {
             over_bound += 1;
         }
     }

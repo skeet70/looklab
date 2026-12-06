@@ -2052,6 +2052,7 @@ mod tests {
             p95_delta_e: 0.0,
             max_delta_e: 0.0,
             sigma_band: None,
+            response_covariance_absence: None,
             weight_basis: Default::default(),
             metric: target.metric(),
             output: None,

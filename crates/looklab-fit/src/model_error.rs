@@ -1482,6 +1482,12 @@ pub fn apply_model_error(
         }
         probe.pre_clip_reliable = pre_clip_reliable && !probe.support_withheld;
         probe.gamut_edge = probes_v1.probes[index].id.as_str().split('-').nth(2) == Some("80");
+        let complete = probe.calibration_covariance.is_complete();
+        let previous = previous.filter(|state| {
+            complete
+                && state.calibration_covariance.is_complete()
+                && state.uncertainty_method == probe.uncertainty_method
+        });
         let previous_sigma = previous
             .and_then(|state| state.sigma.get(index).copied())
             .unwrap_or(false);
@@ -1498,12 +1504,12 @@ pub fn apply_model_error(
             previous_bias,
             options,
         );
-        probe.supported_sigma = flags.sigma && !probe.support_withheld;
-        probe.supported_density = flags.density;
-        probe.supported_clusters = flags.clusters;
-        probe.supported_bias = flags.bias;
-        probe.supported_evidence = has_evidence;
-        probe.supported = flags.all() && has_evidence && !probe.support_withheld;
+        probe.supported_sigma = complete && flags.sigma && !probe.support_withheld;
+        probe.supported_density = complete && flags.density;
+        probe.supported_clusters = complete && flags.clusters;
+        probe.supported_bias = complete && flags.bias;
+        probe.supported_evidence = complete && has_evidence;
+        probe.supported = complete && flags.all() && has_evidence && !probe.support_withheld;
         if probe.supported {
             supported += 1;
         }
@@ -1575,6 +1581,8 @@ mod review_tests {
             .iter()
             .enumerate()
             .map(|(index, _)| ProbeEstimate {
+                uncertainty_method: Default::default(),
+                calibration_covariance: Default::default(),
                 id_hint: index,
                 ucs: looklab_color::ucs::Ucs::new(50.0, 0.0, 0.0),
                 covariance: [[0.0; 3]; 3],

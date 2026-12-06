@@ -2816,6 +2816,7 @@ mod tests {
                     anchored_delta: false,
                 },
                 log_sigma: BTreeMap::new(),
+                joint_covariance: None,
             },
             modes: BTreeMap::new(),
             sigma: BTreeMap::new(),
@@ -3567,7 +3568,10 @@ mod tests {
 
     #[tokio::test]
     async fn calibration_version_round_trips_capture_nuisances() {
-        use looklab_fit::{CaptureId, CaptureNuisance};
+        use looklab_fit::{
+            CalibrationCoordinate, CalibrationJointCovariance, CaptureAxis, CaptureId,
+            CaptureNuisance, WbAxis,
+        };
         let dir = tempfile::tempdir().unwrap();
         let config = WorkerConfig::new(dir.path().join("db.sqlite"), dir.path().join("blobs"));
         let pool = looklab_server::open_database(&config.db).await.unwrap();
@@ -3600,6 +3604,17 @@ mod tests {
                 covariance,
             },
         ];
+        let joint_covariance = CalibrationJointCovariance::new(
+            vec![
+                CalibrationCoordinate::Capture(captures[0].id, CaptureAxis::Exposure),
+                CalibrationCoordinate::Capture(
+                    captures[1].id,
+                    CaptureAxis::WhiteBalance(WbAxis::Red),
+                ),
+            ],
+            vec![0.2, 0.03, 0.1],
+        )
+        .unwrap();
         let stored = StoredCalibration {
             pin: CalibrationPin {
                 bodies: Vec::new(),
@@ -3610,6 +3625,7 @@ mod tests {
                     anchored_delta: false,
                 },
                 log_sigma: BTreeMap::new(),
+                joint_covariance: Some(joint_covariance.clone()),
             },
             modes: BTreeMap::from([(
                 body.clone(),
@@ -3660,6 +3676,7 @@ mod tests {
         assert_eq!(restored.capture_gauges, stored.capture_gauges);
         assert_eq!(release.capture_ids, ids);
         assert_eq!(restored.captures, captures);
+        assert_eq!(restored.pin.joint_covariance, Some(joint_covariance));
         drop(conn);
         let modes = BTreeMap::from([(
             body.clone(),

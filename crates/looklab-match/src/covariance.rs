@@ -3,6 +3,9 @@
 use std::collections::BTreeMap;
 
 use looklab_color::Xyz;
+use looklab_model::file::{
+    MissingResponseCovariance, RESPONSE_PRIOR_PRECISION, ResponseCovarianceAbsence,
+};
 use looklab_model::realization::LayerDelta;
 use looklab_model::realization::{
     ControlResponseModel, ControlValue, ResponseComponent, ResponseParamId, Settings,
@@ -91,12 +94,18 @@ pub struct CovarianceFile {
     pub parameter_ids: Vec<ResponseParamId>,
     /// Row-major over `parameter_ids`.
     pub covariance: Vec<f64>,
+    #[serde(default)]
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<MissingResponseCovariance>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlCovariance {
     pub parameter_ids: Vec<ResponseParamId>,
     pub covariance: Vec<f64>,
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    pub missing: Vec<MissingResponseCovariance>,
 }
 
 impl ControlCovariance {
@@ -109,6 +118,8 @@ impl ControlCovariance {
         let covariance = Self {
             parameter_ids: file.parameter_ids,
             covariance: file.covariance,
+            uncertainty_method: file.uncertainty_method,
+            missing: file.missing,
         };
         covariance.validate()?;
         Ok(covariance)
@@ -120,6 +131,8 @@ impl ControlCovariance {
             format: CovarianceFormat::V1,
             parameter_ids: self.parameter_ids.clone(),
             covariance: self.covariance.clone(),
+            uncertainty_method: self.uncertainty_method,
+            missing: self.missing.clone(),
         };
         serde_json::to_vec_pretty(&file).map_err(|error| MatchError::Schema(error.to_string()))
     }
@@ -134,6 +147,15 @@ impl ControlCovariance {
         }
         if self.covariance.iter().any(|value| !value.is_finite()) {
             return Err(MatchError::Schema("non-finite covariance".to_string()));
+        }
+        if self
+            .missing
+            .iter()
+            .any(|missing| !self.parameter_ids.contains(&missing.parameter))
+        {
+            return Err(MatchError::Schema(
+                "missing response covariance parameter is not in the inventory".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -150,77 +172,137 @@ impl ControlCovariance {
             ));
         }
         let n = self.parameter_ids.len();
-        let mut buckets: BTreeMap<(looklab_schema::ControlKey, ControlValue), Vec<usize>> =
-            BTreeMap::new();
-        for (index, id) in self.parameter_ids.iter().enumerate() {
-            buckets
-                .entry((id.control.clone(), id.value.clone()))
-                .or_default()
-                .push(index);
-        }
-
-        let mut groups = Vec::with_capacity(buckets.len());
-        for ((key, value), indices) in buckets {
-            let size = indices.len();
-            let mut block = vec![vec![0.0_f64; size]; size];
-            for (row, &first) in indices.iter().enumerate() {
-                for (column, &second) in indices.iter().enumerate() {
-                    let a = self.covariance[first * n + second];
-                    let b = self.covariance[second * n + first];
-                    block[row][column] = 0.5 * (a + b);
-                }
+        let missing: Vec<_> = self
+            .parameter_ids
+            .iter()
+            .map(|id| self.missing.iter().any(|entry| &entry.parameter == id))
+            .collect();
+        Ok(groups_for(look, &self.parameter_ids, |first, second| {
+            if missing[first] || missing[second] {
+                prior_entry(first, second)
+            } else {
+                self.covariance[first * n + second]
             }
-            let (eigenvalues, eigenvectors) = jacobi(&mut block);
-            let mut order: Vec<usize> = (0..size).collect();
-            order.sort_by(|left, right| eigenvalues[*right].total_cmp(&eigenvalues[*left]));
-            order.truncate(MAX_RANK);
-            let mut terms = Vec::new();
-            for index in order {
-                let eigenvalue = eigenvalues[index];
-                if eigenvalue <= 0.0 {
-                    continue;
-                }
-                let mut entries = Vec::new();
-                let mut wb = [0.0_f64; 2];
-                for (local, &parameter) in indices.iter().enumerate() {
-                    let weight = eigenvectors[local][index];
-                    if weight == 0.0 {
-                        continue;
-                    }
-                    let id = &self.parameter_ids[parameter];
-                    match id.component {
-                        ResponseComponent::WbR => wb[0] += weight,
-                        ResponseComponent::WbB => wb[1] += weight,
-                        other => {
-                            let Some(layer) = other.layer() else {
-                                continue;
-                            };
-                            let delta = looklab_model::realization::Delta {
-                                layers: vec![LayerDelta {
-                                    layer,
-                                    entries: vec![(id.feature, weight)],
-                                }],
-                            };
-                            entries.extend(delta.coefficient_entries(look));
-                        }
-                    }
-                }
-                let delta = SparseDelta::from_entries(entries);
-                if delta.is_empty() && wb == [0.0, 0.0] {
-                    continue;
-                }
-                terms.push(CovTerm {
-                    eigenvalue,
-                    delta,
-                    wb,
-                });
-            }
-            if !terms.is_empty() {
-                groups.push(CovarianceGroup { key, value, terms });
-            }
-        }
-        Ok(groups)
+        }))
     }
+
+    pub(crate) fn prior_groups(look: &Look, model: &ControlResponseModel) -> Vec<CovarianceGroup> {
+        groups_for(look, &model.parameter_ids(), prior_entry)
+    }
+
+    pub(crate) fn absence(
+        &self,
+        model: &ControlResponseModel,
+        settings: &Settings,
+    ) -> Option<ResponseCovarianceAbsence> {
+        self.missing
+            .iter()
+            .filter(|missing| {
+                value_weight(
+                    model,
+                    settings,
+                    &missing.parameter.control,
+                    &missing.parameter.value,
+                ) != 0.0
+            })
+            .map(|missing| missing.reason)
+            .max_by_key(|reason| matches!(reason, ResponseCovarianceAbsence::FactorizationFailed))
+    }
+
+    pub fn from_fit(fit: looklab_fit::ControlResponseFit) -> Option<Self> {
+        let estimate = fit.covariance?;
+        Some(Self {
+            parameter_ids: fit.parameter_ids,
+            covariance: estimate.matrix,
+            uncertainty_method: fit.uncertainty_method,
+            missing: estimate.missing,
+        })
+    }
+}
+
+fn prior_entry(first: usize, second: usize) -> f64 {
+    if first == second {
+        1.0 / RESPONSE_PRIOR_PRECISION
+    } else {
+        0.0
+    }
+}
+
+fn groups_for(
+    look: &Look,
+    parameter_ids: &[ResponseParamId],
+    entry: impl Fn(usize, usize) -> f64,
+) -> Vec<CovarianceGroup> {
+    let mut buckets: BTreeMap<(looklab_schema::ControlKey, ControlValue), Vec<usize>> =
+        BTreeMap::new();
+    for (index, id) in parameter_ids.iter().enumerate() {
+        buckets
+            .entry((id.control.clone(), id.value.clone()))
+            .or_default()
+            .push(index);
+    }
+
+    let mut groups = Vec::with_capacity(buckets.len());
+    for ((key, value), indices) in buckets {
+        let size = indices.len();
+        let mut block = vec![vec![0.0_f64; size]; size];
+        for (row, &first) in indices.iter().enumerate() {
+            for (column, &second) in indices.iter().enumerate() {
+                let a = entry(first, second);
+                let b = entry(second, first);
+                block[row][column] = 0.5 * (a + b);
+            }
+        }
+        let (eigenvalues, eigenvectors) = jacobi(&mut block);
+        let mut order: Vec<usize> = (0..size).collect();
+        order.sort_by(|left, right| eigenvalues[*right].total_cmp(&eigenvalues[*left]));
+        order.truncate(MAX_RANK);
+        let mut terms = Vec::new();
+        for index in order {
+            let eigenvalue = eigenvalues[index];
+            if eigenvalue <= 0.0 {
+                continue;
+            }
+            let mut entries = Vec::new();
+            let mut wb = [0.0_f64; 2];
+            for (local, &parameter) in indices.iter().enumerate() {
+                let weight = eigenvectors[local][index];
+                if weight == 0.0 {
+                    continue;
+                }
+                let id = &parameter_ids[parameter];
+                match id.component {
+                    ResponseComponent::WbR => wb[0] += weight,
+                    ResponseComponent::WbB => wb[1] += weight,
+                    other => {
+                        let Some(layer) = other.layer() else {
+                            continue;
+                        };
+                        let delta = looklab_model::realization::Delta {
+                            layers: vec![LayerDelta {
+                                layer,
+                                entries: vec![(id.feature, weight)],
+                            }],
+                        };
+                        entries.extend(delta.coefficient_entries(look));
+                    }
+                }
+            }
+            let delta = SparseDelta::from_entries(entries);
+            if delta.is_empty() && wb == [0.0, 0.0] {
+                continue;
+            }
+            terms.push(CovTerm {
+                eigenvalue,
+                delta,
+                wb,
+            });
+        }
+        if !terms.is_empty() {
+            groups.push(CovarianceGroup { key, value, terms });
+        }
+    }
+    groups
 }
 
 #[allow(clippy::needless_range_loop)]
@@ -371,7 +453,7 @@ pub(crate) fn trace_with(
     Ok(Some(trace * model.crm.support.inflation(settings)))
 }
 
-fn value_weight(
+pub(crate) fn value_weight(
     model: &ControlResponseModel,
     settings: &Settings,
     key: &looklab_schema::ControlKey,

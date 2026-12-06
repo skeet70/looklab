@@ -780,6 +780,8 @@ fn Measurements(loaded: Arc<LoadedVersion>) -> impl IntoView {
                 <section aria-labelledby="diagnostics">
                     <h2 id="diagnostics">"Measurements"</h2>
                     <p>{layered.exposure_reference_label()}</p>
+                    {diagnostics.probe_uncertainty_method.map(|method| view! { <p>{format!("Probe uncertainty method: {}", method.label())}</p> })}
+                    {diagnostics.calibration_covariance.filter(|state| !state.is_complete()).map(|state| view! { <p>{state.label()}</p> })}
                     <ui::Plot title="Tone: complete neutral response against scene exposure".to_owned() svg=tone/>
                     <ui::Plot title="Neutral tint: complete neutral response in a′b′".to_owned() svg=tint split=PriorDrivenSplit::WbTint/>
                     {grl.map(|svg| view! { <ui::Plot title="Chroma, hue and lightness layers by hue".to_owned() svg=svg/> })}

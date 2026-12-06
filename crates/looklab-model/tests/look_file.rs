@@ -179,6 +179,35 @@ fn exposure_reference_fields_round_trip_and_legacy_defaults_are_unknown() {
 }
 
 #[test]
+fn probe_uncertainty_metadata_round_trips_and_legacy_values_default_to_conditional() {
+    use looklab_model::file::{
+        CalibrationCovarianceState, ProbeUncertaintyMethod, UncertaintyRecord,
+    };
+    let legacy: UncertaintyRecord = serde_json::from_str(r#"{}"#).unwrap();
+    assert_eq!(
+        legacy.probe_uncertainty_method,
+        ProbeUncertaintyMethod::ConditionalRidge
+    );
+
+    let mut document = LookDocument::from_look(
+        identity("probe-method", "1.0.0").unwrap(),
+        Look::colorimetric(),
+    )
+    .unwrap();
+    document.file.uncertainty.probe_uncertainty_method = ProbeUncertaintyMethod::Joint;
+    document.file.uncertainty.calibration_covariance = CalibrationCovarianceState::PartialDelta;
+    let decoded = LookDocument::decode(&document.encode().unwrap()).unwrap();
+    assert_eq!(
+        decoded.file.uncertainty.probe_uncertainty_method,
+        ProbeUncertaintyMethod::Joint
+    );
+    assert_eq!(
+        decoded.file.uncertainty.calibration_covariance,
+        CalibrationCovarianceState::PartialDelta
+    );
+}
+
+#[test]
 fn uncertainty_dimensions_are_checked() {
     use looklab_model::{Density, ProbeCovariance, UncertaintyData, probes};
 

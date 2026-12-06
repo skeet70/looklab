@@ -24,7 +24,7 @@ use crate::fit::{
     SolveFailure, look_penalty_entries, residual_prior_entries, response_penalty_entries,
 };
 use crate::layout::Layout;
-use crate::observation::SigmaSample;
+use crate::observation::{PositiveObserved, SigmaSample};
 use crate::predict::{ColumnMap, ImageCtx, Jac, ToneClamp, evaluate_sample};
 use crate::problem::Problem;
 use crate::row_cache::{DERIVATIVE_CACHE_BYTES, DerivativeBudget, RowCache};
@@ -34,10 +34,24 @@ mod cached_row;
 mod row_groups;
 mod row_source;
 
+use super::scoped::{
+    CalibrationCoordinate, CalibrationJointCovariance, CaptureAxis, DeltaAxis, WbAxis,
+};
 use super::{
     BodyState, ComponentGauge, ExposureModeId, FamilyFirmwareId, FirmwareId, HierImage, HierInput,
     HierOptions, RealizationState, WbModeClass, contributor_index, firmware_look,
 };
+
+struct CalibrationBodyColumns {
+    delta: [usize; 6],
+    xi: Vec<(ExposureModeId, usize)>,
+    omega: Vec<(WbModeClass, WbAxis, usize)>,
+}
+
+struct CalibrationDerivativeColumns {
+    bodies: Vec<CalibrationBodyColumns>,
+    captures: Vec<Option<[usize; 3]>>,
+}
 
 /// Prior stiffness, relative to the coordinate's curvature scale, that holds a coordinate
 /// on its bound in the factorization the certificate and the preconditioner use.
@@ -222,10 +236,12 @@ type RowVisitor<'a> =
 /// mapped-column scratch and penalty Gauss-Newton matrix alongside it.
 struct NativeRow {
     image: u32,
+    cluster: usize,
     /// Student-t contribution `w·α`; the retained row's weight.
     weight: f64,
     /// `−2(ν+3)/q²` times the sample weight.
     robust: f64,
+    observed: PositiveObserved,
     /// Native sample weight before the Student-t contribution.
     sample_weight: f64,
     squared: f64,
@@ -244,6 +260,7 @@ fn retained_row(
     image: u32,
     weight: f64,
     robust: f64,
+    observed: PositiveObserved,
     penalty_gn: &PenaltyGn,
 ) -> JointRow {
     let gn_present = penalty_gn.iter().flatten().any(|value| *value != 0.0);
@@ -265,6 +282,7 @@ fn retained_row(
         image: Some(image),
         residual_columns: Vec::new(),
         weight,
+        observed,
         robust_terms: mapped.iter().map(|(_, _, term, _)| *term).collect(),
         robust,
         penalty,
@@ -280,14 +298,28 @@ impl NativeRow {
         penalty_gn: &PenaltyGn,
     ) -> (JointRow, Option<RowCurvature>) {
         (
-            retained_row(mapped, self.image, self.weight, self.robust, penalty_gn),
+            retained_row(
+                mapped,
+                self.image,
+                self.weight,
+                self.robust,
+                self.observed,
+                penalty_gn,
+            ),
             self.curvature,
         )
     }
 
     fn into_evaluated(self, mapped: &[Mapped], penalty_gn: &PenaltyGn) -> EvaluatedRow {
         EvaluatedRow {
-            row: retained_row(mapped, self.image, self.weight, self.robust, penalty_gn),
+            row: retained_row(
+                mapped,
+                self.image,
+                self.weight,
+                self.robust,
+                self.observed,
+                penalty_gn,
+            ),
             curvature: self.curvature,
         }
     }
@@ -443,7 +475,7 @@ impl ComponentDefinition {
     where
         F: FnMut(&[Mapped], &PenaltyGn, NativeRow) -> Option<()>,
     {
-        self.visit_native_with_calibration(theta, sigma, rows, curvature, false, visitor)
+        self.visit_native_with_calibration(theta, sigma, rows, curvature, None, visitor)
     }
 
     fn visit_native_with_calibration<F>(
@@ -452,13 +484,14 @@ impl ComponentDefinition {
         sigma: &[f64],
         rows: core::ops::Range<usize>,
         curvature: bool,
-        calibration_columns: bool,
+        calibration_columns: Option<&CalibrationDerivativeColumns>,
         visitor: &mut F,
     ) -> Option<()>
     where
         F: FnMut(&[Mapped], &PenaltyGn, NativeRow) -> Option<()>,
     {
         let mut base = 0usize;
+        let mut cluster_base = 0;
         for block in &self.realizations {
             if base >= rows.end {
                 break;
@@ -468,6 +501,7 @@ impl ComponentDefinition {
             let local_end = (rows.end - base).min(count);
             if local_start >= local_end {
                 base += count;
+                cluster_base += block.problem.images.len();
                 continue;
             }
             let family = &self.families[block.family];
@@ -548,22 +582,47 @@ impl ComponentDefinition {
                     wb_b: libm::exp(log_b),
                     tone_clamp: active.tone_clamp,
                 };
+                let pinned_body = calibration_columns.map(|columns| &columns.bodies[block.body]);
+                let pinned_capture = calibration_columns
+                    .and_then(|columns| columns.captures[block.image_slot[position]]);
+                let image_columns = pinned_capture.unwrap_or(block.image[position]);
+                let pinned_wb = |axis| {
+                    pinned_body.and_then(|body| {
+                        body.omega
+                            .iter()
+                            .find(|(class, channel, _)| *class == tag.wb_mode && *channel == axis)
+                            .map(|(_, _, slot)| *slot)
+                    })
+                };
                 let offset = self.column_offset;
                 let columns = ColumnMap {
                     mode: None,
-                    image: Some(offset + block.image[position][0]),
-                    wb_r: Some(offset + block.image[position][1]),
-                    wb_b: Some(offset + block.image[position][2]),
+                    image: Some(offset + image_columns[0]),
+                    wb_r: Some(offset + image_columns[1]),
+                    wb_b: Some(offset + image_columns[2]),
                     clip: None,
-                    exposure_extra: xi_slot.map(|slot| offset + slot),
-                    wb_r_extra: omega_slots.map(|slots| offset + slots[0]),
-                    wb_b_extra: omega_slots.map(|slots| offset + slots[1]),
+                    exposure_extra: xi_slot
+                        .or_else(|| {
+                            pinned_body.and_then(|body| {
+                                body.xi
+                                    .iter()
+                                    .find(|(mode, _)| *mode == tag.image.exposure_mode)
+                                    .map(|(_, slot)| *slot)
+                            })
+                        })
+                        .map(|slot| offset + slot),
+                    wb_r_extra: omega_slots
+                        .map(|slots| slots[0])
+                        .or_else(|| pinned_wb(WbAxis::Red))
+                        .map(|slot| offset + slot),
+                    wb_b_extra: omega_slots
+                        .map(|slots| slots[1])
+                        .or_else(|| pinned_wb(WbAxis::Blue))
+                        .map(|slot| offset + slot),
                     clip_extra: Some(offset + block.clip),
-                    delta: if calibration_columns {
-                        Some(core::array::from_fn(|axis| offset + self.dim + axis))
-                    } else {
-                        coordinates.map(|body| body.delta.map(|slot| offset + slot))
-                    },
+                    delta: pinned_body
+                        .map(|body| body.delta.map(|slot| offset + slot))
+                        .or_else(|| coordinates.map(|body| body.delta.map(|slot| offset + slot))),
                     second: false,
                     curvature,
                 };
@@ -582,6 +641,7 @@ impl ComponentDefinition {
                 let variance = libm::exp(2.0 * sigma[contributor]);
                 let weight = sample.weight;
                 let nu = self.options.fit.nu;
+                let mut observed = PositiveObserved::IDENTITY;
                 let slab = match sample.observation.slab() {
                     Some(slab) if evaluated.violation.is_none() => {
                         let row = crate::observation::apply(
@@ -591,11 +651,15 @@ impl ComponentDefinition {
                             nu,
                             &mut evaluated,
                             &mut jac,
+                            Some(&mut observed),
                         )?;
                         Some(row)
                     }
                     _ => None,
                 };
+                if slab.is_none() {
+                    observed = PositiveObserved::point(evaluated.residual, nu * variance);
+                }
                 let prediction_curvature = if curvature {
                     evaluated.curvature.take()
                 } else {
@@ -668,7 +732,9 @@ impl ComponentDefinition {
                     } else {
                         u32::MAX
                     };
-                    if joint == u32::MAX || (!calibration_columns && joint as usize >= self.dim) {
+                    if joint == u32::MAX
+                        || (calibration_columns.is_none() && joint as usize >= self.dim)
+                    {
                         continue;
                     }
                     if retain_curvature {
@@ -767,8 +833,10 @@ impl ComponentDefinition {
                     &penalty_gn,
                     NativeRow {
                         image: block.image_slot[position] as u32,
+                        cluster: cluster_base + position,
                         weight: contribution,
                         robust,
+                        observed,
                         sample_weight: weight,
                         squared,
                         contributor,
@@ -781,6 +849,7 @@ impl ComponentDefinition {
                 )?;
             }
             base += count;
+            cluster_base += block.problem.images.len();
         }
         Some(())
     }
@@ -1530,6 +1599,167 @@ impl ComponentProblem {
         }
     }
 
+    pub(super) fn uncertainty_inverse(
+        &self,
+        linear: &ComponentLinearization,
+    ) -> crate::Result<crate::uncertainty::ProjectedInverse> {
+        let mut held: Vec<bool> = self
+            .joint_bounds
+            .iter()
+            .zip(&self.theta)
+            .map(|(bound, &value)| {
+                bound.is_some_and(|bound| value <= bound.lower || value >= bound.upper)
+            })
+            .collect();
+        for capture in &self.captures {
+            if capture.pin.is_some() {
+                for slot in capture.slots {
+                    held[slot] = true;
+                }
+            }
+        }
+        linear.model.uncertainty_inverse(&held)
+    }
+
+    pub(super) fn probe_moments(
+        &self,
+        linear: &ComponentLinearization,
+        inverse: &crate::uncertainty::ProjectedInverse,
+        designated: &[bool],
+        historical: bool,
+    ) -> crate::Result<std::collections::BTreeMap<LookId, Vec<crate::uncertainty::JointProbeMoment>>>
+    {
+        use crate::uncertainty::JointProbeMoment;
+        let n = self.dim;
+        let cluster_count = self
+            .realizations
+            .iter()
+            .map(|block| block.problem.images.len())
+            .sum();
+        let mut scores = vec![vec![0.0; n]; cluster_count];
+        let mut active = vec![false; cluster_count];
+        let sample_count = self
+            .realizations
+            .iter()
+            .map(|block| block.problem.samples.len())
+            .sum();
+        self.definition
+            .visit_native(
+                &self.theta,
+                &self.sigma,
+                0..sample_count,
+                false,
+                &mut |mapped, _, row| {
+                    active[row.cluster] |= row.sample_weight > 0.0;
+                    for &(column, _, term, _) in mapped {
+                        scores[row.cluster][column as usize] += row.weight * term;
+                    }
+                    Some(())
+                },
+            )
+            .ok_or(crate::FitError::UncertaintySolve)?;
+        let factor = if self.options.fit.sandwich_correction {
+            crate::uncertainty::small_cluster_factor(
+                active.into_iter().filter(|&active| active).count(),
+            )
+        } else {
+            1.0
+        };
+        let mut prior_gradient: Vec<_> = linear.model.rhs.iter().map(|&value| -value).collect();
+        for score in &scores {
+            for (value, term) in prior_gradient.iter_mut().zip(score) {
+                *value -= term;
+            }
+        }
+        let mut z: [Vec<f64>; 4] = core::array::from_fn(|_| vec![0.0; n]);
+        let mut applied = vec![0.0; n];
+        let mut jac = Jac::default();
+        let mut entries = Vec::new();
+        let mut moments = std::collections::BTreeMap::new();
+        for (family_index, family) in self.families.iter().enumerate() {
+            let mut local = vec![0.0; family.layout.total];
+            for (position, &coordinate) in family.look_coords.iter().enumerate() {
+                local[coordinate] = self.theta[family.start + position];
+            }
+            let look = family.layout.look(&local);
+            let clip = historical.then(|| self.nominal_realization(family_index, designated).clip);
+            for i in 0..n {
+                z[3][i] = clip.map_or(0.0, |column| inverse[i * n + column]);
+            }
+            let mut family_moments = Vec::new();
+            for probe in &looklab_model::probes::v1().probes {
+                let _ = crate::predict::evaluate_probe(&look, &family.layout, probe.xyz, &mut jac);
+                let mut masked = [false; 3];
+                entries.clear();
+                for (&column, derivative) in jac.cols.iter().zip(&jac.derivs) {
+                    let slot = family.look_joint[column as usize];
+                    let derivative = core::array::from_fn(|a| {
+                        if derivative[a].is_finite() {
+                            derivative[a]
+                        } else {
+                            masked[a] = true;
+                            0.0
+                        }
+                    });
+                    if slot != u32::MAX {
+                        entries.push((slot as usize, derivative));
+                    }
+                }
+                let unknown = inverse.masked(entries.iter().copied());
+                for a in 0..3 {
+                    masked[a] |= unknown[a];
+                }
+                for i in 0..n {
+                    let mut sums = [0.0; 3];
+                    for &(column, derivative) in &entries {
+                        let value = inverse[i * n + column];
+                        for a in 0..3 {
+                            sums[a] += value * derivative[a];
+                        }
+                    }
+                    for a in 0..3 {
+                        z[a][i] = sums[a];
+                    }
+                }
+                let mut covariance = [[0.0; 4]; 4];
+                for score in &scores {
+                    let values: [f64; 4] =
+                        core::array::from_fn(|a| crate::solve::dot(score, &z[a]));
+                    for a in 0..4 {
+                        for b in 0..4 {
+                            covariance[a][b] += factor * values[a] * values[b];
+                        }
+                    }
+                }
+                if self.options.fit.prior_floor {
+                    for b in 0..4 {
+                        linear.model.uncertainty_prior_action(&z[b], &mut applied);
+                        for a in 0..4 {
+                            covariance[a][b] += crate::solve::dot(&z[a], &applied);
+                        }
+                    }
+                }
+                let bias: [f64; 4] =
+                    core::array::from_fn(|a| crate::solve::dot(&z[a], &prior_gradient));
+                family_moments.push(JointProbeMoment {
+                    covariance: core::array::from_fn(|a| {
+                        core::array::from_fn(|b| covariance[a][b])
+                    }),
+                    clip_cross: core::array::from_fn(|a| {
+                        0.5 * (covariance[a][3] + covariance[3][a])
+                    }),
+                    clip_variance: covariance[3][3],
+                    bias: [bias[0], bias[1], bias[2]],
+                    clip_bias: bias[3],
+                    masked,
+                    clip_unknown: clip.is_some_and(|slot| inverse.unknown_coordinate(slot)),
+                });
+            }
+            moments.insert(family.id.clone(), family_moments);
+        }
+        Ok(moments)
+    }
+
     pub(super) fn sigma_log(&self) -> &[f64] {
         &self.sigma
     }
@@ -1582,12 +1812,112 @@ impl ComponentProblem {
 
     pub(super) fn calibration_probe_covariance(
         &self,
-        model: &JointModel<'_>,
-        solve: &fit::JointSolve,
+        inverse: &[f64],
         input: &HierInput,
+        calibration: Option<&CalibrationJointCovariance>,
     ) -> crate::Result<Vec<ProbeCalibrationCovariance>> {
-        let probes = looklab_model::probes::v1();
-        let mut covariance = vec![ProbeCalibrationCovariance::default(); probes.probes.len()];
+        let complete = calibration.is_some();
+        let legacy;
+        let calibration = if let Some(calibration) = calibration {
+            calibration
+        } else {
+            let mut coordinates = Vec::new();
+            let mut lower = Vec::new();
+            for &index in &self.body_index {
+                let body = &input.bodies[index];
+                let delta = body.transform.covariance();
+                for (row, axis) in DeltaAxis::ALL.into_iter().enumerate() {
+                    lower.resize(lower.len() + coordinates.len() - row, 0.0);
+                    lower.extend_from_slice(&delta.as_array()[row][..=row]);
+                    coordinates.push(CalibrationCoordinate::Delta(body.id.clone(), axis));
+                }
+            }
+            if lower.iter().all(|&entry| entry == 0.0) {
+                return Ok(Vec::new());
+            }
+            legacy = CalibrationJointCovariance::new(coordinates, lower)?;
+            &legacy
+        };
+        let index = calibration.index();
+        let missing = || crate::FitError::Hierarchy("missing pinned calibration coordinate".into());
+        let mut bodies = Vec::with_capacity(self.bodies.len());
+        for &input_index in &self.body_index {
+            let id = &input.bodies[input_index].id;
+            let mut delta = [0; 6];
+            for (slot, axis) in delta.iter_mut().zip(DeltaAxis::ALL) {
+                *slot = self.dim
+                    + index
+                        .get(&CalibrationCoordinate::Delta(id.clone(), axis))
+                        .ok_or_else(missing)?;
+            }
+            let mut xi = Vec::new();
+            let mut omega = Vec::new();
+            for (coordinate, &slot) in &index {
+                match coordinate {
+                    CalibrationCoordinate::ModeExposure(body, mode) if body == id => {
+                        xi.push((*mode, self.dim + slot));
+                    }
+                    CalibrationCoordinate::ModeWhiteBalance(body, class, axis) if body == id => {
+                        omega.push((*class, *axis, self.dim + slot));
+                    }
+                    _ => {}
+                }
+            }
+            bodies.push(CalibrationBodyColumns { delta, xi, omega });
+        }
+        let mut captures = Vec::with_capacity(self.captures.len());
+        for capture in &self.captures {
+            let slots = if let Some(pin) = capture.pin.filter(|_| complete) {
+                let mut slots = [0; 3];
+                for (slot, axis) in slots.iter_mut().zip(CaptureAxis::ALL) {
+                    *slot = self.dim
+                        + index
+                            .get(&CalibrationCoordinate::Capture(pin.id, axis))
+                            .ok_or_else(missing)?;
+                }
+                Some(slots)
+            } else {
+                None
+            };
+            captures.push(slots);
+        }
+        let columns = CalibrationDerivativeColumns { bodies, captures };
+        let n = calibration.coordinates().len();
+        let mut rhs = vec![vec![0.0; self.dim]; n];
+        // H_ff dθ_f / dθ_p = −H_fp at the native endpoint.
+        self.definition
+            .visit_native_with_calibration(
+                &self.theta,
+                &self.sigma,
+                0..self
+                    .realizations
+                    .iter()
+                    .map(|block| block.problem.samples.len())
+                    .sum(),
+                false,
+                Some(&columns),
+                &mut |mapped, penalty, row| {
+                    for (column, pin_jac, _, pin_axes) in
+                        mapped.iter().filter(|entry| entry.0 as usize >= self.dim)
+                    {
+                        let rhs = &mut rhs[*column as usize - self.dim];
+                        let observed_pin = row.observed.action(*pin_jac);
+                        let projected: [f64; DOMAIN_AXES] = core::array::from_fn(|axis| {
+                            crate::solve::dot(&penalty[axis], pin_axes)
+                        });
+                        for &(column, fit_jac, _, fit_axes) in
+                            mapped.iter().filter(|entry| (entry.0 as usize) < self.dim)
+                        {
+                            rhs[column as usize] -= row.weight * dot3(fit_jac, observed_pin)
+                                + crate::solve::dot(&fit_axes, &projected);
+                        }
+                    }
+                    Some(())
+                },
+            )
+            .ok_or_else(|| {
+                crate::FitError::Hierarchy("calibration probe derivatives unavailable".into())
+            })?;
         let family = &self.families[0];
         let mut local = vec![0.0; family.layout.total];
         for (position, &coordinate) in family.look_coords.iter().enumerate() {
@@ -1596,116 +1926,66 @@ impl ComponentProblem {
         let look = family.layout.look(&local);
         let clip = looklab_model::output::REFERENCE_CLIP_K;
         let space = looklab_model::output::REFERENCE_OUTPUT_PIN.space();
-        let mut scratch = fit::CoupledScratch::new(model);
-        let mut product = vec![0.0; model.dim];
+        let mut solutions = vec![vec![0.0; family.look_coords.len()]; n];
+        for (rhs, solution) in rhs.iter().zip(&mut solutions) {
+            if rhs.iter().all(|&value| value == 0.0) {
+                continue;
+            }
+            for (position, value) in solution.iter_mut().enumerate() {
+                let row = family.start + position;
+                *value = crate::solve::dot(&inverse[row * self.dim..(row + 1) * self.dim], rhs);
+            }
+        }
         let mut jac = Jac::default();
-        let mut rhs: [Vec<f64>; 6] = core::array::from_fn(|_| vec![0.0; model.dim]);
-        let mut solutions: [Vec<f64>; 6] = core::array::from_fn(|_| vec![0.0; model.dim]);
-        let mut start = 0;
-        for (body_index, &input_index) in self.body_index.iter().enumerate() {
-            let end = start
-                + self
-                    .realizations
-                    .iter()
-                    .filter(|block| block.body == body_index)
-                    .map(|block| block.problem.samples.len())
-                    .sum::<usize>();
-            let calibrated = input.bodies[input_index].transform.covariance();
-            if calibrated != looklab_body::Cov6::ZERO && start < end {
-                for direction in &mut rhs {
-                    direction.fill(0.0);
+        let mut pre_jac = vec![[0.0; 3]; n];
+        let mut post_jac = vec![[0.0; 3]; n];
+        let probes = looklab_model::probes::v1();
+        let mut covariance = Vec::with_capacity(probes.probes.len());
+        for probe in &probes.probes {
+            let mut moment = ProbeCalibrationCovariance::default();
+            let pre = crate::predict::evaluate_probe(&look, &family.layout, probe.xyz, &mut jac);
+            let chain = crate::predict::clip_jacobian(pre, space, clip);
+            pre_jac.fill([0.0; 3]);
+            for (&column, gradient) in jac.cols.iter().zip(&jac.derivs) {
+                let Some(slot) = family
+                    .look_joint
+                    .get(column as usize)
+                    .copied()
+                    .filter(|slot| *slot != u32::MAX)
+                else {
+                    continue;
+                };
+                for (derivative, solution) in pre_jac.iter_mut().zip(&solutions) {
+                    for (value, gradient) in derivative.iter_mut().zip(gradient) {
+                        *value += gradient * solution[slot as usize - family.start];
+                    }
                 }
-                // H_θθ ∂θ/∂Δ = −H_θΔ at the native endpoint (Gauss-Newton).
-                self.definition
-                    .visit_native_with_calibration(
-                        &self.theta,
-                        &self.sigma,
-                        start..end,
-                        false,
-                        true,
-                        &mut |mapped, penalty, row| {
-                            for (column, body_jac, _, body_axes) in
-                                mapped.iter().filter(|entry| entry.0 as usize >= self.dim)
-                            {
-                                let rhs = &mut rhs[*column as usize - self.dim];
-                                let projected: [f64; DOMAIN_AXES] = core::array::from_fn(|axis| {
-                                    crate::solve::dot(&penalty[axis], body_axes)
-                                });
-                                for &(column, fit_jac, _, fit_axes) in
-                                    mapped.iter().filter(|entry| (entry.0 as usize) < self.dim)
-                                {
-                                    let cross = row.weight * dot3(fit_jac, *body_jac)
-                                        + crate::solve::dot(&fit_axes, &projected);
-                                    rhs[column as usize] -= cross;
-                                }
-                            }
-                            Some(())
-                        },
-                    )
-                    .ok_or_else(|| {
-                        crate::FitError::Hierarchy(
-                            "calibration probe derivatives unavailable".into(),
-                        )
-                    })?;
-                for (rhs, solution) in rhs.iter_mut().zip(&mut solutions) {
-                    for (slot, bound) in self.joint_bounds.iter().enumerate() {
-                        if bound.is_some_and(|bound| {
-                            (self.theta[slot] <= bound.lower || self.theta[slot] >= bound.upper)
-                                && model.rhs[slot] == 0.0
-                        }) {
-                            rhs[slot] = 0.0;
-                        }
-                    }
-                    Self::inverse_action(model, solve, rhs, solution, &mut scratch, &mut product)?;
-                }
-                for (probe, moment) in probes.probes.iter().zip(&mut covariance) {
-                    let pre =
-                        crate::predict::evaluate_probe(&look, &family.layout, probe.xyz, &mut jac);
-                    let chain = crate::predict::clip_jacobian(pre, space, clip);
-                    let mut pre_jac = [[0.0; 3]; 6];
-                    for (&column, gradient) in jac.cols.iter().zip(&jac.derivs) {
-                        let Some(slot) = family
-                            .look_joint
-                            .get(column as usize)
-                            .copied()
-                            .filter(|slot| *slot != u32::MAX)
-                        else {
-                            continue;
-                        };
-                        for (derivative, solution) in pre_jac.iter_mut().zip(&solutions) {
-                            for (value, gradient) in derivative.iter_mut().zip(gradient) {
-                                *value += gradient * solution[slot as usize];
-                            }
-                        }
-                    }
-                    let post_jac: [[f64; 3]; 6] =
-                        core::array::from_fn(|axis| chain.mul_vec(pre_jac[axis]));
-                    if pre_jac
-                        .iter()
-                        .chain(&post_jac)
-                        .flatten()
-                        .any(|value| !value.is_finite())
-                    {
-                        moment.unavailable = true;
-                        continue;
-                    }
-                    for (output, jac) in
-                        [(&mut moment.pre, &pre_jac), (&mut moment.post, &post_jac)]
-                    {
-                        for (row, entries) in output.iter_mut().enumerate() {
-                            for (column, value) in entries.iter_mut().enumerate() {
-                                for (i, left) in jac.iter().enumerate() {
-                                    for (j, right) in jac.iter().enumerate() {
-                                        *value +=
-                                            left[row] * calibrated.as_array()[i][j] * right[column];
-                                    }
+            }
+            for (post, &pre) in post_jac.iter_mut().zip(&pre_jac) {
+                *post = chain.mul_vec(pre);
+            }
+            if pre_jac
+                .iter()
+                .chain(&post_jac)
+                .flatten()
+                .any(|value| !value.is_finite())
+            {
+                moment.unavailable = true;
+            } else {
+                for (output, jac) in [(&mut moment.pre, &pre_jac), (&mut moment.post, &post_jac)] {
+                    for (i, left) in jac.iter().enumerate() {
+                        for (j, right) in jac.iter().enumerate() {
+                            let entry = calibration.at(i, j);
+                            for (row, entries) in output.iter_mut().enumerate() {
+                                for (column, value) in entries.iter_mut().enumerate() {
+                                    *value += left[row] * entry * right[column];
                                 }
                             }
                         }
                     }
                 }
             }
-            start = end;
+            covariance.push(moment);
         }
         Ok(covariance)
     }
@@ -1714,11 +1994,10 @@ impl ComponentProblem {
         &self,
         model: &JointModel<'_>,
         solve: &fit::JointSolve,
+        calibration: Option<&CalibrationJointCovariance>,
     ) -> crate::Result<Vec<crate::CaptureNuisance>> {
-        let mut rhs = vec![0.0; model.dim];
-        let mut solution = vec![0.0; model.dim];
-        let mut scratch = fit::CoupledScratch::new(model);
-        let mut product = vec![0.0; model.dim];
+        let mut workspace = None;
+        let calibration_index = calibration.map(CalibrationJointCovariance::index);
         let mut records = Vec::new();
         for capture in &self.captures {
             let Some(id) = capture.id else { continue };
@@ -1727,19 +2006,26 @@ impl ComponentProblem {
                 continue;
             }
             let mut block = [[0.0; 3]; 3];
-            for (axis, &column) in capture.slots.iter().enumerate() {
-                rhs.fill(0.0);
-                rhs[column] = 1.0;
-                Self::inverse_action(
-                    model,
-                    solve,
-                    &mut rhs,
-                    &mut solution,
-                    &mut scratch,
-                    &mut product,
-                )?;
-                for (row, &slot) in capture.slots.iter().enumerate() {
-                    block[row][axis] = solution[slot];
+            if let Some((calibration, index)) = calibration.zip(calibration_index.as_ref()) {
+                let slots =
+                    CaptureAxis::ALL.map(|axis| index[&CalibrationCoordinate::Capture(id, axis)]);
+                block = slots.map(|i| slots.map(|j| calibration.at(i, j)));
+            } else {
+                let (rhs, solution, scratch, product) = workspace.get_or_insert_with(|| {
+                    (
+                        vec![0.0; model.dim],
+                        vec![0.0; model.dim],
+                        fit::CoupledScratch::new(model),
+                        vec![0.0; model.dim],
+                    )
+                });
+                for (axis, &column) in capture.slots.iter().enumerate() {
+                    rhs.fill(0.0);
+                    rhs[column] = 1.0;
+                    self.inverse_action(model, solve, rhs, solution, scratch, product)?;
+                    for (row, &slot) in capture.slots.iter().enumerate() {
+                        block[row][axis] = solution[slot];
+                    }
                 }
             }
             records.push(crate::CaptureNuisance {
@@ -1755,46 +2041,84 @@ impl ComponentProblem {
         Ok(records)
     }
 
-    pub(super) fn delta_covariance(
+    pub(super) fn calibration_joint_covariance(
         &self,
         model: &JointModel<'_>,
         solve: &fit::JointSolve,
         input: &HierInput,
-    ) -> crate::Result<std::collections::BTreeMap<super::BodyId, looklab_body::Cov6>> {
+    ) -> crate::Result<CalibrationJointCovariance> {
+        let mut coordinates = Vec::new();
+        let mut slots = Vec::new();
+        for (body_index, (body, &index)) in self.bodies.iter().zip(&self.body_index).enumerate() {
+            let BodyBlock::Free(body) = body else {
+                continue;
+            };
+            let id = &input.bodies[index].id;
+            for (slot, axis) in body.delta.into_iter().zip(DeltaAxis::ALL) {
+                coordinates.push(CalibrationCoordinate::Delta(id.clone(), axis));
+                slots.push(Some(slot));
+            }
+            for mode in unique_modes(&self.realizations, body_index) {
+                coordinates.push(CalibrationCoordinate::ModeExposure(id.clone(), mode));
+                slots.push(
+                    body.xi
+                        .iter()
+                        .find(|(candidate, _)| *candidate == mode)
+                        .map(|(_, slot)| *slot),
+                );
+            }
+            for class in unique_wb_modes(&self.realizations, body_index) {
+                let wb = body
+                    .omega
+                    .iter()
+                    .find(|(candidate, _)| *candidate == class)
+                    .map(|(_, slots)| *slots);
+                for (channel, axis) in WbAxis::ALL.into_iter().enumerate() {
+                    coordinates.push(CalibrationCoordinate::ModeWhiteBalance(
+                        id.clone(),
+                        class,
+                        axis,
+                    ));
+                    slots.push(wb.map(|slots| slots[channel]));
+                }
+            }
+        }
+        for capture in &self.captures {
+            let Some(id) = capture.id else { continue };
+            for (slot, axis) in capture.slots.into_iter().zip(CaptureAxis::ALL) {
+                coordinates.push(CalibrationCoordinate::Capture(id, axis));
+                slots.push(Some(slot));
+            }
+        }
+        let mut lower = vec![0.0; slots.len() * (slots.len() + 1) / 2];
         let mut rhs = vec![0.0; model.dim];
         let mut solution = vec![0.0; model.dim];
         let mut scratch = fit::CoupledScratch::new(model);
         let mut product = vec![0.0; model.dim];
-        let mut covariance = std::collections::BTreeMap::new();
-        for (body, &index) in self.bodies.iter().zip(&self.body_index) {
-            let BodyBlock::Free(body) = body else {
-                continue;
-            };
-            let mut block = [[0.0; 6]; 6];
-            for (axis, &column) in body.delta.iter().enumerate() {
-                rhs[column] = 1.0;
-                Self::inverse_action(
-                    model,
-                    solve,
-                    &mut rhs,
-                    &mut solution,
-                    &mut scratch,
-                    &mut product,
-                )?;
-                rhs[column] = 0.0;
-                for (row, &slot) in body.delta.iter().enumerate() {
-                    block[row][axis] = solution[slot];
-                }
+        for (column, &slot) in slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            rhs.fill(0.0);
+            rhs[slot] = 1.0;
+            // The capture exposure reference is among the model's projected constraints.
+            self.inverse_action(
+                model,
+                solve,
+                &mut rhs,
+                &mut solution,
+                &mut scratch,
+                &mut product,
+            )?;
+            for (row, &slot) in slots.iter().enumerate() {
+                let Some(slot) = slot else { continue };
+                let (i, j) = (row.max(column), row.min(column));
+                lower[i * (i + 1) / 2 + j] += if row == column {
+                    solution[slot].max(0.0)
+                } else {
+                    0.5 * solution[slot]
+                };
             }
-            let symmetric = core::array::from_fn(|i| {
-                core::array::from_fn(|j| 0.5 * (block[i][j] + block[j][i]))
-            });
-            let covariance_block = looklab_body::Cov6::new(symmetric).map_err(|error| {
-                crate::FitError::Hierarchy(format!("calibration covariance: {error}"))
-            })?;
-            covariance.insert(input.bodies[index].id.clone(), covariance_block);
         }
-        Ok(covariance)
+        CalibrationJointCovariance::new(coordinates, lower)
     }
 
     pub(super) fn preserves_family_coordinates(
@@ -2230,7 +2554,12 @@ impl ComponentProblem {
                         &mut |mapped, penalty_gn, mut row| {
                             let retained = rows_wanted.then(|| {
                                 let joint_row = retained_row(
-                                    mapped, row.image, row.weight, row.robust, penalty_gn,
+                                    mapped,
+                                    row.image,
+                                    row.weight,
+                                    row.robust,
+                                    row.observed,
+                                    penalty_gn,
                                 );
                                 let contributions =
                                     groups.map(|layout| layout.contributions(&joint_row));
@@ -2554,7 +2883,7 @@ impl ComponentProblem {
                         &block.problem,
                         &params,
                         block.problem.parameter_ids.clone(),
-                        Vec::new(),
+                        None,
                     )
                     .model,
                 );
@@ -2573,6 +2902,7 @@ impl ComponentProblem {
     }
 
     fn inverse_action(
+        &self,
         model: &JointModel<'_>,
         solve: &fit::JointSolve,
         rhs: &mut [f64],
@@ -2580,12 +2910,27 @@ impl ComponentProblem {
         scratch: &mut fit::CoupledScratch,
         product: &mut [f64],
     ) -> crate::Result<()> {
-        model.project_exposure(rhs);
+        let project = |direction: &mut [f64]| {
+            model.project_exposure(direction);
+            for (slot, bound) in self.joint_bounds.iter().enumerate() {
+                if bound.is_some_and(|bound| {
+                    self.theta[slot] <= bound.lower || self.theta[slot] >= bound.upper
+                }) {
+                    direction[slot] = 0.0;
+                }
+            }
+        };
+        project(rhs);
+        if rhs.iter().all(|&value| value == 0.0) {
+            solution.fill(0.0);
+            return Ok(());
+        }
+        let rhs_norm = crate::solve::dot(rhs, rhs);
         let report = crate::solve::conjugate_gradient_preconditioned(
             model.dim,
             |direction, out| {
-                model.apply_undamped(direction, out);
-                model.project_exposure(out);
+                model.uncertainty_apply(direction, out);
+                project(out);
             },
             |residual, out| {
                 if solve
@@ -2594,25 +2939,24 @@ impl ComponentProblem {
                 {
                     out.fill(f64::NAN);
                 }
+                project(out);
             },
             rhs,
             solution,
             4096,
             1e-7,
         );
-        model.apply_undamped(solution, product);
-        model.project_exposure(product);
+        model.uncertainty_apply(solution, product);
+        project(product);
         let error = product
             .iter()
             .zip(rhs.iter())
             .map(|(actual, expected)| (actual - expected) * (actual - expected))
             .sum::<f64>();
-        if report.positive_curvature && error <= 1e-10 * crate::solve::dot(rhs, rhs) {
+        if report.positive_curvature && error <= 1e-10 * rhs_norm {
             Ok(())
         } else {
-            Err(crate::FitError::Hierarchy(
-                "calibration covariance solve did not converge".into(),
-            ))
+            Err(crate::FitError::UncertaintySolve)
         }
     }
 
@@ -3162,6 +3506,148 @@ fn body_index_map(members: &[usize]) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::synth::{MultiBodyConfig, multi_body};
+
+    #[cfg(feature = "long-tests")]
+    #[test]
+    fn component_and_scalar_sandwich_agree_at_shared_endpoint() {
+        let data = multi_body(&MultiBodyConfig {
+            bodies: 1,
+            look_families: 1,
+            images_per_body: 3,
+            samples_per_image: 40,
+            exposure_modes: 1,
+            wb_modes: 1,
+            delta_sd: 0.0,
+            exposure_sd: 0.0,
+            wb_sd: 0.0,
+            hint_sd: 0.0,
+            ..MultiBodyConfig::default()
+        });
+        let input = data.body_data();
+        let options = HierOptions {
+            body_pin: super::super::BodyPin::Native(Vec::new()),
+            ..HierOptions::default()
+        };
+        let state_indices = super::super::state_indices(&input.bodies);
+        let body_states = [BodyState::initial(&input.bodies[0])];
+        let realization_states = [RealizationState::initial(
+            &input.bodies[0].realizations[0],
+            data.clip_k,
+        )];
+        let groups = super::super::components(&input.bodies, &options.fit);
+        let bindings = super::super::gauge_bindings(&input.bodies, &groups, &[], &[], &options.fit)
+            .expect("component gauge");
+        let gauges = vec![bindings[0].gauge.clone()];
+        let designated = super::super::designated_bodies(&input.bodies, &gauges);
+        let contributors = super::super::contributors_of(&input.bodies);
+        let sigma = super::super::initial_sigma(&contributors);
+        let id = input.families[0].target.family.clone();
+        let layout = Layout::with_response(0, 0, contributors.len(), 0);
+        let family_theta = std::collections::BTreeMap::from([(
+            id.clone(),
+            fit::look_theta(&layout, data.truth(&id).expect("truth")),
+        )]);
+        let lambdas = options.fit.initial_lambdas;
+        let family_lambdas = std::collections::BTreeMap::from([(id.clone(), lambdas)]);
+        let component = ComponentProblem::build(
+            &input,
+            &[0],
+            &state_indices,
+            &body_states,
+            &realization_states,
+            &family_theta,
+            &family_lambdas,
+            &std::collections::BTreeMap::new(),
+            &gauges[0],
+            &designated,
+            &sigma,
+            &contributors,
+            &options,
+            ResidualFrame::InputSupport,
+        )
+        .expect("component");
+        let linear = component.linearize().expect("joint linearization");
+        let inverse = component
+            .uncertainty_inverse(&linear)
+            .expect("joint inverse");
+        let moments = component
+            .probe_moments(&linear, &inverse, &designated, true)
+            .expect("component moments");
+        let family = &component.families[0];
+        let block = &component.realizations[0];
+        let images: Vec<_> = block
+            .tags
+            .iter()
+            .map(|tag| {
+                tag.image
+                    .with_weights(tag.image.stage_weights.body(FitStage::Native))
+            })
+            .collect();
+        let scalar_problem =
+            Problem::new_with(&images, None, &options.fit).expect("scalar problem");
+        let problem = &scalar_problem;
+        let mut params =
+            crate::layout::Params::initial(problem.layout.clone(), problem.contributors.len());
+        for (position, &coordinate) in family.look_coords.iter().enumerate() {
+            params.theta[coordinate] = component.theta[family.start + position];
+        }
+        for (i, slots) in block.image.iter().enumerate() {
+            params.theta[problem.layout.image(i)]
+                .copy_from_slice(&slots.map(|slot| component.theta[slot]));
+        }
+        for (i, id) in problem.contributors.iter().enumerate() {
+            let slot = contributors
+                .iter()
+                .position(|candidate| candidate == id)
+                .expect("contributor");
+            params.theta[problem.layout.sigma_of(i)] = sigma[slot];
+        }
+        params.theta[problem.layout.clip] = component.theta[block.clip];
+        // Drop the supplied rows when the shared capture-gauge builder adds the standalone WB means.
+        let slots: std::collections::BTreeMap<_, _> = block
+            .image
+            .iter()
+            .enumerate()
+            .flat_map(|(i, slots)| slots.iter().copied().zip(problem.layout.image(i)))
+            .collect();
+        let gauge_rows = component
+            .exposure_rows()
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|(slot, weight)| (slots[&slot], weight))
+                    .collect()
+            })
+            .collect();
+        let scalar = fit::probe_uncertainty_at_shared_endpoint(
+            problem,
+            &params,
+            &family.residual_free,
+            gauge_rows,
+            &lambdas,
+            &options.fit,
+        )
+        .expect("scalar moments");
+        for (index, (actual, expected)) in moments[&id].iter().zip(&scalar.probes).enumerate() {
+            for a in 0..3 {
+                if actual.masked[a] {
+                    continue;
+                }
+                for b in 0..3 {
+                    if actual.masked[b] {
+                        continue;
+                    }
+                    let expected = expected.covariance[a][b];
+                    assert!(
+                        (actual.covariance[a][b] - expected).abs()
+                            <= 1e-5 * expected.abs().max(1.0),
+                        "probe {index} ({a},{b}): component {}, scalar {expected}",
+                        actual.covariance[a][b]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn connected_capture_origins_remove_exposure_and_wb_null_directions() {

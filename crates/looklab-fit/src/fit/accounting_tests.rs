@@ -24,11 +24,14 @@ fn probe_bias(barrier_weight: f64) -> Vec<f64> {
     let problem = Problem::new_with(&data.images, None, &options).expect("problem");
     let params = params_from_look(&problem, &data.truth);
     let lambdas = StageLambdas::default();
-    let mut blocks = vec![
-        make_look_block(&problem.layout, FROZEN),
-        make_block(&problem, BlockKind::Residual, FROZEN),
-    ];
-    let mut pass = problem.pass_with_retained_rows(
+    let mut blocks = [make_joint_uncertainty_block(
+        &problem.layout,
+        FROZEN,
+        Some(std::borrow::Cow::Owned(
+            uncertainty_residual_mask(&problem, &params, FROZEN).expect("residual mask"),
+        )),
+    )];
+    let pass = problem.pass_with_retained_rows(
         &params,
         FROZEN,
         &mut blocks,
@@ -43,30 +46,19 @@ fn probe_bias(barrier_weight: f64) -> Vec<f64> {
     for value in &mut blocks[0].barrier_gradient {
         *value *= barrier_weight;
     }
-    for sample in &mut pass.residual_samples {
-        for value in &mut sample.penalty_gradient {
-            *value *= barrier_weight;
-        }
-    }
-    let penalty = double(combined_look_penalty(
-        &problem,
-        &problem.layout,
-        &lambdas,
-        blocks[0].len(),
-        false,
-    ));
+    let penalty = joint_uncertainty_penalty(&problem, &lambdas, &blocks[0], false);
     let density = crate::density::build(&problem, &params, options.density_floor);
     let probes = uncertainty::probe_uncertainty(
         &problem,
         &params,
         &params.look(),
+        uncertainty::scalar_gauge_rows(&problem, &blocks[0]),
         &mut blocks[0],
         &penalty,
         pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64,
         &lambdas,
         &pass.per_image_gradient,
         &density,
-        ResidualSamples::Slice(&pass.residual_samples),
         &options,
         None,
         None,
@@ -118,11 +110,49 @@ struct GrayReplicateArtifact<'a> {
     output_space: looklab_color::RgbSpace,
     max_barrier_de: f64,
     gray: &'a std::collections::BTreeMap<looklab_model::probes::ProbeId, GrayReplicateReading>,
+    measured: &'a [([f64; 3], [f64; 2])],
+}
+
+#[test]
+fn joint_probe_curvature_is_positive_on_noisy_rows() {
+    let data = dataset(&SynthConfig {
+        images: 2,
+        samples_per_image: 64,
+        noise_ucs: 6.0,
+        ..SynthConfig::default()
+    });
+    let options = FitOptions::default();
+    let problem = Problem::new_with(&data.images, None, &options).expect("problem");
+    let params = params_from_look(&problem, &data.truth);
+    let mask = uncertainty_residual_mask(&problem, &params, FROZEN).expect("residual mask");
+    let mut blocks = [make_joint_uncertainty_block(
+        &problem.layout,
+        FROZEN,
+        Some(std::borrow::Cow::Owned(mask)),
+    )];
+    joint_uncertainty_pass(&problem, &params, FROZEN, &mut blocks).expect("joint pass");
+    let block = &blocks[0];
+    let h = &block.spd_hessian;
+    let n = block.len();
+    assert_eq!(h.len(), n * n);
+    for i in 0..n {
+        let diagonal = h[i * n + i];
+        assert!(diagonal.is_finite() && diagonal >= 0.0);
+        for j in 0..i {
+            let cross = h[i * n + j];
+            assert_eq!(cross, h[j * n + i], "asymmetry at ({i}, {j})");
+            let product = diagonal * h[j * n + j];
+            assert!(
+                cross * cross <= product * (1.0 + 1e-12),
+                "negative principal minor at ({i}, {j})"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "long-tests")]
 #[test]
-fn interior_barrier_does_not_bias_gray_axis() {
+fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate_spread() {
     const SEEDS: usize = 8;
     const EXPOSURES: [f64; 9] = [-6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0];
     use looklab_model::probes::{ProbeGroup, ProbeId, v1};
@@ -146,12 +176,14 @@ fn interior_barrier_does_not_bias_gray_axis() {
     };
     let options = FitOptions {
         seed: 9,
-        hessian_samples: 8000,
+        hessian_samples: 8_000,
         sweep_budget: 8_000_000.0,
         ..FitOptions::default()
     };
     let mut readings: BTreeMap<ProbeId, Vec<GrayReplicateReading>> = BTreeMap::new();
     let mut max_bias = 0.0_f64;
+    let probes = v1();
+    let mut replicates = Vec::new();
     for seed in 51..51 + SEEDS as u64 {
         let data = crate::synth::dataset_with_noise_seed(&config, seed);
         let (result, _) = run_inner(
@@ -199,49 +231,38 @@ fn interior_barrier_does_not_bias_gray_axis() {
             response: false,
             ..ActiveColumns::ALL
         };
-        let mut blocks = vec![
-            make_look_block(&problem.layout, active),
-            make_block(&problem, BlockKind::Residual, active),
-        ];
-        let pass = problem.pass(
-            &params,
+        let mask = uncertainty_residual_mask(&problem, &params, active).expect("residual mask");
+        let mut blocks = [make_joint_uncertainty_block(
+            &problem.layout,
             active,
-            &mut blocks,
-            false,
-            true,
-            false,
-            IntentFilter::All,
-        );
+            Some(std::borrow::Cow::Owned(mask)),
+        )];
+        let pass =
+            joint_uncertainty_pass(&problem, &params, active, &mut blocks).expect("joint pass");
         assert!(
             !pass.infeasible,
             "seed {seed}: fitted endpoint is infeasible"
         );
-        let penalty = double(combined_look_penalty(
-            &problem,
-            &problem.layout,
-            &result.lambdas,
-            blocks[0].len(),
-            false,
-        ));
+        let penalty = joint_uncertainty_penalty(&problem, &result.lambdas, &blocks[0], false);
         let density = density::build(&problem, &params, options.density_floor);
         let (probe_uncertainty, bias) = uncertainty::measure_prior_bias(|| {
             uncertainty::probe_uncertainty(
                 &problem,
                 &params,
                 &result.look,
+                uncertainty::scalar_gauge_rows(&problem, &blocks[0]),
                 &mut blocks[0],
                 &penalty,
-                pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64,
+                1.0,
                 &result.lambdas,
                 &pass.per_image_gradient,
                 &density,
-                ResidualSamples::from_pass(&pass),
                 &options,
                 None,
                 None,
                 Some(result.output_space),
             )
-            .expect("probe uncertainty")
+            .expect("joint probe uncertainty")
         });
         let shift = libm::pow(
             2.0,
@@ -253,25 +274,31 @@ fn interior_barrier_does_not_bias_gray_axis() {
                 / data.images.len() as f64,
         );
         let mut gray = BTreeMap::new();
-        let probes = v1();
+        let mut measured = Vec::new();
         assert_eq!(probe_uncertainty.probes.len(), probes.probes.len());
         for (probe, estimate) in probes.probes.iter().zip(&probe_uncertainty.probes) {
-            if probe.group != ProbeGroup::GrayRamp {
-                continue;
-            }
             let actual = crate::post_clip(
                 &data.truth,
                 probe.xyz.scale(shift),
                 result.output_space,
                 data.clip_k,
             );
-            let reading = GrayReplicateReading {
-                error_j: estimate.post_ucs.j - actual.j,
-                sigma_j: libm::sqrt(estimate.post_covariance[0][0].max(0.0)),
-                prior_correction_j: bias.gray[&probe.id],
-            };
-            readings.entry(probe.id.clone()).or_default().push(reading);
-            gray.insert(probe.id.clone(), reading);
+            let error: [f64; 3] =
+                core::array::from_fn(|a| estimate.post_ucs.to_array()[a] - actual.to_array()[a]);
+            let sigma = [
+                libm::sqrt(estimate.post_covariance[0][0].max(0.0)),
+                estimate.post_sigma_de,
+            ];
+            measured.push((error, sigma));
+            if probe.group == ProbeGroup::GrayRamp {
+                let reading = GrayReplicateReading {
+                    error_j: error[0],
+                    sigma_j: sigma[0],
+                    prior_correction_j: bias.gray[&probe.id],
+                };
+                readings.entry(probe.id.clone()).or_default().push(reading);
+                gray.insert(probe.id.clone(), reading);
+            }
         }
         let path = artifact_dir.join(format!("seed-{seed}.json"));
         #[allow(clippy::disallowed_methods)]
@@ -286,6 +313,7 @@ fn interior_barrier_does_not_bias_gray_axis() {
                 output_space: result.output_space,
                 max_barrier_de: bias.max_barrier_de,
                 gray: &gray,
+                measured: &measured,
             },
         )
         .expect("serialize fitted replicate");
@@ -295,6 +323,7 @@ fn interior_barrier_does_not_bias_gray_axis() {
             path.display()
         );
         max_bias = max_bias.max(bias.max_barrier_de);
+        replicates.push(measured);
     }
     let required = EXPOSURES.map(|s| ProbeId::new(format!("gray-s{s:+.2}")));
     assert!(required.iter().all(|id| readings.contains_key(id)));
@@ -336,6 +365,69 @@ fn interior_barrier_does_not_bias_gray_axis() {
         "maximum canonical probe barrier shift {max_bias}"
     );
     assert!(unbiased, "gray-axis mean exceeds two standard errors");
+    for gray in [true, false] {
+        for metric in 0..2 {
+            let mut count = 0;
+            let mut unknown = 0;
+            let mut spread_sum = 0.0;
+            let mut sigma_sum = 0.0;
+            let mut covered = 0;
+            for (i, probe) in probes.probes.iter().enumerate() {
+                if probe.id.as_str().starts_with("gray-") != gray {
+                    continue;
+                }
+                if replicates.iter().any(|seed| seed[i].1[metric] >= 1e14) {
+                    unknown += 1;
+                    continue;
+                }
+                let channels = if metric == 0 { 1 } else { 3 };
+                let mut mean = [0.0; 3];
+                for seed in &replicates {
+                    for a in 0..channels {
+                        mean[a] += seed[i].0[a] / SEEDS as f64;
+                    }
+                }
+                let mut variance = 0.0;
+                for seed in &replicates {
+                    let (error, sigma) = seed[i];
+                    let mut squared = 0.0;
+                    for a in 0..channels {
+                        let centered = error[a] - mean[a];
+                        variance += centered * centered / (SEEDS - 1) as f64;
+                        squared += error[a] * error[a];
+                    }
+                    covered += usize::from(libm::sqrt(squared) <= 2.0 * sigma[metric]);
+                    sigma_sum += sigma[metric] / SEEDS as f64;
+                }
+                spread_sum += libm::sqrt(variance);
+                count += 1;
+            }
+            let class = if gray { "gray" } else { "off-axis" };
+            let metric = if metric == 0 { "J'" } else { "Delta E" };
+            if count == 0 {
+                println!("{class} {metric}: unassessed ({unknown} unknown)");
+                assert!(gray, "off-axis probe uncertainty is unassessed");
+                continue;
+            }
+            let spread = spread_sum / count as f64;
+            let sampling_error = spread / libm::sqrt(2.0 * (SEEDS - 1) as f64);
+            let sigma = sigma_sum / count as f64;
+            let coverage = covered as f64 / (count * SEEDS) as f64;
+            println!(
+                "{class} {metric}: sigma {sigma:.4}, spread {spread:.4} +/- {sampling_error:.4}, coverage {coverage:.4}, probes {count}, unknown {unknown}"
+            );
+            if !gray {
+                assert!(
+                    (sigma - spread).abs() <= sampling_error,
+                    "{class} {metric}: stated sigma {sigma} differs from spread {spread} by more than {sampling_error}"
+                );
+                assert!(
+                    coverage >= 0.90,
+                    "{class} {metric}: 2sigma coverage {coverage}"
+                );
+            }
+        }
+    }
 }
 
 fn duplicated(image: &FitImage) -> FitImage {

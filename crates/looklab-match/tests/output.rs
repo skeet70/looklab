@@ -232,6 +232,7 @@ fn a_card_labels_control_values_without_coverage_as_prior_driven() {
             p95_delta_e: 0.0,
             max_delta_e: 0.0,
             sigma_band: None,
+            response_covariance_absence: None,
             weight_basis: Default::default(),
             metric: target.metric(),
             output: None,
@@ -307,6 +308,8 @@ fn covariance_round_trips_and_predicts_a_band() {
         covariance[index * n + index] = 0.01;
     }
     let covariance = ControlCovariance {
+        uncertainty_method: Default::default(),
+        missing: Vec::new(),
         parameter_ids: ids,
         covariance,
     };
@@ -441,6 +444,7 @@ fn residual_summary_includes_input_effects() {
         p95_delta_e: 0.0,
         max_delta_e: 0.0,
         sigma_band: None,
+        response_covariance_absence: None,
         weight_basis: Default::default(),
         metric: target.metric(),
         output,
@@ -505,6 +509,7 @@ fn confidence_rejects_support_that_only_covers_defaults() {
         p95_delta_e: 0.0,
         max_delta_e: 0.0,
         sigma_band: None,
+        response_covariance_absence: None,
         weight_basis: Default::default(),
         metric: target.metric(),
         output,
@@ -521,6 +526,8 @@ fn confidence_rejects_support_that_only_covers_defaults() {
 #[test]
 fn covariance_rejects_wrong_dimensions() {
     let covariance = ControlCovariance {
+        uncertainty_method: Default::default(),
+        missing: Vec::new(),
         parameter_ids: Vec::new(),
         covariance: vec![1.0],
     };
@@ -927,6 +934,7 @@ fn card_for(
         p95_delta_e: 0.0,
         max_delta_e: 0.0,
         sigma_band: None,
+        response_covariance_absence: None,
         weight_basis: Default::default(),
         metric: target.metric(),
         output,
@@ -978,6 +986,8 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
         body.model.crm.clone(),
         body.model.transform,
         Some(ControlCovariance {
+            uncertainty_method: Default::default(),
+            missing: Vec::new(),
             parameter_ids: ids,
             covariance,
         }),
@@ -1006,6 +1016,65 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
         high_card
             .render_text()
             .contains("Exposure compensation uncertainty: ± ")
+    );
+    let mut joint = prepare().with_exposure_origin_sd(sd);
+    joint.probe_uncertainty_method = looklab_model::file::ProbeUncertaintyMethod::Joint;
+    let mixed = card_for(&joint, &plan, &camera, &body.settings);
+    assert_eq!(mixed.sigma_band, low_card.sigma_band);
+    assert!(mixed.render_text().contains("Mixed uncertainty methods"));
+
+    use looklab_model::file::{
+        MissingResponseCovariance, ResponseCovarianceAbsence, ResponseCovarianceEstimate,
+    };
+    let ids = camera.crm.parameter_ids();
+    let failed = looklab_fit::ControlResponseFit {
+        model: camera.crm.clone(),
+        parameter_ids: ids.clone(),
+        covariance: Some(ResponseCovarianceEstimate {
+            matrix: vec![0.0; ids.len() * ids.len()],
+            missing: ids
+                .into_iter()
+                .map(|parameter| MissingResponseCovariance {
+                    parameter,
+                    reason: ResponseCovarianceAbsence::FactorizationFailed,
+                })
+                .collect(),
+        }),
+        uncertainty_method: Default::default(),
+    };
+    let encoded = ControlCovariance::from_fit(failed)
+        .unwrap()
+        .to_json()
+        .unwrap();
+    let covariance = ControlCovariance::from_json(&encoded).unwrap();
+    let failed_camera = looklab_match::MatchModel::new(
+        &synth::schema(),
+        body.model.base_look.clone(),
+        body.model.crm.clone(),
+        body.model.transform,
+        Some(covariance),
+        1,
+        1,
+        body.model.output_encoding,
+    )
+    .unwrap()
+    .with_exposure_origin_sd(sd);
+    let historical = body.model.clone().with_exposure_origin_sd(sd);
+    let failed_card = card_for(&joint, &plan, &failed_camera, &body.settings);
+    let historical_card = card_for(&joint, &plan, &historical, &body.settings);
+    assert_eq!(
+        failed_card.response_covariance_absence,
+        Some(ResponseCovarianceAbsence::FactorizationFailed)
+    );
+    assert_eq!(
+        historical_card.response_covariance_absence,
+        Some(ResponseCovarianceAbsence::NotComputed)
+    );
+    assert!(failed_card.sigma_band.is_some_and(|band| band > 0.0));
+    assert_eq!(failed_card.sigma_band, historical_card.sigma_band);
+    assert_eq!(
+        failed_card.exposure_compensation_uncertainty,
+        historical_card.exposure_compensation_uncertainty
     );
 }
 

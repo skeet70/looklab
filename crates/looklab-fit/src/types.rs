@@ -41,6 +41,10 @@ pub enum FitError {
     Model(#[from] ModelError),
     #[error("regularization matrix is singular")]
     SingularRegularization,
+    #[error("probe uncertainty curvature factorization failed")]
+    UncertaintyFactorization,
+    #[error("uncertainty inverse action did not reach its residual tolerance")]
+    UncertaintySolve,
     #[error("control schema: {0}")]
     Schema(String),
     #[error("no native images remain after excluding unsupported settings")]
@@ -419,7 +423,8 @@ pub struct ControlResponseFit {
     pub model: ControlResponseModel,
     pub parameter_ids: Vec<ResponseParamId>,
     /// Row-major covariance over `parameter_ids`.
-    pub covariance: Vec<f64>,
+    pub covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -459,6 +464,10 @@ pub struct ImageFitStats {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeEstimate {
     pub id_hint: usize,
+    #[serde(default)]
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    #[serde(default)]
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     /// Pre-clip `J'a'b'` the Look defines.
     pub ucs: Ucs,
     /// Pre-clip covariance, UCS units squared.
@@ -499,6 +508,10 @@ pub struct ProbeEstimate {
 /// Previous published state, for support hysteresis (docs/02 §5).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PreviousSupport {
+    #[serde(default)]
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    #[serde(default)]
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     pub sigma: Vec<bool>,
     pub bias: Vec<bool>,
 }

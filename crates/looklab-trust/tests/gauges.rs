@@ -20,6 +20,8 @@ fn probes_at(look: &looklab_model::Look, delta_xi: f64) -> VersionProbes {
             .map(|probe| {
                 let jab = convert(probe.xyz.to_array());
                 ProbeEstimate {
+                    uncertainty_method: Default::default(),
+                    calibration_covariance: Default::default(),
                     id: probe.id.clone(),
                     pre_clip: jab,
                     sigma_pre_clip: 0.2,
@@ -120,6 +122,8 @@ fn merging_components_converts_the_exposure_gauge() {
                             .evaluate(&truth, looklab_color::Xyz::from_array(probe_xyz(&probe.id)))
                             .to_array();
                         ProbeEstimate {
+                            uncertainty_method: Default::default(),
+                            calibration_covariance: Default::default(),
                             pre_clip: jab,
                             post_clip: jab,
                             ..probe.clone()

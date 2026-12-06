@@ -963,6 +963,76 @@ pub enum UncertaintyMethod {
     Sandwich,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeUncertaintyMethod {
+    #[default]
+    ConditionalRidge,
+    Joint,
+}
+
+impl ProbeUncertaintyMethod {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ConditionalRidge => "Conditional ridge",
+            Self::Joint => "Joint",
+        }
+    }
+}
+
+pub const RESPONSE_PRIOR_PRECISION: f64 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseCovarianceAbsence {
+    NotComputed,
+    FactorizationFailed,
+}
+
+impl ResponseCovarianceAbsence {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotComputed => "not computed",
+            Self::FactorizationFailed => "factorization failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingResponseCovariance {
+    pub parameter: crate::realization::ResponseParamId,
+    pub reason: ResponseCovarianceAbsence,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResponseCovarianceEstimate {
+    pub matrix: Vec<f64>,
+    pub missing: Vec<MissingResponseCovariance>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalibrationCovarianceState {
+    #[default]
+    Complete,
+    PartialDelta,
+    Absent,
+}
+
+impl CalibrationCovarianceState {
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "Complete",
+            Self::PartialDelta => "Lower bound (partial calibration covariance)",
+            Self::Absent => "Lower bound (calibration covariance absent)",
+        }
+    }
+}
+
 /// Exposure-reference standard deviation in EV.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ExposureOriginSd(f64);
@@ -1001,6 +1071,10 @@ impl ExposureOriginSetId {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UncertaintyRecord {
+    #[serde(default)]
+    pub probe_uncertainty_method: ProbeUncertaintyMethod,
+    #[serde(default)]
+    pub calibration_covariance: CalibrationCovarianceState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_origin_sd: Option<ExposureOriginSd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

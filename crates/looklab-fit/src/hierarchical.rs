@@ -50,9 +50,10 @@ pub use native_stage::{
     NativeStageDigest, NativeStageMemo, fit_hierarchical_from_native_stage, native_stage_digest,
 };
 pub use scoped::{
-    CalibrationPin, CaptureOriginSet, CheckpointProgress, FamilyNativeEndpoint, FamilyNativeFit,
+    CalibrationCoordinate, CalibrationJointCovariance, CalibrationPin, CaptureAxis,
+    CaptureOriginSet, CheckpointProgress, DeltaAxis, FamilyNativeEndpoint, FamilyNativeFit,
     NativeAttempt, NativeCalibration, RecipeFit, RecipeHold, RecipeModeOffset,
-    RecipeRealizationFit, fit_calibration_release, fit_experimental_body_calibration,
+    RecipeRealizationFit, WbAxis, fit_calibration_release, fit_experimental_body_calibration,
     fit_family_recipe, fit_family_update,
 };
 
@@ -1505,6 +1506,7 @@ fn body_pass(
                     options.fit.nu,
                     &mut evaluated,
                     &mut jac,
+                    None,
                 );
                 if row.is_none() {
                     infeasible = true;
@@ -3117,7 +3119,7 @@ fn fit_body_with_modes(
                 &block.problem,
                 &params,
                 block.problem.parameter_ids.clone(),
-                Vec::new(),
+                None,
             )
             .model;
             realization_states[block.state_index].response = Some(response);
@@ -5206,6 +5208,7 @@ impl<'a> FamilyStage<'a> {
         theta: Option<&[f64]>,
         historical_endpoint: bool,
         lambdas: Option<StageLambdas>,
+        moments: &[crate::uncertainty::JointProbeMoment],
     ) -> Result<Option<ProbeBinding>> {
         let pool = self.pool(&family.target.family, false);
         if pool.images.is_empty() {
@@ -5230,10 +5233,11 @@ impl<'a> FamilyStage<'a> {
             Some(&nuisances),
             &sigma_pairs(self.contributors, self.sigma),
         )?;
-        let (mut probes, density, output_space) = fit::look_only_probes(
+        let (mut probes, density, output_space) = fit::bind_joint_probes(
             &problem,
             &params,
             &lambdas,
+            moments,
             family.previous_support.as_ref(),
             options,
             pool.images
@@ -5524,6 +5528,7 @@ fn estimate_firmware(
                     options.nu,
                     &mut evaluated,
                     &mut jac,
+                    None,
                 )
                 .is_none()
                 {
@@ -6909,7 +6914,7 @@ fn fit_hierarchical_impl(
 
 struct NativeRun {
     post: PostJoint,
-    calibration_covariance: BTreeMap<BodyId, looklab_body::Cov6>,
+    calibration_covariance: Option<scoped::CalibrationJointCovariance>,
     probe_covariance: Vec<component::ProbeCalibrationCovariance>,
     progressed: bool,
 }
@@ -7451,8 +7456,9 @@ fn fit_native(
         }
     }
     let mut joint_reports = Vec::new();
-    let mut calibration_covariance = BTreeMap::new();
+    let mut calibration_covariance = None;
     let mut probe_covariance = Vec::new();
+    let mut joint_probe_moments = BTreeMap::new();
     let mut capture_records = Vec::new();
     let mut estimated_noise = BTreeSet::new();
     let mut joint_converged = true;
@@ -7539,6 +7545,28 @@ fn fit_native(
             cost = linear.cost,
             "joint refinement started"
         );
+        let mut bind_joint_moments = |problem: &component::ComponentProblem,
+                                      linear: &component::ComponentLinearization|
+         -> Result<()> {
+            if matches!(mode, scoped::NativeMode::Calibration) {
+                return Ok(());
+            }
+            let inverse = problem.uncertainty_inverse(linear)?;
+            joint_probe_moments.extend(problem.probe_moments(
+                linear,
+                &inverse,
+                &designated,
+                endpoint.is_some(),
+            )?);
+            if let scoped::NativeMode::Family(pin) = mode {
+                probe_covariance = problem.calibration_probe_covariance(
+                    &inverse,
+                    input,
+                    pin.joint_covariance.as_ref(),
+                )?;
+            }
+            Ok(())
+        };
         if endpoint.is_some() {
             let mut next_sigma = sigma.clone();
             update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
@@ -7565,10 +7593,15 @@ fn fit_native(
                 "endpoint component certificate"
             );
             joint_converged &= report.certificate.is_certified_stationary();
+            bind_joint_moments(&problem, &linear)?;
             joint_reports.push(report);
             continue;
         }
-        for sweep in 0..options.fit.max_sweeps {
+        let mut sweeps = 0..options.fit.max_sweeps;
+        let final_linear = loop {
+            let Some(sweep) = sweeps.next() else {
+                break Some(linear);
+            };
             joint_sweeps += 1;
             let mut next_sigma = sigma.clone();
             update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
@@ -7588,7 +7621,7 @@ fn fit_native(
                     Ok(linear) => linear,
                     Err(_) => {
                         joint_converged = false;
-                        break;
+                        break None;
                     }
                 };
                 if mode.strict() {
@@ -7622,22 +7655,22 @@ fn fit_native(
                 tracing::info!(sweep, certificate = ?report.certificate, "joint plateau certificate");
                 if report.certificate.is_certified_stationary() {
                     if matches!(mode, scoped::NativeMode::Calibration) {
-                        covariance = Some(problem.delta_covariance(&linear.model, solve, input)?);
+                        covariance = Some(problem.calibration_joint_covariance(
+                            &linear.model,
+                            solve,
+                            input,
+                        )?);
                     }
                     if mode.strict() {
-                        capture_records.extend(problem.capture_covariance(&linear.model, solve)?);
-                    }
-                    if mode.fixed()
-                        && members.iter().any(|&index| {
-                            input.bodies[index].transform.covariance() != looklab_body::Cov6::ZERO
-                        })
-                    {
-                        probe_covariance =
-                            problem.calibration_probe_covariance(&linear.model, solve, input)?;
+                        capture_records.extend(problem.capture_covariance(
+                            &linear.model,
+                            solve,
+                            covariance.as_ref(),
+                        )?);
                     }
                     joint_reports.push(report);
                     certified = true;
-                    break;
+                    break Some(linear);
                 }
             }
             let theta = problem.theta().to_vec();
@@ -7746,7 +7779,7 @@ fn fit_native(
                         Ok(linear) => linear,
                         Err(_) => {
                             joint_converged = false;
-                            break;
+                            break None;
                         }
                     };
                     progressed |= mode.strict() && cost_improved(cost, linear.cost);
@@ -7772,14 +7805,17 @@ fn fit_native(
                 fit::ComponentStepOutcome::Stationary(report) => {
                     joint_reports.push(report);
                     certified = true;
-                    break;
+                    break Some(linear);
                 }
                 fit::ComponentStepOutcome::Stalled | fit::ComponentStepOutcome::Budget => {
                     joint_converged = false;
-                    break;
+                    break Some(linear);
                 }
                 fit::ComponentStepOutcome::Endpoint(error) => return Err(error),
             }
+        };
+        if (certified || !mode.strict()) && let Some(linear) = final_linear {
+            bind_joint_moments(&problem, &linear)?;
         }
         tracing::info!(
             sweeps = joint_sweeps,
@@ -7799,7 +7835,7 @@ fn fit_native(
             joint_converged = false;
         }
         if let Some(covariance) = covariance {
-            calibration_covariance.extend(covariance);
+            calibration_covariance = Some(covariance);
         }
         joint_states[component] = FinalStageState {
             trust_radius: radius,
@@ -7848,6 +7884,7 @@ fn fit_native(
         family_final_state,
         family_results,
         deferred_probes,
+        joint_probe_moments,
         look_map,
         completed_outer,
         last_body_decrement,
@@ -7889,6 +7926,7 @@ struct PostJoint {
     family_final_state: BTreeMap<LookId, FinalStageState>,
     family_results: BTreeMap<LookId, fit::LookOnlyResult>,
     deferred_probes: BTreeMap<LookId, fit::DeferredProbes>,
+    joint_probe_moments: BTreeMap<LookId, Vec<crate::uncertainty::JointProbeMoment>>,
     look_map: BTreeMap<LookId, Look>,
     completed_outer: usize,
     last_body_decrement: Option<f64>,
@@ -7941,6 +7979,7 @@ fn prepare_hierarchical(
         family_final_state,
         family_results,
         mut deferred_probes,
+        joint_probe_moments,
         look_map,
         completed_outer,
         last_body_decrement,
@@ -7999,15 +8038,19 @@ fn prepare_hierarchical(
         let family_id = &family.target.family;
         let binding = {
             let _family = tracing::info_span!("family", family = family_id.as_str()).entered();
-            match family_results.get(family_id) {
-                Some(result) => stage.bind_probes(
+            match (
+                family_results.get(family_id),
+                joint_probe_moments.get(family_id),
+            ) {
+                (Some(result), Some(moments)) => stage.bind_probes(
                     family,
                     result,
                     family_theta.get(family_id).map(Vec::as_slice),
                     fixed_endpoint,
                     family_lambdas.get(family_id).copied(),
+                    moments,
                 ),
-                None => Ok(None),
+                _ => Ok(None),
             }
         };
         match binding {

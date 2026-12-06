@@ -13,7 +13,9 @@ use looklab_color::lab::{Lab, xyz_to_lab};
 use looklab_color::ucs::{Ucs, UcsSpace, delta_e_ucs, ucs_to_jmh};
 use looklab_color::{Illuminant, Xyz};
 use looklab_model::domain_penalty::check_published_paths;
-use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId};
+use looklab_model::file::{
+    CalibrationCovarianceState, ExposureOriginSd, ExposureOriginSetId, ProbeUncertaintyMethod,
+};
 use looklab_model::probes::{Probe, ProbeGroup, ProbeId, ProbeSet};
 use looklab_model::{LayerValues, Look, LookInput, Target};
 use serde::Serialize;
@@ -145,6 +147,14 @@ pub trait LookFunction {
     }
 
     fn exposure_origin_set(&self) -> Option<ExposureOriginSetId> {
+        None
+    }
+
+    fn probe_uncertainty_method(&self) -> Option<ProbeUncertaintyMethod> {
+        None
+    }
+
+    fn calibration_covariance_state(&self) -> Option<CalibrationCovarianceState> {
         None
     }
 
@@ -424,6 +434,8 @@ pub struct GrlPlot {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LookDiagnostics {
     pub exposure_origin_sd: Option<ExposureOriginSd>,
+    pub probe_uncertainty_method: Option<ProbeUncertaintyMethod>,
+    pub calibration_covariance: Option<CalibrationCovarianceState>,
     pub tone: ToneCurve,
     pub tint: TintCurve,
     pub grl: Option<GrlPlot>,
@@ -513,6 +525,9 @@ pub struct Comparison {
     pub b: FunctionName,
     pub exposure_origin_sd: [Option<ExposureOriginSd>; 2],
     pub shared_exposure_origin: bool,
+    pub probe_uncertainty_methods: [Option<ProbeUncertaintyMethod>; 2],
+    pub mixed_uncertainty_methods: bool,
+    pub calibration_covariance: [Option<CalibrationCovarianceState>; 2],
     pub summary: String,
     pub tone: ToneComparison,
     pub tint: TintComparison,
@@ -565,12 +580,26 @@ pub fn compare(input: &ComparisonInput<'_>) -> Comparison {
         &delta_e,
         &attribution,
     );
+    let probe_uncertainty_methods = [
+        input.a.probe_uncertainty_method(),
+        input.b.probe_uncertainty_method(),
+    ];
+    let mixed_uncertainty_methods = matches!(
+        probe_uncertainty_methods,
+        [Some(a), Some(b)] if a != b
+    );
     Comparison {
         a: input.a_name.clone(),
         b: input.b_name.clone(),
         summary,
         exposure_origin_sd: [input.a.exposure_origin_sd(), input.b.exposure_origin_sd()],
         shared_exposure_origin: shared,
+        probe_uncertainty_methods,
+        mixed_uncertainty_methods,
+        calibration_covariance: [
+            input.a.calibration_covariance_state(),
+            input.b.calibration_covariance_state(),
+        ],
         tone,
         tint,
         grl,
@@ -585,6 +614,8 @@ pub fn compare(input: &ComparisonInput<'_>) -> Comparison {
 pub fn look_diagnostics(function: &dyn LookFunction, probes: &ProbeSet) -> LookDiagnostics {
     LookDiagnostics {
         exposure_origin_sd: function.exposure_origin_sd(),
+        probe_uncertainty_method: function.probe_uncertainty_method(),
+        calibration_covariance: function.calibration_covariance_state(),
         tone: ToneCurve {
             points: curve_s_values()
                 .into_iter()

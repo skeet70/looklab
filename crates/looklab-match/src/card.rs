@@ -207,6 +207,8 @@ pub struct SettingsCard {
     pub median_delta_e: f64,
     pub p95_delta_e: f64,
     pub sigma_band: Option<f64>,
+    pub response_covariance_absence: Option<looklab_model::file::ResponseCovarianceAbsence>,
+    pub response_uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     pub weight_basis: looklab_schema::WeightBasisCounts,
     pub joint_uncertainty: AssessmentStatus,
     pub residual_summary: String,
@@ -372,18 +374,17 @@ pub fn settings_card_with_support(
     }
     let mut sorted = deltas.clone();
     sorted.sort_by(f64::total_cmp);
-    let band =
-        if model.covariance.is_none() || traces.is_empty() || traces.iter().any(Option::is_none) {
-            None
-        } else {
-            Some(
-                traces
-                    .iter()
-                    .map(|trace| trace.unwrap_or(0.0).max(0.0).sqrt())
-                    .sum::<f64>()
-                    / traces.len() as f64,
-            )
-        };
+    let band = if traces.is_empty() || traces.iter().any(Option::is_none) {
+        None
+    } else {
+        Some(
+            traces
+                .iter()
+                .map(|trace| trace.unwrap_or(0.0).max(0.0).sqrt())
+                .sum::<f64>()
+                / traces.len() as f64,
+        )
+    };
 
     let filtered = ProbeSet {
         version: target.probes.version,
@@ -549,8 +550,21 @@ pub fn settings_card_with_support(
         .controls
         .iter()
         .any(|control| model.has_fixed_exposure(&control.key));
+    let response_covariance_absence = model.response_covariance_absence(&suggestion.settings);
+    let response_uncertainty_method = model
+        .covariance
+        .as_ref()
+        .map_or_else(Default::default, |covariance| covariance.uncertainty_method);
     let exposure_compensation_uncertainty = recommends_exposure
-        .then(|| exposure_compensation_uncertainty(target, model, &realization, &traces))
+        .then(|| {
+            exposure_compensation_uncertainty(
+                target,
+                model,
+                &realization,
+                &traces,
+                response_covariance_absence.is_none(),
+            )
+        })
         .flatten();
     let mut exposure_note = exposure_note(plan, &suggestion.settings);
     if recommends_exposure {
@@ -564,6 +578,13 @@ pub fn settings_card_with_support(
                 uncertainty.sd_ev()
             ),
             None => "Exposure compensation uncertainty unknown.".to_owned(),
+        };
+        let note = if target.target_uncertainty == AssessmentStatus::Assessed
+            && response_uncertainty_method != target.probe_uncertainty_method
+        {
+            format!("{note} Mixed uncertainty methods; descriptive estimate only.")
+        } else {
+            note
         };
         if let Some(existing) = &mut exposure_note {
             existing.push(' ');
@@ -588,6 +609,8 @@ pub fn settings_card_with_support(
         median_delta_e: quantile(&sorted, 0.5),
         p95_delta_e: quantile(&sorted, 0.95),
         sigma_band: band,
+        response_covariance_absence,
+        response_uncertainty_method,
         weight_basis: model.weight_basis_counts(target),
         joint_uncertainty: AssessmentStatus::Unassessed,
         residual_summary,
@@ -782,6 +805,7 @@ fn exposure_compensation_uncertainty(
     model: &MatchModel,
     realization: &Realization,
     traces: &[Option<f64>],
+    response_assessed: bool,
 ) -> Option<ExposureCompensationUncertainty> {
     let mut variance = 0.0;
     let mut known = 0;
@@ -799,7 +823,7 @@ fn exposure_compensation_uncertainty(
         }
     }
     let conditional_known = target.target_uncertainty == AssessmentStatus::Assessed
-        || model.covariance.is_some() && traces.iter().any(Option::is_some);
+        || traces.iter().any(Option::is_some);
     if conditional_known {
         // The per-probe marginals do not identify cross-probe covariance.
         let mut numerator = 0.0;
@@ -815,11 +839,7 @@ fn exposure_compensation_uncertainty(
                 target.sigma2[index]
             } else {
                 0.0
-            } + if model.covariance.is_some() {
-                trace.unwrap_or(0.0)
-            } else {
-                0.0
-            };
+            } + trace.unwrap_or(0.0);
             numerator += weight * slope * conditional.max(0.0).sqrt();
             denominator += weight * slope * slope;
         }
@@ -834,7 +854,7 @@ fn exposure_compensation_uncertainty(
     }
     let complete = known == 3
         && target.target_uncertainty == AssessmentStatus::Assessed
-        && model.covariance.is_some()
+        && response_assessed
         && traces.iter().all(Option::is_some);
     Some(ExposureCompensationUncertainty {
         sd_ev: variance.sqrt(),
@@ -986,12 +1006,12 @@ fn confidence(
     let fraction = target.support_fraction();
     let target_uncertainty = target.target_uncertainty == AssessmentStatus::Assessed;
     let experimental = matches!(target.support, TargetSupport::Experimental(_));
-    let level = if experimental {
+    let level = if experimental || !target.calibration_covariance.is_complete() {
         ConfidenceLevel::Low
     } else if covered == planned
         && extrapolated == 0
         && fraction >= 0.9
-        && model.covariance.is_some()
+        && model.response_covariance_absence(settings).is_none()
         && target_uncertainty
     {
         ConfidenceLevel::High
@@ -1010,8 +1030,8 @@ fn confidence(
     };
     let reason = format!(
         "{covered} of {planned} solve-plan controls have nondefault observed responses; {extrapolated} recommended values extrapolate; {missing} controls lack nondefault support; {support}{}{}{}",
-        if model.covariance.is_none() {
-            "; no control-response covariance, so the predicted band is unavailable"
+        if model.response_covariance_absence(settings).is_some() {
+            "; response covariance unassessed (declared prior used)"
         } else {
             ""
         },
@@ -1026,5 +1046,35 @@ fn confidence(
             ""
         }
     );
+    let reason = if target_uncertainty {
+        format!(
+            "{reason}; target probe uncertainty method: {}",
+            target.probe_uncertainty_method.label()
+        )
+    } else {
+        reason
+    };
+    let response_method = model
+        .covariance
+        .as_ref()
+        .map_or_else(Default::default, |covariance| covariance.uncertainty_method);
+    let mut reason = format!(
+        "{reason}; response uncertainty method: {}",
+        response_method.label()
+    );
+    if target_uncertainty && response_method != target.probe_uncertainty_method {
+        reason.push_str("; mixed uncertainty methods, combined uncertainty is descriptive");
+    }
+    if let Some(absence) = model.response_covariance_absence(settings) {
+        reason.push_str(&format!("; response covariance {}", absence.label()));
+    }
+    let reason = if target.calibration_covariance.is_complete() {
+        reason
+    } else {
+        format!(
+            "{reason}; target probe uncertainty: {}",
+            target.calibration_covariance.label()
+        )
+    };
     Confidence { level, reason }
 }

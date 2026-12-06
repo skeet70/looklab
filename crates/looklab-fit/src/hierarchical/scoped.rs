@@ -13,6 +13,110 @@ pub struct CalibrationPin {
     pub bodies: Vec<BodyParameters>,
     pub gauge: ComponentGauge,
     pub log_sigma: BTreeMap<ContributorId, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_covariance: Option<CalibrationJointCovariance>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum DeltaAxis {
+    D0,
+    D1,
+    D2,
+    D3,
+    D4,
+    D5,
+}
+
+impl DeltaAxis {
+    pub(super) const ALL: [Self; 6] = [Self::D0, Self::D1, Self::D2, Self::D3, Self::D4, Self::D5];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WbAxis {
+    Red,
+    Blue,
+}
+
+impl WbAxis {
+    pub(super) const ALL: [Self; 2] = [Self::Red, Self::Blue];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CaptureAxis {
+    Exposure,
+    WhiteBalance(WbAxis),
+}
+
+impl CaptureAxis {
+    pub(super) const ALL: [Self; 3] = [
+        Self::Exposure,
+        Self::WhiteBalance(WbAxis::Red),
+        Self::WhiteBalance(WbAxis::Blue),
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CalibrationCoordinate {
+    Delta(BodyId, DeltaAxis),
+    ModeExposure(BodyId, ExposureModeId),
+    ModeWhiteBalance(BodyId, WbModeClass, WbAxis),
+    Capture(crate::CaptureId, CaptureAxis),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum CalibrationCovarianceVersion {
+    V1,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationJointCovariance {
+    version: CalibrationCovarianceVersion,
+    coordinates: Vec<CalibrationCoordinate>,
+    /// Lower triangle in row-major order.
+    lower: Vec<f64>,
+}
+
+impl CalibrationJointCovariance {
+    pub fn new(coordinates: Vec<CalibrationCoordinate>, lower: Vec<f64>) -> Result<Self> {
+        let covariance = Self {
+            version: CalibrationCovarianceVersion::V1,
+            coordinates,
+            lower,
+        };
+        if !covariance.valid() {
+            return Err(FitError::Hierarchy(
+                "invalid joint calibration covariance".into(),
+            ));
+        }
+        Ok(covariance)
+    }
+
+    pub fn coordinates(&self) -> &[CalibrationCoordinate] {
+        &self.coordinates
+    }
+
+    pub fn at(&self, row: usize, column: usize) -> f64 {
+        let (row, column) = (row.max(column), row.min(column));
+        self.lower[row * (row + 1) / 2 + column]
+    }
+
+    pub(super) fn index(&self) -> BTreeMap<CalibrationCoordinate, usize> {
+        self.coordinates
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, coordinate)| (coordinate, i))
+            .collect()
+    }
+
+    fn valid(&self) -> bool {
+        let n = self.coordinates.len();
+        n.checked_mul(n + 1)
+            .is_some_and(|length| length / 2 == self.lower.len())
+            && self.coordinates.iter().collect::<BTreeSet<_>>().len() == n
+            && self.lower.iter().all(|entry| entry.is_finite())
+            && (0..n).all(|row| self.at(row, row) >= 0.0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -391,6 +495,11 @@ fn scoped_digest(
             postcard::to_allocvec(&(&pin.bodies, &pin.gauge))
                 .expect("calibration geometry serializes"),
         );
+        if let Some(covariance) = &pin.joint_covariance {
+            digest.update(
+                postcard::to_allocvec(covariance).expect("calibration covariance serializes"),
+            );
+        }
     }
     NativeStageDigest(digest.finalize().into())
 }
@@ -594,14 +703,21 @@ pub fn fit_calibration_release(
         options.fit.exposure_prior_sd,
         &options.fit,
     );
+    let covariance =
+        covariance.ok_or_else(|| FitError::Hierarchy("missing calibration covariance".into()))?;
+    let index = covariance.index();
     let bodies = input
         .bodies
         .iter()
         .zip(&post.body_states)
         .map(|(body, state)| {
-            materialize_calibration_body(body, state, &gauge, covariance[&body.id])
+            let slots = DeltaAxis::ALL
+                .map(|axis| index[&CalibrationCoordinate::Delta(body.id.clone(), axis)]);
+            let delta = Cov6::new(slots.map(|i| slots.map(|j| covariance.at(i, j))))
+                .map_err(|error| FitError::Hierarchy(format!("calibration covariance: {error}")))?;
+            Ok(materialize_calibration_body(body, state, &gauge, delta))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let log_sigma = post
         .contributors
         .into_iter()
@@ -613,6 +729,7 @@ pub fn fit_calibration_release(
             bodies,
             gauge,
             log_sigma,
+            joint_covariance: Some(covariance),
         },
         certificate: combine_body_certificates(post.joint_reports),
         captures: post.captures,
@@ -654,6 +771,15 @@ fn bind_calibration(
     {
         return Err(FitError::Hierarchy(
             "family physics, gauges and noise must come from the calibration pin".into(),
+        ));
+    }
+    if pin
+        .joint_covariance
+        .as_ref()
+        .is_some_and(|covariance| !covariance.valid())
+    {
+        return Err(FitError::Hierarchy(
+            "invalid joint calibration covariance".into(),
         ));
     }
     let mut pins = BTreeMap::new();
@@ -709,6 +835,10 @@ fn bind_calibration(
     {
         return Err(FitError::CalibrationNoise(id));
     }
+    let covariance_index = pin
+        .joint_covariance
+        .as_ref()
+        .map(CalibrationJointCovariance::index);
     let mut resumes = Vec::with_capacity(input.bodies.len());
     for body in &mut input.bodies {
         let calibrated = pins
@@ -734,6 +864,28 @@ fn bind_calibration(
             }
             if !calibrated.wb.iter().any(|(class, _)| *class == tag.wb_mode) {
                 return Err(fail(&body.id, CalibrationPinError::WbClass(tag.wb_mode)));
+            }
+            if let Some(index) = &covariance_index
+                && has_native_mass(tag, &options.fit)
+            {
+                let xi =
+                    CalibrationCoordinate::ModeExposure(body.id.clone(), tag.image.exposure_mode);
+                if !index.contains_key(&xi) {
+                    return Err(FitError::Hierarchy(
+                        "missing pinned calibration exposure covariance".into(),
+                    ));
+                }
+                if WbAxis::ALL.into_iter().any(|axis| {
+                    !index.contains_key(&CalibrationCoordinate::ModeWhiteBalance(
+                        body.id.clone(),
+                        tag.wb_mode,
+                        axis,
+                    ))
+                }) {
+                    return Err(FitError::Hierarchy(
+                        "missing pinned calibration WB covariance".into(),
+                    ));
+                }
             }
         }
         body.transform = calibrated.transform.clone();
@@ -799,12 +951,39 @@ pub fn fit_family_update(
     let (mut start, publication_error) = prepare_hierarchical(&input, &options, post);
     let family = &input.families[0];
     if let Some(publication) = start.publications.get_mut(&family.target.family) {
+        use looklab_model::file::CalibrationCovarianceState;
+        let state = if pin.joint_covariance.is_some() {
+            if probe_covariance.len() != publication.probes.probes.len() {
+                return Err(FitError::Hierarchy(
+                    "missing joint calibration probe covariance".into(),
+                ));
+            }
+            CalibrationCovarianceState::Complete
+        } else if probe_covariance.is_empty() {
+            CalibrationCovarianceState::Absent
+        } else {
+            CalibrationCovarianceState::PartialDelta
+        };
         add_calibration_covariance(
             &mut publication.probes,
             &probe_covariance,
             family.previous_support.as_ref(),
             &options.fit,
         );
+        for probe in &mut publication.probes.probes {
+            probe.calibration_covariance = state;
+            if state != CalibrationCovarianceState::Complete {
+                probe.supported_sigma = false;
+                probe.supported_density = false;
+                probe.supported_clusters = false;
+                probe.supported_bias = false;
+                probe.supported_evidence = false;
+                probe.supported = false;
+            }
+        }
+        if state != CalibrationCovarianceState::Complete {
+            publication.probes.supported_fraction = 0.0;
+        }
     }
     let mut fit = finish_recipe(&input, &options, &start, publication_error)?;
     fit.state.fingerprint = mode.fingerprint(&input, &options);
@@ -829,6 +1008,7 @@ fn add_calibration_covariance(
     let mut supported = 0;
     for (index, (probe, moment)) in probes.probes.iter_mut().zip(moments).enumerate() {
         if moment.unavailable {
+            probe.support_withheld = true;
             probe.pre_clip_reliable = false;
             probe.supported_sigma = false;
             probe.supported = false;
@@ -857,6 +1037,10 @@ fn add_calibration_covariance(
             probe.clusters,
             0.0,
             previous
+                .filter(|support| {
+                    support.uncertainty_method == probe.uncertainty_method
+                        && support.calibration_covariance.is_complete()
+                })
                 .and_then(|support| support.sigma.get(index).copied())
                 .unwrap_or(false),
             false,
@@ -1196,6 +1380,7 @@ pub fn fit_experimental_body_calibration(
             )],
             gauge,
             log_sigma: fit.profiled_sigma,
+            joint_covariance: None,
         },
         certificate: fit
             .diagnostics

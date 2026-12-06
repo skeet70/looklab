@@ -34,6 +34,8 @@ fn covariance_json_preserves_coefficient_bits() {
         1.0e-7 / 3.0,
     ];
     let covariance = ControlCovariance {
+        uncertainty_method: Default::default(),
+        missing: Vec::new(),
         parameter_ids: ids,
         covariance: (0..n * n)
             .map(|index| values[index % values.len()])
@@ -45,6 +47,13 @@ fn covariance_json_preserves_coefficient_bits() {
         decoded, covariance,
         "decoding covariance.json changed a coefficient"
     );
+    let mut legacy = serde_json::to_value(
+        serde_json::from_slice::<looklab_match::CovarianceFile>(&encoded).unwrap(),
+    )
+    .unwrap();
+    legacy.as_object_mut().unwrap().remove("uncertainty_method");
+    let legacy = ControlCovariance::from_json(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(legacy, covariance);
     assert_eq!(
         decoded.to_json().expect("re-encode covariance"),
         encoded,

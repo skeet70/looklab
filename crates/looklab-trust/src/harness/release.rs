@@ -186,14 +186,24 @@ pub struct ProbeShift {
     pub delta: f64,
     pub sigma_new: f64,
     pub sigma_reference: f64,
+    pub method_new: looklab_model::file::ProbeUncertaintyMethod,
+    pub method_reference: looklab_model::file::ProbeUncertaintyMethod,
+    pub calibration_new: looklab_model::file::CalibrationCovarianceState,
+    pub calibration_reference: looklab_model::file::CalibrationCovarianceState,
 }
 
 impl ProbeShift {
     /// The docs/05 §8 drift bound `b_p` for this comparison.
-    pub fn bound(&self, params: &TrustParams, floor: f64, ceiling: f64) -> f64 {
+    pub fn bound(&self, params: &TrustParams, floor: f64, ceiling: f64) -> Option<f64> {
+        if self.method_new != self.method_reference
+            || !self.calibration_new.is_complete()
+            || !self.calibration_reference.is_complete()
+        {
+            return None;
+        }
         let variance =
             self.sigma_new * self.sigma_new + self.sigma_reference * self.sigma_reference;
-        (params.gate_bound_scale * variance.sqrt()).clamp(floor, ceiling)
+        Some((params.gate_bound_scale * variance.sqrt()).clamp(floor, ceiling))
     }
 }
 
@@ -503,6 +513,10 @@ impl Sim {
                     delta: distance(&a.post_clip, &b.post_clip),
                     sigma_new: a.sigma_post_clip,
                     sigma_reference: b.sigma_post_clip,
+                    method_new: a.uncertainty_method,
+                    method_reference: b.uncertainty_method,
+                    calibration_new: a.calibration_covariance,
+                    calibration_reference: b.calibration_covariance,
                 })
             })
             .collect()
@@ -539,6 +553,8 @@ impl Sim {
             let feasible = published_feasible(&result.look, probe.xyz);
             probes.push(ProbeEstimate {
                 id: probe.id.clone(),
+                uncertainty_method: estimate.uncertainty_method,
+                calibration_covariance: estimate.calibration_covariance,
                 pre_clip: if feasible {
                     estimate.ucs.to_array()
                 } else {
@@ -675,8 +691,14 @@ impl Sim {
 
         let published = gate.passed;
         let audit = if published {
+            let candidate_probes = version_probes(&candidate);
+            if let Some(previous) = self.published() {
+                self.gated = self
+                    .gated
+                    .for_transition(&candidate_probes, &version_probes(previous));
+            }
             self.published = Some(id);
-            self.gated.include(&version_probes(&candidate));
+            self.gated.include(&candidate_probes);
             let slot = self
                 .versions
                 .iter_mut()
@@ -821,6 +843,8 @@ impl Sim {
                 probe.id.clone(),
                 ProbeEstimate {
                     id: probe.id.clone(),
+                    uncertainty_method: stored.uncertainty_method,
+                    calibration_covariance: stored.calibration_covariance,
                     pre_clip: version.look.eval(xyz).to_array(),
                     sigma_pre_clip: stored.sigma_pre_clip,
                     post_clip: post_clip(&version.look, xyz, version.space, version.clip_k)
@@ -1016,6 +1040,14 @@ impl Sim {
             })
             .collect();
         let previous = self.published().map(|version| PreviousSupport {
+            uncertainty_method: version
+                .probes
+                .first()
+                .map_or_else(Default::default, |probe| probe.uncertainty_method),
+            calibration_covariance: version
+                .probes
+                .first()
+                .map_or_else(Default::default, |probe| probe.calibration_covariance),
             sigma: version
                 .probes
                 .iter()

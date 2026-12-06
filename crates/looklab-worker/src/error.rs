@@ -107,6 +107,8 @@ pub(crate) fn terminal_fit_error(error: &looklab_fit::FitError) -> bool {
         | FitError::UnknownExposureMode { .. }
         | FitError::Samples(_)
         | FitError::SingularRegularization
+        | FitError::UncertaintyFactorization
+        | FitError::UncertaintySolve
         | FitError::Schema(_)
         | FitError::NoNativeImages
         | FitError::Realization(

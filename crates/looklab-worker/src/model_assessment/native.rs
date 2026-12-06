@@ -181,6 +181,8 @@ fn probe_uncertainty(loaded: &LoadedRealization) -> Result<ProbeUncertainty, Str
         let post = post_clip(loaded.model.look(), probe.xyz, space, loaded.release.clip_k);
         estimates.push(ProbeEstimate {
             id_hint: index,
+            uncertainty_method: stored.uncertainty_method,
+            calibration_covariance: stored.calibration_covariance,
             ucs: loaded.model.look().eval(probe.xyz),
             covariance: [[0.0; 3]; 3],
             prior_covariance: None,

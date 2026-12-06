@@ -2093,7 +2093,8 @@ async fn fit_pinned_family(
                 None => previous_probes.clone(),
             };
             let anchor_id = anchor_version.unwrap_or(target.version.get());
-            let gated = gated_since_anchor(previous.as_ref(), anchor_id, &anchor_probes);
+            let gated = gated_since_anchor(previous.as_ref(), anchor_id, &anchor_probes)
+                .for_transition(&candidate, &previous_probes);
             let mut published_gated = if anchor_id == target.version.get() {
                 GatedUnion::at_anchor(&candidate)
             } else {
@@ -7556,6 +7557,16 @@ fn look_document(
         support: Some(ProbeScalars::new(support)?),
         density: Some(Density::new(density)?),
     })?;
+    document.file.uncertainty.probe_uncertainty_method = family
+        .probes
+        .probes
+        .first()
+        .map_or_else(Default::default, |probe| probe.uncertainty_method);
+    document.file.uncertainty.calibration_covariance = family
+        .probes
+        .probes
+        .first()
+        .map_or_else(Default::default, |probe| probe.calibration_covariance);
     document.file.uncertainty.exposure_origin_sd = origin
         .map(|origin| origin.sd)
         .or(family.probes.exposure_origin_sd);
@@ -7609,6 +7620,8 @@ fn stored_probes(look: &Look, probes: &ProbeUncertainty) -> Vec<StoredProbe> {
                 .is_some_and(|xyz| checked_appearance(look, *xyz).is_ok());
             StoredProbe {
                 id: id.clone(),
+                uncertainty_method: probe.uncertainty_method,
+                calibration_covariance: probe.calibration_covariance,
                 sigma: if feasible { probe.sigma_de } else { f64::MAX },
                 sigma_post: if feasible {
                     probe.post_sigma_de
@@ -7652,6 +7665,8 @@ fn candidate_estimates(
                     .is_some_and(|xyz| checked_appearance(look, *xyz).is_ok());
                 TrustProbeEstimate {
                     id: id.clone(),
+                    uncertainty_method: probe.uncertainty_method,
+                    calibration_covariance: probe.calibration_covariance,
                     pre_clip: if feasible {
                         probe.ucs.to_array()
                     } else {
@@ -7777,6 +7792,8 @@ fn stored_estimates(
         let feasible = checked_appearance(look, input).is_ok();
         probes.push(TrustProbeEstimate {
             id: probe.id,
+            uncertainty_method: stored.uncertainty_method,
+            calibration_covariance: stored.calibration_covariance,
             pre_clip: if feasible {
                 look.eval(input).to_array()
             } else {
@@ -7847,6 +7864,14 @@ fn gated_since_anchor(
 
 fn previous_support(record: &ReleaseRecord) -> PreviousSupport {
     PreviousSupport {
+        uncertainty_method: record
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.uncertainty_method),
+        calibration_covariance: record
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.calibration_covariance),
         sigma: record
             .probes
             .iter()
@@ -10264,6 +10289,8 @@ mod tests {
                 .enumerate()
                 .map(|(index, probe)| looklab_fit::ProbeEstimate {
                     id_hint: index,
+                    uncertainty_method: Default::default(),
+                    calibration_covariance: Default::default(),
                     ucs: look.eval(probe.xyz),
                     covariance: [[0.0; 3]; 3],
                     prior_covariance: None,
@@ -10919,6 +10946,8 @@ epochs:
             .enumerate()
             .map(|(index, probe)| StoredProbe {
                 id: probe.id.clone(),
+                uncertainty_method: Default::default(),
+                calibration_covariance: Default::default(),
                 sigma: 0.5,
                 sigma_post: 0.5,
                 bias_de: 0.0,
@@ -11794,6 +11823,7 @@ camera_to_xyz:
             allowed_over_bound: 0,
             over_ceiling: Vec::new(),
             over_bound: Vec::new(),
+            sigma_bound_skips: Vec::new(),
             pre_clip_over_ceiling: Vec::new(),
             hue_over_ceiling: Vec::new(),
             p95_ratio: 0.42,
@@ -13337,6 +13367,8 @@ camera_to_xyz:
         let fixture = fixture().await;
         let probe = StoredProbe {
             id: looklab_model::probes::v1().probes[0].id.clone(),
+            uncertainty_method: Default::default(),
+            calibration_covariance: Default::default(),
             sigma: 0.5,
             sigma_post: 0.5,
             bias_de: 0.0,
@@ -13850,6 +13882,8 @@ epochs:
             .into_iter()
             .map(|probe| StoredProbe {
                 id: probe.id,
+                uncertainty_method: Default::default(),
+                calibration_covariance: Default::default(),
                 sigma: 0.2,
                 sigma_post: 0.2,
                 bias_de: 0.0,

@@ -309,7 +309,8 @@ async fn rebase_one(
         Some(document) => evaluable_probes(&document),
         None => anchor_probes.clone(),
     };
-    let mut gated = GatedUnion::at_anchor(&document_probes(&anchor_document));
+    let mut historical_probes = document_probes(&anchor_document);
+    let mut gated = GatedUnion::at_anchor(&historical_probes);
     for version in versions.iter().filter(|version| {
         version.version > anchor
             && version.version <= previous
@@ -321,7 +322,10 @@ async fn rebase_one(
         if let Some(document) =
             load_optional_document(pool, config, &work.look, version.version).await?
         {
-            gated.include(&document_probes(&document));
+            let probes = document_probes(&document);
+            gated = gated.for_transition(&probes, &historical_probes);
+            gated.include(&probes);
+            historical_probes = probes;
         }
     }
 
@@ -376,6 +380,7 @@ async fn rebase_one(
     }
 
     let candidate_probes = document_probes(&document);
+    let gated = gated.for_transition(&candidate_probes, &historical_probes);
     let mut published_gated = gated.clone();
     published_gated.include(&candidate_probes);
     let anchor_probes = anchor_probes.unwrap_or_else(|| candidate_probes.clone());
@@ -430,6 +435,8 @@ async fn rebase_one(
     for probe in &candidate_probes.probes {
         release_probes.push(StoredProbe {
             id: probe.id.clone(),
+            uncertainty_method: probe.uncertainty_method,
+            calibration_covariance: probe.calibration_covariance,
             sigma: probe.sigma_pre_clip,
             sigma_post: probe.sigma_post_clip,
             bias_de: probe.bias_de,
@@ -718,6 +725,8 @@ async fn rebase_source_only(
                 .iter()
                 .map(|probe| StoredProbe {
                     id: probe.id.clone(),
+                    uncertainty_method: probe.uncertainty_method,
+                    calibration_covariance: probe.calibration_covariance,
                     sigma: probe.sigma_pre_clip,
                     sigma_post: probe.sigma_post_clip,
                     bias_de: probe.bias_de,
@@ -1668,6 +1677,8 @@ pub(crate) fn document_probes(document: &LookDocument) -> VersionProbes {
                     .is_some_and(|value| value > 0.5);
             ProbeEstimate {
                 id: probe.id,
+                uncertainty_method: document.file.uncertainty.probe_uncertainty_method,
+                calibration_covariance: document.file.uncertainty.calibration_covariance,
                 pre_clip,
                 sigma_pre_clip: if render_feasible {
                     sigma

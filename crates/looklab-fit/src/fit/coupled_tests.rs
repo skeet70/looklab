@@ -1260,6 +1260,33 @@ fn response_fixture(images: usize, samples: usize, seed: u64) -> Fixture {
     fixture
 }
 
+#[test]
+fn response_covariance_factorization_failure_withholds_the_estimate() {
+    let f = response_fixture(2, 32, SEED);
+    let mut block = make_block(&f.problem, BlockKind::ResponseTone, ActiveColumns::ALL);
+    let m = block.len();
+    assert!(m > 0);
+    block.hessian.fill(0.0);
+    for index in 0..m {
+        block.hessian[index * m + index] = -1.0;
+    }
+    let covariance = uncertainty::response_covariance(
+        &f.problem,
+        &mut [block],
+        &[vec![0.0; m * m]],
+        &f.lambdas,
+        1.0,
+        &[],
+    );
+    assert_eq!(covariance.missing.len(), f.problem.parameter_ids.len());
+    assert!(covariance.missing.iter().all(|missing| missing.reason
+        == looklab_model::file::ResponseCovarianceAbsence::FactorizationFailed));
+    let n = f.problem.parameter_ids.len();
+    for (index, value) in covariance.matrix.iter().enumerate() {
+        assert_eq!(*value, if index / n == index % n { 0.1 } else { 0.0 });
+    }
+}
+
 fn response_joint(model: &JointModel<'_>, layout: &Layout) -> Vec<usize> {
     (0..model.dim)
         .filter(|joint| layout.response.contains(&model.globals[*joint]))

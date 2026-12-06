@@ -437,7 +437,8 @@ impl Case {
             PreparedTarget::new(spec)?
         }
         .with_exposure_origin_sd(self.target.file.uncertainty.exposure_origin_sd)
-        .with_exposure_origin_set(self.target.file.uncertainty.exposure_origin_set))
+        .with_exposure_origin_set(self.target.file.uncertainty.exposure_origin_set)
+        .with_probe_uncertainty(&self.target.file.uncertainty))
     }
 
     fn probes(

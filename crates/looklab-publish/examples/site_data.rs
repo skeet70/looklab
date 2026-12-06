@@ -750,6 +750,8 @@ fn sample_match_artifacts(
                     covariance[index * count + index] = 1.0e-4;
                 }
                 let covariance = ControlCovariance {
+                    uncertainty_method: Default::default(),
+                    missing: Vec::new(),
                     parameter_ids: units,
                     covariance,
                 }
