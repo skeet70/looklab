@@ -250,7 +250,7 @@ fn prior_only(f: &mut Fixture) {
     f.mask = ResidualMask::from_samples(&f.pass.residual_samples);
 }
 
-/// A symmetric, diagonally dominant penalty over the seven domain axes.
+/// A symmetric, diagonally dominant penalty.
 fn synthetic_penalty() -> [[f64; DOMAIN_AXES]; DOMAIN_AXES] {
     let mut penalty = [[0.0_f64; DOMAIN_AXES]; DOMAIN_AXES];
     for (row, values) in penalty.iter_mut().enumerate() {

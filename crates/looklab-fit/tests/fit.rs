@@ -347,6 +347,98 @@ fn noisy_tone_fixtures_recover_their_latent_looks() {
     }
 }
 
+fn check_fixed_join_discrepancy(result: &looklab_fit::FitResult, data: &synth::SyntheticDataset) {
+    use looklab_color::{
+        Rgb, Xyz,
+        ucs::{UcsSpace, ucs_to_jmh},
+    };
+    use looklab_model::{
+        LookInput,
+        solve::{reference_model, ucs_of_xyz},
+    };
+
+    #[derive(Default)]
+    struct Bin {
+        count: usize,
+        magnitude: f64,
+        max: f64,
+        signed: [f64; 3],
+    }
+    let mut bins = std::collections::BTreeMap::<i32, Bin>::new();
+    let space = result.output_space;
+    let post = |xyz: Xyz| {
+        let rgb = space.xyz_to_rgb_linear(xyz);
+        let clipped = [rgb.r, rgb.g, rgb.b]
+            .map(|value| looklab_model::clip::soft_clip(value, result.realization.clip_k));
+        ucs_of_xyz(space.rgb_linear_to_xyz(Rgb::from_array(clipped)))
+    };
+    for (image, nuisance) in data.images.iter().zip(&result.images) {
+        let mode = result
+            .realization
+            .exposure_offsets
+            .iter()
+            .find(|offset| offset.mode == image.exposure_mode)
+            .map_or(0.0, |offset| offset.offset);
+        let exposure = libm::pow(2.0, nuisance.exposure + mode);
+        let hint = libm::pow(2.0, image.exposure_hint);
+        let red = libm::exp(nuisance.wb_log_r);
+        let blue = libm::exp(nuisance.wb_log_b);
+        for (rgb, output) in image.samples.in_rgb().iter().zip(image.samples.out_rgb()) {
+            if output.iter().any(|value| *value <= 0.0 || *value >= 1.0) {
+                continue;
+            }
+            let rgb = rgb.map(f64::from);
+            let prior = LookInput::new(Xyz::from_array(
+                image.transform.mul_vec(rgb.map(|value| value * hint)),
+            ));
+            let input = LookInput::new(Xyz::from_array(image.transform.mul_vec([
+                rgb[0] * red * exposure,
+                rgb[1] * exposure,
+                rgb[2] * blue * exposure,
+            ])));
+            let paths = result
+                .look
+                .chroma_paths(&input, &result.look.layer_values(&input));
+            let weight = prior.blend.w - paths.blend;
+            let signed = if weight == 0.0 {
+                [0.0; 3]
+            } else {
+                let outer =
+                    post(reference_model().jmh_to_xyz(ucs_to_jmh(paths.ucs, UcsSpace::Ucs)));
+                let inner = post(looklab_model::look::internal_chroma_to_xyz(
+                    paths.internal,
+                    paths.ucs.j,
+                ));
+                [
+                    weight * (outer.j - inner.j),
+                    weight * (outer.a - inner.a),
+                    weight * (outer.b - inner.b),
+                ]
+            };
+            let magnitude = signed.iter().map(|axis| axis * axis).sum::<f64>().sqrt();
+            assert!(magnitude.is_finite());
+            let bin = bins
+                .entry(libm::floor(input.s).clamp(-12.0, 6.0) as i32)
+                .or_default();
+            bin.count += 1;
+            bin.magnitude += magnitude;
+            bin.max = bin.max.max(magnitude);
+            for (sum, value) in bin.signed.iter_mut().zip(signed) {
+                *sum += value;
+            }
+        }
+    }
+    for (exposure, bin) in bins {
+        let mean = bin.magnitude / bin.count as f64;
+        let signed = bin.signed.map(|value| value / bin.count as f64);
+        println!(
+            "join discrepancy {exposure} EV n={} mean={mean:.9} max={:.9} signed={signed:?}",
+            bin.count, bin.max
+        );
+        assert!(mean < 0.05, "{exposure} EV: mean join discrepancy {mean}");
+    }
+}
+
 #[test]
 fn sandwich_covers_the_true_probe_error() {
     let config = SynthConfig {
@@ -362,6 +454,7 @@ fn sandwich_covers_the_true_probe_error() {
         ..options(9)
     };
     let result = fit(&data.images, &options).expect("fit");
+    check_fixed_join_discrepancy(&result, &data);
     assert!(
         result.diagnostics.converged,
         "sandwich fit did not converge after {} sweeps: {:?}",

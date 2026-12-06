@@ -587,8 +587,6 @@ impl ComponentDefinition {
                             weight,
                             libm::exp(sigma[contributor]),
                             nu,
-                            theta[block.clip],
-                            [columns.clip, columns.clip_extra],
                             &mut evaluated,
                             &mut jac,
                         )?;

@@ -644,8 +644,8 @@ impl PlateauHistory {
 pub struct FitStateGeneration(pub u32);
 
 impl FitStateGeneration {
-    /// Exposure-origin ownership constrains the joint nuisance coordinates.
-    pub const CURRENT: Self = Self(11);
+    /// Fixed observation metric and reference-clip censoring thresholds.
+    pub const CURRENT: Self = Self(12);
 }
 
 /// Everything needed to continue a fit that exhausted its budget.

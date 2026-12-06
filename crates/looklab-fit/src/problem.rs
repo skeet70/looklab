@@ -144,9 +144,32 @@ pub(crate) struct Sample {
 /// Exposures and WB gains the eligibility probe covers, in prior standard deviations.
 const ELIGIBILITY_SIGMAS: f64 = 3.0;
 
-/// `true` when the sample's prediction stays inside the evaluator's domain for every probe
-/// nuisance: exposure at `0` and `±3σ`, crossed with both WB gain corners.
-fn eligible(transform: Mat3, rgb: [f64; 3], hint: f64, options: &FitOptions) -> bool {
+fn prior_input(transform: Mat3, rgb: [f64; 3], scale: f64) -> looklab_model::LookInput {
+    looklab_model::LookInput::new(looklab_color::Xyz::from_array(
+        transform.mul_vec(rgb.map(|value| value * scale)),
+    ))
+}
+
+/// Tests the prior-centre inverse and the input domain at the exposure/WB probe corners.
+fn eligible(
+    prior: &looklab_model::LookInput,
+    transform: Mat3,
+    rgb: [f64; 3],
+    hint: f64,
+    options: &FitOptions,
+) -> bool {
+    static IDENTITY: std::sync::LazyLock<Look> = std::sync::LazyLock::new(Look::colorimetric);
+    let margin = looklab_model::look::domain_margin(prior);
+    if margin <= 0.0 || !margin.is_finite() {
+        return false;
+    }
+    let values = IDENTITY.layer_values(prior);
+    if looklab_model::domain_penalty::check_reference_tone(&values).is_err()
+        || looklab_model::domain_penalty::evaluate(&values, &IDENTITY.chroma_paths(prior, &values))
+            .is_err()
+    {
+        return false;
+    }
     for exposure in [-ELIGIBILITY_SIGMAS, 0.0, ELIGIBILITY_SIGMAS] {
         let scale = libm::pow(
             2.0,
@@ -185,15 +208,14 @@ pub(crate) fn has_likelihood_mass(
     }
     let density = image.samples.density_w();
     let rgb = image.samples.in_rgb();
+    let hint = image.exposure_hint.clamp(-8.0, 8.0);
+    let hint_scale = libm::pow(2.0, hint);
     let positive = |index: usize| {
-        density[index] > 0.0
-            && sample_trust.is_none_or(|weights| weights[index] > 0.0)
-            && eligible(
-                image.transform,
-                rgb[index].map(|value| value as f64),
-                image.exposure_hint.clamp(-8.0, 8.0),
-                options,
-            )
+        density[index] > 0.0 && sample_trust.is_none_or(|weights| weights[index] > 0.0) && {
+            let rgb = rgb[index].map(f64::from);
+            let prior = prior_input(image.transform, rgb, hint_scale);
+            eligible(&prior, image.transform, rgb, hint, options)
+        }
     };
     if n <= options.max_samples_per_image {
         (0..n).any(positive)
@@ -899,8 +921,6 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
                     weight,
                     sigma,
                     definition.nu,
-                    clip_k,
-                    [columns.clip, columns.clip_extra],
                     &mut evaluated,
                     &mut self.scratch.jac,
                 );
@@ -924,20 +944,16 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
                 &sample.target,
             ) {
                 Ok((prediction, fitting, penalty)) => match sample.observation.slab() {
-                    Some(slab) => match crate::observation::value(
-                        slab,
-                        weight,
-                        fitting,
-                        sigma,
-                        definition.nu,
-                        clip_k,
-                    ) {
-                        Some(value) => {
-                            slab_value = Some((value.value, value.sigma));
-                            (prediction, value.residual, Some(penalty), None, None)
+                    Some(slab) => {
+                        match crate::observation::value(slab, weight, fitting, sigma, definition.nu)
+                        {
+                            Some(value) => {
+                                slab_value = Some((value.value, value.sigma));
+                                (prediction, value.residual, Some(penalty), None, None)
+                            }
+                            None => (prediction, fitting, None, None, None),
                         }
-                        None => (prediction, fitting, None, None, None),
-                    },
+                    }
                     None => (prediction, fitting, Some(penalty), None, None),
                 },
                 Err(violation) => (
@@ -1395,19 +1411,21 @@ impl Problem {
             let space = space_of(image.samples.header().output_space);
             let eligible_transform = rows[image_index].eligible_transform;
             let eligible_hint = rows[image_index].eligible_hint;
+            let hint_scale = libm::pow(2.0, eligible_hint.clamp(-8.0, 8.0));
             for index in order {
                 let index = index as usize;
                 let rgb = in_rgb[index].map(|value| value as f64);
-                if !eligible(eligible_transform, rgb, eligible_hint, options) {
-                    let input = looklab_model::LookInput::new(looklab_color::Xyz::from_array(
-                        eligible_transform.mul_vec([
-                            rgb[0] * libm::pow(2.0, eligible_hint.clamp(-8.0, 8.0)),
-                            rgb[1] * libm::pow(2.0, eligible_hint.clamp(-8.0, 8.0)),
-                            rgb[2] * libm::pow(2.0, eligible_hint.clamp(-8.0, 8.0)),
-                        ]),
-                    ));
+                let prior_input = prior_input(eligible_transform, rgb, hint_scale);
+                if !eligible(
+                    &prior_input,
+                    eligible_transform,
+                    rgb,
+                    eligible_hint,
+                    options,
+                ) {
                     excluded_samples += 1;
-                    let bin = exclusion_bin(input.s, input.h_in, input.c_in.sqrt());
+                    let bin =
+                        exclusion_bin(prior_input.s, prior_input.h_in, prior_input.c_in.sqrt());
                     match excluded_regions
                         .iter_mut()
                         .find(|entry| (entry.s_bin, entry.hue_bin, entry.chroma_bin) == bin)
@@ -1426,19 +1444,10 @@ impl Problem {
                     ucs_of_xyz(space.rgb_linear_to_xyz(Rgb::from_array(
                         out_rgb[index].map(|value| value as f64),
                     )));
-                // Neutrality is an input property (docs/02 §4.1 stage 1), taken at the prior nuisance.
-                let hint_scale = libm::pow(2.0, eligible_hint.clamp(-8.0, 8.0));
-                let scene = eligible_transform.mul_vec([
-                    rgb[0] * hint_scale,
-                    rgb[1] * hint_scale,
-                    rgb[2] * hint_scale,
-                ]);
-                let neutral = looklab_model::LookInput::new(looklab_color::Xyz::from_array(scene))
-                    .c_in
-                    < 12.0;
+                let neutral = prior_input.c_in < 12.0;
                 samples.push(Sample {
-                    rgb: in_rgb[index].map(|value| value as f64),
-                    target: crate::predict::Target::new(target),
+                    rgb,
+                    target: crate::predict::Target::new(target, prior_input.blend.w),
                     image: image_index as u32,
                     weight: density[index] as f64 / mean_density.max(1e-12)
                         * image
@@ -1454,7 +1463,6 @@ impl Problem {
                     observation: crate::observation::Observation::of(
                         out_rgb[index],
                         space,
-                        options.clip_prior.0,
                         (options.sigma_prior.1 / options.sigma_prior.0).sqrt(),
                     ),
                 });
