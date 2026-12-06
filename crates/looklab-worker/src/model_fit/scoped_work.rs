@@ -731,7 +731,7 @@ pub(super) async fn dispatch(
             } else {
                 observed
                     .iter()
-                    .find(|row| row.subject == family)
+                    .find(|row| row.subject == family && row.generation > row.dispatched)
                     .map(|row| row.generation)
             };
             if let Some(generation) = generation {
@@ -746,6 +746,7 @@ pub(super) async fn dispatch(
                     now,
                 )
                 .await?;
+                mark_dispatched(&mut tx, &family, generation).await?;
             }
         }
         for member in plan.members.iter().chain(&plan.nonmembers) {
@@ -2705,6 +2706,209 @@ async fn mark_dispatched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PinnedFamilyFixture {
+        _dir: tempfile::TempDir,
+        config: WorkerConfig,
+        pool: SqlitePool,
+        family: LookId,
+    }
+
+    async fn pinned_family_fixture() -> PinnedFamilyFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = WorkerConfig::new(dir.path().join("db.sqlite"), dir.path().join("blobs"));
+        config.data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+        config.snapshot_dir = dir.path().join("community");
+        config.transforms = dir.path().join("transforms");
+        std::fs::create_dir_all(&config.transforms).unwrap();
+        std::fs::create_dir_all(&config.blobs).unwrap();
+        std::fs::write(
+            config.transforms.join("fujifilm-x-t5.yaml"),
+            "format: looklab-transform/1\nversion: 1\ncamera_to_xyz:\n  - [1.0, 0.0, 0.0]\n  - [0.0, 1.0, 0.0]\n  - [0.0, 0.0, 1.0]\n",
+        )
+        .unwrap();
+        let pool = looklab_server::open_database(&config.db).await.unwrap();
+        let family = LookId::new("classic-chrome").unwrap();
+        let realization = BodyRealizationId {
+            body: UploadBodyId::new("fujifilm/x-t5").unwrap(),
+            epoch: ControlEpochId::new(1),
+            native_sim: looklab_schema::SimKey::new("classic_chrome").unwrap(),
+        };
+        let mut conn = pool.acquire().await.unwrap();
+        model_store::register_subject(
+            &mut conn,
+            &ModelSubject::BodyRealization {
+                realization: realization.clone(),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        model_store::register_subject(
+            &mut conn,
+            &ModelSubject::SharedFamily {
+                family: family.clone(),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let stored = StoredCalibration {
+            pin: CalibrationPin {
+                bodies: Vec::new(),
+                gauge: ComponentGauge {
+                    designated: looklab_body::BodyId::new(realization.body.as_str()).unwrap(),
+                    exposure_mode: ExposureModeId(0),
+                    wb_mode: WbModeClass(0),
+                    anchored_delta: false,
+                },
+                log_sigma: BTreeMap::new(),
+            },
+            modes: BTreeMap::new(),
+            sigma: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            captures: Vec::new(),
+            origin_sets: Vec::new(),
+            firmware_references: Vec::new(),
+            capture_gauges: Vec::new(),
+            chart_illuminants: Vec::new(),
+        };
+        let hash = store_binding(
+            &config,
+            &serde_json::to_vec(&stored).unwrap(),
+            ArtifactRole::PinnedFitInputs,
+        )
+        .unwrap()
+        .sha256;
+        let calibration = release_with_payload(
+            &mut conn,
+            CalibrationLane::Seed,
+            BTreeSet::from([CalibrationMember {
+                family: family.clone(),
+                realization,
+            }]),
+            1,
+            hash,
+            &[],
+        )
+        .await;
+        assert!(
+            model_store::replace_current_calibrations(
+                &mut conn,
+                CalibrationLane::Seed,
+                &BTreeSet::new(),
+                &BTreeSet::from([calibration]),
+            )
+            .await
+            .unwrap()
+        );
+        drop(conn);
+        PinnedFamilyFixture {
+            _dir: dir,
+            config,
+            pool,
+            family,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_family_update_is_not_dispatched_as_an_ordinary_update() {
+        let PinnedFamilyFixture {
+            _dir,
+            config,
+            pool,
+            family,
+        } = pinned_family_fixture().await;
+
+        let look = LookSlug::new(family.as_str()).unwrap();
+        dispatch(&pool, &config, &[], Some(&BTreeSet::from([look])))
+            .await
+            .unwrap();
+        let automatically_queued = super::super::enqueue_pending(&pool, &config, now_unix())
+            .await
+            .unwrap();
+        dispatch(&pool, &config, &[], None).await.unwrap();
+
+        let mut updates = Vec::new();
+        while let Some(claim) = crate::jobs::claim(&pool, 60, now_unix(), crate::jobs::Lane::Fit)
+            .await
+            .unwrap()
+        {
+            if let JobPayload::FamilyUpdate(job) = claim.payload().unwrap() {
+                updates.push(job);
+            }
+            crate::jobs::complete(&pool, &claim.id, claim.attempts)
+                .await
+                .unwrap();
+        }
+        assert_eq!(updates.len(), 1, "family updates: {updates:?}");
+        assert!(updates[0].force);
+        assert_eq!(updates[0].family, family);
+        assert!(automatically_queued.is_none());
+    }
+
+    async fn claim_family_job(pool: &SqlitePool) -> (crate::jobs::ClaimedJob, FamilyJob) {
+        loop {
+            let claim = crate::jobs::claim(pool, 60, now_unix(), crate::jobs::Lane::Fit)
+                .await
+                .unwrap()
+                .unwrap();
+            if let JobPayload::FamilyUpdate(job) = claim.payload().unwrap() {
+                return (claim, job);
+            }
+            crate::jobs::complete(pool, &claim.id, claim.attempts)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_skipped_family_update_does_not_consume_a_forced_update() {
+        let PinnedFamilyFixture {
+            _dir,
+            config,
+            pool,
+            family,
+        } = pinned_family_fixture().await;
+        let subject = SubjectKey::for_family(&family);
+        let ordinary_generation = model_store::note_evidence_arrival(
+            &mut pool.acquire().await.unwrap(),
+            &subject,
+            now_unix(),
+        )
+        .await
+        .unwrap();
+        dispatch(&pool, &config, &[], None).await.unwrap();
+        let (ordinary_claim, ordinary) = claim_family_job(&pool).await;
+        assert!(!ordinary.force);
+        assert_eq!(ordinary.generation, ordinary_generation);
+
+        let look = LookSlug::new(family.as_str()).unwrap();
+        dispatch(&pool, &config, &[], Some(&BTreeSet::from([look])))
+            .await
+            .unwrap();
+        let outcomes = fit_family_job(&pool, &config, &ordinary_claim.ownership(), &ordinary)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcomes.as_slice(),
+            [(_, _, RefitOutcome::Unavailable(_))]
+        ));
+        crate::jobs::complete(&pool, &ordinary_claim.id, ordinary_claim.attempts)
+            .await
+            .unwrap();
+
+        let (forced_claim, forced) = claim_family_job(&pool).await;
+        assert!(forced.force);
+        assert!(forced.generation > ordinary_generation);
+        let outcomes = fit_family_job(&pool, &config, &forced_claim.ownership(), &forced)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcomes.as_slice(),
+            [(_, _, RefitOutcome::Unavailable(_))]
+        ));
+    }
 
     #[tokio::test]
     async fn a_calibration_check_consumes_only_the_observed_body_generation() {

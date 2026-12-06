@@ -1510,7 +1510,7 @@ async fn fit_pinned_family(
         }
     }
     if member_pools.is_empty() {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        ack_subject_generation(db_pool, &subject, request.generation, now_unix()).await?;
         return Ok((
             plan.members
                 .iter()
@@ -1534,7 +1534,7 @@ async fn fit_pinned_family(
     )
     .await?
     {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        ack_subject_generation(db_pool, &subject, request.generation, now_unix()).await?;
         return Ok((
             component_unavailable(&[plan], QUALIFIED_SCORING_PENDING),
             Vec::new(),
@@ -1559,7 +1559,7 @@ async fn fit_pinned_family(
         .await?;
     }
     if capture_groups == 0 {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        ack_subject_generation(db_pool, &subject, request.generation, now_unix()).await?;
         return Ok((
             plan.members
                 .iter()
@@ -1680,7 +1680,7 @@ async fn fit_pinned_family(
     )?;
     drop(weighted);
     if bodies_data.is_empty() {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        ack_subject_generation(db_pool, &subject, request.generation, now_unix()).await?;
         return Ok((
             plan.members
                 .iter()
@@ -1731,7 +1731,7 @@ async fn fit_pinned_family(
     {
         let mut conn = db_pool.acquire().await?;
         if scoped_work::family_blocked(&mut conn, &plan.family_id, numerical_fingerprint).await? {
-            ack_pending(&mut conn, &subject, observed_pending, now_unix()).await?;
+            ack_pending(&mut conn, &subject, request.generation, now_unix()).await?;
             return Ok((Vec::new(), Vec::new()));
         }
     }
@@ -1747,7 +1747,7 @@ async fn fit_pinned_family(
             .as_deref()
             == Some(fingerprint.as_str())
     } {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        ack_subject_generation(db_pool, &subject, request.generation, now_unix()).await?;
         return Ok((Vec::new(), Vec::new()));
     }
     let checkpoint = prior_attempt

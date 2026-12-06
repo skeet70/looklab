@@ -4576,6 +4576,13 @@ async fn pool_conversion_keeps_enum_settings_typed() {
 #[tokio::test]
 #[cfg(feature = "integration")]
 async fn a_re_anchor_moves_the_reference_version() {
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_test_writer()
+            .try_init();
+    }
     let fixture = fixture().await;
     let worker = &fixture.worker;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
@@ -4623,6 +4630,9 @@ async fn a_re_anchor_moves_the_reference_version() {
         .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
         .await
         .expect("refit after re-anchor");
+    if std::env::var_os("LOOKLAB_DUMP_STATE").is_some() {
+        dump_state(worker, "re-anchor").await;
+    }
     let versions = count(
         worker,
         "SELECT COUNT(*) FROM look_versions WHERE look = 'classic-chrome'",
