@@ -7545,6 +7545,28 @@ fn fit_native(
             cost = linear.cost,
             "joint refinement started"
         );
+        let mut bind_joint_moments = |problem: &component::ComponentProblem,
+                                      linear: &component::ComponentLinearization|
+         -> Result<()> {
+            if matches!(mode, scoped::NativeMode::Calibration) {
+                return Ok(());
+            }
+            let inverse = problem.uncertainty_inverse(linear)?;
+            joint_probe_moments.extend(problem.probe_moments(
+                linear,
+                &inverse,
+                &designated,
+                endpoint.is_some(),
+            )?);
+            if let scoped::NativeMode::Family(pin) = mode {
+                probe_covariance = problem.calibration_probe_covariance(
+                    &inverse,
+                    input,
+                    pin.joint_covariance.as_ref(),
+                )?;
+            }
+            Ok(())
+        };
         if endpoint.is_some() {
             let mut next_sigma = sigma.clone();
             update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
@@ -7571,32 +7593,15 @@ fn fit_native(
                 "endpoint component certificate"
             );
             joint_converged &= report.certificate.is_certified_stationary();
+            bind_joint_moments(&problem, &linear)?;
             joint_reports.push(report);
             continue;
         }
-        let mut bind_joint_moments = |problem: &component::ComponentProblem,
-                                      linear: &component::ComponentLinearization|
-         -> Result<()> {
-            if matches!(mode, scoped::NativeMode::Calibration) {
-                return Ok(());
-            }
-            let inverse = problem.uncertainty_inverse(linear)?;
-            joint_probe_moments.extend(problem.probe_moments(
-                linear,
-                &inverse,
-                &designated,
-                endpoint.is_some(),
-            )?);
-            if let scoped::NativeMode::Family(pin) = mode {
-                probe_covariance = problem.calibration_probe_covariance(
-                    &inverse,
-                    input,
-                    pin.joint_covariance.as_ref(),
-                )?;
-            }
-            Ok(())
-        };
-        for sweep in 0..options.fit.max_sweeps {
+        let mut sweeps = 0..options.fit.max_sweeps;
+        let final_linear = loop {
+            let Some(sweep) = sweeps.next() else {
+                break Some(linear);
+            };
             joint_sweeps += 1;
             let mut next_sigma = sigma.clone();
             update_sigma(&mut next_sigma, &linear.pairs, &options.fit);
@@ -7616,7 +7621,7 @@ fn fit_native(
                     Ok(linear) => linear,
                     Err(_) => {
                         joint_converged = false;
-                        break;
+                        break None;
                     }
                 };
                 if mode.strict() {
@@ -7663,10 +7668,9 @@ fn fit_native(
                             covariance.as_ref(),
                         )?);
                     }
-                    bind_joint_moments(&problem, &linear)?;
                     joint_reports.push(report);
                     certified = true;
-                    break;
+                    break Some(linear);
                 }
             }
             let theta = problem.theta().to_vec();
@@ -7775,7 +7779,7 @@ fn fit_native(
                         Ok(linear) => linear,
                         Err(_) => {
                             joint_converged = false;
-                            break;
+                            break None;
                         }
                     };
                     progressed |= mode.strict() && cost_improved(cost, linear.cost);
@@ -7799,17 +7803,19 @@ fn fit_native(
                 }
                 fit::ComponentStepOutcome::Stationary(_) if mode.strict() => {}
                 fit::ComponentStepOutcome::Stationary(report) => {
-                    bind_joint_moments(&problem, &linear)?;
                     joint_reports.push(report);
                     certified = true;
-                    break;
+                    break Some(linear);
                 }
                 fit::ComponentStepOutcome::Stalled | fit::ComponentStepOutcome::Budget => {
                     joint_converged = false;
-                    break;
+                    break Some(linear);
                 }
                 fit::ComponentStepOutcome::Endpoint(error) => return Err(error),
             }
+        };
+        if let Some(linear) = final_linear {
+            bind_joint_moments(&problem, &linear)?;
         }
         tracing::info!(
             sweeps = joint_sweeps,
