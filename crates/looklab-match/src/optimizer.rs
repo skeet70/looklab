@@ -58,6 +58,7 @@ pub struct Suggestion {
     pub p95_delta_e: f64,
     pub max_delta_e: f64,
     pub sigma_band: Option<f64>,
+    pub weight_basis: looklab_schema::WeightBasisCounts,
     pub metric: ScoringMetric,
     pub output: Option<OutputContext>,
 }
@@ -230,6 +231,7 @@ pub fn optimize(
             p95_delta_e: quantile(&exact.deltas, 0.95),
             max_delta_e: exact.deltas.last().copied().unwrap_or(0.0),
             sigma_band: exact.band(),
+            weight_basis: models[sim].weight_basis_counts(target),
             metric: target.metric(),
             output,
         });
@@ -287,6 +289,7 @@ pub fn evaluate(
         p95_delta_e: quantile(&exact.deltas, 0.95),
         max_delta_e: exact.deltas.last().copied().unwrap_or(0.0),
         sigma_band: exact.band(),
+        weight_basis: model.weight_basis_counts(target),
         metric: target.metric(),
         output: target.optional_output_context(model, settings)?,
     })
@@ -743,6 +746,7 @@ pub fn optimize_scoped(
         };
         stats.sims_kept += 1;
         let cache = LinearCache::new(model, plan, target, &plan.default, &subset, options.beta)?;
+        let weight_basis = model.weight_basis_counts(target);
         for settings in domain.combinations() {
             let exact = exact_score(&cache, target, plan, &subset, settings, options.beta)?;
             if !exact.rankable {
@@ -757,6 +761,7 @@ pub fn optimize_scoped(
                 p95_delta_e: quantile(&exact.deltas, 0.95),
                 max_delta_e: exact.deltas.last().copied().unwrap_or(0.0),
                 sigma_band: exact.band(),
+                weight_basis,
                 metric: target.metric(),
                 output,
             });

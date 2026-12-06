@@ -19,7 +19,7 @@ use crate::assessment::{
 use crate::refit::HeldOutRefit;
 
 const HELD_OUT_REFIT_NOT_CONVERGED: &str =
-    "a held-out model-error refit did not converge; no probe carries held-out evidence";
+    "a held-out family model-error refit did not converge; no probe carries fit support evidence";
 
 #[derive(Clone, Debug)]
 pub struct NativeProbeSupport {
@@ -222,10 +222,9 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
                 "held-out cell {} is outside the supported subset",
                 observation.cell
             )));
-            continue;
         }
         if !finite_ucs(observation.predicted) || !finite_ucs(observation.observed) {
-            execution = true;
+            execution |= supported_cells.contains(&observation.cell);
             continue;
         }
         residuals
@@ -263,12 +262,20 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
                 .push(mean);
         }
     }
+    let cell_stats: BTreeMap<_, _> = group_means
+        .into_iter()
+        .filter_map(|(key, means)| {
+            let mean = vector_mean(&means)?;
+            let covariance = vector_covariance(&means);
+            Some((key, (means.len(), mean, covariance)))
+        })
+        .collect();
     let mut cell_discrepancies = Vec::new();
     for point in &binding.scope.points {
         let mut point_covered = false;
         for cell in &supported_cells {
             let key = (point.clone(), cell.clone());
-            let Some(means) = group_means.get(&key) else {
+            let Some((count, cell_mean, covariance)) = cell_stats.get(&key) else {
                 insufficient = true;
                 requests.push(evidence_request(
                     EvidenceRequestKind::MissingIndependentCaptures,
@@ -276,25 +283,21 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
                 ));
                 continue;
             };
-            if means.len() < min_independent_groups {
+            if *count < min_independent_groups {
                 insufficient = true;
                 requests.push(evidence_request(
                     EvidenceRequestKind::MissingIndependentCaptures,
                     format!(
                         "point {point:?} in {cell} has {} independent groups; {} required",
-                        means.len(),
-                        min_independent_groups
+                        count, min_independent_groups
                     ),
                 ));
                 continue;
             }
             point_covered = true;
-            let Some(cell_mean) = vector_mean(means) else {
-                continue;
-            };
-            let discrepancy = norm(cell_mean);
+            let discrepancy = norm(*cell_mean);
             cell_discrepancies.push(discrepancy);
-            let uncertainty = vector_covariance(means).map(|covariance| {
+            let uncertainty = covariance.map(|covariance| {
                 (covariance[0][0] + covariance[1][1] + covariance[2][2])
                     .max(0.0)
                     .sqrt()
@@ -360,7 +363,7 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
             .map(|entry| entry.group.clone())
             .collect(),
     );
-    build_report(
+    let mut assessment = build_report(
         &binding,
         ReportParts {
             capability: QualificationCapability::NativePrediction,
@@ -374,7 +377,40 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
             membership,
             cohort: None,
         },
-    )
+    );
+    if !execution && !leaked {
+        use looklab_schema::{CellDiscrepancy, NativeCellUncertainty, NativeDiscrepancy};
+        assessment.report.native_discrepancy = NativeDiscrepancy(
+            cell_stats
+                .into_iter()
+                .map(
+                    |((point, cell), (independent_groups, residual_mean, covariance))| {
+                        let family_supported = supported_cells.contains(&cell);
+                        let uncertainty = match covariance {
+                            Some(covariance) => {
+                                NativeCellUncertainty::Moment(core::array::from_fn(|i| {
+                                    core::array::from_fn(|j| {
+                                        covariance[i][j] + residual_mean[i] * residual_mean[j]
+                                    })
+                                }))
+                            }
+                            None => NativeCellUncertainty::OneHeldOutCapture,
+                        };
+                        CellDiscrepancy {
+                            point,
+                            cell,
+                            independent_groups,
+                            family_supported,
+                            residual_mean,
+                            uncertainty,
+                        }
+                    },
+                )
+                .collect(),
+        );
+        super::refresh_report_identity(&mut assessment);
+    }
+    assessment
 }
 
 fn finite_ucs(value: Ucs) -> bool {

@@ -1439,6 +1439,44 @@ pub enum ReportValidationError {
     CandidateSubjectMismatch { candidate: String },
     #[error("engine pass requires metric {metric:?}")]
     MissingEngineMetric { metric: MetricKey },
+    #[error("native discrepancy does not identify an independently assessed finite cell moment")]
+    InvalidNativeDiscrepancy,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CellDiscrepancy {
+    pub cell: CellId,
+    pub point: AssessedPoint,
+    pub independent_groups: usize,
+    pub family_supported: bool,
+    pub residual_mean: [f64; 3],
+    pub uncertainty: NativeCellUncertainty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeCellUncertainty {
+    Moment([[f64; 3]; 3]),
+    OneHeldOutCapture,
+}
+
+impl CellDiscrepancy {
+    pub fn moment(&self) -> Option<[[f64; 3]; 3]> {
+        match self.uncertainty {
+            NativeCellUncertainty::Moment(moment) => Some(moment),
+            NativeCellUncertainty::OneHeldOutCapture => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NativeDiscrepancy(pub Vec<CellDiscrepancy>);
+
+impl NativeDiscrepancy {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// The public part of an immutable qualification report.
@@ -1451,6 +1489,8 @@ pub struct ModelReport {
     pub provenance: ReportProvenance,
     pub outcome: AssessmentOutcome,
     pub metrics: ReportMetrics,
+    #[serde(default, skip_serializing_if = "NativeDiscrepancy::is_empty")]
+    pub native_discrepancy: NativeDiscrepancy,
     pub supported_mask: SupportedMask,
     pub limitations: Vec<Limitation>,
     pub evidence_requests: Vec<EvidenceRequest>,
@@ -1466,6 +1506,26 @@ impl ModelReport {
             }
         }
         self.validate_candidate_subject()?;
+        if !self.native_discrepancy.is_empty()
+            && (self.capability != QualificationCapability::NativePrediction
+                || !matches!(self.subject, ModelSubject::BodyRealization { .. })
+                || self.outcome == AssessmentOutcome::ExecutionFailure
+                || self.native_discrepancy.0.iter().any(|entry| {
+                    !self.scope.points.contains(&entry.point)
+                        || self.supported_mask.contains(&entry.cell) != entry.family_supported
+                        || entry.residual_mean.iter().any(|value| !value.is_finite())
+                        || match entry.uncertainty {
+                            NativeCellUncertainty::Moment(moment) => {
+                                entry.independent_groups < 2 || !finite_moment(&moment)
+                            }
+                            NativeCellUncertainty::OneHeldOutCapture => {
+                                entry.independent_groups != 1
+                            }
+                        }
+                }))
+        {
+            return Err(ReportValidationError::InvalidNativeDiscrepancy);
+        }
         match self.outcome {
             AssessmentOutcome::Pass => {}
             AssessmentOutcome::InsufficientEvidence => {
@@ -1856,6 +1916,128 @@ closed_enum!(
         Unassessed => "unassessed",
     }
 );
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightEvidence {
+    OwnReport(ModelReportId),
+    FamilyTransfer,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeightCell {
+    pub evidence: WeightEvidence,
+    pub moment: [[f64; 3]; 3],
+}
+
+impl WeightCell {
+    pub fn variance(&self) -> f64 {
+        self.moment[0][0] + self.moment[1][1] + self.moment[2][2]
+    }
+}
+
+fn finite_moment(moment: &[[f64; 3]; 3]) -> bool {
+    (0..3).all(|i| {
+        moment[i][i] >= 0.0
+            && (0..3).all(|j| moment[i][j].is_finite() && moment[i][j] == moment[j][i])
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BundleWeightBasis {
+    pub family_release: Option<Sha256Hex>,
+    pub by_encoding: BTreeMap<OutputEncoding, BTreeMap<CellId, WeightCell>>,
+}
+
+impl BundleWeightBasis {
+    pub fn digest(&self) -> Sha256Hex {
+        let bytes = serde_json::to_vec(self).expect("serializable weight basis");
+        Sha256Hex::from_bytes(Sha256::digest(bytes).into())
+    }
+
+    pub fn cell(&self, encoding: OutputEncoding, cell: &CellId) -> Option<&WeightCell> {
+        self.by_encoding.get(&encoding)?.get(cell)
+    }
+
+    pub fn variance(&self, encoding: OutputEncoding, cell: &CellId) -> Option<f64> {
+        self.cell(encoding, cell).map(|entry| entry.variance())
+    }
+
+    /// Reports are supplied in descending recency order.
+    pub fn record_native(
+        &mut self,
+        id: ModelReportId,
+        encoding: OutputEncoding,
+        discrepancy: NativeDiscrepancy,
+    ) {
+        for cell in discrepancy.0 {
+            let Some(moment) = cell.moment() else {
+                continue;
+            };
+            let cells = self.by_encoding.entry(encoding).or_default();
+            let entry = WeightCell {
+                evidence: WeightEvidence::OwnReport(id),
+                moment,
+            };
+            let replace = match cells.get(&cell.cell) {
+                Some(
+                    existing @ WeightCell {
+                        evidence: WeightEvidence::OwnReport(previous),
+                        ..
+                    },
+                ) => *previous == id && entry.variance() > existing.variance(),
+                _ => true,
+            };
+            if replace {
+                cells.insert(cell.cell, entry);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BundleWeights {
+    pub basis: BundleWeightBasis,
+    pub basis_hash: Sha256Hex,
+}
+
+impl BundleWeights {
+    pub fn new(basis: BundleWeightBasis) -> Self {
+        let basis_hash = basis.digest();
+        Self { basis, basis_hash }
+    }
+
+    pub fn valid(&self) -> bool {
+        self.basis_hash == self.basis.digest()
+            && self
+                .basis
+                .by_encoding
+                .values()
+                .flat_map(|cells| cells.values())
+                .all(|cell| {
+                    cell.moment.iter().flatten().all(|value| value.is_finite())
+                        && cell.variance() >= 0.0
+                        && (cell.evidence != WeightEvidence::FamilyTransfer
+                            || self.basis.family_release.is_some())
+                })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightBasisCounts {
+    pub own: usize,
+    pub transfer: usize,
+    pub unassessed: usize,
+}
+
+impl fmt::Display for WeightBasisCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} own held-out, {} family transfer, {} unassessed probes",
+            self.own, self.transfer, self.unassessed
+        )
+    }
+}
 
 /// One ranked sim's immutable source references and pinned realization state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1871,6 +2053,8 @@ pub struct BundleSimEntry {
     pub realization_params_version: u32,
     pub body_params: Option<Sha256Hex>,
     pub realization_params: Option<Sha256Hex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<BundleWeights>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1954,6 +2138,15 @@ impl MatchBundleRevision {
     /// Manifest text that is not a canonical bundle revision.
     pub fn parse_manifest(manifest: &str, created_at: i64) -> Result<Self, serde_json::Error> {
         let content: BundleManifest = serde_json::from_str(manifest)?;
+        if content
+            .sims
+            .iter()
+            .any(|sim| sim.weights.as_ref().is_some_and(|weights| !weights.valid()))
+        {
+            return Err(<serde_json::Error as serde::de::Error>::custom(
+                "invalid bundle weight basis",
+            ));
+        }
         let id = MatchBundleRevisionId::from_digest(Sha256::digest(manifest.as_bytes()).into());
         Ok(Self {
             id,
@@ -2205,6 +2398,7 @@ mod tests {
             },
             outcome: AssessmentOutcome::Pass,
             metrics: ReportMetrics::new(),
+            native_discrepancy: NativeDiscrepancy::default(),
             supported_mask: SupportedMask::new(),
             limitations: vec![Limitation::new("single group").expect("limitation")],
             evidence_requests: Vec::new(),
@@ -2241,6 +2435,101 @@ mod tests {
         let mut wider = report;
         wider.scope.assessed_bodies.push(body("sony/a7"));
         assert_ne!(ordered, wider.semantic_id(&dependencies));
+    }
+
+    #[test]
+    fn native_cells_take_precedence_over_the_pinned_transfer() {
+        let own = CellId::new("cell-0").expect("cell");
+        let transfer = CellId::new("cell-1").expect("cell");
+        let unassessed = CellId::new("cell-2").expect("cell");
+        let transferred = WeightCell {
+            evidence: WeightEvidence::FamilyTransfer,
+            moment: [[4.0, 0.0, 0.0], [0.0; 3], [0.0; 3]],
+        };
+        let mut basis = BundleWeightBasis {
+            family_release: Some(Sha256Hex::from_bytes([1; 32])),
+            by_encoding: [(
+                OutputEncoding::Srgb,
+                [
+                    (own.clone(), transferred.clone()),
+                    (transfer.clone(), transferred),
+                ]
+                .into_iter()
+                .collect(),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let report = ModelReportId::from_digest([2; 32]);
+        let point = scope().points.remove(0);
+        basis.record_native(
+            report,
+            OutputEncoding::Srgb,
+            NativeDiscrepancy(vec![CellDiscrepancy {
+                cell: own.clone(),
+                point: point.clone(),
+                independent_groups: 3,
+                family_supported: false,
+                residual_mean: [1.0, 0.0, 0.0],
+                uncertainty: NativeCellUncertainty::Moment([[1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]]),
+            }]),
+        );
+        basis.record_native(
+            ModelReportId::from_digest([3; 32]),
+            OutputEncoding::Srgb,
+            NativeDiscrepancy(vec![CellDiscrepancy {
+                cell: own.clone(),
+                point,
+                independent_groups: 3,
+                family_supported: true,
+                residual_mean: [3.0, 0.0, 0.0],
+                uncertainty: NativeCellUncertainty::Moment([[9.0, 0.0, 0.0], [0.0; 3], [0.0; 3]]),
+            }]),
+        );
+        assert_eq!(
+            basis
+                .cell(OutputEncoding::Srgb, &own)
+                .expect("own")
+                .evidence,
+            WeightEvidence::OwnReport(report)
+        );
+        assert_eq!(basis.variance(OutputEncoding::Srgb, &own), Some(1.0));
+        assert_eq!(
+            basis
+                .cell(OutputEncoding::Srgb, &transfer)
+                .expect("transfer")
+                .evidence,
+            WeightEvidence::FamilyTransfer
+        );
+        assert_eq!(basis.variance(OutputEncoding::Srgb, &transfer), Some(4.0));
+        assert_eq!(basis.variance(OutputEncoding::Srgb, &unassessed), None);
+        assert_eq!(basis.variance(OutputEncoding::AdobeRgb, &own), None);
+    }
+
+    #[test]
+    fn basis_hash_binds_the_exact_family_release_even_when_the_moments_agree() {
+        let mut basis = BundleWeightBasis {
+            family_release: Some(Sha256Hex::from_bytes([1; 32])),
+            by_encoding: [(
+                OutputEncoding::Srgb,
+                [(
+                    CellId::new("cell-0").expect("cell"),
+                    WeightCell {
+                        evidence: WeightEvidence::FamilyTransfer,
+                        moment: [[2.0, 0.0, 0.0], [0.0; 3], [0.0; 3]],
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let first = BundleWeights::new(basis.clone());
+        basis.family_release = Some(Sha256Hex::from_bytes([2; 32]));
+        let second = BundleWeights::new(basis);
+        assert_ne!(first.basis_hash, second.basis_hash);
+        assert_eq!(first.basis.by_encoding, second.basis.by_encoding);
     }
 
     #[test]

@@ -232,6 +232,7 @@ fn a_card_labels_control_values_without_coverage_as_prior_driven() {
             p95_delta_e: 0.0,
             max_delta_e: 0.0,
             sigma_band: None,
+            weight_basis: Default::default(),
             metric: target.metric(),
             output: None,
         };
@@ -440,6 +441,7 @@ fn residual_summary_includes_input_effects() {
         p95_delta_e: 0.0,
         max_delta_e: 0.0,
         sigma_band: None,
+        weight_basis: Default::default(),
         metric: target.metric(),
         output,
     };
@@ -503,6 +505,7 @@ fn confidence_rejects_support_that_only_covers_defaults() {
         p95_delta_e: 0.0,
         max_delta_e: 0.0,
         sigma_band: None,
+        weight_basis: Default::default(),
         metric: target.metric(),
         output,
     };
@@ -924,6 +927,7 @@ fn card_for(
         p95_delta_e: 0.0,
         max_delta_e: 0.0,
         sigma_band: None,
+        weight_basis: Default::default(),
         metric: target.metric(),
         output,
     };

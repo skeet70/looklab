@@ -8657,6 +8657,7 @@ camera_to_xyz:
             supported_mask,
             limitations: Vec::new(),
             evidence_requests: Vec::new(),
+            native_discrepancy: Default::default(),
         }
     }
 

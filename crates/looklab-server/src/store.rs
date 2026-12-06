@@ -1978,6 +1978,7 @@ mod tests {
             },
             outcome: AssessmentOutcome::Pass,
             metrics,
+            native_discrepancy: Default::default(),
             supported_mask: mask,
             limitations: Vec::new(),
             evidence_requests: Vec::new(),

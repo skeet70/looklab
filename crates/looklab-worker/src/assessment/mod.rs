@@ -48,7 +48,7 @@ pub const P19_DISAGREEMENT_MEDIAN_DE: f64 = 2.0;
 /// P4.3 known-reference coverage bound (docs/09).
 pub const P43_BAND_COVERAGE: f64 = 0.85;
 
-pub const NATIVE_PREDICTION_RULE: &str = "native-prediction/1";
+pub const NATIVE_PREDICTION_RULE: &str = "native-prediction/2";
 pub const CONTROLS_MATCHING_RULE: &str = "controls-matching/1";
 pub const CROSS_BODY_RULE: &str = "cross-body-admission/1";
 pub const ENGINE_COVERAGE_RULE: &str = "engine-coverage/1";
@@ -248,6 +248,7 @@ pub(crate) fn build_report(binding: &AssessmentBinding, parts: ReportParts) -> P
         provenance,
         outcome,
         metrics,
+        native_discrepancy: Default::default(),
         supported_mask,
         limitations,
         evidence_requests,

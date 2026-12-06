@@ -51,6 +51,7 @@ pub struct CardDto {
     pub median_delta_e: f64,
     pub p95_delta_e: f64,
     pub sigma_band: Option<f64>,
+    pub weight_basis: looklab_schema::WeightBasisCounts,
     pub residual_summary: String,
     pub missed: Vec<MissedDto>,
     pub reachability: ReachabilityDto,
@@ -111,6 +112,7 @@ impl CardDto {
             median_delta_e: card.median_delta_e,
             p95_delta_e: card.p95_delta_e,
             sigma_band: card.sigma_band,
+            weight_basis: card.weight_basis,
             residual_summary: card.residual_summary.clone(),
             missed: card.missed.iter().map(MissedDto::from_region).collect(),
             reachability: ReachabilityDto {
@@ -167,6 +169,7 @@ pub struct SuggestionDto {
     pub p95_delta_e: f64,
     pub max_delta_e: f64,
     pub sigma_band: Option<f64>,
+    pub weight_basis: looklab_schema::WeightBasisCounts,
     pub metric: ScoringMetric,
     pub output: Option<OutputContext>,
 }
@@ -181,6 +184,7 @@ impl SuggestionDto {
             p95_delta_e: suggestion.p95_delta_e,
             max_delta_e: suggestion.max_delta_e,
             sigma_band: suggestion.sigma_band,
+            weight_basis: suggestion.weight_basis,
             metric: suggestion.metric,
             output: suggestion.output,
         }

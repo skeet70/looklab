@@ -58,6 +58,8 @@ pub struct SimInputs {
     pub wb_mode: Option<looklab_schema::WbModeKey>,
     #[serde(default)]
     pub firmware: Option<looklab_schema::FirmwareId>,
+    #[serde(default)]
+    pub weights: Option<looklab_schema::BundleWeights>,
 }
 
 /// The worker form of a controls report; `PublishedReportSummary` cannot decode from postcard.
@@ -375,7 +377,9 @@ impl Case {
                 ),
                 output_encoding,
             )?
-            .with_exposure_origin_sd(base.file.uncertainty.exposure_origin_sd);
+            .with_exposure_origin_sd(base.file.uncertainty.exposure_origin_sd)
+            .with_exposure_origin_set(base.file.uncertainty.exposure_origin_set)
+            .with_weights(input.weights.clone())?;
             if let Some(params) = &params {
                 model = model.with_params(params.clone())?;
             }
@@ -432,7 +436,8 @@ impl Case {
         } else {
             PreparedTarget::new(spec)?
         }
-        .with_exposure_origin_sd(self.target.file.uncertainty.exposure_origin_sd))
+        .with_exposure_origin_sd(self.target.file.uncertainty.exposure_origin_sd)
+        .with_exposure_origin_set(self.target.file.uncertainty.exposure_origin_set))
     }
 
     fn probes(
@@ -1043,6 +1048,7 @@ mod tests {
             realization_params: None,
             wb_mode: None,
             firmware: None,
+            weights: None,
         }
     }
 
@@ -1232,6 +1238,7 @@ mod tests {
             rule_revision: RuleRevision::new("controls-matching/1").expect("rule revision"),
             outcome: AssessmentOutcome::Pass,
             metrics: ReportMetrics::new(),
+            native_discrepancy: Default::default(),
             supported_mask: mask,
             limitations: Vec::new(),
             evidence_requests: Vec::new(),

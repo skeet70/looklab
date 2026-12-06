@@ -105,6 +105,7 @@ fn report(
         },
         outcome: AssessmentOutcome::Pass,
         metrics: ReportMetrics::new(),
+        native_discrepancy: Default::default(),
         supported_mask: mask,
         limitations: Vec::new(),
         evidence_requests: Vec::new(),
@@ -182,6 +183,7 @@ fn reachability_intersects_the_assessed_cells() {
         p95_delta_e: 0.0,
         max_delta_e: 0.0,
         sigma_band: None,
+        weight_basis: Default::default(),
         metric: target.metric(),
         output,
     };

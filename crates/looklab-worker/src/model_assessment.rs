@@ -595,11 +595,12 @@ async fn run_camera(
                         )
                         .await?;
                     }
-                    if capability == QualificationCapability::ControlsMatching
-                        && assessment.report.outcome == AssessmentOutcome::Pass
-                        && revision.selectable_candidate()
+                    if revision.selectable_candidate()
+                        && (capability == QualificationCapability::NativePrediction
+                            || capability == QualificationCapability::ControlsMatching
+                                && assessment.report.outcome == AssessmentOutcome::Pass)
                     {
-                        let selected = {
+                        let selected = capability == QualificationCapability::NativePrediction || {
                             let mut conn = pool.acquire().await?;
                             model_store::current_projections(
                                 &mut conn,
@@ -647,7 +648,25 @@ async fn run_camera(
                         pending,
                         ownership,
                     )
-                    .await
+                    .await?;
+                    if capability == QualificationCapability::NativePrediction
+                        && revision.selectable_candidate()
+                    {
+                        let (snapshot, root) =
+                            crate::body::published_snapshot(pool, config).await?;
+                        crate::bundle::refresh_epoch(
+                            pool,
+                            config,
+                            ownership,
+                            snapshot,
+                            &root,
+                            &realization.body,
+                            realization.epoch.get(),
+                            revision.body_state_version,
+                        )
+                        .await?;
+                    }
+                    Ok(())
                 }
             }
         }
