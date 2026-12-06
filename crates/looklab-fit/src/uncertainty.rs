@@ -250,7 +250,7 @@ fn prior_diagonal(options: &FitOptions, problem: &Problem) -> Vec<f64> {
     let layout = &problem.layout;
     let mut diagonal = vec![0.0_f64; layout.total];
     let exposure = 1.0 / (options.exposure_prior_sd * options.exposure_prior_sd);
-    let wb = 1.0 / (options.wb_prior_sd * options.wb_prior_sd);
+    let wb = 1.0 / (options.capture_wb_prior_sd.0 * options.capture_wb_prior_sd.0);
     for index in 0..problem.images.len() {
         let range = layout.image(index);
         diagonal[range.start] = exposure;

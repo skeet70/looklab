@@ -34,7 +34,7 @@ use crate::types::{
 
 mod component;
 mod concurrency;
-#[cfg(all(test, feature = "long-tests"))]
+#[cfg(all(test, feature = "synth"))]
 mod control_response_tests;
 mod native_endpoint;
 mod native_stage;
@@ -245,6 +245,14 @@ pub struct BodyData {
 }
 
 impl BodyData {
+    fn nominal_mode_offset(&self, mode: ExposureModeId) -> f64 {
+        self.realizations
+            .iter()
+            .flat_map(|realization| &realization.images)
+            .find(|tag| tag.image.exposure_mode == mode)
+            .map_or(0.0, |tag| tag.image.nominal_mode_offset.ev())
+    }
+
     /// Chart- and SSF-sourced priors are tight enough to define the global `Δ` gauge.
     pub fn anchored(&self) -> bool {
         matches!(self.transform.source(), A0Source::Ssf | A0Source::Chart)
@@ -1597,7 +1605,8 @@ fn body_pass(
     }
 
     let exposure_sd = options.fit.exposure_prior_sd;
-    let wb_sd = options.fit.wb_prior_sd;
+    let wb_sd = options.fit.capture_wb_prior_sd.0;
+    let body_wb_sd = options.fit.body_wb_prior_sd.0;
     let mode_sd = options.fit.exposure_mode_prior_sd;
     if include_body_terms && layout.delta_free {
         let delta_params = body_state.delta.params();
@@ -1643,7 +1652,7 @@ fn body_pass(
     if include_body_terms {
         for (position, mode) in layout.mode_ids.iter().enumerate() {
             if let Some(index) = layout.xi[position] {
-                let value = body_state.xi(*mode);
+                let value = body_state.xi(*mode) - body.nominal_mode_offset(*mode);
                 gradient[index] += value / (mode_sd * mode_sd);
                 gradient_abs[index] += (value / (mode_sd * mode_sd)).abs();
                 hessian[index * total + index] += 1.0 / (mode_sd * mode_sd);
@@ -1656,11 +1665,11 @@ fn body_pass(
             for channel in 0..2 {
                 if let Some(index) = layout.omega[position][channel] {
                     let value = values[channel];
-                    gradient[index] += value / (wb_sd * wb_sd);
-                    gradient_abs[index] += (value / (wb_sd * wb_sd)).abs();
-                    hessian[index * total + index] += 1.0 / (wb_sd * wb_sd);
-                    hessian_abs[index] += 1.0 / (wb_sd * wb_sd);
-                    cost += 0.5 * value * value / (wb_sd * wb_sd);
+                    gradient[index] += value / (body_wb_sd * body_wb_sd);
+                    gradient_abs[index] += (value / (body_wb_sd * body_wb_sd)).abs();
+                    hessian[index * total + index] += 1.0 / (body_wb_sd * body_wb_sd);
+                    hessian_abs[index] += 1.0 / (body_wb_sd * body_wb_sd);
+                    cost += 0.5 * value * value / (body_wb_sd * body_wb_sd);
                 }
             }
         }
@@ -3289,11 +3298,12 @@ fn body_floors(
     }
     for pair in &layout.omega {
         for index in pair.iter().flatten() {
-            shared[*index] = 1.0 / (options.fit.wb_prior_sd * options.fit.wb_prior_sd);
+            shared[*index] =
+                1.0 / (options.fit.body_wb_prior_sd.0 * options.fit.body_wb_prior_sd.0);
         }
     }
     let exposure = 1.0 / (options.fit.exposure_prior_sd * options.fit.exposure_prior_sd);
-    let wb = 1.0 / (options.fit.wb_prior_sd * options.fit.wb_prior_sd);
+    let wb = 1.0 / (options.fit.capture_wb_prior_sd.0 * options.fit.capture_wb_prior_sd.0);
     let (_, clip_sd) = options.fit.clip_prior;
     let locals = objective
         .blocks
@@ -5673,6 +5683,7 @@ fn validate(input: &HierInput) -> Result<()> {
             )));
         }
         let mut seen = BTreeSet::new();
+        let mut nominal_offsets = BTreeMap::new();
         for realization in &body.realizations {
             if realization.id.body != body.id {
                 return Err(FitError::Hierarchy(format!(
@@ -5688,6 +5699,17 @@ fn validate(input: &HierInput) -> Result<()> {
             }
             if realization.images.is_empty() {
                 return Err(FitError::NoImages);
+            }
+            for tag in &realization.images {
+                let image = &tag.image;
+                let previous =
+                    nominal_offsets.insert(image.exposure_mode, image.nominal_mode_offset);
+                if previous.is_some_and(|previous| previous != image.nominal_mode_offset) {
+                    return Err(FitError::Hierarchy(format!(
+                        "body {} has inconsistent nominal offsets for mode {}",
+                        body.id, image.exposure_mode.0
+                    )));
+                }
             }
             if !seen.insert((realization.id.clone(), realization.target.clone())) {
                 return Err(FitError::Hierarchy(format!(
@@ -5745,6 +5767,7 @@ fn fingerprint_for_generation(
                 }
                 image.contributor.hash(&mut hasher);
                 image.exposure_mode.hash(&mut hasher);
+                image.nominal_mode_offset.ev().to_bits().hash(&mut hasher);
                 image.exposure_hint.to_bits().hash(&mut hasher);
                 image.trust_weight.to_bits().hash(&mut hasher);
                 (image.intent == ImageIntent::Recipe).hash(&mut hasher);
@@ -9478,10 +9501,12 @@ mod feasibility_trial_tests {
 
     #[test]
     fn a_one_body_keeps_non_gauge_mode_and_wb_priors() {
-        let options = options();
+        let mut options = options();
+        options.fit.body_wb_prior_sd = crate::BodyWbPriorSd(0.04);
         let mut fixture = fixture_parts(0, 0);
         let image = &mut fixture.input.bodies[0].realizations[0].images[0];
         image.image.exposure_mode = ExposureModeId(1);
+        image.image.nominal_mode_offset = 0.25.try_into().unwrap();
         image.wb_mode = WbModeClass(1);
         fixture.body_states[0].xi = vec![(ExposureModeId(1), 0.5)];
         fixture.body_states[0].omega = vec![(WbModeClass(1), [0.3, -0.2])];
@@ -9544,9 +9569,9 @@ mod feasibility_trial_tests {
         )
         .expect("one-body pass without priors");
         let mode_sd = options.fit.exposure_mode_prior_sd;
-        let wb_sd = options.fit.wb_prior_sd;
+        let wb_sd = options.fit.body_wb_prior_sd.0;
         let prior =
-            0.5 * (0.5 * 0.5 / (mode_sd * mode_sd) + (0.3 * 0.3 + 0.2 * 0.2) / (wb_sd * wb_sd));
+            0.5 * (0.25 * 0.25 / (mode_sd * mode_sd) + (0.3 * 0.3 + 0.2 * 0.2) / (wb_sd * wb_sd));
         assert!(
             (passes[0].cost - without_priors[0].cost - prior).abs() < 1e-6,
             "the exposure-mode and WB-class priors are missing from the cost"

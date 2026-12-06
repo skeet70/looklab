@@ -648,6 +648,16 @@ fn base_image(
     let mut fit = FitImage::new(image.samples.clone(), image.transform);
     fit.capture_id = Some(image.capture_id());
     fit.exposure_mode = image.exposure_mode;
+    if let Some(mode) = pool
+        .resources
+        .schema
+        .epochs
+        .iter()
+        .find(|epoch| epoch.id == pool.realization.epoch.get())
+        .and_then(|epoch| epoch.exposure_modes.get(image.exposure_mode.0 as usize))
+    {
+        fit.nominal_mode_offset = mode.nominal_offset_ev;
+    }
     fit.contributor = ContributorId(
         contributors
             .get(&image.contributor)

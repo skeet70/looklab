@@ -572,7 +572,16 @@ pub(crate) fn filter_spatial(
         }
         match reason {
             Some(reason) => excluded.push(ExcludedImage { index, reason }),
-            None => kept.push(image.clone()),
+            None => {
+                let mut image = image.clone();
+                if let Some(mode) = epoch_schema
+                    .exposure_modes
+                    .get(image.exposure_mode.0 as usize)
+                {
+                    image.nominal_mode_offset = mode.nominal_offset_ev;
+                }
+                kept.push(image);
+            }
         }
     }
     Ok((kept, excluded))
@@ -2053,7 +2062,8 @@ fn nuisance_prior_cost(
     let wb_r = params.theta[range.start + 1];
     let wb_b = params.theta[range.start + 2];
     0.5 * (exposure * exposure / (options.exposure_prior_sd * options.exposure_prior_sd)
-        + (wb_r * wb_r + wb_b * wb_b) / (options.wb_prior_sd * options.wb_prior_sd))
+        + (wb_r * wb_r + wb_b * wb_b)
+            / (options.capture_wb_prior_sd.0 * options.capture_wb_prior_sd.0))
 }
 
 fn condition_nuisances_inner(
@@ -7481,7 +7491,7 @@ fn double(mut matrix: Vec<f64>) -> Vec<f64> {
 fn prior_cost(problem: &Problem, params: &Params, options: &FitOptions) -> f64 {
     let mut cost = 0.0;
     let exposure = 1.0 / (options.exposure_prior_sd * options.exposure_prior_sd);
-    let wb = 1.0 / (options.wb_prior_sd * options.wb_prior_sd);
+    let wb = 1.0 / (options.capture_wb_prior_sd.0 * options.capture_wb_prior_sd.0);
     for (index, image) in problem.images.iter().enumerate() {
         let nuisance = params.image(index);
         let delta = nuisance[0] - image.exposure_hint;
@@ -7491,7 +7501,7 @@ fn prior_cost(problem: &Problem, params: &Params, options: &FitOptions) -> f64 {
     }
     let mode = 1.0 / (options.exposure_mode_prior_sd * options.exposure_mode_prior_sd);
     for index in 0..problem.modes.len() {
-        let offset = params.mode_offset(index);
+        let offset = params.mode_offset(index) - problem.nominal_mode_offsets[index].ev();
         cost += 0.5 * offset * offset * mode;
     }
     let clip = params.clip_k();
@@ -7714,7 +7724,7 @@ fn prior_terms(
     let mut gradient = vec![0.0_f64; n];
     let mut curvature = vec![0.0_f64; n];
     let exposure = 1.0 / (options.exposure_prior_sd * options.exposure_prior_sd);
-    let wb = 1.0 / (options.wb_prior_sd * options.wb_prior_sd);
+    let wb = 1.0 / (options.capture_wb_prior_sd.0 * options.capture_wb_prior_sd.0);
     let mode = 1.0 / (options.exposure_mode_prior_sd * options.exposure_mode_prior_sd);
     let (mean, sd) = options.clip_prior;
     for (local, global) in block.params.iter().enumerate() {
@@ -7728,8 +7738,9 @@ fn prior_terms(
                 gradient[local] = params.theta[*global] * wb;
                 curvature[local] = wb;
             }
-            Role::Mode(_) => {
-                gradient[local] = params.theta[*global] * mode;
+            Role::Mode(index) => {
+                gradient[local] =
+                    (params.theta[*global] - problem.nominal_mode_offsets[index].ev()) * mode;
                 curvature[local] = mode;
             }
             Role::Clip => {
@@ -14882,8 +14893,8 @@ mod held_nuisance_tests {
                 nuisance.exposure
             );
             assert!(
-                nuisance.wb_log_r.abs() <= options.wb_prior_sd
-                    && nuisance.wb_log_b.abs() <= options.wb_prior_sd,
+                nuisance.wb_log_r.abs() <= options.capture_wb_prior_sd.0
+                    && nuisance.wb_log_b.abs() <= options.capture_wb_prior_sd.0,
                 "WB {} {} outside one prior sigma",
                 nuisance.wb_log_r,
                 nuisance.wb_log_b

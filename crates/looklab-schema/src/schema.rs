@@ -159,10 +159,42 @@ pub struct Makernote {
     pub value: MakernoteValue,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct NominalExposureOffset(f64);
+
+impl Eq for NominalExposureOffset {}
+
+impl NominalExposureOffset {
+    pub fn ev(self) -> f64 {
+        self.0
+    }
+}
+
+impl TryFrom<f64> for NominalExposureOffset {
+    type Error = &'static str;
+
+    fn try_from(ev: f64) -> Result<Self, Self::Error> {
+        if ev.is_finite() {
+            Ok(Self(ev))
+        } else {
+            Err("nominal exposure offset must be finite")
+        }
+    }
+}
+
+impl From<NominalExposureOffset> for f64 {
+    fn from(offset: NominalExposureOffset) -> Self {
+        offset.ev()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExposureMode {
     pub key: ExposureModeKey,
+    #[serde(default)]
+    pub nominal_offset_ev: NominalExposureOffset,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -782,8 +814,20 @@ fn apply_change(
 }
 
 fn validate_schema(raw: &RawSchema, errors: &mut Vec<ValidationError>) {
+    let mut nominal_offsets = BTreeMap::new();
     for (index, epoch) in raw.epochs.iter().enumerate() {
         validate_epoch(epoch, &format!("epochs[{index}]"), errors);
+        for (mode_index, mode) in epoch.exposure_modes.iter().enumerate() {
+            let previous = nominal_offsets.insert(&mode.key, mode.nominal_offset_ev);
+            if previous.is_some_and(|previous| previous != mode.nominal_offset_ev) {
+                errors.push(ValidationError::new(
+                    format!("epochs[{index}].exposure_modes[{mode_index}].nominal_offset_ev"),
+                    ErrorKind::InvalidValue {
+                        expected: "the same nominal offset for this exposure mode in all epochs",
+                    },
+                ));
+            }
+        }
     }
     validate_firmware(&raw.epochs, errors);
 }

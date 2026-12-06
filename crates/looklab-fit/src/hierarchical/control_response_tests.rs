@@ -4,12 +4,17 @@
 use super::*;
 use crate::synth::{ControlSynthConfig, ControlledDataset, SynthConfig, controlled_dataset_with};
 use looklab_body::BodyPrior;
+#[cfg(feature = "long-tests")]
 use looklab_model::basis::ToneBasis;
-use looklab_model::realization::{ControlValue, LayerKind, Settings, TONE_ANCHORED};
+use looklab_model::realization::{ControlValue, Settings};
+#[cfg(feature = "long-tests")]
+use looklab_model::realization::{LayerKind, TONE_ANCHORED};
 use looklab_schema::{ControlKey, ControlSchema, SimKey, TargetVersion};
 
 const SEED: u64 = 0x0c0f_7e57;
+#[cfg(feature = "long-tests")]
 const IMAGES: usize = 4;
+#[cfg(feature = "long-tests")]
 const SAMPLES: usize = 80;
 
 fn schema() -> ControlSchema {
@@ -75,6 +80,7 @@ fn options() -> HierOptions {
     }
 }
 
+#[cfg(feature = "long-tests")]
 fn dataset(
     schema: &ControlSchema,
     truth: ControlResponseModel,
@@ -83,6 +89,7 @@ fn dataset(
     dataset_with_samples(schema, truth, settings, SAMPLES, None)
 }
 
+#[cfg(feature = "long-tests")]
 fn dataset_with_samples(
     schema: &ControlSchema,
     truth: ControlResponseModel,
@@ -165,6 +172,7 @@ fn input(schema: &ControlSchema, data: &ControlledDataset) -> HierInput {
     }
 }
 
+#[cfg(feature = "long-tests")]
 fn fitted_model(fit: &HierarchicalFit) -> &ControlResponseModel {
     fit.realizations[0]
         .model
@@ -172,6 +180,7 @@ fn fitted_model(fit: &HierarchicalFit) -> &ControlResponseModel {
         .expect("the realization carries a control response")
 }
 
+#[cfg(feature = "long-tests")]
 fn stored_values(model: &ControlResponseModel) -> Vec<(ControlKey, ControlValue)> {
     let mut out: Vec<(ControlKey, ControlValue)> = Vec::new();
     for control in &model.controls {
@@ -193,6 +202,7 @@ fn stored_values(model: &ControlResponseModel) -> Vec<(ControlKey, ControlValue)
     out
 }
 
+#[cfg(feature = "long-tests")]
 #[test]
 fn recipe_only_response_does_not_move_native_look_with_stated_ec() {
     let schema = schema();
@@ -247,6 +257,7 @@ fn recipe_only_response_does_not_move_native_look_with_stated_ec() {
     );
 }
 
+#[cfg(feature = "long-tests")]
 #[test]
 fn a_realization_at_one_non_default_value_certifies_and_is_unsupported_at_reference() {
     let schema = schema();
@@ -288,8 +299,10 @@ fn a_realization_at_one_non_default_value_certifies_and_is_unsupported_at_refere
     assert_eq!(model.support.unsupported_at_reference(), vec![key("color")]);
 }
 
+#[cfg(feature = "long-tests")]
 const DR200_EV: f64 = 0.6;
 
+#[cfg(feature = "long-tests")]
 fn dynamic_range_data(dr100_images: usize) -> (ControlSchema, ControlledDataset) {
     let schema = schema();
     let zero = zero_model(&schema);
@@ -323,6 +336,7 @@ fn dynamic_range_data(dr100_images: usize) -> (ControlSchema, ControlledDataset)
     (schema, data)
 }
 
+#[cfg(feature = "long-tests")]
 fn fit_dynamic_range(dr100_images: usize) -> (HierarchicalFit, ControlledDataset) {
     let (schema, data) = dynamic_range_data(dr100_images);
     let zero = zero_model(&schema);
@@ -362,6 +376,7 @@ fn fit_dynamic_range(dr100_images: usize) -> (HierarchicalFit, ControlledDataset
     (fit, data)
 }
 
+#[cfg(feature = "long-tests")]
 #[test]
 fn an_exposure_mode_control_without_default_images_is_prior_decided_at_reference() {
     let (fit, _) = fit_dynamic_range(0);
@@ -374,6 +389,7 @@ fn an_exposure_mode_control_without_default_images_is_prior_decided_at_reference
 }
 
 /// The family owns the common exposure origin and the free mode owns its nuisance mean.
+#[cfg(feature = "long-tests")]
 #[test]
 fn calibration_release_owns_family_and_free_mode_exposure_origins() {
     let (schema, data) = dynamic_range_data(2);
@@ -418,6 +434,103 @@ fn calibration_release_owns_family_and_free_mode_exposure_origins() {
     );
 }
 
+#[test]
+fn nominal_dr200_prior_recovers_the_offset_on_sparse_captures() {
+    let schema = schema();
+    let zero = zero_model(&schema);
+    let dr100 = zero
+        .controls
+        .iter()
+        .find(|control| control.key == key("dynamic_range"))
+        .unwrap()
+        .default
+        .clone();
+    let dr200 = value_of(&zero, "dynamic_range", "dr200");
+    let mut truth = zero.clone();
+    for mode in &mut truth.exposure.modes {
+        if mode.value == dr200 {
+            mode.ev = 1.0;
+        }
+    }
+    let mut settings = vec![settings_at(&zero, "dynamic_range", dr100); 2];
+    settings.push(settings_at(&zero, "dynamic_range", dr200));
+    let mut data = controlled_dataset_with(
+        &ControlSynthConfig {
+            base: SynthConfig {
+                seed: SEED,
+                samples_per_image: 40,
+                noise_ucs: 0.2,
+                exposure_sd: 0.0,
+                hint_sd: 0.0,
+                wb_sd: 0.0,
+                ..SynthConfig::default()
+            },
+            schema: schema.clone(),
+            epoch: 1,
+            base_sim: sim(),
+            groups: vec![None; settings.len()],
+            settings,
+            response_scale: 0.0,
+            truth_seed: SEED,
+        },
+        truth,
+    );
+    let mode = data.images.last().unwrap().exposure_mode;
+    let mut options = options();
+    options.fit.n_eff = 2.0;
+    let estimate = |data: &ControlledDataset| {
+        let native = fit_native(
+            &input(&schema, data),
+            &options,
+            None,
+            scoped::NativeMode::Calibration,
+        )
+        .expect("native calibration");
+        assert!(
+            native.post.joint_converged,
+            "{:?}",
+            native.post.joint_reports
+        );
+        native.post.body_states[0].xi(mode)
+    };
+    let nominal_centred = estimate(&data);
+    for image in &mut data.images {
+        image.nominal_mode_offset = Default::default();
+    }
+    let zero_centred = estimate(&data);
+    assert!(
+        (nominal_centred - 1.0).abs() < 0.03 && nominal_centred - zero_centred > 0.02,
+        "nominal {nominal_centred}, zero {zero_centred}"
+    );
+}
+
+#[test]
+fn equal_body_and_capture_wb_scales_preserve_the_hierarchical_fit() {
+    let input = crate::synth::multi_body(&crate::synth::MultiBodyConfig {
+        bodies: 1,
+        images_per_body: 2,
+        samples_per_image: 12,
+        look_families: 1,
+        exposure_modes: 1,
+        wb_modes: 2,
+        ..crate::synth::MultiBodyConfig::default()
+    })
+    .body_data();
+    let mut options = options();
+    options.fit.max_sweeps = 1;
+    options.outer_iterations = 1;
+    options.body_iterations = 1;
+    let default_fit = fit_hierarchical(&input, &options).unwrap();
+    options.fit.capture_wb_prior_sd = crate::CaptureWbPriorSd(0.02);
+    options.fit.body_wb_prior_sd = crate::BodyWbPriorSd(0.02);
+    let equal_scale_fit = fit_hierarchical(&input, &options).unwrap();
+    assert_eq!(
+        postcard::to_allocvec(&default_fit.state).unwrap(),
+        postcard::to_allocvec(&equal_scale_fit.state).unwrap(),
+    );
+}
+
+#[cfg(feature = "long-tests")]
 #[test]
 fn a_resumed_fit_reaches_the_uninterrupted_estimate() {
     let schema = schema();
@@ -493,6 +606,7 @@ fn a_resumed_fit_reaches_the_uninterrupted_estimate() {
     );
 }
 
+#[cfg(feature = "long-tests")]
 #[test]
 fn a_member_recovers_the_roughness_penalized_component_at_its_own_pin() {
     let schema = schema();
@@ -655,11 +769,11 @@ fn a_member_recovers_the_roughness_penalized_component_at_its_own_pin() {
         );
         distance += squared(
             joint.wb_log_r - conditional.wb_log_r,
-            options.fit.wb_prior_sd,
+            options.fit.capture_wb_prior_sd.0,
         );
         distance += squared(
             joint.wb_log_b - conditional.wb_log_b,
-            options.fit.wb_prior_sd,
+            options.fit.capture_wb_prior_sd.0,
         );
     }
     assert!(

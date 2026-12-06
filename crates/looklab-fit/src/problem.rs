@@ -153,7 +153,7 @@ fn eligible(transform: Mat3, rgb: [f64; 3], hint: f64, options: &FitOptions) -> 
             (hint + exposure * options.exposure_prior_sd).clamp(-8.0, 8.0),
         );
         for gain_shift in [-ELIGIBILITY_SIGMAS, ELIGIBILITY_SIGMAS] {
-            let gain = libm::exp(gain_shift * options.wb_prior_sd);
+            let gain = libm::exp(gain_shift * options.capture_wb_prior_sd.0);
             let cam = [rgb[0] * gain * scale, rgb[1] * scale, rgb[2] * gain * scale];
             let scene = transform.mul_vec(cam);
             let margin = looklab_model::look::domain_margin(&looklab_model::LookInput::new(
@@ -234,6 +234,7 @@ pub(crate) struct ProblemDefinition {
     pub layout: Layout,
     pub images: Vec<ImageEntry>,
     pub modes: Vec<ExposureModeId>,
+    pub nominal_mode_offsets: Vec<looklab_schema::NominalExposureOffset>,
     pub contributors: Vec<ContributorId>,
     pub samples: Vec<Sample>,
     pub hessian: Vec<u32>,
@@ -1350,20 +1351,30 @@ impl Problem {
         let row_clip = per_row_clip.then(|| rows.iter().map(|row| row.clip_k).collect());
         let firmware: Vec<[f64; 2]> = rows.iter().map(|row| row.firmware).collect();
         let default_mode = ExposureModeId(0);
-        let mut modes: Vec<ExposureModeId> = Vec::new();
+        let mut mode_list = Vec::new();
+        let mut nominal_mode_offsets = Vec::new();
         let mut contributors: Vec<ContributorId> = Vec::new();
         for image in images {
-            if !modes.contains(&image.exposure_mode) {
-                modes.push(image.exposure_mode);
+            if image.exposure_mode != default_mode {
+                if let Some(index) = mode_list
+                    .iter()
+                    .position(|mode| *mode == image.exposure_mode)
+                {
+                    if nominal_mode_offsets[index] != image.nominal_mode_offset {
+                        return Err(FitError::Schema(format!(
+                            "inconsistent nominal offsets for exposure mode {}",
+                            image.exposure_mode.0
+                        )));
+                    }
+                } else {
+                    mode_list.push(image.exposure_mode);
+                    nominal_mode_offsets.push(image.nominal_mode_offset);
+                }
             }
             if !contributors.contains(&image.contributor) {
                 contributors.push(image.contributor);
             }
         }
-        let mode_list: Vec<ExposureModeId> = modes
-            .into_iter()
-            .filter(|mode| *mode != default_mode)
-            .collect();
         let mut entries = Vec::with_capacity(images.len());
         let mut samples = Vec::new();
         let mut excluded_samples = 0usize;
@@ -1524,6 +1535,7 @@ impl Problem {
                 layout,
                 images: entries,
                 modes: mode_list,
+                nominal_mode_offsets,
                 contributors,
                 samples,
                 hessian,

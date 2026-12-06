@@ -39,7 +39,8 @@ fn fit_options() -> FitOptions {
         sweep_budget: 2_000_000.0,
         exposure_prior_sd: 0.04,
         exposure_mode_prior_sd: 0.2,
-        wb_prior_sd: 0.008,
+        capture_wb_prior_sd: looklab_fit::CaptureWbPriorSd(0.008),
+        body_wb_prior_sd: looklab_fit::BodyWbPriorSd(0.008),
         ..FitOptions::default()
     }
 }
@@ -475,7 +476,8 @@ fn coverage_options() -> HierOptions {
             sweep_budget: 400_000.0,
             exposure_prior_sd: 0.04,
             exposure_mode_prior_sd: 0.2,
-            wb_prior_sd: 0.008,
+            capture_wb_prior_sd: looklab_fit::CaptureWbPriorSd(0.008),
+            body_wb_prior_sd: looklab_fit::BodyWbPriorSd(0.008),
             ..FitOptions::default()
         },
         outer_iterations: 2,

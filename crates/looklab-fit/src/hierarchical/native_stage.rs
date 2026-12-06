@@ -188,7 +188,7 @@ pub(super) fn digest_with_gauges(
     gauges: Result<&[ComponentGauge], &FitError>,
 ) -> NativeStageDigest {
     let mut digest = Sha256::new();
-    digest.update(b"looklab/native-stage\x06");
+    digest.update(b"looklab/native-stage\x07");
     let fit = FitOptions {
         recipe_sweeps: 0,
         ..options.fit
@@ -296,6 +296,7 @@ pub(super) fn digest_with_gauges(
                         weights(image, image.stage_weights.body(FitStage::Native)),
                         weights(image, image.stage_weights.look()),
                         image.exposure_mode,
+                        image.nominal_mode_offset,
                         image.contributor,
                         image.capture_id,
                         &image.settings,

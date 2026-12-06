@@ -52,8 +52,11 @@ epochs:
       grain_size: true
     exposure_modes:
       - key: dr100
+        nominal_offset_ev: 0
       - key: dr200
+        nominal_offset_ev: 1
       - key: dr400
+        nominal_offset_ev: 2
     controls:
       - key: dynamic_range
         type: enum

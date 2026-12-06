@@ -41,7 +41,8 @@ fn native_endpoint_preserves_rendering_and_rejects_unbound_or_incomplete_states(
             sweep_budget: 128.0,
             exposure_prior_sd: 0.04,
             exposure_mode_prior_sd: 0.2,
-            wb_prior_sd: 0.008,
+            capture_wb_prior_sd: looklab_fit::CaptureWbPriorSd(0.008),
+            body_wb_prior_sd: looklab_fit::BodyWbPriorSd(0.008),
             ..FitOptions::default()
         },
         outer_iterations: 1,

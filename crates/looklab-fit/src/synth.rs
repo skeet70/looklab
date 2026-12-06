@@ -616,6 +616,12 @@ pub fn controlled_dataset_with(
     let mut rng = ChaCha12Rng::seed_from_u64(config.truth_seed ^ 0x5a_11_ed_00_00_00_00_01);
     let mut images = Vec::with_capacity(n);
     let mut exposures = Vec::with_capacity(n);
+    let epoch = config
+        .schema
+        .epochs
+        .iter()
+        .find(|epoch| epoch.id == config.epoch)
+        .unwrap();
     for (index, scene) in scenes.iter().enumerate() {
         let settings = &config.settings[index];
         let realization = looklab_model::realization::realize(
@@ -676,6 +682,9 @@ pub fn controlled_dataset_with(
         let mut image = FitImage::new(samples, scene.transform);
         image.exposure_hint = scene.nuisance.hint;
         image.exposure_mode = mode;
+        if let Some(mode) = epoch.exposure_modes.get(mode.0 as usize) {
+            image.nominal_mode_offset = mode.nominal_offset_ev;
+        }
         image.settings = settings.clone();
         images.push(image);
     }

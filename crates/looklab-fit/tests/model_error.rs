@@ -1314,7 +1314,8 @@ fn held_nuisance_offsets_do_not_become_model_error() {
     }
     let tolerant = FitOptions {
         exposure_prior_sd: 0.5,
-        wb_prior_sd: 0.08,
+        capture_wb_prior_sd: looklab_fit::CaptureWbPriorSd(0.08),
+        body_wb_prior_sd: looklab_fit::BodyWbPriorSd(0.08),
         ..options(27)
     };
     let base = peak_variance(&model_error(&base_images, &base_groups, &tolerant));

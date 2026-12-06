@@ -71,13 +71,14 @@ pub use model_error::{
 pub use predict::post_clip;
 pub use trust_region::TrustRadius;
 pub use types::{
-    CalibrationPinError, CaptureId, CaptureNuisance, CertificateOrigin, CertificateTermination,
-    CertificateWork, ContributorId, ControlResponseFit, Density, Diagnostics, ExcludeReason,
-    ExcludedImage, ExposureModeId, ExposureOffset, FinalStageState, FitError, FitImage, FitOptions,
-    FitResult, FitStage, FitState, FitStateGeneration, HoldoutGroupId, ImageFitStats, ImageIntent,
-    ImageNuisances, ImageScores, ImageWeights, Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES,
-    PlateauHistory, PlateauObjective, PreviousSupport, ProbeEstimate, ProbeUncertainty,
-    Realization, Result, SampleEvaluations, StageImageWeights, StageLambdas, StationarityBounds,
+    BodyWbPriorSd, CalibrationPinError, CaptureId, CaptureNuisance, CaptureWbPriorSd,
+    CertificateOrigin, CertificateTermination, CertificateWork, ContributorId, ControlResponseFit,
+    Density, Diagnostics, ExcludeReason, ExcludedImage, ExposureModeId, ExposureOffset,
+    FinalStageState, FitError, FitImage, FitOptions, FitResult, FitStage, FitState,
+    FitStateGeneration, HoldoutGroupId, ImageFitStats, ImageIntent, ImageNuisances, ImageScores,
+    ImageWeights, Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES, PlateauHistory,
+    PlateauObjective, PreviousSupport, ProbeEstimate, ProbeUncertainty, Realization, Result,
+    SampleEvaluations, StageImageWeights, StageLambdas, StationarityBounds,
     StationarityCertificate, StationarityReport, Verdict, WarmStartBlock,
 };
 pub use uncertainty::small_cluster_factor;
