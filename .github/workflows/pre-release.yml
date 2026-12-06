@@ -123,7 +123,7 @@ jobs:
       - name: Long fit recovery contracts, core
         run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --test controlled --test fit --test hierarchical --test sample_trust --test uncertainty_study -E '(binary(controlled) & not (test(capped_hessian_rows_converge_on_a_noisy_fit) | test(non_default_images_reduce_theta_uncertainty))) | binary(fit) | binary(hierarchical) | binary(sample_trust) | binary(uncertainty_study)' --no-fail-fast --ignore-default-filter
       - name: Component and conditional objective agreement
-        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(a_member_recovers_the_roughness_penalized_component_at_its_own_pin) | test(joint_sandwich_matches_replicate_spread)' --ignore-default-filter
+        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(a_member_recovers_the_roughness_penalized_component_at_its_own_pin) | test(joint_sandwich_matches_replicate_spread) | test(component_and_scalar_sandwich_agree_at_shared_endpoint)' --ignore-default-filter
       - uses: ./.github/actions/cache
         if: ${{ !cancelled() }}
         with:

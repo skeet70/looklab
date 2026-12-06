@@ -7062,6 +7062,47 @@ fn joint_uncertainty_penalty(
     penalty
 }
 
+#[cfg(all(test, feature = "long-tests"))]
+pub(crate) fn probe_uncertainty_at_shared_endpoint(
+    problem: &Problem,
+    params: &Params,
+    residual_free: &[bool],
+    lambdas: &StageLambdas,
+    options: &FitOptions,
+) -> Result<ProbeUncertainty> {
+    let active = ActiveColumns {
+        mode: false,
+        response: false,
+        ..ActiveColumns::ALL
+    };
+    let mask = ResidualMask {
+        free: residual_free.to_vec(),
+    };
+    let mut blocks = [make_joint_uncertainty_block(
+        &problem.layout,
+        active,
+        Some(std::borrow::Cow::Owned(mask)),
+    )];
+    let pass = joint_uncertainty_pass(problem, params, active, &mut blocks)?;
+    let penalty = joint_uncertainty_penalty(problem, lambdas, &blocks[0], false);
+    let density = density::build(problem, params, options.density_floor);
+    uncertainty::probe_uncertainty(
+        problem,
+        params,
+        &params.look(),
+        &mut blocks[0],
+        &penalty,
+        1.0,
+        lambdas,
+        &pass.per_image_gradient,
+        &density,
+        options,
+        None,
+        None,
+        None,
+    )
+}
+
 /// Block-diagonal penalty over the joint block, with each section's λ folded in.
 fn combined_look_penalty(
     problem: &Problem,

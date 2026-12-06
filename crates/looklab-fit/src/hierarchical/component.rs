@@ -3478,6 +3478,121 @@ mod tests {
     use super::*;
     use crate::synth::{MultiBodyConfig, multi_body};
 
+    #[cfg(feature = "long-tests")]
+    #[test]
+    fn component_and_scalar_sandwich_agree_at_shared_endpoint() {
+        let data = multi_body(&MultiBodyConfig {
+            bodies: 1,
+            look_families: 1,
+            images_per_body: 3,
+            samples_per_image: 40,
+            exposure_modes: 1,
+            wb_modes: 1,
+            delta_sd: 0.0,
+            exposure_sd: 0.0,
+            wb_sd: 0.0,
+            hint_sd: 0.0,
+            ..MultiBodyConfig::default()
+        });
+        let input = data.body_data();
+        let options = HierOptions {
+            body_pin: super::super::BodyPin::Native(Vec::new()),
+            ..HierOptions::default()
+        };
+        let state_indices = super::super::state_indices(&input.bodies);
+        let body_states = [BodyState::initial(&input.bodies[0])];
+        let realization_states = [RealizationState::initial(
+            &input.bodies[0].realizations[0],
+            data.clip_k,
+        )];
+        let groups = super::super::components(&input.bodies, &options.fit);
+        let bindings = super::super::gauge_bindings(&input.bodies, &groups, &[], &[], &options.fit)
+            .expect("component gauge");
+        let gauges = vec![bindings[0].gauge.clone()];
+        let designated = super::super::designated_bodies(&input.bodies, &gauges);
+        let contributors = super::super::contributors_of(&input.bodies);
+        let sigma = super::super::initial_sigma(&contributors);
+        let id = input.families[0].target.family.clone();
+        let layout = Layout::with_response(0, 0, contributors.len(), 0);
+        let family_theta = std::collections::BTreeMap::from([(
+            id.clone(),
+            fit::look_theta(&layout, data.truth(&id).expect("truth")),
+        )]);
+        let lambdas = options.fit.initial_lambdas;
+        let family_lambdas = std::collections::BTreeMap::from([(id.clone(), lambdas)]);
+        let component = ComponentProblem::build(
+            &input,
+            &[0],
+            &state_indices,
+            &body_states,
+            &realization_states,
+            &family_theta,
+            &family_lambdas,
+            &std::collections::BTreeMap::new(),
+            &gauges[0],
+            &designated,
+            &sigma,
+            &contributors,
+            &options,
+            ResidualFrame::InputSupport,
+        )
+        .expect("component");
+        let linear = component.linearize().expect("joint linearization");
+        let inverse = component
+            .uncertainty_inverse(&linear)
+            .expect("joint inverse");
+        let moments = component
+            .probe_moments(&linear, &inverse, &designated, true)
+            .expect("component moments");
+        let family = &component.families[0];
+        let block = &component.realizations[0];
+        let problem = &block.problem;
+        let mut params =
+            crate::layout::Params::initial(problem.layout.clone(), problem.contributors.len());
+        for (position, &coordinate) in family.look_coords.iter().enumerate() {
+            params.theta[coordinate] = component.theta[family.start + position];
+        }
+        for (i, slots) in block.image.iter().enumerate() {
+            params.theta[problem.layout.image(i)]
+                .copy_from_slice(&slots.map(|slot| component.theta[slot]));
+        }
+        for (i, id) in problem.contributors.iter().enumerate() {
+            let slot = contributors
+                .iter()
+                .position(|candidate| candidate == id)
+                .expect("contributor");
+            params.theta[problem.layout.sigma_of(i)] = sigma[slot];
+        }
+        params.theta[problem.layout.clip] = component.theta[block.clip];
+        let scalar = fit::probe_uncertainty_at_shared_endpoint(
+            problem,
+            &params,
+            &family.residual_free,
+            &lambdas,
+            &options.fit,
+        )
+        .expect("scalar moments");
+        for (index, (actual, expected)) in moments[&id].iter().zip(&scalar.probes).enumerate() {
+            for a in 0..3 {
+                if actual.masked[a] {
+                    continue;
+                }
+                for b in 0..3 {
+                    if actual.masked[b] {
+                        continue;
+                    }
+                    let expected = expected.covariance[a][b];
+                    assert!(
+                        (actual.covariance[a][b] - expected).abs()
+                            <= 1e-5 * expected.abs().max(1.0),
+                        "probe {index} ({a},{b}): component {}, scalar {expected}",
+                        actual.covariance[a][b]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn connected_capture_origins_remove_exposure_and_wb_null_directions() {
         let captures: Vec<_> = (0..5)
