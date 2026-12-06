@@ -6824,7 +6824,9 @@ pub async fn insert_bundle_revision(
                 for (cell, entry) in cells {
                     match entry.evidence {
                         looklab_schema::WeightEvidence::OwnReport(id) => {
-                            if !reports.contains_key(&(*encoding, id)) {
+                            if let std::collections::btree_map::Entry::Vacant(cached) =
+                                reports.entry((*encoding, id))
+                            {
                                 let Some(stored) = report(conn, &id).await? else {
                                     return Err(StoreError::InvalidInput(
                                         "bundle weight basis names an unknown report".to_owned(),
@@ -6842,7 +6844,7 @@ pub async fn insert_bundle_revision(
                                             .to_owned(),
                                     ));
                                 }
-                                reports.insert((*encoding, id), stored.report.native_discrepancy);
+                                cached.insert(stored.report.native_discrepancy);
                             }
                             if !reports[&(*encoding, id)].0.iter().any(|discrepancy| {
                                 &discrepancy.cell == cell
