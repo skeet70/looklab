@@ -407,6 +407,7 @@ async fn inputs_for_bundle(
             realization_params: Some(realization_bytes),
             wb_mode: wb_mode.clone(),
             firmware: firmware.clone(),
+            weights: sim.weights.clone(),
         });
         if let Some(controls_report) = controls_report {
             controls.push(controls_report);
@@ -918,6 +919,7 @@ async fn scoped_inputs_from_permalink(
             params: Some(body_params.clone()),
             realization_params,
             wb_mode: selection.wb_mode.clone(),
+            weights: sim.weights.clone(),
             firmware: selection.firmware.clone(),
         });
         if let Some(controls_report) = controls_report {
@@ -1067,6 +1069,7 @@ async fn legacy_inputs_for_camera(
             realization_params: None,
             wb_mode: None,
             firmware: None,
+            weights: None,
         });
     }
     let destination = destination_scope(SelectionScope::Unassessed, &bundle.excluded);
@@ -1237,6 +1240,7 @@ async fn legacy_inputs_from_permalink(
             realization_params: None,
             wb_mode: None,
             firmware: None,
+            weights: None,
         });
     }
     let destination = destination_scope(SelectionScope::Unassessed, &bundle.excluded);

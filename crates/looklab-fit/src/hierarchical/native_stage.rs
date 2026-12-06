@@ -19,7 +19,7 @@ use crate::{
     types::{FitImage, FitStage, ImageWeights},
 };
 
-const FORMAT_VERSION: u8 = 4;
+const FORMAT_VERSION: u8 = 5;
 
 /// Bitwise identity of the input to the native stages of a component fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -199,6 +199,12 @@ pub(super) fn digest_with_gauges(
         .flat_map(|body| &body.realizations)
         .flat_map(|realization| &realization.images)
         .filter(|tag| tag.image.intent == ImageIntent::Native)
+        .chain(
+            options
+                .reserved_holdouts
+                .iter()
+                .flat_map(|reserved| &reserved.images),
+        )
         .filter_map(|tag| tag.image.capture_id)
         .collect();
     let mut capture_pins: Vec<_> = options
@@ -284,39 +290,67 @@ pub(super) fn digest_with_gauges(
                 hash(&mut digest, &(realization.images.len(), &native));
             }
             for index in native {
-                let tag = &realization.images[index];
-                let image = &tag.image;
-                hash(
-                    &mut digest,
-                    &(
-                        &tag.firmware,
-                        tag.wb_mode,
-                        image.transform,
-                        image.exposure_hint,
-                        weights(image, image.stage_weights.body(FitStage::Native)),
-                        weights(image, image.stage_weights.look()),
-                        image.exposure_mode,
-                        image.nominal_mode_offset,
-                        image.contributor,
-                        image.capture_id,
-                        &image.settings,
-                        &image.setting_source,
-                        image.samples.header(),
-                        image.samples.in_rgb(),
-                        image.samples.out_rgb(),
-                        image.samples.density_w(),
-                    ),
-                );
-                for flag in image.samples.flags() {
-                    digest.update([flag.bits()]);
-                }
+                hash_native_image(&mut digest, &realization.images[index]);
             }
         }
     }
+    hash_reserved(&mut digest, &options.reserved_holdouts);
     if options.resume.is_some() {
         hash(&mut digest, &contributors_of(&input.bodies));
     }
     NativeStageDigest(digest.finalize().into())
+}
+
+pub(super) fn reserved_digest(reserved: &[super::ReservedRealization]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    hash_reserved(&mut digest, reserved);
+    digest.finalize().into()
+}
+
+fn hash_reserved(digest: &mut Sha256, reserved: &[super::ReservedRealization]) {
+    hash(digest, &reserved.len());
+    for realization in reserved {
+        hash(
+            digest,
+            &(
+                &realization.realization,
+                &realization.units,
+                realization.images.len(),
+            ),
+        );
+        for tag in &realization.images {
+            hash_native_image(digest, tag);
+        }
+    }
+}
+
+fn hash_native_image(digest: &mut Sha256, tag: &super::HierImage) {
+    let image = &tag.image;
+    hash(
+        digest,
+        &(
+            &tag.firmware,
+            tag.wb_mode,
+            image.transform,
+            image.exposure_hint,
+            weights(image, image.stage_weights.body(FitStage::Native)),
+            weights(image, image.stage_weights.look()),
+            image.exposure_mode,
+            image.nominal_mode_offset,
+            image.contributor,
+            image.capture_id,
+            image.holdout_group,
+            &image.settings,
+            &image.setting_source,
+            image.samples.header(),
+            image.samples.in_rgb(),
+            image.samples.out_rgb(),
+            image.samples.density_w(),
+        ),
+    );
+    for flag in image.samples.flags() {
+        digest.update([flag.bits()]);
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -325,6 +359,8 @@ pub(super) struct FamilyPublication {
     pub density: Density,
     pub output_space: RgbSpace,
     pub held_out: HeldOutEvidence,
+    #[serde(default)]
+    pub holdout_measurements: super::HoldoutMeasurements,
 }
 
 #[derive(Serialize, Deserialize)]

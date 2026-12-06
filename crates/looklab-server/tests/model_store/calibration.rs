@@ -558,6 +558,7 @@ async fn bundle(
             realization_params_version: 1,
             body_params: Some(hash(6)),
             realization_params: None,
+            weights: None,
         }],
         excluded: vec![],
         manifest_hash: MatchBundleRevisionId::from_digest([0; 32]),

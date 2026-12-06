@@ -184,7 +184,7 @@ fn bound_transport(
     bound_discrepancy(transported, moment_add(prior, unit_moment))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelErrorField {
     /// Post-clip UCS second moment of the mean Look response, per encoding and cell.
     pub post: Vec<[[f64; 3]; 3]>,
@@ -221,6 +221,41 @@ impl ModelErrorField {
     pub fn radial(&self, input: &LookInput, space: RgbSpace) -> f64 {
         moment_trace(self.post[post_index(input, space)])
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedHoldout {
+    NoReservedUnit,
+    NoUsableCapture,
+    OneHeldOutCapture,
+    NoRepeatedCell,
+    NoOtherBody,
+    ConditionalRefitFailed,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BodyHoldoutEvidence {
+    pub body: looklab_schema::BodyId,
+    pub reserved_units: usize,
+    pub captures: usize,
+    pub supported_cells: usize,
+    pub single_capture_cells: usize,
+    pub singleton_points: Vec<SingletonHoldoutPoint>,
+    pub unsupported: Option<UnsupportedHoldout>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SingletonHoldoutPoint {
+    /// Index into the encoding-specific field.
+    pub post_index: usize,
+    pub residual_mean: [f64; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HoldoutDiscrepancy {
+    pub field: ModelErrorField,
+    pub bodies: Vec<BodyHoldoutEvidence>,
 }
 
 fn encoding_index(space: RgbSpace) -> usize {
@@ -433,11 +468,11 @@ fn compare_images(left: &FitImage, right: &FitImage) -> core::cmp::Ordering {
         })
 }
 
-fn fold_images(
+fn fold_images<'a>(
     images: &[FitImage],
     indices: &[usize],
-    clips: Option<&[f64]>,
-) -> (Vec<FitImage>, Option<Vec<f64>>) {
+    rows: Option<&[crate::problem::RowModel<'a>]>,
+) -> (Vec<FitImage>, Option<Vec<crate::problem::RowModel<'a>>>) {
     let selected: Vec<_> = indices.iter().map(|&index| images[index].clone()).collect();
     let mut kept: Vec<usize> = Vec::new();
     for mut unit in image_units(&selected, |image| image.samples.header().rerender_group) {
@@ -448,8 +483,11 @@ fn fold_images(
             if group.is_some()
                 && kept.iter().any(|&other| {
                     let other_image = &selected[other];
-                    clips.is_none_or(|clips| clips[indices[index]] == clips[indices[other]])
-                        && other_image.samples.header().rerender_group == group
+                    rows.is_none_or(|rows| {
+                        let a = rows[indices[index]];
+                        let b = rows[indices[other]];
+                        a.clip_k == b.clip_k && a.group == b.group && a.firmware == b.firmware
+                    }) && other_image.samples.header().rerender_group == group
                         && equivalent_images(image, other_image)
                 })
             {
@@ -458,28 +496,12 @@ fn fold_images(
             kept.push(index);
         }
     }
-    let selected_clips =
-        clips.map(|clips| kept.iter().map(|&index| clips[indices[index]]).collect());
+    let selected_rows = rows.map(|rows| kept.iter().map(|&index| rows[indices[index]]).collect());
     let selected = kept
         .into_iter()
         .map(|index| selected[index].clone())
         .collect();
-    (selected, selected_clips)
-}
-
-fn clip_rows<'a>(images: &[FitImage], clips: &[f64]) -> Vec<crate::problem::RowModel<'a>> {
-    images
-        .iter()
-        .zip(clips)
-        .map(|(image, &clip_k)| crate::problem::RowModel {
-            group: 0,
-            model: None,
-            clip_k,
-            firmware: [0.0; 2],
-            eligible_transform: image.transform,
-            eligible_hint: image.exposure_hint,
-        })
-        .collect()
+    (selected, selected_rows)
 }
 
 #[derive(Clone, Copy)]
@@ -708,6 +730,199 @@ fn model_error_diag() -> bool {
     std::env::var_os("LOOKLAB_MODEL_ERROR_DIAG").is_some()
 }
 
+fn cohort_cell_estimate(bodies: &[BodyRegion]) -> CellClass {
+    let mut moment = zero_moment();
+    let mut supported = 0;
+    for body in bodies {
+        if let Some(covariance) = body.mean_covariance {
+            let t = student_t_95(body.repeats as f64 - 1.0);
+            moment = moment_add(
+                moment,
+                moment_add(outer_moment(body.mean), moment_scale(covariance, t * t)),
+            );
+            supported += 1;
+        }
+    }
+    if supported > 0 {
+        CellClass::Supported(moment_scale(moment, 1.0 / f64::from(supported)))
+    } else if !bodies.is_empty() {
+        CellClass::Local(moment_scale(
+            bodies.iter().fold(zero_moment(), |sum, body| {
+                moment_add(sum, outer_moment(body.mean))
+            }),
+            1.0 / bodies.len() as f64,
+        ))
+    } else {
+        CellClass::Unknown
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiscrepancyTerm {
+    Legacy,
+    Cohort,
+    Transfer,
+}
+
+pub(crate) struct DiscrepancyAccumulator {
+    term: DiscrepancyTerm,
+    cells: Vec<Vec<BodyRegion>>,
+    bodies: Vec<BodyHoldoutEvidence>,
+}
+
+impl DiscrepancyAccumulator {
+    pub(crate) fn cohort() -> Self {
+        Self::new(DiscrepancyTerm::Cohort)
+    }
+
+    pub(crate) fn transfer() -> Self {
+        Self::new(DiscrepancyTerm::Transfer)
+    }
+
+    fn new(term: DiscrepancyTerm) -> Self {
+        Self {
+            term,
+            cells: vec![Vec::new(); MODEL_ENCODINGS * MODEL_HUE_BINS * MODEL_S_BINS * MODEL_C_BINS],
+            bodies: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn score(
+        &mut self,
+        body: &looklab_schema::BodyId,
+        images: &[FitImage],
+        rows: &[crate::problem::RowModel<'_>],
+        indices: &[usize],
+        reserved_units: usize,
+        look: &Look,
+        options: &FitOptions,
+        clip_k: f64,
+        sigma: &[(crate::ContributorId, f64)],
+    ) -> Result<()> {
+        let (images, rows) = fold_images(images, indices, Some(rows));
+        let captures = image_units(&images, FitImage::capture_key).len();
+        let mut supported_cells = 0;
+        let mut singleton_points = Vec::new();
+        if !images.is_empty() {
+            let regions = score_held_images(
+                &images,
+                rows.as_deref(),
+                look,
+                None,
+                options,
+                clip_k,
+                sigma,
+                CaptureGrouping::Capture,
+            )?;
+            for (index, units) in regions.iter().enumerate() {
+                if let Some(region) = BodyRegion::from_units(units) {
+                    if region.repeats >= 2 {
+                        supported_cells += 1;
+                    } else {
+                        singleton_points.push(SingletonHoldoutPoint {
+                            post_index: index,
+                            residual_mean: region.mean,
+                        });
+                    }
+                    self.cells[index].push(region);
+                }
+            }
+        }
+        let single_capture_cells = singleton_points.len();
+        let unsupported = if reserved_units == 0 {
+            Some(UnsupportedHoldout::NoReservedUnit)
+        } else if supported_cells > 0 {
+            None
+        } else if single_capture_cells == 0 {
+            Some(UnsupportedHoldout::NoUsableCapture)
+        } else if captures == 1 {
+            Some(UnsupportedHoldout::OneHeldOutCapture)
+        } else {
+            Some(UnsupportedHoldout::NoRepeatedCell)
+        };
+        self.bodies.push(BodyHoldoutEvidence {
+            body: body.clone(),
+            reserved_units,
+            captures,
+            supported_cells,
+            single_capture_cells,
+            singleton_points,
+            unsupported,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn unavailable(
+        &mut self,
+        body: &looklab_schema::BodyId,
+        images: &[FitImage],
+        indices: &[usize],
+        reserved_units: usize,
+        reason: UnsupportedHoldout,
+    ) {
+        self.bodies.push(BodyHoldoutEvidence {
+            body: body.clone(),
+            reserved_units,
+            captures: {
+                let mut known = std::collections::HashSet::new();
+                let mut unknown = 0;
+                for &index in indices {
+                    if let Some(key) = images[index].capture_key() {
+                        known.insert(key);
+                    } else {
+                        unknown += 1;
+                    }
+                }
+                known.len() + unknown
+            },
+            supported_cells: 0,
+            single_capture_cells: 0,
+            singleton_points: Vec::new(),
+            unsupported: Some(reason),
+        });
+    }
+
+    pub(crate) fn finish(self) -> Result<HoldoutDiscrepancy> {
+        Ok(HoldoutDiscrepancy {
+            field: finalize_field(&self.cells, self.term)?,
+            bodies: self.bodies,
+        })
+    }
+}
+
+pub(crate) fn fit_transfer_look(
+    images: &[FitImage],
+    rows: &[crate::problem::RowModel<'_>],
+    kept: &[usize],
+    options: &FitOptions,
+    clip_k: f64,
+    pin: &ConditionalHoldout<'_>,
+) -> Result<Look> {
+    let (images, rows) = fold_images(images, kept, Some(rows));
+    let mut remaining = options.sweep_budget;
+    let result = crate::fit::run_look_only_rows(
+        &images,
+        options,
+        None,
+        clip_k,
+        rows.as_deref().expect("family fold rows"),
+        None,
+        None,
+        None,
+        Some(pin.lambdas),
+        None,
+        true,
+        pin.sigma,
+        &mut remaining,
+        crate::fit::ProbeRequest::Defer(&mut None),
+    )?;
+    if result.final_state.is_none() {
+        return Err(crate::types::FitError::HeldOutRefitNotConverged);
+    }
+    Ok(result.look)
+}
+
 /// K-fold over whole bodies or whole images, conditioning held nuisances on the
 /// kept Look; variance is squared coherent mean plus inflated body-to-body heterogeneity.
 pub fn estimate_model_error(
@@ -717,7 +932,7 @@ pub fn estimate_model_error(
     options: &FitOptions,
     clip_k: f64,
 ) -> Result<ModelErrorField> {
-    estimate_model_error_impl(images, groups, model, options, clip_k, None, None)
+    estimate_model_error_impl(images, groups, model, options, clip_k, None)
 }
 
 pub(crate) struct ConditionalHoldout<'a> {
@@ -730,8 +945,7 @@ pub(crate) fn estimate_family_model_error(
     groups: &[BodyGroup],
     options: &FitOptions,
     clip_k: f64,
-    realization_clips: &[f64],
-    heldout: Option<ConditionalHoldout<'_>>,
+    realization_rows: &[crate::problem::RowModel<'_>],
 ) -> Result<ModelErrorField> {
     estimate_model_error_impl(
         images,
@@ -739,9 +953,135 @@ pub(crate) fn estimate_family_model_error(
         None,
         options,
         clip_k,
-        Some(realization_clips),
-        heldout,
+        Some(realization_rows),
     )
+}
+
+#[derive(Clone, Copy)]
+enum CaptureGrouping {
+    Fold,
+    Capture,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_held_images(
+    images: &[FitImage],
+    rows: Option<&[crate::problem::RowModel<'_>]>,
+    look: &Look,
+    model: Option<&ControlResponseModel>,
+    options: &FitOptions,
+    clip_k: f64,
+    sigma: &[(crate::ContributorId, f64)],
+    grouping: CaptureGrouping,
+) -> Result<Vec<Vec<ImageRegion>>> {
+    let problem = match rows {
+        Some(rows) => Problem::new_with_rows(images, rows, options),
+        None => Problem::new_with(images, model, options),
+    }?;
+    let conditioned = if let Some(rows) = rows {
+        crate::fit::condition_nuisances_with_rows(images, options, look, clip_k, sigma, rows)
+    } else {
+        crate::fit::condition_nuisances(images, options, look, model, clip_k)
+    }?;
+    if !conditioned.converged {
+        tracing::info!(
+            accepted = conditioned.accepted,
+            attempts = conditioned.attempts,
+            damping = conditioned.damping,
+            last_step = conditioned.last_step,
+            gradient_max = conditioned.gradient_max,
+            "held-out nuisance conditioning did not converge"
+        );
+        return Err(crate::types::FitError::HeldOutRefitNotConverged);
+    }
+    let mut params = crate::fit::params_from_look(&problem, look);
+    if let Some(rows) = rows {
+        crate::fit::seed_row_responses(&problem, &mut params, rows);
+    } else if let Some(model) = model {
+        crate::fit::seed_response_params(&problem, &mut params, model);
+        crate::fit::seed_mode_params(&problem, &mut params, model);
+    }
+    for (index, nuisance) in conditioned.images.iter().enumerate() {
+        let range = params.layout.image(index);
+        params.theta[range.start] = nuisance.exposure;
+        params.theta[range.start + 1] = nuisance.wb_log_r;
+        params.theta[range.start + 2] = nuisance.wb_log_b;
+    }
+    params.theta[params.layout.clip] = crate::layout::clip_coordinate(clip_k);
+    let realized: Vec<Look> = (0..images.len())
+        .map(|index| problem.realized_look(&params, index))
+        .collect::<Result<_>>()?;
+    let cells = MODEL_HUE_BINS * MODEL_S_BINS * MODEL_C_BINS;
+    let mut accum: Vec<Vec<RegionAccum>> = (0..images.len())
+        .map(|_| vec![RegionAccum::default(); cells])
+        .collect();
+    for sample in &problem.samples {
+        if sample.observation.censored() {
+            continue;
+        }
+        let index = sample.image as usize;
+        let context = problem.image_ctx(&params, index);
+        let xyz = looklab_color::Xyz::from_array(context.transform.mul_vec([
+            sample.rgb[0] * context.wb_r * context.exposure_scale,
+            sample.rgb[1] * context.exposure_scale,
+            sample.rgb[2] * context.wb_b * context.exposure_scale,
+        ]));
+        let input = LookInput::new(xyz);
+        let (prediction, _, _) = crate::predict::predict_only(
+            &realized[index],
+            &context,
+            sample.rgb,
+            rows.map_or(clip_k, |rows| rows[index].clip_k),
+            &sample.target,
+        )
+        .map_err(|_| crate::types::FitError::ModelErrorFailed)?;
+        let target = &sample.target.ucs;
+        let residual = [
+            prediction.j - target.j,
+            prediction.a - target.a,
+            prediction.b - target.b,
+        ];
+        accum[index][cell(&input)].add(residual, sample.weight.max(0.0));
+    }
+    let image_regions: Vec<Vec<Option<ImageRegion>>> = accum
+        .iter()
+        .map(|regions| regions.iter().map(RegionAccum::finish).collect())
+        .collect();
+    let units = match grouping {
+        CaptureGrouping::Fold => fold_units(images),
+        CaptureGrouping::Capture => image_units(images, FitImage::capture_key),
+    };
+    let mut regions = vec![Vec::new(); MODEL_ENCODINGS * cells];
+    for (indexed, unit_regions) in regions.iter_mut().enumerate() {
+        let encoding = indexed / cells;
+        let cell = indexed % cells;
+        for unit in &units {
+            let mut means = Vec::new();
+            let mut within: Option<CellMoment> = None;
+            for image_index in unit {
+                if encoding_index(problem.images[*image_index].space) != encoding {
+                    continue;
+                }
+                if let Some(region) = image_regions[*image_index][cell] {
+                    means.push(region.mean);
+                    if let Some(value) = region.within
+                        && within.is_none_or(|current| moment_trace(value) > moment_trace(current))
+                    {
+                        within = Some(value);
+                    }
+                }
+            }
+            if means.is_empty() {
+                continue;
+            }
+            let count = means.len() as f64;
+            let mean = core::array::from_fn(|channel| {
+                means.iter().map(|value| value[channel]).sum::<f64>() / count
+            });
+            unit_regions.push(ImageRegion { mean, within });
+        }
+    }
+    Ok(regions)
 }
 
 fn estimate_model_error_impl(
@@ -750,13 +1090,11 @@ fn estimate_model_error_impl(
     model: Option<&ControlResponseModel>,
     options: &FitOptions,
     clip_k: f64,
-    realization_clips: Option<&[f64]>,
-    conditional: Option<ConditionalHoldout<'_>>,
+    realization_rows: Option<&[crate::problem::RowModel<'_>]>,
 ) -> Result<ModelErrorField> {
     if images.is_empty() {
         return Err(crate::types::FitError::NoImages);
     }
-    let mut field = ModelErrorField::empty();
     let bins = MODEL_HUE_BINS * MODEL_S_BINS;
     let cells = bins * MODEL_C_BINS;
     let body_holdouts = groups
@@ -787,7 +1125,7 @@ fn estimate_model_error_impl(
         let kept_indices: Vec<_> = (0..images.len())
             .filter(|index| !held.contains(index))
             .collect();
-        let (kept, kept_clips) = fold_images(images, &kept_indices, realization_clips);
+        let (kept, kept_rows) = fold_images(images, &kept_indices, realization_rows);
         tracing::info!(
             folds = folds.len(),
             held_body = body_holdouts
@@ -811,25 +1149,21 @@ fn estimate_model_error_impl(
             failed = true;
             continue;
         }
-        let result = if let Some(pin) = &conditional {
-            let clips = kept_clips
-                .as_deref()
-                .expect("family holdout realization clips");
-            let rows = clip_rows(&kept, clips);
+        let result = if let Some(rows) = kept_rows.as_deref() {
             let mut remaining = options.sweep_budget;
             crate::fit::run_look_only_rows(
                 &kept,
                 options,
                 None,
                 clip_k,
-                &rows,
+                rows,
                 None,
                 None,
                 None,
-                Some(pin.lambdas),
+                None,
                 None,
                 true,
-                pin.sigma,
+                &[],
                 &mut remaining,
                 crate::fit::ProbeRequest::Defer(&mut None),
             )
@@ -873,157 +1207,32 @@ fn estimate_model_error_impl(
             continue;
         }
         let learned = response.as_ref().map(|fit| &fit.model).or(model);
-        let (held_images, held_clips) = fold_images(images, held, realization_clips);
+        let (held_images, held_rows) = fold_images(images, held, realization_rows);
         if held_images.is_empty() {
             tracing::info!(outcome = "held-empty", "held-out fold finished");
             continue;
         }
-        let held_rows = held_clips
-            .as_ref()
-            .map(|clips| clip_rows(&held_images, clips));
-        let problem = match &held_rows {
-            Some(rows) => Problem::new_with_rows(&held_images, rows, options),
-            None => Problem::new_with(&held_images, learned, options),
-        };
-        let Ok(problem) = problem else {
-            if model_error_diag() {
-                eprintln!("model_error fold {fold_index}: held problem construction failed");
-            }
-            tracing::info!(outcome = "held-problem-error", "held-out fold finished");
-            failed = true;
-            continue;
-        };
-        let image_encoding: Vec<usize> = problem
-            .images
-            .iter()
-            .map(|image| encoding_index(image.space))
-            .collect();
-        let conditioned = if let Some(rows) = &held_rows {
-            crate::fit::condition_nuisances_with_rows(
-                &held_images,
-                options,
-                &look,
-                clip_k,
-                conditional.as_ref().map_or(&[], |pin| pin.sigma),
-                rows,
-            )
-        } else {
-            crate::fit::condition_nuisances(&held_images, options, &look, learned, clip_k)
-        };
-        let Ok(conditioned) = conditioned else {
-            if model_error_diag() {
-                eprintln!("model_error fold {fold_index}: nuisance conditioning failed");
-            }
-            tracing::info!(outcome = "conditioning-error", "held-out fold finished");
-            failed = true;
-            continue;
-        };
-        if !conditioned.converged {
-            if model_error_diag() {
-                eprintln!(
-                    "model_error fold {fold_index}: nuisance conditioning not converged accepted={} attempts={} damping={} last_step={} gradient_max={}",
-                    conditioned.accepted,
-                    conditioned.attempts,
-                    conditioned.damping,
-                    conditioned.last_step,
-                    conditioned.gradient_max
-                );
-            }
-            tracing::info!(
-                outcome = "conditioning-not-converged",
-                "held-out fold finished"
-            );
-            not_converged = true;
-            continue;
-        }
-        let nuisances = conditioned.images;
-        let mut params = crate::fit::params_from_look(&problem, &look);
-        if let Some(model) = learned {
-            crate::fit::seed_response_params(&problem, &mut params, model);
-            crate::fit::seed_mode_params(&problem, &mut params, model);
-        }
-        for (index, nuisance) in nuisances.iter().enumerate() {
-            let range = params.layout.image(index);
-            params.theta[range.start] = nuisance.exposure;
-            params.theta[range.start + 1] = nuisance.wb_log_r;
-            params.theta[range.start + 2] = nuisance.wb_log_b;
-        }
-        params.theta[params.layout.clip] = crate::layout::clip_coordinate(clip_k);
-        let realized: Vec<Look> = (0..held_images.len())
-            .map(|index| problem.realized_look(&params, index))
-            .collect::<crate::types::Result<_>>()?;
-        let mut accum: Vec<Vec<RegionAccum>> = (0..held_images.len())
-            .map(|_| vec![RegionAccum::default(); cells])
-            .collect();
-        for sample in &problem.samples {
-            if sample.observation.censored() {
+        let unit_regions = match score_held_images(
+            &held_images,
+            held_rows.as_deref(),
+            &look,
+            learned,
+            options,
+            clip_k,
+            &[],
+            CaptureGrouping::Fold,
+        ) {
+            Ok(regions) => regions,
+            Err(crate::types::FitError::HeldOutRefitNotConverged) => {
+                not_converged = true;
                 continue;
             }
-            let index = sample.image as usize;
-            let context = problem.image_ctx(&params, index);
-            let xyz = looklab_color::Xyz::from_array(context.transform.mul_vec([
-                sample.rgb[0] * context.wb_r * context.exposure_scale,
-                sample.rgb[1] * context.exposure_scale,
-                sample.rgb[2] * context.wb_b * context.exposure_scale,
-            ]));
-            let input = LookInput::new(xyz);
-            let Ok((prediction, _, _)) = crate::predict::predict_only(
-                &realized[index],
-                &context,
-                sample.rgb,
-                held_clips.as_ref().map_or(clip_k, |clips| clips[index]),
-                &sample.target,
-            ) else {
-                if model_error_diag() {
-                    eprintln!("model_error fold {fold_index}: held sample {index} left the domain");
-                }
+            Err(_) => {
                 failed = true;
                 continue;
-            };
-            let target = &sample.target.ucs;
-            let residual = [
-                prediction.j - target.j,
-                prediction.a - target.a,
-                prediction.b - target.b,
-            ];
-            let cell = region(input.s, input.h_in) * MODEL_C_BINS + color_cell(input.c_in);
-            accum[index][cell].add(residual, sample.weight.max(0.0));
-        }
-        let image_regions: Vec<Vec<Option<ImageRegion>>> = accum
-            .iter()
-            .map(|regions| regions.iter().map(RegionAccum::finish).collect())
-            .collect();
-        let units = fold_units(&held_images);
-        for indexed in 0..MODEL_ENCODINGS * cells {
-            let encoding = indexed / cells;
-            let cell = indexed % cells;
-            let mut unit_regions = Vec::new();
-            for unit in &units {
-                let mut means = Vec::new();
-                let mut within: Option<CellMoment> = None;
-                for image_index in unit {
-                    if image_encoding[*image_index] != encoding {
-                        continue;
-                    }
-                    if let Some(region) = image_regions[*image_index][cell] {
-                        means.push(region.mean);
-                        if let Some(value) = region.within
-                            && within
-                                .is_none_or(|current| moment_trace(value) > moment_trace(current))
-                        {
-                            within = Some(value);
-                        }
-                    }
-                }
-                if means.is_empty() {
-                    continue;
-                }
-                let count = means.len() as f64;
-                let mean: [f64; 3] = core::array::from_fn(|channel| {
-                    means.iter().map(|value| value[channel]).sum::<f64>() / count
-                });
-                unit_regions.push(ImageRegion { mean, within });
             }
+        };
+        for (indexed, unit_regions) in unit_regions.into_iter().enumerate() {
             if let Some(all_units) = single_body_units.as_mut() {
                 all_units[indexed].extend(unit_regions);
             } else if let Some(body) = BodyRegion::from_units(&unit_regions) {
@@ -1051,6 +1260,13 @@ fn estimate_model_error_impl(
         return Err(crate::types::FitError::NoModelErrorEvidence);
     }
 
+    finalize_field(&per_cell, DiscrepancyTerm::Legacy)
+}
+
+fn finalize_field(per_cell: &[Vec<BodyRegion>], term: DiscrepancyTerm) -> Result<ModelErrorField> {
+    let mut field = ModelErrorField::empty();
+    let bins = MODEL_HUE_BINS * MODEL_S_BINS;
+    let cells = bins * MODEL_C_BINS;
     let entries = MODEL_ENCODINGS * cells;
     let mut post = vec![zero_moment(); entries];
     let mut held_rms = vec![0.0_f64; entries];
@@ -1073,10 +1289,25 @@ fn estimate_model_error_impl(
         bodies_count[indexed] = bodies.len();
         repeats[indexed] = bodies.iter().map(|body| body.repeats).sum();
         held_rms[indexed] = body_point(bodies).max(0.0).sqrt();
-        let estimate = cell_estimate(bodies);
+        let estimate = match term {
+            DiscrepancyTerm::Legacy => cell_estimate(bodies),
+            DiscrepancyTerm::Cohort => cohort_cell_estimate(bodies),
+            DiscrepancyTerm::Transfer if bodies.len() < 2 => {
+                CellClass::Local(outer_moment(bodies[0].mean))
+            }
+            DiscrepancyTerm::Transfer => cell_estimate(bodies),
+        };
         classes[indexed] = estimate;
         match estimate {
             CellClass::Supported(moment) => {
+                if matches!(term, DiscrepancyTerm::Cohort) {
+                    bodies_count[indexed] = bodies.iter().filter(|body| body.repeats >= 2).count();
+                    repeats[indexed] = bodies
+                        .iter()
+                        .filter(|body| body.repeats >= 2)
+                        .map(|body| body.repeats)
+                        .sum();
+                }
                 post[indexed] = moment;
                 evidence_cells[indexed] = true;
                 let radial = moment_trace(moment);
@@ -1090,7 +1321,7 @@ fn estimate_model_error_impl(
             CellClass::Unknown => {}
         }
     }
-    if !any_supported {
+    if !any_supported && matches!(term, DiscrepancyTerm::Legacy) {
         return Err(crate::types::FitError::NoModelErrorEvidence);
     }
     let global_all = encoding_global.iter().copied().fold(0.0_f64, f64::max);
@@ -1653,6 +1884,225 @@ mod review_tests {
             moment_trace(moment) > 1.0,
             "large body variance erased mean uncertainty"
         );
+    }
+
+    #[test]
+    fn repeated_member_captures_support_cells_without_transfer_inflation() {
+        let mut cells = vec![Vec::new(); ModelErrorField::empty().post.len()];
+        let probe = &looklab_model::probes::v1().probes[0];
+        let input = LookInput::new(probe.xyz);
+        let index = post_index(&input, RgbSpace::Srgb);
+        for residual in [-0.4, 0.4] {
+            let capture = ImageRegion {
+                mean: [residual, 0.0, 0.0],
+                within: None,
+            };
+            cells[index].push(BodyRegion::from_units(&[capture; 2]).unwrap());
+        }
+        let cohort = finalize_field(&cells, DiscrepancyTerm::Cohort).unwrap();
+        let transfer = finalize_field(&cells, DiscrepancyTerm::Transfer).unwrap();
+        assert!((cohort.radial(&input, RgbSpace::Srgb) - 0.16).abs() < 1e-12);
+        assert!(transfer.radial(&input, RgbSpace::Srgb) > 2.25);
+        let look = Look::colorimetric_spline().unwrap();
+        let options = FitOptions::default();
+        let mut supported = probes();
+        let mut denied = probes();
+        for (estimates, field) in [(&mut supported, &cohort), (&mut denied, &transfer)] {
+            apply_model_error(
+                estimates,
+                field,
+                &look,
+                &density(),
+                RgbSpace::Srgb,
+                &options,
+                0.03,
+                None,
+            );
+        }
+        assert!(supported.probes[0].supported);
+        assert!(!denied.probes[0].supported_sigma);
+    }
+
+    #[test]
+    fn singleton_captures_never_create_cohort_support() {
+        let mut cells = vec![Vec::new(); ModelErrorField::empty().post.len()];
+        let capture = ImageRegion {
+            mean: [0.4, 0.0, 0.0],
+            within: Some(identity_moment(0.001)),
+        };
+        cells[0] = vec![BodyRegion::from_units(&[capture]).unwrap(); 2];
+        let cohort = finalize_field(&cells, DiscrepancyTerm::Cohort).unwrap();
+        let transfer = finalize_field(&cells, DiscrepancyTerm::Transfer).unwrap();
+        assert!(!cohort.evidence[0]);
+        assert!((cohort.held_out_mean_rms[0] - 0.4).abs() < 1e-12);
+        assert!(transfer.evidence[0]);
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn cohort_records_reserved_capture_evidence_by_body() {
+        let mut data = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 2,
+            samples_per_image: 300,
+            exposure_sd: 0.0,
+            wb_sd: 0.0,
+            hint_sd: 0.0,
+            ..crate::synth::SynthConfig::default()
+        });
+        for (index, image) in data.images.iter_mut().enumerate() {
+            image.holdout_group = Some(crate::HoldoutGroupId::new([7; 32]));
+            image.capture_id = Some(crate::CaptureId::Image([index as u8 + 1; 16]));
+        }
+        let rows = |images: &[FitImage]| {
+            images
+                .iter()
+                .map(|image| crate::problem::RowModel {
+                    group: 0,
+                    model: None,
+                    clip_k: data.clip_k,
+                    firmware: [0.0; 2],
+                    eligible_transform: image.transform,
+                    eligible_hint: image.exposure_hint,
+                })
+                .collect::<Vec<_>>()
+        };
+        let body = looklab_schema::BodyId::new("fujifilm/x-t5").unwrap();
+        let absent = looklab_schema::BodyId::new("fujifilm/x-t4").unwrap();
+        let options = FitOptions::default();
+        let measure = |images: &[FitImage], indices: &[usize]| {
+            let rows = rows(images);
+            let mut accumulator = DiscrepancyAccumulator::cohort();
+            accumulator
+                .score(
+                    &body,
+                    images,
+                    &rows,
+                    indices,
+                    1,
+                    &data.truth,
+                    &options,
+                    data.clip_k,
+                    &[],
+                )
+                .unwrap();
+            accumulator
+                .score(
+                    &absent,
+                    images,
+                    &rows,
+                    &[],
+                    0,
+                    &data.truth,
+                    &options,
+                    data.clip_k,
+                    &[],
+                )
+                .unwrap();
+            accumulator.finish().unwrap()
+        };
+        let single = measure(&data.images, &[0]);
+        assert_eq!(
+            single.bodies[0].unsupported,
+            Some(UnsupportedHoldout::OneHeldOutCapture)
+        );
+        assert_eq!(single.bodies[0].captures, 1);
+        assert!(single.bodies[0].single_capture_cells > 0);
+        assert!(single.bodies[0].singleton_points.iter().any(|point| {
+            point.residual_mean.iter().any(|&value| value != 0.0)
+                && !single.field.evidence[point.post_index]
+        }));
+        assert!(single.field.held_out_mean_rms.iter().any(|&rms| rms > 0.0));
+        assert!(!single.field.evidence.iter().any(|&supported| supported));
+        let repeated = measure(&data.images, &[0, 1]);
+        assert_eq!(repeated.bodies[0].unsupported, None);
+        assert_eq!(repeated.bodies[0].captures, 2);
+        assert!(repeated.field.evidence.iter().any(|&supported| supported));
+        assert_eq!(
+            repeated.bodies[1].unsupported,
+            Some(UnsupportedHoldout::NoReservedUnit)
+        );
+        assert_eq!(repeated.bodies[1].captures, 0);
+        let copies = [data.images[0].clone(), data.images[0].clone()];
+        let same_capture = measure(&copies, &[0, 1]);
+        assert_eq!(same_capture.bodies[0].captures, 1);
+        assert_eq!(
+            same_capture.bodies[0].unsupported,
+            Some(UnsupportedHoldout::OneHeldOutCapture)
+        );
+        assert!(
+            !same_capture
+                .field
+                .evidence
+                .iter()
+                .any(|&supported| supported)
+        );
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn held_out_realization_predicts_with_response_and_firmware() {
+        use looklab_model::realization::{Affect, LayerKind};
+        let mut images = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 2,
+            samples_per_image: 24,
+            ..crate::synth::SynthConfig::default()
+        })
+        .images;
+        let schema = looklab_schema::validate_control_schema(include_str!(
+            "../../../data/bodies/fujifilm-x-t5.yaml"
+        ))
+        .expect("body schema");
+        let sim = looklab_schema::SimKey::new("classic_chrome").unwrap();
+        let mut model = ControlResponseModel::zeroed(&schema, 1, &sim, 1).unwrap();
+        let index = model
+            .controls
+            .iter()
+            .position(|control| !control.values.is_empty())
+            .unwrap();
+        model.controls = vec![model.controls.swap_remove(index)];
+        model.exposure.modes.clear();
+        model.exposure.steps.clear();
+        model.wb.controls.clear();
+        let control = &mut model.controls[0];
+        control.affects = vec![Affect::Tone];
+        control.values.truncate(1);
+        control.values[0].delta.add(LayerKind::Tone, 0, 0.15);
+        images[1]
+            .settings
+            .set(control.key.clone(), control.values[0].value.clone());
+        let rows = [
+            crate::problem::RowModel {
+                group: 0,
+                model: None,
+                clip_k: 0.03,
+                firmware: [0.0; 2],
+                eligible_transform: images[0].transform,
+                eligible_hint: images[0].exposure_hint,
+            },
+            crate::problem::RowModel {
+                group: 1,
+                model: Some(&model),
+                clip_k: 0.04,
+                firmware: [0.2, 0.1],
+                eligible_transform: images[1].transform,
+                eligible_hint: images[1].exposure_hint,
+            },
+        ];
+        let (held, held_rows) = fold_images(&images, &[1], Some(&rows));
+        let held_rows = held_rows.unwrap();
+        let problem = Problem::new_with_rows(&held, &held_rows, &FitOptions::default()).unwrap();
+        let look = Look::colorimetric_spline().unwrap();
+        let mut params = crate::fit::params_from_look(&problem, &look);
+        crate::fit::seed_row_responses(&problem, &mut params, &held_rows);
+        let realized = problem.realized_look(&params, 0).unwrap();
+        let (delta, _) = model.delta(&images[1].settings);
+        let firmware_only = crate::hierarchical::firmware_look(&params.look(), rows[1].firmware);
+        let expected = delta.apply(&firmware_only).unwrap();
+        let input = looklab_color::Xyz::from_array([0.2, 0.3, 0.4]);
+        let error = delta_e_ucs(realized.eval(input), expected.eval(input));
+        assert!(error < 1e-9, "held-out prediction differs by {error}");
+        assert!(delta_e_ucs(realized.eval(input), firmware_only.eval(input)) > 0.05);
+        assert!(delta_e_ucs(firmware_only.eval(input), params.look().eval(input)) > 0.05);
     }
 
     #[cfg(feature = "synth")]

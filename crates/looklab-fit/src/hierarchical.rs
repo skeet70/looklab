@@ -105,6 +105,14 @@ pub struct HierImage {
     pub wb_mode: WbModeClass,
 }
 
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReservedRealization {
+    pub realization: BodyRealizationId,
+    pub units: BTreeSet<crate::HoldoutGroupId>,
+    pub images: Vec<HierImage>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BodyWarmStart {
     pub delta: Delta6,
@@ -454,6 +462,8 @@ pub struct HierOptions {
     pub pinned_origin_sd: Option<looklab_model::file::ExposureOriginSd>,
     #[cfg_attr(feature = "replay", serde(default))]
     pub capture_gauges: Vec<crate::CaptureGauge>,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub reserved_holdouts: Vec<ReservedRealization>,
     /// Whether shared body Δ/ξ/ω are free or fixed at an authoritative body-stage state.
     pub body_pin: BodyPin,
     pub resume: Option<HierState>,
@@ -478,6 +488,7 @@ impl Default for HierOptions {
             pinned_native_exposures: Vec::new(),
             pinned_captures: Vec::new(),
             pinned_origin_sd: None,
+            reserved_holdouts: Vec::new(),
             capture_gauges: Vec::new(),
             body_pin: BodyPin::Free,
             resume: None,
@@ -561,6 +572,7 @@ pub struct FamilyParameters {
     pub theta: Vec<f64>,
     pub lambdas: StageLambdas,
     pub held_out: HeldOutEvidence,
+    pub holdout_measurements: HoldoutMeasurements,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4595,6 +4607,18 @@ struct FamilyPool<'a> {
     origins: Vec<(usize, usize, f64)>,
 }
 
+struct ReservedPool<'a> {
+    images: Vec<FitImage>,
+    rows: Vec<RowModel<'a>>,
+    groups: Vec<ReservedGroup>,
+}
+
+struct ReservedGroup {
+    body: BodyId,
+    images: Vec<usize>,
+    reserved_units: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn family_pool<'a>(
     family: &LookId,
@@ -4754,16 +4778,12 @@ struct FirmwareEstimate {
     evaluations: usize,
 }
 
-enum ProbeBinding {
-    /// No fitted result or no native images.
-    Skipped,
-    Unbound,
-    Bound {
-        probes: ProbeUncertainty,
-        density: Density,
-        output_space: RgbSpace,
-        held_out: Result<HeldOutEvidence>,
-    },
+struct ProbeBinding {
+    probes: ProbeUncertainty,
+    density: Density,
+    output_space: RgbSpace,
+    held_out: Result<HeldOutEvidence>,
+    holdout_measurements: HoldoutMeasurements,
 }
 
 impl<'a> FamilyStage<'a> {
@@ -4782,6 +4802,291 @@ impl<'a> FamilyStage<'a> {
             self.firmware,
             &self.options.fit,
         )
+    }
+
+    fn reserved_pool<'b>(
+        &'b self,
+        family: &LookId,
+        transfer: Option<(&BodyId, &'b RealizationFit)>,
+    ) -> ReservedPool<'b> {
+        let mut pool = ReservedPool {
+            images: Vec::new(),
+            rows: Vec::new(),
+            groups: Vec::new(),
+        };
+        let mut group = 0;
+        for (body_index, body) in self.input.bodies.iter().enumerate() {
+            if transfer.is_some_and(|(id, _)| id != &body.id) {
+                continue;
+            }
+            let conditional_body = transfer.and_then(|(_, fit)| {
+                fit.state
+                    .bodies
+                    .iter()
+                    .find(|state| state.id == body.id)
+                    .map(|state| BodyState::from_warm(&state.state))
+            });
+            let body_state = conditional_body
+                .as_ref()
+                .unwrap_or(&self.body_states[body_index]);
+            let mut indices = Vec::new();
+            let mut units = BTreeSet::new();
+            let mut member = false;
+            for (realization_index, realization) in body.realizations.iter().enumerate() {
+                if &realization.target.family != family {
+                    continue;
+                }
+                member = true;
+                let Some(reserved) = self
+                    .options
+                    .reserved_holdouts
+                    .iter()
+                    .find(|reserved| reserved.realization == realization.id)
+                else {
+                    continue;
+                };
+                units.extend(reserved.units.iter().copied());
+                let state =
+                    &self.realization_states[self.state_indices[body_index][realization_index]];
+                let (model, clip) = if let Some((_, fit)) = transfer {
+                    let Some(parameters) = fit
+                        .realizations
+                        .iter()
+                        .find(|parameters| parameters.id == realization.id)
+                    else {
+                        continue;
+                    };
+                    (parameters.model.as_ref(), parameters.clip_k)
+                } else {
+                    (state.response.as_ref(), state.clip)
+                };
+                for tag in &reserved.images {
+                    if tag.image.intent != ImageIntent::Native
+                        || !crate::problem::has_likelihood_mass(
+                            &tag.image,
+                            tag.image.stage_weights.look(),
+                            &self.options.fit,
+                        )
+                    {
+                        continue;
+                    }
+                    let Some((_, omega)) = body_state
+                        .omega
+                        .iter()
+                        .find(|(class, _)| *class == tag.wb_mode)
+                    else {
+                        continue;
+                    };
+                    let Some((_, exposure)) = body_state
+                        .xi
+                        .iter()
+                        .find(|(mode, _)| *mode == tag.image.exposure_mode)
+                    else {
+                        continue;
+                    };
+                    let gain = Mat3::diag([libm::exp(omega[0]), 1.0, libm::exp(omega[1])]);
+                    let mut image = tag.image.with_weights(tag.image.stage_weights.look());
+                    image.transform = image
+                        .transform
+                        .mul(&body_state.delta.transform())
+                        .mul(&gain);
+                    image.exposure_hint = exposure + tag.image.exposure_hint.clamp(-8.0, 8.0);
+                    image.exposure_mode = ExposureModeId(0);
+                    indices.push(pool.images.len());
+                    pool.images.push(image);
+                    let firmware = if transfer.is_some() {
+                        [0.0; 2]
+                    } else {
+                        self.firmware
+                            .get(&realization.firmware_key(&tag.firmware))
+                            .copied()
+                            .unwrap_or([0.0; 2])
+                    };
+                    pool.rows.push(RowModel {
+                        group,
+                        model,
+                        clip_k: clip,
+                        firmware,
+                        eligible_transform: tag.image.transform,
+                        eligible_hint: tag.image.exposure_hint.clamp(-8.0, 8.0),
+                    });
+                }
+                group += 1;
+            }
+            if member {
+                pool.groups.push(ReservedGroup {
+                    body: body.id.clone(),
+                    images: indices,
+                    reserved_units: units.len(),
+                });
+            }
+        }
+        pool
+    }
+
+    fn measure_holdouts(
+        &self,
+        family: &FamilyData,
+        training: &FamilyPool<'_>,
+        look: &Look,
+        clip_k: f64,
+        pin: &crate::model_error::ConditionalHoldout<'_>,
+    ) -> (
+        Result<crate::model_error::HoldoutDiscrepancy>,
+        Option<crate::model_error::HoldoutDiscrepancy>,
+        Option<FitError>,
+    ) {
+        use crate::model_error::{DiscrepancyAccumulator, UnsupportedHoldout};
+        let reserved = self.reserved_pool(&family.target.family, None);
+        let mut cohort = DiscrepancyAccumulator::cohort();
+        let mut transfer = DiscrepancyAccumulator::transfer();
+        let mut cohort_error = None;
+        for group in &reserved.groups {
+            if let Err(error) = cohort.score(
+                &group.body,
+                &reserved.images,
+                &reserved.rows,
+                &group.images,
+                group.reserved_units,
+                look,
+                &self.options.fit,
+                clip_k,
+                pin.sigma,
+            ) {
+                cohort.unavailable(
+                    &group.body,
+                    &reserved.images,
+                    &group.images,
+                    group.reserved_units,
+                    UnsupportedHoldout::ConditionalRefitFailed,
+                );
+                if !matches!(error, FitError::HeldOutRefitNotConverged) || cohort_error.is_none() {
+                    cohort_error = Some(error);
+                }
+            }
+            if group.images.is_empty() {
+                transfer.unavailable(
+                    &group.body,
+                    &reserved.images,
+                    &group.images,
+                    group.reserved_units,
+                    if group.reserved_units == 0 {
+                        UnsupportedHoldout::NoReservedUnit
+                    } else {
+                        UnsupportedHoldout::NoUsableCapture
+                    },
+                );
+                continue;
+            }
+            let kept: Vec<_> = training
+                .groups
+                .iter()
+                .filter(|candidate| candidate.body != group.body)
+                .flat_map(|candidate| candidate.images.iter().copied())
+                .collect();
+            if kept.is_empty() {
+                transfer.unavailable(
+                    &group.body,
+                    &reserved.images,
+                    &group.images,
+                    group.reserved_units,
+                    UnsupportedHoldout::NoOtherBody,
+                );
+                continue;
+            }
+            let result = self
+                .transfer_fold(family, training, &group.body, &kept, clip_k, pin)
+                .and_then(|(fold_look, fit)| {
+                    let held = self.reserved_pool(&family.target.family, Some((&group.body, &fit)));
+                    let held_group = held
+                        .groups
+                        .iter()
+                        .find(|candidate| candidate.body == group.body)
+                        .ok_or_else(|| FitError::Hierarchy("missing transfer body".into()))?;
+                    transfer.score(
+                        &group.body,
+                        &held.images,
+                        &held.rows,
+                        &held_group.images,
+                        held_group.reserved_units,
+                        &fold_look,
+                        &self.options.fit,
+                        clip_k,
+                        pin.sigma,
+                    )
+                });
+            if let Err(error) = result {
+                tracing::info!(body = %group.body, %error, "transfer fold failed");
+                transfer.unavailable(
+                    &group.body,
+                    &reserved.images,
+                    &group.images,
+                    group.reserved_units,
+                    UnsupportedHoldout::ConditionalRefitFailed,
+                );
+            }
+        }
+        (cohort.finish(), transfer.finish().ok(), cohort_error)
+    }
+
+    fn transfer_fold(
+        &self,
+        family: &FamilyData,
+        training: &FamilyPool<'_>,
+        body: &BodyId,
+        kept: &[usize],
+        clip_k: f64,
+        pin: &crate::model_error::ConditionalHoldout<'_>,
+    ) -> Result<(Look, RealizationFit)> {
+        let look = crate::model_error::fit_transfer_look(
+            &training.images,
+            &training.rows,
+            kept,
+            &self.options.fit,
+            clip_k,
+            pin,
+        )?;
+        let body_index = self
+            .input
+            .bodies
+            .iter()
+            .position(|candidate| &candidate.id == body)
+            .ok_or_else(|| FitError::Hierarchy("missing transfer body".into()))?;
+        let mut held = self.input.bodies[body_index].clone();
+        held.realizations
+            .retain(|realization| realization.target == family.target);
+        for realization in &mut held.realizations {
+            realization.warm = None;
+        }
+        let body_pin = self.body_states[body_index].to_warm();
+        held.warm = Some(body_pin.clone());
+        let input = HierInput {
+            families: vec![FamilyData::pinned(family.target.clone(), look.clone())],
+            bodies: vec![held],
+        };
+        let mut options = self.options.clone();
+        options.body_pin = BodyPin::Published(vec![BodyResume {
+            id: body.clone(),
+            state: body_pin,
+        }]);
+        options.resume = None;
+        options.firmware.clear();
+        options.reserved_holdouts.clear();
+        options.pinned_native_exposures.clear();
+        options.pinned_sigma = pin.sigma.iter().copied().collect();
+        options
+            .pinned_lambdas
+            .insert(family.target.clone(), pin.lambdas);
+        options
+            .gauges
+            .retain(|gauge| gauge.designated.as_str() == body.as_str());
+        options.gauge_scopes.clear();
+        options.fit.recipe_sweeps = 0;
+        let fit = fit_realizations_impl(&input, &options)?;
+        if !fit.diagnostics.converged {
+            return Err(FitError::HeldOutRefitNotConverged);
+        }
+        Ok((look, fit))
     }
 
     /// `None` when the family has no native images.
@@ -4903,19 +5208,17 @@ impl<'a> FamilyStage<'a> {
         theta: Option<&[f64]>,
         historical_endpoint: bool,
         lambdas: Option<StageLambdas>,
-    ) -> ProbeBinding {
+    ) -> Result<Option<ProbeBinding>> {
         let pool = self.pool(&family.target.family, false);
         if pool.images.is_empty() {
-            return ProbeBinding::Skipped;
+            return Ok(None);
         }
         tracing::info!(images = pool.images.len(), "family probe binding started");
         let options = &self.options.fit;
-        let Ok(problem) = Problem::new_with_rows(&pool.images, &pool.rows, options) else {
-            return ProbeBinding::Unbound;
-        };
+        let problem = Problem::new_with_rows(&pool.images, &pool.rows, options)?;
         let nuisances = pool_nuisances(&pool, self.realization_states);
         let lambdas = lambdas.unwrap_or(options.initial_lambdas);
-        let Ok(params) = fit::seed_look_only_params(
+        let params = fit::seed_look_only_params(
             &problem,
             options,
             Some(&result.look),
@@ -4928,10 +5231,8 @@ impl<'a> FamilyStage<'a> {
             theta,
             Some(&nuisances),
             &sigma_pairs(self.contributors, self.sigma),
-        ) else {
-            return ProbeBinding::Unbound;
-        };
-        let Ok((mut probes, density, output_space)) = fit::look_only_probes(
+        )?;
+        let (mut probes, density, output_space) = fit::look_only_probes(
             &problem,
             &params,
             &lambdas,
@@ -4946,37 +5247,92 @@ impl<'a> FamilyStage<'a> {
                 })
                 .then_some(self.options.pinned_origin_sd),
             (!historical_endpoint).then_some(looklab_model::output::REFERENCE_OUTPUT_PIN.space()),
-        ) else {
-            return ProbeBinding::Unbound;
-        };
+        )?;
         // The look-only parent fit is complete; its sample/hessian
         // working set is not an input to the held-out refits.
         drop(problem);
         drop(params);
         drop(nuisances);
-        let held_out = apply_family_model_error(
-            &mut probes,
-            &pool,
-            &result.look,
-            &density,
-            output_space,
-            options,
-            result.clip_k,
-            historical_endpoint,
-            family.previous_support.as_ref(),
-            self.options
-                .body_pin
-                .fixed()
-                .then(|| sigma_pairs(self.contributors, self.sigma))
-                .as_deref()
-                .map(|sigma| crate::model_error::ConditionalHoldout { sigma, lambdas }),
-        );
-        ProbeBinding::Bound {
+        let mut holdout_measurements = HoldoutMeasurements::default();
+        let held_out = if self.options.body_pin.fixed() && !historical_endpoint {
+            let mut sigma = self.options.pinned_sigma.clone();
+            sigma.extend(sigma_pairs(self.contributors, self.sigma));
+            let sigma: Vec<_> = sigma.into_iter().collect();
+            let pin = crate::model_error::ConditionalHoldout {
+                sigma: &sigma,
+                lambdas,
+            };
+            let (cohort, transfer, cohort_error) =
+                self.measure_holdouts(family, &pool, &result.look, result.clip_k, &pin);
+            holdout_measurements.transfer = transfer.map(|discrepancy| TransferMeasurement {
+                discrepancy,
+                calibration: TransferCalibration::CohortPinned,
+            });
+            let cohort = cohort.and_then(|cohort| {
+                let has_evidence = cohort.field.evidence.iter().any(|&evidence| evidence);
+                let result = if let Some(error) = cohort_error {
+                    Err(error)
+                } else {
+                    if has_evidence {
+                        crate::model_error::apply_model_error(
+                            &mut probes,
+                            &cohort.field,
+                            &result.look,
+                            &density,
+                            output_space,
+                            options,
+                            REFERENCE_CLIP_K,
+                            family.previous_support.as_ref(),
+                        );
+                    } else {
+                        clear_published_support(&mut probes);
+                    }
+                    Ok(if has_evidence {
+                        HeldOutEvidence::AppliedConditional
+                    } else {
+                        HeldOutEvidence::Unavailable
+                    })
+                };
+                holdout_measurements.cohort = Some(cohort);
+                result
+            });
+            match cohort {
+                Ok(evidence) => Ok(evidence),
+                Err(FitError::HeldOutRefitNotConverged) => {
+                    for probe in &mut probes.probes {
+                        probe.supported_sigma = false;
+                        probe.supported_density = false;
+                        probe.supported_clusters = false;
+                        probe.supported_bias = false;
+                    }
+                    clear_published_support(&mut probes);
+                    Ok(HeldOutEvidence::RefitNotConverged)
+                }
+                Err(error) => {
+                    clear_published_support(&mut probes);
+                    Err(error)
+                }
+            }
+        } else {
+            apply_family_model_error(
+                &mut probes,
+                &pool,
+                &result.look,
+                &density,
+                output_space,
+                options,
+                result.clip_k,
+                historical_endpoint,
+                family.previous_support.as_ref(),
+            )
+        };
+        Ok(Some(ProbeBinding {
             probes,
             density,
             output_space,
             held_out,
-        }
+            holdout_measurements,
+        }))
     }
 }
 
@@ -4992,6 +5348,24 @@ pub enum HeldOutEvidence {
     AppliedConditional,
 }
 
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct HoldoutMeasurements {
+    pub cohort: Option<crate::model_error::HoldoutDiscrepancy>,
+    pub transfer: Option<TransferMeasurement>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferCalibration {
+    CohortPinned,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TransferMeasurement {
+    pub discrepancy: crate::model_error::HoldoutDiscrepancy,
+    pub calibration: TransferCalibration,
+}
+
 /// Adds the held-out model-error term and its evidence cause to a family's probes
 /// (docs/02 §5). Missing or failed held-out evidence publishes all-unsupported.
 #[allow(clippy::too_many_arguments)]
@@ -5005,9 +5379,7 @@ fn apply_family_model_error(
     clip_k: f64,
     historical_endpoint: bool,
     previous: Option<&PreviousSupport>,
-    conditional: Option<crate::model_error::ConditionalHoldout<'_>>,
 ) -> Result<HeldOutEvidence> {
-    let conditional_on_calibration = conditional.is_some();
     let field = if historical_endpoint {
         crate::model_error::estimate_model_error(&pool.images, &pool.groups, None, options, clip_k)
     } else {
@@ -5016,8 +5388,7 @@ fn apply_family_model_error(
             &pool.groups,
             options,
             clip_k,
-            &pool.clips,
-            conditional,
+            &pool.rows,
         )
     };
     match field {
@@ -5037,11 +5408,7 @@ fn apply_family_model_error(
                 previous,
             );
             tracing::info!(outcome = "applied", "family model error");
-            Ok(if conditional_on_calibration {
-                HeldOutEvidence::AppliedConditional
-            } else {
-                HeldOutEvidence::Applied
-            })
+            Ok(HeldOutEvidence::Applied)
         }
         Err(FitError::NoModelErrorEvidence) => {
             clear_published_support(probes);
@@ -5853,6 +6220,9 @@ fn fingerprint_for_generation(
         ))
         .expect("capture pins serialize")
         .hash(&mut hasher);
+    }
+    if !options.reserved_holdouts.is_empty() {
+        native_stage::reserved_digest(&options.reserved_holdouts).hash(&mut hasher);
     }
     generation.0.hash(&mut hasher);
     env!("CARGO_PKG_VERSION").hash(&mut hasher);
@@ -7641,18 +8011,19 @@ fn prepare_hierarchical(
                     fixed_endpoint,
                     family_lambdas.get(family_id).copied(),
                 ),
-                None => ProbeBinding::Skipped,
+                None => Ok(None),
             }
         };
         match binding {
-            ProbeBinding::Skipped => {}
-            ProbeBinding::Unbound => probes_bound = false,
-            ProbeBinding::Bound {
+            Ok(None) => {}
+            Err(_) => probes_bound = false,
+            Ok(Some(ProbeBinding {
                 probes,
                 density,
                 output_space,
                 held_out,
-            } => {
+                holdout_measurements,
+            })) => {
                 evaluations += 1;
                 let held_out = held_out.unwrap_or_else(|_| {
                     probes_bound = false;
@@ -7666,6 +8037,7 @@ fn prepare_hierarchical(
                         density,
                         output_space,
                         held_out,
+                        holdout_measurements,
                     },
                 );
             }
@@ -7710,6 +8082,7 @@ fn prepare_hierarchical(
                 density: result.density.clone(),
                 output_space: looklab_model::output::REFERENCE_OUTPUT_PIN.space(),
                 held_out: HeldOutEvidence::Unavailable,
+                holdout_measurements: HoldoutMeasurements::default(),
             },
         );
     }
@@ -7965,6 +8338,7 @@ fn finish_recipe(
             density,
             output_space,
             held_out,
+            holdout_measurements,
         } = publications[family_id].clone();
         families.push(FamilyParameters {
             target: family.target.clone(),
@@ -7980,6 +8354,7 @@ fn finish_recipe(
             theta: result.theta.clone(),
             lambdas: result.lambdas,
             held_out,
+            holdout_measurements,
         });
     }
 

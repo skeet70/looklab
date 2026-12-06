@@ -13,8 +13,8 @@ use sqlx::SqlitePool;
 
 use crate::assessment::{
     AssessmentBinding, CROSS_BODY_RULE, CrossBodyAssessmentInput, CrossBodyEvidence, EngineVersion,
-    GaugeBindingId, ProbePrediction, ProtocolAssessment, ReportParts, assess_cross_body,
-    build_report, evidence_request, limitation,
+    GaugeBindingId, ProbePrediction, ProtocolAssessment, ReportParts, TransferSummary,
+    assess_cross_body, build_report, evidence_request, limitation,
 };
 use crate::config::WorkerConfig;
 use crate::error::{Result, WorkerError};
@@ -55,6 +55,16 @@ pub(crate) async fn run(
     .await?;
     drop(conn);
 
+    let release_bytes = super::artifacts::read_target_artifact(
+        config,
+        pool,
+        target,
+        looklab_publish::RELEASE_ARTIFACT,
+    )
+    .await
+    .map_err(WorkerError::Data)?;
+    let release: crate::refit::ReleaseRecord = serde_json::from_slice(&release_bytes)?;
+    let transfer = TransferSummary::from_release(&release);
     let selected = select_revisions(target, &revisions);
     let mut bodies = Vec::new();
     for (body, revision, diagnostic) in selected {
@@ -183,6 +193,11 @@ pub(crate) async fn run(
     binding.scope.colour_cells = colour_cells;
     binding.scope.exposure_cells = exposure_cells;
     if !common {
+        let mut metrics = looklab_schema::ReportMetrics::new();
+        let mut limitations = vec![limitation(
+            "assessed bodies do not share an assessed settings combination",
+        )];
+        transfer.record(&mut metrics, &mut limitations);
         let rule = looklab_schema::RuleRevision::new(CROSS_BODY_RULE)
             .map_err(|error| WorkerError::Data(error.to_string()))?;
         let assessment = build_report(
@@ -191,11 +206,9 @@ pub(crate) async fn run(
                 capability: QualificationCapability::CrossBodyAdmission,
                 rule,
                 outcome: looklab_schema::AssessmentOutcome::InsufficientEvidence,
-                metrics: looklab_schema::ReportMetrics::new(),
+                metrics,
                 supported_mask: SupportedMask::new(),
-                limitations: vec![limitation(
-                    "assessed bodies do not share an assessed settings combination",
-                )],
+                limitations,
                 evidence_requests: vec![evidence_request(
                     looklab_schema::EvidenceRequestKind::MissingCrossBodyEvidence,
                     "capture the same assessed settings on every candidate body",
@@ -235,6 +248,7 @@ pub(crate) async fn run(
         engine,
         engine_version,
         bodies,
+        transfer,
     });
     Ok(assessment)
 }

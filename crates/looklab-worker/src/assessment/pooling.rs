@@ -81,12 +81,137 @@ pub struct CrossBodyEvidence {
     pub held_out_refit: HeldOutRefit,
 }
 
+#[derive(Clone, Debug)]
+pub enum TransferSummary {
+    NotMeasured,
+    NoReservedUnit,
+    NoOtherBody,
+    NoSharedCells,
+    RefitFailed,
+    Measured {
+        median_de: f64,
+        p95_de: f64,
+        upper_p95_de: f64,
+        bodies: usize,
+        captures: usize,
+        cells: usize,
+    },
+}
+
+impl TransferSummary {
+    pub(crate) fn from_release(release: &crate::refit::ReleaseRecord) -> Self {
+        use looklab_fit::model_error::UnsupportedHoldout;
+        let Some(transfer) = release
+            .holdout_measurements
+            .as_ref()
+            .and_then(|measurements| measurements.transfer.as_ref())
+        else {
+            return Self::NotMeasured;
+        };
+        let discrepancy = &transfer.discrepancy;
+        let mut point = Vec::new();
+        let mut upper = Vec::new();
+        for (index, &evidence) in discrepancy.field.evidence.iter().enumerate() {
+            if evidence {
+                point.push(discrepancy.field.held_out_mean_rms[index]);
+                let moment = discrepancy.field.post[index];
+                upper.push((moment[0][0] + moment[1][1] + moment[2][2]).sqrt());
+            }
+        }
+        if point.is_empty() {
+            if discrepancy
+                .bodies
+                .iter()
+                .all(|body| body.reserved_units == 0)
+            {
+                return Self::NoReservedUnit;
+            }
+            if discrepancy
+                .bodies
+                .iter()
+                .any(|body| body.unsupported == Some(UnsupportedHoldout::ConditionalRefitFailed))
+            {
+                return Self::RefitFailed;
+            }
+            if discrepancy
+                .bodies
+                .iter()
+                .any(|body| body.unsupported == Some(UnsupportedHoldout::NoOtherBody))
+            {
+                return Self::NoOtherBody;
+            }
+            return Self::NoSharedCells;
+        }
+        let bodies: Vec<_> = discrepancy
+            .bodies
+            .iter()
+            .filter(|body| body.supported_cells + body.single_capture_cells > 0)
+            .collect();
+        let cells = point.len();
+        let median_de = median(&point).expect("nonempty transfer cells");
+        point.sort_by(f64::total_cmp);
+        upper.sort_by(f64::total_cmp);
+        let p95_index = (95 * cells).div_ceil(100) - 1;
+        Self::Measured {
+            median_de,
+            p95_de: point[p95_index],
+            upper_p95_de: upper[p95_index],
+            bodies: bodies.len(),
+            captures: bodies.iter().map(|body| body.captures).sum(),
+            cells,
+        }
+    }
+
+    pub(crate) fn record(
+        &self,
+        metrics: &mut ReportMetrics,
+        limitations: &mut Vec<looklab_schema::Limitation>,
+    ) {
+        match self {
+            Self::NotMeasured => limitations.push(limitation(
+                "transfer unavailable: target has no recorded measurement",
+            )),
+            Self::NoReservedUnit => {
+                limitations.push(limitation("transfer unavailable: no reserved units"))
+            }
+            Self::NoOtherBody => {
+                limitations.push(limitation("transfer unavailable: no other cohort body"))
+            }
+            Self::NoSharedCells => limitations.push(limitation(
+                "transfer unavailable: no cells with independent body evidence",
+            )),
+            Self::RefitFailed => {
+                limitations.push(limitation("transfer unavailable: conditional refit failed"))
+            }
+            Self::Measured {
+                median_de,
+                p95_de,
+                upper_p95_de,
+                bodies,
+                captures,
+                cells,
+            } => {
+                metrics.insert(MetricKey::TransferDiscrepancyMedianDe, *median_de);
+                metrics.insert(MetricKey::TransferDiscrepancyP95De, *p95_de);
+                metrics.insert(MetricKey::TransferDiscrepancyUpperP95De, *upper_p95_de);
+                metrics.insert(MetricKey::TransferDiscrepancyBodies, *bodies as f64);
+                metrics.insert(MetricKey::TransferDiscrepancyCaptures, *captures as f64);
+                metrics.insert(MetricKey::TransferDiscrepancyCells, *cells as f64);
+                limitations.push(limitation(
+                    "transfer discrepancy is conditional on the cohort-estimated calibration",
+                ));
+            }
+        }
+    }
+}
+
 pub struct CrossBodyAssessmentInput {
     pub binding: AssessmentBinding,
     pub family_target: FamilyTargetId,
     pub engine: Option<looklab_schema::EnginePrerequisite>,
     pub engine_version: EngineVersion,
     pub bodies: Vec<CrossBodyEvidence>,
+    pub transfer: TransferSummary,
 }
 
 pub fn assess_cross_body(input: CrossBodyAssessmentInput) -> ProtocolAssessment {
@@ -96,10 +221,12 @@ pub fn assess_cross_body(input: CrossBodyAssessmentInput) -> ProtocolAssessment 
         engine,
         engine_version,
         bodies,
+        transfer,
     } = input;
     let rule = RuleRevision::new(CROSS_BODY_RULE).expect("cross-body rule revision");
     let mut metrics = ReportMetrics::new();
     let mut limitations = Vec::new();
+    transfer.record(&mut metrics, &mut limitations);
     let mut requests = Vec::new();
     let mut extra_dependencies = Vec::new();
     let mut execution = false;

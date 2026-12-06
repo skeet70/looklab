@@ -305,6 +305,7 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
             suggestion.median_delta_e,
             suggestion.p95_delta_e
         );
+        println!("      camera discrepancy: {}", suggestion.weight_basis);
     }
     let mut card =
         settings_card_with_support(&target, &plan, &winner.model, best, domains.get(&best.sim))?;
@@ -469,6 +470,7 @@ fn prepared_target<'a>(
     };
     Ok(target
         .with_exposure_origin_sd(document.file.uncertainty.exposure_origin_sd)
+        .with_exposure_origin_set(document.file.uncertainty.exposure_origin_set)
         .with_declared_points(declared_points)?)
 }
 
@@ -710,7 +712,8 @@ fn load_match_inputs(
                 realization_version,
                 output_encoding,
             )?
-            .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd);
+            .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
+            .with_exposure_origin_set(base_document.file.uncertainty.exposure_origin_set);
             sims.push(LoadedSim {
                 base_document,
                 model,
@@ -794,7 +797,8 @@ fn load_match_inputs(
         realization_version,
         output_encoding,
     )?
-    .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd);
+    .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
+    .with_exposure_origin_set(base_document.file.uncertainty.exposure_origin_set);
     if let Some(params) = params {
         model = model.with_params(params)?;
     }
@@ -1038,6 +1042,8 @@ fn load_camera_bundle(
             output_encoding,
         )?
         .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
+        .with_exposure_origin_set(base_document.file.uncertainty.exposure_origin_set)
+        .with_weights(entry.weights.clone())?
         .with_params(params.clone())?
         .with_modes(wb_mode.clone(), firmware.clone());
         if let Some(realization) = realization_params {
@@ -1971,6 +1977,7 @@ fn load_bundle_context(
             output_encoding,
         )?
         .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
+        .with_exposure_origin_set(base_document.file.uncertainty.exposure_origin_set)
         .with_modes(
             permalink
                 .selection
@@ -2196,7 +2203,8 @@ fn load_single_context(
         permalink.realization_params_version,
         output_encoding,
     )?
-    .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd);
+    .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
+    .with_exposure_origin_set(base_document.file.uncertainty.exposure_origin_set);
     if let Some(params) = params {
         model = model.with_params(params)?;
     }

@@ -230,6 +230,7 @@ fn browser_inputs(fixture: &Fixture) -> MatchInputs {
             realization_params: None,
             wb_mode: None,
             firmware: None,
+            weights: None,
         }],
         excluded: Vec::new(),
         body_yaml: std::fs::read_to_string(&fixture.body).expect("body schema"),
@@ -297,6 +298,7 @@ struct ExperimentalFixture {
     crm_name: String,
     params: Vec<u8>,
     realization_params: Vec<u8>,
+    weights: looklab_schema::BundleWeights,
     base_source: String,
     crm_source: String,
     body_source: String,
@@ -425,6 +427,42 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
     let crm_name = ArtifactHash::of(&crm_bytes).as_str().to_owned();
     let realization_name = ArtifactHash::of(&realization_bytes).as_str().to_owned();
 
+    let probes = looklab_model::probes::v1();
+    let mut cells = std::collections::BTreeSet::new();
+    for probe in probes.probes.iter().step_by(2) {
+        cells.insert(looklab_match::AssessedDomain::cell_of(probe).expect("cell"));
+    }
+    let mut cells = cells.into_iter();
+    let moment = [[0.2, 0.0, 0.0], [0.0, 0.3, 0.0], [0.0, 0.0, 0.4]];
+    let weights = looklab_schema::BundleWeights::new(looklab_schema::BundleWeightBasis {
+        family_release: Some(digest(b"exact family release")),
+        by_encoding: [(
+            OutputEncoding::Srgb,
+            [
+                (
+                    cells.next().expect("own cell"),
+                    looklab_schema::WeightCell {
+                        evidence: looklab_schema::WeightEvidence::OwnReport(
+                            looklab_schema::ModelReportId::from_digest([8; 32]),
+                        ),
+                        moment,
+                    },
+                ),
+                (
+                    cells.next().expect("transfer cell"),
+                    looklab_schema::WeightCell {
+                        evidence: looklab_schema::WeightEvidence::FamilyTransfer,
+                        moment,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        )]
+        .into_iter()
+        .collect(),
+    });
+
     let manifest = MatchBundleRevision {
         id: MatchBundleRevisionId::from_digest([0; 32]),
         manifest_hash: MatchBundleRevisionId::from_digest([0; 32]),
@@ -446,6 +484,7 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
             realization_params_version: REALIZATION_VERSION,
             body_params: Some(digest(&params_bytes)),
             realization_params: Some(digest(&realization_bytes)),
+            weights: Some(weights.clone()),
         }],
         excluded: Vec::new(),
         producer: SourceRef::new("looklab-cli-tests/1").expect("producer"),
@@ -564,6 +603,7 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
         crm_name,
         params: params_bytes,
         realization_params: realization_bytes,
+        weights,
         base_source,
         crm_source,
         body_source,
@@ -632,6 +672,7 @@ fn experimental_inputs(fixture: &ExperimentalFixture) -> MatchInputs {
             realization_params: Some(fixture.realization_params.clone()),
             wb_mode: None,
             firmware: None,
+            weights: Some(fixture.weights.clone()),
         }],
         excluded: Vec::new(),
         body_yaml: std::fs::read_to_string(fixture.bundle.join("body.yaml")).expect("body schema"),
@@ -684,6 +725,13 @@ fn an_empty_support_mask_matches_experimentally_in_the_cli_and_the_browser() {
     let native = run_match(&request).expect("native experimental match");
     assert_eq!(native.permalink, cli_permalink);
     assert_eq!(native.card.experimental, Some(fixture.images));
+    assert!(native.card.weight_basis.own > 0);
+    assert!(native.card.weight_basis.transfer > 0);
+    assert!(native.card.weight_basis.unassessed > 0);
+    assert!(
+        stdout.contains(&format!("camera discrepancy: {}", native.card.weight_basis)),
+        "{stdout}"
+    );
     assert_eq!(
         native.card.confidence,
         looklab_wasm::dto::ConfidenceDto::Low,

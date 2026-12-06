@@ -2468,8 +2468,8 @@ pub async fn insert_report(
          (id, subject_key, candidate_kind, candidate_id, candidate_target, candidate_version,
           capability, scope_key, scope, rule_revision, fitter, evaluator, model, probe_set,
           effective_options, partition_policy, assessment_seeds, evidence_membership, outcome,
-          metrics, supported_mask, limitations, evidence_requests, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          metrics, supported_mask, limitations, evidence_requests, created_at, native_discrepancy)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id.to_hex())
@@ -2496,6 +2496,7 @@ pub async fn insert_report(
     .bind(serde_json::to_string(&report.limitations)?)
     .bind(serde_json::to_string(&report.evidence_requests)?)
     .bind(now)
+    .bind(serde_json::to_string(&report.native_discrepancy)?)
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -2518,7 +2519,7 @@ pub async fn report(
         "SELECT subject_key, candidate_kind, candidate_id, candidate_target, candidate_version,
                 capability, scope, rule_revision, fitter, evaluator, model, probe_set,
                 effective_options, partition_policy, assessment_seeds, outcome, metrics,
-                supported_mask, limitations, evidence_requests
+                supported_mask, limitations, evidence_requests, native_discrepancy
          FROM model_reports WHERE id = ?",
     )
     .bind(id.to_hex())
@@ -2559,6 +2560,7 @@ pub async fn report(
         },
         outcome: AssessmentOutcome::parse(row.try_get::<String, _>("outcome")?.as_str())?,
         metrics: serde_json::from_str(&row.try_get::<String, _>("metrics")?)?,
+        native_discrepancy: serde_json::from_str(&row.try_get::<String, _>("native_discrepancy")?)?,
         supported_mask: serde_json::from_str(&row.try_get::<String, _>("supported_mask")?)?,
         limitations: serde_json::from_str(&row.try_get::<String, _>("limitations")?)?,
         evidence_requests: serde_json::from_str(&row.try_get::<String, _>("evidence_requests")?)?,
@@ -5367,6 +5369,7 @@ async fn photo_loss_withdraws_owner(
 struct InvalidationWork {
     subjects: BTreeSet<String>,
     calibration_families: BTreeSet<LookId>,
+    bundle_basis_changed: bool,
 }
 
 impl InvalidationWork {
@@ -5385,6 +5388,23 @@ impl InvalidationWork {
     }
 }
 
+async fn bundle_basis_subject(
+    conn: &mut SqliteConnection,
+    report: &DependencyTarget,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT r.subject_key FROM model_reports r
+         WHERE r.id = ? AND EXISTS (
+             SELECT 1 FROM model_dependencies d
+             JOIN model_bundle_current b ON b.bundle_id = d.owner_id
+             WHERE d.owner_kind = 'bundle_revision' AND d.kind = 'report'
+               AND d.target = r.id AND d.required = 1)",
+    )
+    .bind(report.as_str())
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// Fences stale inputs and withdraws claims that no longer have qualifying evidence.
 pub async fn invalidate(
     conn: &mut SqliteConnection,
@@ -5394,7 +5414,10 @@ pub async fn invalidate(
 ) -> Result<InvalidationSummary> {
     let mut work = InvalidationWork::default();
     let summary = invalidate_inner(conn, dependency, reason, now, &mut work).await?;
-    if work.enqueue(conn, now).await? && reason == InvalidationReason::IdentityMerge {
+    let refresh_bundle = work.bundle_basis_changed;
+    if work.enqueue(conn, now).await?
+        && (refresh_bundle || reason == InvalidationReason::IdentityMerge)
+    {
         crate::model_events::request_refit(conn, now).await?;
     }
     Ok(summary)
@@ -5416,6 +5439,12 @@ async fn invalidate_inner(
     };
     record_invalidation_event(conn, dependency, reason, now).await?;
     let photo_loss = retained_calibration_evidence(dependency.kind, reason);
+    if dependency.kind == DependencyKind::Report
+        && let Some(subject) = bundle_basis_subject(conn, &dependency.target).await?
+    {
+        work.subjects.insert(subject);
+        work.bundle_basis_changed = true;
+    }
     let identity_merge = dependency.kind == DependencyKind::IdentityResolution
         && reason == InvalidationReason::IdentityMerge;
     let mut identity_subjects = if identity_merge {
@@ -5467,6 +5496,13 @@ async fn invalidate_inner(
     while let Some((kind, target, root)) = queue.pop_front() {
         if !visited.insert((kind, target.clone())) {
             continue;
+        }
+        if !root
+            && kind == DependencyKind::Report
+            && let Some(subject) = bundle_basis_subject(conn, &target).await?
+        {
+            work.subjects.insert(subject);
+            work.bundle_basis_changed = true;
         }
         if kind == DependencyKind::CalibrationVersion {
             expedite_calibration(conn, parse_calibration_id(target.as_str())?, now).await?;
@@ -6674,6 +6710,32 @@ pub async fn legacy_scopes(conn: &mut SqliteConnection) -> Result<Vec<LegacyScop
         .collect()
 }
 
+pub async fn family_release_hash(
+    conn: &mut SqliteConnection,
+    target: &FamilyTargetId,
+) -> Result<Option<Sha256Hex>> {
+    let manifest: Option<String> = sqlx::query_scalar(
+        "SELECT m.artifacts FROM version_manifests m JOIN look_versions v ON v.id = m.look_version_id
+         WHERE v.look = ? AND v.version = ?",
+    )
+    .bind(target.family.as_str())
+    .bind(i64::from(target.version.get()))
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(manifest) = manifest else {
+        return Ok(None);
+    };
+    let artifacts: Vec<crate::admin::ManifestArtifact> = serde_json::from_str(&manifest)?;
+    artifacts
+        .iter()
+        .find(|artifact| artifact.name == looklab_publish::RELEASE_ARTIFACT)
+        .map(|artifact| {
+            Sha256Hex::parse(&artifact.sha256)
+                .map_err(|error| StoreError::InvalidInput(error.to_string()))
+        })
+        .transpose()
+}
+
 pub async fn insert_bundle_revision(
     conn: &mut SqliteConnection,
     bundle: &NewBundleRevision<'_>,
@@ -6750,6 +6812,61 @@ pub async fn insert_bundle_revision(
                 sim.native_sim
             )));
         }
+        if let Some(weights) = &sim.weights {
+            let release_hash = family_release_hash(conn, &sim.family_version).await?;
+            if weights.basis.family_release != release_hash {
+                return Err(StoreError::InvalidInput(
+                    "bundle weight basis names another family release".to_owned(),
+                ));
+            }
+            let mut reports = BTreeMap::new();
+            for (encoding, cells) in &weights.basis.by_encoding {
+                for (cell, entry) in cells {
+                    match entry.evidence {
+                        looklab_schema::WeightEvidence::OwnReport(id) => {
+                            if let std::collections::btree_map::Entry::Vacant(cached) =
+                                reports.entry((*encoding, id))
+                            {
+                                let Some(stored) = report(conn, &id).await? else {
+                                    return Err(StoreError::InvalidInput(
+                                        "bundle weight basis names an unknown report".to_owned(),
+                                    ));
+                                };
+                                if !matches!(&stored.report.candidate, ModelVersionId::BodyRealization { realization }
+                                if RealizationRevisionId::for_version(realization) == sim.realization)
+                                    || stored.report.capability
+                                        != QualificationCapability::NativePrediction
+                                    || stored.report.scope.output_encoding != *encoding
+                                    || !report_current(conn, &id).await?
+                                {
+                                    return Err(StoreError::InvalidInput(
+                                        "bundle weight basis names an inapplicable report"
+                                            .to_owned(),
+                                    ));
+                                }
+                                cached.insert(stored.report.native_discrepancy);
+                            }
+                            if !reports[&(*encoding, id)].0.iter().any(|discrepancy| {
+                                &discrepancy.cell == cell
+                                    && discrepancy.moment() == Some(entry.moment)
+                            }) {
+                                return Err(StoreError::InvalidInput(
+                                    "bundle weight basis differs from the native report".to_owned(),
+                                ));
+                            }
+                        }
+                        looklab_schema::WeightEvidence::FamilyTransfer
+                            if release_hash.is_none() =>
+                        {
+                            return Err(StoreError::InvalidInput(
+                                "bundle transfer basis has no family release".to_owned(),
+                            ));
+                        }
+                        looklab_schema::WeightEvidence::FamilyTransfer => {}
+                    }
+                }
+            }
+        }
     }
     let id = revision.id;
     let inserted = sqlx::query(
@@ -6784,7 +6901,28 @@ pub async fn insert_bundle_revision(
         if !edges.contains(&dependency) {
             edges.push(dependency);
         }
+        if let Some(weights) = &sim.weights {
+            edges.push(DependencyRef::required(
+                DependencyKind::FamilyVersion,
+                DependencyTarget::family_version(&sim.family_version),
+            ));
+            for entry in weights
+                .basis
+                .by_encoding
+                .values()
+                .flat_map(|cells| cells.values())
+            {
+                if let looklab_schema::WeightEvidence::OwnReport(id) = entry.evidence {
+                    edges.push(DependencyRef::required(
+                        DependencyKind::Report,
+                        DependencyTarget::report(&id),
+                    ));
+                }
+            }
+        }
     }
+    edges.sort();
+    edges.dedup();
     insert_dependency_edges(conn, "bundle_revision", &id.to_hex(), &edges, now).await?;
     for sim in &revision.sims {
         sqlx::query(

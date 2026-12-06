@@ -355,7 +355,13 @@ fn scoped_digest(
     digest.update(base.0);
     let mut sigma = Cow::Borrowed(&options.pinned_sigma);
     if matches!(mode, NativeMode::Family(_)) && !sigma.is_empty() {
-        let contributors = contributors_of(&input.bodies);
+        let mut contributors = contributors_of(&input.bodies);
+        contributors.extend(
+            options
+                .reserved_holdouts
+                .iter()
+                .flat_map(|reserved| reserved.images.iter().map(|tag| tag.image.contributor)),
+        );
         if sigma.keys().any(|id| !contributors.contains(id)) {
             sigma = Cow::Owned(
                 sigma

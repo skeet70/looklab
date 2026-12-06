@@ -202,14 +202,19 @@ struct BundleDraft {
 }
 
 impl BundleDraft {
-    fn push(
+    async fn push(
         &mut self,
         config: &WorkerConfig,
+        conn: &mut SqliteConnection,
         sim: &SimKey,
         revision: std::result::Result<&StoredRealizationRevision, BundleExclusionReason>,
         body_params: Sha256Hex,
         blobs: &mut Vec<ArtifactBlob>,
-    ) {
+    ) -> Result<()> {
+        let weights = match revision {
+            Ok(revision) => Some(resolve_weights(conn, config, revision).await?),
+            Err(_) => None,
+        };
         let rendered = revision.and_then(|revision| {
             let pins = (
                 revision.input_transform_version,
@@ -218,7 +223,8 @@ impl BundleDraft {
             if self.pins.is_some_and(|existing| existing != pins) {
                 return Err(BundleExclusionReason::IncompatibleRevision);
             }
-            let entry = bundle_sim(config, sim.clone(), revision, body_params, blobs)?;
+            let mut entry = bundle_sim(config, sim.clone(), revision, body_params, blobs)?;
+            entry.weights = weights;
             self.pins.get_or_insert(pins);
             Ok(entry)
         });
@@ -229,6 +235,7 @@ impl BundleDraft {
                 reason,
             }),
         }
+        Ok(())
     }
 }
 
@@ -289,26 +296,32 @@ async fn assemble_epoch(
         let family = LookId::new(native.look.as_str())
             .map_err(|error| WorkerError::Data(error.to_string()))?;
         let choice = select(conn, body, epoch, &native.key, &family, body_state_version).await?;
-        qualified.push(
-            config,
-            &native.key,
-            choice
-                .qualified
-                .map(|index| &choice.revisions[index])
-                .ok_or(choice.absence()),
-            body_params,
-            &mut blobs,
-        );
-        experimental.push(
-            config,
-            &native.key,
-            choice
-                .experimental
-                .map(|index| &choice.revisions[index])
-                .ok_or(choice.absence()),
-            body_params,
-            &mut blobs,
-        );
+        qualified
+            .push(
+                config,
+                conn,
+                &native.key,
+                choice
+                    .qualified
+                    .map(|index| &choice.revisions[index])
+                    .ok_or(choice.absence()),
+                body_params,
+                &mut blobs,
+            )
+            .await?;
+        experimental
+            .push(
+                config,
+                conn,
+                &native.key,
+                choice
+                    .experimental
+                    .map(|index| &choice.revisions[index])
+                    .ok_or(choice.absence()),
+                body_params,
+                &mut blobs,
+            )
+            .await?;
     }
     let same_sims = qualified.sims == experimental.sims;
     let mut specs = Vec::with_capacity(2);
@@ -429,7 +442,84 @@ fn bundle_sim(
         realization_params_version: revision.realization_params_version,
         body_params: Some(body_params),
         realization_params: Some(realization_params.sha256),
+        weights: None,
     })
+}
+
+async fn resolve_weights(
+    conn: &mut SqliteConnection,
+    config: &WorkerConfig,
+    revision: &StoredRealizationRevision,
+) -> Result<looklab_schema::BundleWeights> {
+    use looklab_schema::{
+        BundleWeightBasis, BundleWeights, CellId, ModelReportId, WeightCell, WeightEvidence,
+    };
+    let release_hash = model_store::family_release_hash(conn, &revision.target).await?;
+    let mut basis = BundleWeightBasis {
+        family_release: release_hash,
+        by_encoding: Default::default(),
+    };
+    if let Some(hash) = release_hash {
+        let bytes = std::fs::read(config.blobs.join(hash.to_hex()))
+            .map_err(|error| WorkerError::Data(error.to_string()))?;
+        if digest(&bytes)? != hash {
+            return Err(WorkerError::Data("family release hash mismatch".to_owned()));
+        }
+        let release: crate::refit::ReleaseRecord = serde_json::from_slice(&bytes)?;
+        if release.version != revision.target.version.get() {
+            return Err(WorkerError::Data(
+                "family release names a different version".to_owned(),
+            ));
+        }
+        if let Some(transfer) = release
+            .holdout_measurements
+            .and_then(|measurements| measurements.transfer)
+        {
+            let field = transfer.discrepancy.field;
+            let probes = looklab_model::probes::v1();
+            for space in looklab_color::RgbSpace::ALL {
+                let encoding = crate::model_assessment::artifacts::output_encoding(space);
+                for probe in &probes.probes {
+                    let input = looklab_model::LookInput::new(probe.xyz);
+                    if field.evidence_at(&input, space) {
+                        let cell =
+                            CellId::new(format!("cell-{}", looklab_fit::model_error::cell(&input)))
+                                .map_err(|error| WorkerError::Data(error.to_string()))?;
+                        basis.by_encoding.entry(encoding).or_default().insert(
+                            cell,
+                            WeightCell {
+                                evidence: WeightEvidence::FamilyTransfer,
+                                moment: field.at(&input, space),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let reports: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM model_reports WHERE candidate_id = ? AND capability = ?
+         ORDER BY created_at DESC, rowid DESC",
+    )
+    .bind(revision.id.to_string())
+    .bind(QualificationCapability::NativePrediction.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in reports {
+        let id = ModelReportId::parse(&id).map_err(|error| WorkerError::Data(error.to_string()))?;
+        if !model_store::report_current(conn, &id).await? {
+            continue;
+        }
+        let Some(stored) = model_store::report(conn, &id).await? else {
+            continue;
+        };
+        basis.record_native(
+            id,
+            stored.report.scope.output_encoding,
+            stored.report.native_discrepancy,
+        );
+    }
+    Ok(BundleWeights::new(basis))
 }
 
 fn binding(revision: &StoredRealizationRevision, role: ArtifactRole) -> Option<&ArtifactBinding> {

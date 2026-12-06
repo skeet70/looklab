@@ -210,6 +210,7 @@ fn report(
             rule_revision: RuleRevision::new("looklab-tests/1").expect("rule revision"),
             outcome: AssessmentOutcome::Pass,
             metrics: ReportMetrics::new(),
+            native_discrepancy: Default::default(),
             supported_mask: mask,
             limitations: Vec::new(),
             evidence_requests: Vec::new(),
@@ -376,6 +377,7 @@ fn camera_fixture() -> CameraFixture {
             realization_params_version: record.params_version,
             body_params: Some(digest(&params_bytes)),
             realization_params: Some(digest(&realization_bytes)),
+            weights: None,
         });
     }
 

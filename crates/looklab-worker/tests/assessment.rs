@@ -383,6 +383,81 @@ fn native_uses_group_means_not_observation_median() {
     };
     let assessment = assess_native(input);
     assert_eq!(assessment.report.outcome, AssessmentOutcome::Fail);
+    let encoded = serde_json::to_vec(&assessment.report).expect("serialize report");
+    let report: looklab_schema::ModelReport =
+        serde_json::from_slice(&encoded).expect("decode report");
+    let [discrepancy] = report.native_discrepancy.0.as_slice() else {
+        panic!("expected one independently assessed cell");
+    };
+    assert_eq!(discrepancy.cell, cell("cell-0"));
+    assert_eq!(discrepancy.independent_groups, 3);
+    let moment = discrepancy.moment().expect("moment");
+    assert!((moment[0][0] - 200.0 / 9.0).abs() < 1e-10);
+    assert_eq!(moment[1], [0.0; 3]);
+    assert_eq!(moment[2], [0.0; 3]);
+}
+
+#[test]
+fn native_measures_unsupported_cells_without_qualifying_them() {
+    let mut support = native_support();
+    for index in 1..=2 {
+        support.push(NativeProbeSupport {
+            probe: looklab_model::probes::v1().probes[index].id.clone(),
+            cell: cell(&format!("cell-{index}")),
+            supported: false,
+            held_out_evidence: true,
+        });
+    }
+    let observation = |group_name: &str, cell_name: &str, residual: f64| NativeObservation {
+        group: group(group_name),
+        settings: combination(&[]),
+        firmware: Some(firmware()),
+        wb_mode: Some(wb_mode()),
+        cell: cell(cell_name),
+        predicted: ucs(50.0 + residual, 0.0, 0.0),
+        observed: ucs(50.0, 0.0, 0.0),
+        source: EvidenceSource::Observed,
+    };
+    let assessment = assess_native(NativeAssessmentInput {
+        binding: binding(
+            &body("fujifilm/x-t5"),
+            scope(vec![combination(&[])], vec![body("fujifilm/x-t5")]),
+        ),
+        encoding: OutputEncoding::Srgb,
+        pinned: pinned(),
+        min_independent_groups: 2,
+        held_out_refit: HeldOutRefit::Unflagged,
+        unsupported_at_reference: Vec::new(),
+        support,
+        training_groups: Vec::new(),
+        observations: vec![
+            observation("a", "cell-0", 0.0),
+            observation("b", "cell-0", 0.0),
+            observation("a", "cell-1", 5.0),
+            observation("b", "cell-1", 7.0),
+            observation("a", "cell-2", 9.0),
+        ],
+        support_sigma: 1.5,
+    });
+    assert_eq!(assessment.report.outcome, AssessmentOutcome::Pass);
+    assert!(!assessment.report.supported_mask.contains(&cell("cell-1")));
+    let measurements = &assessment.report.native_discrepancy.0;
+    let measured = measurements
+        .iter()
+        .find(|measurement| measurement.cell == cell("cell-1"))
+        .expect("outside support");
+    assert!(!measured.family_supported);
+    assert_eq!(measured.moment().expect("moment")[0][0], 37.0);
+    let singleton = measurements
+        .iter()
+        .find(|measurement| measurement.cell == cell("cell-2"))
+        .expect("single capture");
+    assert!(!singleton.family_supported);
+    assert_eq!(singleton.residual_mean, [9.0, 0.0, 0.0]);
+    assert_eq!(
+        singleton.uncertainty,
+        looklab_schema::NativeCellUncertainty::OneHeldOutCapture
+    );
 }
 
 #[test]
@@ -1286,6 +1361,7 @@ fn cross_body(
             prediction(&first, ucs(50.0, 0.0, 0.0)),
             prediction(&second, ucs(50.0 + disagreement, 0.0, 0.0)),
         ],
+        transfer: looklab_worker::assessment::TransferSummary::NotMeasured,
     }
 }
 
@@ -1321,6 +1397,29 @@ fn cross_body_agreement_passes_with_a_cohort_request() {
         .report
         .validate(&assessment.dependencies)
         .expect("passing cross-body report");
+}
+
+#[test]
+fn transfer_discrepancy_is_descriptive_only() {
+    let mut input = cross_body(0.5, None);
+    input.transfer = looklab_worker::assessment::TransferSummary::Measured {
+        median_de: 20.0,
+        p95_de: 30.0,
+        upper_p95_de: 40.0,
+        bodies: 2,
+        captures: 4,
+        cells: 10,
+    };
+    let assessment = assess_cross_body(input);
+    assert_eq!(assessment.report.outcome, AssessmentOutcome::Pass);
+    assert!(assessment.cohort.is_some());
+    assert_eq!(
+        assessment
+            .report
+            .metrics
+            .get(looklab_schema::MetricKey::TransferDiscrepancyP95De),
+        Some(30.0),
+    );
 }
 
 #[test]

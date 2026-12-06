@@ -207,6 +207,7 @@ pub struct SettingsCard {
     pub median_delta_e: f64,
     pub p95_delta_e: f64,
     pub sigma_band: Option<f64>,
+    pub weight_basis: looklab_schema::WeightBasisCounts,
     pub joint_uncertainty: AssessmentStatus,
     pub residual_summary: String,
     pub reachability: Reachability,
@@ -262,6 +263,7 @@ impl SettingsCard {
                 self.median_delta_e, self.p95_delta_e
             )),
         }
+        out.push_str(&format!("camera discrepancy: {}\n", self.weight_basis));
         out.push_str(&format!("residual: {}\n", self.residual_summary));
         let joint = match self.joint_uncertainty {
             AssessmentStatus::Assessed => "assessed",
@@ -586,6 +588,7 @@ pub fn settings_card_with_support(
         median_delta_e: quantile(&sorted, 0.5),
         p95_delta_e: quantile(&sorted, 0.95),
         sigma_band: band,
+        weight_basis: model.weight_basis_counts(target),
         joint_uncertainty: AssessmentStatus::Unassessed,
         residual_summary,
         reachability,
@@ -782,12 +785,18 @@ fn exposure_compensation_uncertainty(
 ) -> Option<ExposureCompensationUncertainty> {
     let mut variance = 0.0;
     let mut known = 0;
-    for origin in [target.exposure_origin_sd, model.exposure_origin_sd]
-        .into_iter()
-        .flatten()
+    if target.exposure_origin_set.is_some()
+        && target.exposure_origin_set == model.exposure_origin_set
     {
-        variance += origin.get() * origin.get();
-        known += 1;
+        known += 2;
+    } else {
+        for origin in [target.exposure_origin_sd, model.exposure_origin_sd]
+            .into_iter()
+            .flatten()
+        {
+            variance += origin.get() * origin.get();
+            known += 1;
+        }
     }
     let conditional_known = target.target_uncertainty == AssessmentStatus::Assessed
         || model.covariance.is_some() && traces.iter().any(Option::is_some);

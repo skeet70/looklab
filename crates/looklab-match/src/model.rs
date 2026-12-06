@@ -2,7 +2,7 @@
 
 use looklab_color::ucs::Ucs;
 use looklab_color::{Mat3, Xyz};
-use looklab_model::file::ExposureOriginSd;
+use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId};
 use looklab_model::realization::{
     ControlResponseModel, ControlValue, ExposureInput, ExposureStep, Realization, Settings, realize,
 };
@@ -25,6 +25,8 @@ pub struct MatchModel {
     pub(crate) inverse: Mat3,
     pub covariance: Option<ControlCovariance>,
     pub exposure_origin_sd: Option<ExposureOriginSd>,
+    pub exposure_origin_set: Option<ExposureOriginSetId>,
+    pub(crate) weights: Option<std::sync::Arc<looklab_schema::BundleWeights>>,
     pub groups: Vec<CovarianceGroup>,
     pub input_transform_version: u32,
     pub realization_params_version: u32,
@@ -69,6 +71,8 @@ impl MatchModel {
             inverse,
             covariance,
             exposure_origin_sd: None,
+            exposure_origin_set: None,
+            weights: None,
             groups,
             input_transform_version,
             realization_params_version,
@@ -83,6 +87,58 @@ impl MatchModel {
     pub fn with_exposure_origin_sd(mut self, sd: Option<ExposureOriginSd>) -> Self {
         self.exposure_origin_sd = sd;
         self
+    }
+
+    pub fn with_exposure_origin_set(mut self, set: Option<ExposureOriginSetId>) -> Self {
+        self.exposure_origin_set = set;
+        self
+    }
+
+    pub fn with_weights(mut self, weights: Option<looklab_schema::BundleWeights>) -> Result<Self> {
+        if weights.as_ref().is_some_and(|weights| !weights.valid()) {
+            return Err(MatchError::Schema("invalid camera weight basis".to_owned()));
+        }
+        self.weights = weights.map(std::sync::Arc::new);
+        Ok(self)
+    }
+
+    pub fn probe_discrepancy(
+        &self,
+        probe: &looklab_model::Probe,
+    ) -> Option<&looklab_schema::WeightCell> {
+        let weights = self.weights.as_ref()?;
+        let cell = crate::domain::AssessedDomain::cell_of(probe)?;
+        weights.basis.cell(self.output_encoding, &cell)
+    }
+
+    pub fn weight_basis_counts(
+        &self,
+        target: &crate::target::PreparedTarget<'_>,
+    ) -> looklab_schema::WeightBasisCounts {
+        use looklab_schema::WeightEvidence;
+        let mut counts = looklab_schema::WeightBasisCounts::default();
+        if self.weights.as_ref().is_none_or(|weights| {
+            !weights
+                .basis
+                .by_encoding
+                .contains_key(&self.output_encoding)
+        }) {
+            return looklab_schema::WeightBasisCounts {
+                unassessed: target.supported.len(),
+                ..Default::default()
+            };
+        }
+        for &index in &target.supported {
+            match self
+                .probe_discrepancy(&target.probes.probes[index])
+                .map(|cell| cell.evidence)
+            {
+                Some(WeightEvidence::OwnReport(_)) => counts.own += 1,
+                Some(WeightEvidence::FamilyTransfer) => counts.transfer += 1,
+                None => counts.unassessed += 1,
+            }
+        }
+        counts
     }
 
     pub fn with_params(mut self, params: MatchParams) -> Result<Self> {
@@ -369,6 +425,8 @@ impl MatchModel {
             inverse: self.inverse,
             covariance: self.covariance.clone(),
             exposure_origin_sd: self.exposure_origin_sd,
+            exposure_origin_set: self.exposure_origin_set,
+            weights: self.weights.clone(),
             groups: self.groups.clone(),
             input_transform_version: self.input_transform_version,
             realization_params_version: self.realization_params_version,
@@ -395,6 +453,8 @@ impl MatchModel {
             inverse: self.inverse,
             covariance: self.covariance.clone(),
             exposure_origin_sd: self.exposure_origin_sd,
+            exposure_origin_set: self.exposure_origin_set,
+            weights: self.weights.clone(),
             groups,
             input_transform_version: self.input_transform_version,
             realization_params_version: self.realization_params_version,

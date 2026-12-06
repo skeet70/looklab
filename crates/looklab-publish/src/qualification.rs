@@ -108,6 +108,11 @@ pub struct PublishedReportSummary {
     pub rule_revision: RuleRevision,
     pub outcome: AssessmentOutcome,
     pub metrics: ReportMetrics,
+    #[serde(
+        default,
+        skip_serializing_if = "looklab_schema::NativeDiscrepancy::is_empty"
+    )]
+    pub native_discrepancy: looklab_schema::NativeDiscrepancy,
     pub supported_mask: SupportedMask,
     pub limitations: Vec<Limitation>,
     pub evidence_requests: Vec<EvidenceRequest>,
@@ -126,6 +131,7 @@ impl PublishedReportSummary {
             rule_revision: report.provenance.rule_revision.clone(),
             outcome: report.outcome,
             metrics: report.metrics.clone(),
+            native_discrepancy: report.native_discrepancy.clone(),
             supported_mask: report.supported_mask.clone(),
             limitations: report.limitations.clone(),
             evidence_requests: report.evidence_requests.clone(),

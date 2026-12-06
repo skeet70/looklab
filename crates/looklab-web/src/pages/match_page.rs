@@ -1160,6 +1160,7 @@ fn recipe_text(
             card.median_delta_e, card.p95_delta_e
         )),
     }
+    text.push_str(&format!("Camera discrepancy: {}.\n", card.weight_basis));
     text.push_str(joint_uncertainty_text(card.joint_uncertainty));
     text.push('\n');
     if let Some(images) = card.experimental {
@@ -1373,6 +1374,7 @@ pub fn Card(
                 <p>{format!("Scoring metric: {metric}.")}</p>
                 <p>{output}</p>
                 <p>{band_text}</p>
+                <p>{format!("Camera discrepancy: {}.", card.weight_basis)}</p>
                 <p>{joint_uncertainty_text(card.joint_uncertainty)}</p>
                 <p>{card.residual_summary}</p>
                 {equivalent_detail.map(|detail| view! { <p>{detail}</p> })}
@@ -2050,6 +2052,7 @@ mod tests {
             p95_delta_e: 0.0,
             max_delta_e: 0.0,
             sigma_band: None,
+            weight_basis: Default::default(),
             metric: target.metric(),
             output: None,
         };

@@ -112,6 +112,7 @@ pub struct PreparedTarget<'a> {
     pub declared_points: usize,
     pub target_uncertainty: AssessmentStatus,
     pub exposure_origin_sd: Option<ExposureOriginSd>,
+    pub exposure_origin_set: Option<looklab_model::file::ExposureOriginSetId>,
     pub supported: Vec<usize>,
     pub sigma2: Vec<f64>,
     /// `probe.weight × emphasis × c_p`; zero for unsupported probes.
@@ -248,6 +249,7 @@ impl<'a> PreparedTarget<'a> {
             declared_points: spec.probes.probes.len(),
             target_uncertainty,
             exposure_origin_sd: None,
+            exposure_origin_set: None,
             supported: selection.supported,
             sigma2,
             weight: selection.weight,
@@ -260,6 +262,14 @@ impl<'a> PreparedTarget<'a> {
 
     pub fn with_exposure_origin_sd(mut self, sd: Option<ExposureOriginSd>) -> Self {
         self.exposure_origin_sd = sd;
+        self
+    }
+
+    pub fn with_exposure_origin_set(
+        mut self,
+        set: Option<looklab_model::file::ExposureOriginSetId>,
+    ) -> Self {
+        self.exposure_origin_set = set;
         self
     }
 

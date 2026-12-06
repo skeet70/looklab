@@ -5164,7 +5164,7 @@ async fn set_capture_month(worker: &Worker, image: &str, month: u8) {
 }
 
 #[tokio::test]
-async fn one_capture_unit_reaches_fit_and_a_different_month_resolves_the_request() {
+async fn two_holdout_units_with_one_reserved_capture_keep_the_request() {
     let fixture = fixture_with(true, |config| {
         config.sweep_budget = Some(1.0);
     })
@@ -5223,16 +5223,15 @@ async fn one_capture_unit_reaches_fit_and_a_different_month_resolves_the_request
     .await
     .unwrap();
     refit_once(worker, &[BodyId::new(BODY).unwrap()]).await;
-    assert_eq!(
-        count(
-            worker,
-            "SELECT COUNT(*) FROM model_active_evidence_requests
-             WHERE subject_key = 'shared_family:classic-chrome'
-               AND request_kind = 'missing_independent_captures'",
-        )
-        .await,
-        0
-    );
+    let observed: Option<i64> = sqlx::query_scalar(
+        "SELECT observed_groups FROM model_active_evidence_requests
+         WHERE subject_key = 'shared_family:classic-chrome'
+           AND request_kind = 'missing_independent_captures'",
+    )
+    .fetch_one(worker.pool())
+    .await
+    .expect("one reserved capture still needs independent evidence");
+    assert_eq!(observed, Some(2));
 }
 
 #[tokio::test]
@@ -5395,7 +5394,7 @@ async fn single_unit_seed_is_source_limited_and_published() {
 }
 
 #[cfg(feature = "integration")]
-async fn family_training_images(worker: &Worker) -> Vec<String> {
+async fn family_evidence_images(worker: &Worker) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT DISTINCT target FROM model_dependencies
          WHERE owner_kind = 'family_head' AND kind = 'image' ORDER BY target",
@@ -5426,6 +5425,7 @@ async fn reserved_renders_stay_out_of_training_and_merges_wait_for_scheduled_cal
     .await;
     let (_, training) = add_contribution(worker, &training_credential, &dataset, &[0], 100).await;
     set_capture_month(worker, &training[0], 1).await;
+    let mut dependencies = training.clone();
     for (index, group) in [Some([1; 16]), Some([2; 16]), None].into_iter().enumerate() {
         let source = &dataset.images[1].samples;
         let mut header = source.header().clone();
@@ -5442,7 +5442,9 @@ async fn reserved_renders_stay_out_of_training_and_merges_wait_for_scheduled_cal
         let (_, reserved) =
             add_contribution(worker, &credential, &dataset, &[1], 101 + index as i64).await;
         set_capture_month(worker, &reserved[0], 1).await;
+        dependencies.extend(reserved);
     }
+    dependencies.sort_unstable();
     refit(worker).await;
 
     let calibration_training: Vec<String> = sqlx::query_scalar(
@@ -5454,7 +5456,7 @@ async fn reserved_renders_stay_out_of_training_and_merges_wait_for_scheduled_cal
     .await
     .unwrap();
     assert_eq!(calibration_training, training);
-    assert_eq!(family_training_images(worker).await, training);
+    assert_eq!(family_evidence_images(worker).await, dependencies);
 
     let calibration_jobs = "SELECT COUNT(*) FROM jobs WHERE kind = 'calibration_release'";
     let before = count(worker, calibration_jobs).await;
@@ -5483,7 +5485,7 @@ async fn reserved_renders_stay_out_of_training_and_merges_wait_for_scheduled_cal
     drop(conn);
     refit(worker).await;
     assert_eq!(count(worker, calibration_jobs).await, before);
-    assert_eq!(family_training_images(worker).await, training);
+    assert_eq!(family_evidence_images(worker).await, dependencies);
 
     sqlx::query("UPDATE model_calibration_schedule SET next_due = 0 WHERE active = 1")
         .execute(worker.pool())
@@ -5502,7 +5504,7 @@ async fn reserved_renders_stay_out_of_training_and_merges_wait_for_scheduled_cal
 
 #[tokio::test]
 #[cfg(feature = "integration")]
-async fn a_two_group_seed_publishes_the_estimator_support_mask() {
+async fn two_training_units_without_reserved_captures_do_not_support() {
     const OTHER_BODY: &str = "fujifilm/x-t4";
     let fixture = fixture().await;
     let worker = &fixture.worker;
@@ -5551,7 +5553,7 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
         .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
         .await
         .expect("refit");
-    assert_eq!(family_training_images(worker).await, training);
+    assert_eq!(family_evidence_images(worker).await, training);
 
     let look_bytes = std::fs::read(
         fixture
@@ -5604,14 +5606,12 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
         );
     }
     assert!(compared > 0, "no feasible probe to compare");
-    assert!(
-        release.probes.iter().any(|probe| probe.support.evidence),
-        "the held-out estimator recorded no evidence for a two-group pool"
-    );
-    assert!(
-        release.probes.iter().any(|probe| !probe.support.evidence),
-        "every probe claimed held-out evidence"
-    );
+    assert!(release.probes.iter().all(|probe| !probe.support.evidence));
+    let cohort = release.holdout_measurements.unwrap().cohort.unwrap();
+    assert_eq!(cohort.bodies.len(), 2);
+    assert!(cohort.bodies.iter().all(|body| {
+        body.unsupported == Some(looklab_fit::model_error::UnsupportedHoldout::NoReservedUnit)
+    }));
 }
 
 #[cfg(feature = "integration")]
@@ -6789,6 +6789,7 @@ async fn admit_qualified_realization(
             provenance: qualified_report_provenance(),
             outcome: AssessmentOutcome::Pass,
             metrics: qualified_report_metrics(QualificationCapability::NativePrediction),
+            native_discrepancy: Default::default(),
             supported_mask: mask.clone(),
             limitations: Vec::new(),
             evidence_requests: Vec::new(),
@@ -6837,6 +6838,7 @@ async fn admit_qualified_realization(
             provenance: qualified_report_provenance(),
             outcome: AssessmentOutcome::Pass,
             metrics: qualified_report_metrics(QualificationCapability::CrossBodyAdmission),
+            native_discrepancy: Default::default(),
             supported_mask: mask.clone(),
             limitations: Vec::new(),
             evidence_requests: Vec::new(),
