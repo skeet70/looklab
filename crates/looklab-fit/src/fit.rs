@@ -237,6 +237,7 @@ impl<'a> ResidualSamples<'a> {
     }
 
     /// Release after the final contraction; later visits regenerate the captured state.
+    #[cfg(test)]
     pub(crate) fn release_cache(&self) {
         if let Self::Residual(source) = self {
             source.release_cache();
@@ -1554,26 +1555,14 @@ pub(crate) fn look_only_probes(
         clip: false,
         response: false,
     };
-    let mut uncertainty_blocks = vec![
-        make_look_block(&layout, frozen),
-        make_block(problem, BlockKind::Residual, frozen),
-    ];
-    let uncertainty_pass = problem.pass(
-        params,
-        frozen,
-        &mut uncertainty_blocks,
-        false,
-        true,
-        false,
-        IntentFilter::All,
-    );
-    let penalty = double(combined_look_penalty(
-        problem,
-        &layout,
-        lambdas,
-        uncertainty_blocks[0].len(),
-        false,
-    ));
+    let mask = options
+        .fit_residual
+        .then(|| uncertainty_residual_mask(problem, params, frozen).map(std::borrow::Cow::Owned))
+        .transpose()?;
+    let mut uncertainty_blocks = [make_joint_uncertainty_block(&layout, frozen, mask)];
+    let uncertainty_pass =
+        joint_uncertainty_pass(problem, params, frozen, &mut uncertainty_blocks)?;
+    let penalty = joint_uncertainty_penalty(problem, lambdas, &uncertainty_blocks[0], false);
     let probes = uncertainty::probe_uncertainty(
         problem,
         params,
@@ -1584,7 +1573,6 @@ pub(crate) fn look_only_probes(
         lambdas,
         &uncertainty_pass.per_image_gradient,
         &density,
-        ResidualSamples::from_pass(&uncertainty_pass),
         options,
         previous,
         origin_override,
@@ -1597,6 +1585,51 @@ pub(crate) fn look_only_probes(
             .map_or(looklab_color::RgbSpace::Srgb, |image| image.space)
     });
     Ok((probes, density, output_space))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_joint_probes(
+    problem: &Problem,
+    params: &Params,
+    lambdas: &StageLambdas,
+    moments: &[uncertainty::JointProbeMoment],
+    previous: Option<&PreviousSupport>,
+    options: &FitOptions,
+    origin_override: Option<Option<looklab_model::file::ExposureOriginSd>>,
+    reference_space: Option<looklab_color::RgbSpace>,
+) -> Result<(
+    ProbeUncertainty,
+    crate::types::Density,
+    looklab_color::RgbSpace,
+)> {
+    let density = density::build(problem, params, options.density_floor);
+    let prior = double(combined_look_penalty(
+        problem,
+        &problem.layout,
+        lambdas,
+        problem.layout.residual.start,
+        false,
+    ));
+    let space = reference_space.unwrap_or_else(|| {
+        problem
+            .images
+            .first()
+            .map_or(looklab_color::RgbSpace::Srgb, |image| image.space)
+    });
+    let probes = uncertainty::publish_joint_probes(
+        problem,
+        params,
+        &params.look(),
+        prior,
+        lambdas,
+        &density,
+        moments,
+        options,
+        previous,
+        origin_override,
+        space,
+    )?;
+    Ok((probes, density, space))
 }
 
 fn pinned_residual_blocks(mask: &ResidualMask, theta: &[f64], fail_closed: bool) -> bool {
@@ -3246,23 +3279,26 @@ fn run_inner_impl(
         response: problem.terms.iter().any(|terms| !terms.is_empty()),
         ..ActiveColumns::ALL
     };
-    let mut uncertainty_blocks = want_uncertainty.then(|| {
-        vec![
-            make_look_block(&layout, uncertainty_columns),
-            make_block(&problem, BlockKind::Residual, uncertainty_columns),
-        ]
-    });
-    let uncertainty_pass = uncertainty_blocks.as_mut().map(|blocks| {
-        problem.pass(
-            &params,
+    let mut uncertainty_blocks = if want_uncertainty {
+        let mask = options
+            .fit_residual
+            .then(|| {
+                uncertainty_residual_mask(&problem, &params, uncertainty_columns)
+                    .map(std::borrow::Cow::Owned)
+            })
+            .transpose()?;
+        Some([make_joint_uncertainty_block(
+            &layout,
             uncertainty_columns,
-            blocks,
-            false,
-            true,
-            false,
-            IntentFilter::All,
-        )
-    });
+            mask,
+        )])
+    } else {
+        None
+    };
+    let uncertainty_pass = uncertainty_blocks
+        .as_mut()
+        .map(|blocks| joint_uncertainty_pass(&problem, &params, uncertainty_columns, blocks))
+        .transpose()?;
     if uncertainty_pass.is_some() {
         evaluations += 1;
     }
@@ -3370,13 +3406,12 @@ fn run_inner_impl(
     let (mut probe_result, parameter_ids, covariance) =
         match (uncertainty_blocks.as_mut(), uncertainty_pass.as_ref()) {
             (Some(uncertainty_blocks), Some(uncertainty_pass)) => {
-                let uncertainty_penalty = double(combined_look_penalty(
+                let uncertainty_penalty = joint_uncertainty_penalty(
                     &problem,
-                    &layout,
                     &lambdas,
-                    uncertainty_blocks[0].len(),
+                    &uncertainty_blocks[0],
                     uncertainty_columns.response,
-                ));
+                );
                 let block = &uncertainty_blocks[0];
                 let scale = uncertainty_pass.active_samples.max(1) as f64
                     / uncertainty_pass.hessian_rows.max(1) as f64;
@@ -3393,7 +3428,7 @@ fn run_inner_impl(
                         grl_precision_ratio.push(data / prior.max(1e-12));
                     }
                 }
-                let joint = uncertainty::probe_uncertainty(
+                let probes = uncertainty::probe_uncertainty(
                     &problem,
                     &params,
                     &look,
@@ -3404,66 +3439,11 @@ fn run_inner_impl(
                     &lambdas,
                     &uncertainty_pass.per_image_gradient,
                     &density,
-                    ResidualSamples::from_pass(uncertainty_pass),
                     options,
                     previous,
                     None,
                     None,
-                );
-                let probes = match joint {
-                    Ok(result) => result,
-                    Err(crate::types::FitError::SingularRegularization) => {
-                        let look_params: Vec<usize> = uncertainty_blocks[0]
-                            .params
-                            .iter()
-                            .copied()
-                            .filter(|index| !layout.response.contains(index))
-                            .collect();
-                        let mut fallback = vec![
-                            BlockAcc::with_banks(
-                                BlockKind::Tone,
-                                look_params,
-                                layout.total,
-                                HessianBanks::Step,
-                            ),
-                            make_block(&problem, BlockKind::Residual, ActiveColumns::ALL),
-                        ];
-                        let fallback_pass = problem.pass(
-                            &params,
-                            ActiveColumns::ALL,
-                            &mut fallback,
-                            false,
-                            true,
-                            false,
-                            IntentFilter::All,
-                        );
-                        let penalty = double(combined_look_penalty(
-                            &problem,
-                            &layout,
-                            &lambdas,
-                            fallback[0].len(),
-                            false,
-                        ));
-                        uncertainty::probe_uncertainty(
-                            &problem,
-                            &params,
-                            &look,
-                            &mut fallback[0],
-                            &penalty,
-                            fallback_pass.active_samples.max(1) as f64
-                                / fallback_pass.hessian_rows.max(1) as f64,
-                            &lambdas,
-                            &fallback_pass.per_image_gradient,
-                            &density,
-                            ResidualSamples::from_pass(&fallback_pass),
-                            options,
-                            previous,
-                            None,
-                            None,
-                        )?
-                    }
-                    Err(error) => return Err(error),
-                };
+                )?;
                 let hessian_scale =
                     final_pass.active_samples.max(1) as f64 / final_pass.hessian_rows.max(1) as f64;
                 let (parameter_ids, covariance) = if want_native_response_covariance {
@@ -6929,8 +6909,7 @@ fn response_component(kind: BlockKind) -> Option<ResponseComponent> {
     }
 }
 
-/// One dense block over the look coefficients plus the active image nuisances, modes and clip.
-fn make_look_block(layout: &Layout, active: ActiveColumns) -> BlockAcc {
+fn look_columns(layout: &Layout, active: ActiveColumns) -> Vec<usize> {
     let mut params = Vec::with_capacity(2300);
     params.push(layout.tone_c0);
     params.extend(layout.tone_beta.clone());
@@ -6958,7 +6937,129 @@ fn make_look_block(layout: &Layout, active: ActiveColumns) -> BlockAcc {
     if active.response {
         params.extend(layout.response.clone());
     }
+    params
+}
+
+#[cfg(test)]
+fn make_look_block(layout: &Layout, active: ActiveColumns) -> BlockAcc {
+    BlockAcc::with_banks(
+        BlockKind::Tone,
+        look_columns(layout, active),
+        layout.total,
+        HessianBanks::Step,
+    )
+}
+
+fn uncertainty_residual_mask(
+    problem: &Problem,
+    params: &Params,
+    active: ActiveColumns,
+) -> Result<ResidualMask> {
+    let mut blocks = [make_block_with_banks(
+        problem,
+        BlockKind::Residual,
+        active,
+        HessianBanks::None,
+    )];
+    let pass = residual_pass(
+        problem,
+        params,
+        active,
+        &mut blocks,
+        false,
+        false,
+        false,
+        IntentFilter::All,
+        HessianRows::All,
+    );
+    if pass.infeasible || pass.residual_source.is_none() {
+        return Err(FitError::UncertaintySolve);
+    }
+    Ok(ResidualMask::from_pass(&pass).into_owned())
+}
+
+fn joint_uncertainty_pass(
+    problem: &Problem,
+    params: &Params,
+    active: ActiveColumns,
+    blocks: &mut [BlockAcc],
+) -> Result<PassOutput> {
+    let pass = problem.pass_with_residual_sink(
+        params,
+        active,
+        blocks,
+        false,
+        true,
+        false,
+        IntentFilter::All,
+        true,
+        &mut |_, _| {},
+    );
+    if pass.infeasible || pass.hessian_rows != pass.active_samples {
+        return Err(FitError::UncertaintySolve);
+    }
+    Ok(pass)
+}
+
+fn make_joint_uncertainty_block(
+    layout: &Layout,
+    active: ActiveColumns,
+    residual: Option<std::borrow::Cow<'_, ResidualMask>>,
+) -> BlockAcc {
+    let mut params = look_columns(layout, active);
+    if let Some(mask) = residual {
+        let at = params.len()
+            - if active.response {
+                layout.response.len()
+            } else {
+                0
+            };
+        params.splice(
+            at..at,
+            layout
+                .residual
+                .clone()
+                .zip(mask.free())
+                .filter_map(|(global, &free)| free.then_some(global)),
+        );
+    }
     BlockAcc::with_banks(BlockKind::Tone, params, layout.total, HessianBanks::Step)
+}
+
+fn joint_uncertainty_penalty(
+    problem: &Problem,
+    lambdas: &StageLambdas,
+    block: &BlockAcc,
+    response: bool,
+) -> Vec<f64> {
+    let n = block.len();
+    let mut penalty = double(combined_look_penalty(
+        problem,
+        &problem.layout,
+        lambdas,
+        n,
+        response,
+    ));
+    let diagonal = residual_penalty_diagonal();
+    let scale = 2.0 * lambdas.residual;
+    let start = problem.layout.residual.start;
+    for (offset, &degree) in diagonal.iter().enumerate() {
+        let local = block.local[start + offset] as usize;
+        if local >= n {
+            continue;
+        }
+        penalty[local * n + local] += scale * degree;
+        for axis in 0..3 {
+            let (before, after) = neighbours(offset / 3, axis);
+            for node in [before, after].into_iter().flatten() {
+                let other = block.local[start + node * 3 + offset % 3] as usize;
+                if other < n {
+                    penalty[local * n + other] -= scale;
+                }
+            }
+        }
+    }
+    penalty
 }
 
 /// Block-diagonal penalty over the joint block, with each section's λ folded in.
@@ -9563,6 +9664,95 @@ impl<'a> JointModel<'a> {
                 }
                 Ok(())
             }
+        }
+    }
+
+    pub(crate) fn uncertainty_inverse(
+        &self,
+        held: &[bool],
+    ) -> Result<uncertainty::ProjectedInverse> {
+        let n = self.dim;
+        let mut h = vec![0.0; n * n];
+        self.visit_rows(&mut |row| {
+            let penalty = row.penalty.as_ref();
+            let gn = penalty.and_then(JointRowPenalty::gn);
+            for (a, &(column, left)) in row.columns.iter().enumerate() {
+                let i = column as usize;
+                if held[i] {
+                    continue;
+                }
+                for (b, &(column, right)) in row.columns.iter().enumerate() {
+                    let j = column as usize;
+                    if held[j] {
+                        continue;
+                    }
+                    h[i * n + j] += row.weight * dot3(left, right)
+                        + gn.map_or(0.0, |matrix| {
+                            let payload = penalty.expect("penalty present");
+                            penalty_pair_flat(matrix, payload.axis(a), payload.axis(b))
+                        });
+                }
+            }
+        })
+        .map_err(|_| FitError::UncertaintySolve)?;
+        for (index, &value) in self.fixed.iter().enumerate() {
+            h[index * n + index] += value;
+        }
+        for &(row, column, value) in &self.penalty {
+            h[row as usize * n + column as usize] += value;
+        }
+        uncertainty::projected_inverse(h, held, self.exposure_gauge.rows.clone())
+    }
+
+    pub(crate) fn uncertainty_prior_action(&self, z: &[f64], out: &mut [f64]) {
+        for ((out, fixed), z) in out.iter_mut().zip(&self.fixed).zip(z) {
+            *out = fixed * z;
+        }
+        for &(row, column, value) in &self.penalty {
+            out[row as usize] += value * z[column as usize];
+        }
+    }
+
+    pub(crate) fn uncertainty_apply(&self, z: &[f64], out: &mut [f64]) {
+        self.uncertainty_prior_action(z, out);
+        let result = self.visit_rows(&mut |row| {
+            let mut projected = [0.0; 3];
+            let penalty = row.penalty.as_ref();
+            let gn = penalty.and_then(JointRowPenalty::gn);
+            let mut axes = [0.0; DOMAIN_AXES];
+            for (position, &(column, derivative)) in row.columns.iter().enumerate() {
+                let value = z[column as usize];
+                for a in 0..3 {
+                    projected[a] += value * derivative[a];
+                }
+                if gn.is_some() {
+                    let axis = penalty.expect("penalty present").axis(position);
+                    for a in 0..DOMAIN_AXES {
+                        axes[a] += value * axis[a];
+                    }
+                }
+            }
+            let mut penalty_projected = [0.0; DOMAIN_AXES];
+            if let Some(gn) = gn {
+                for a in 0..DOMAIN_AXES {
+                    for b in 0..DOMAIN_AXES {
+                        penalty_projected[a] += gn[a * DOMAIN_AXES + b] * axes[b];
+                    }
+                }
+            }
+            for (position, &(column, derivative)) in row.columns.iter().enumerate() {
+                let mut value = row.weight * dot3(derivative, projected);
+                if gn.is_some() {
+                    value += crate::solve::dot(
+                        penalty.expect("penalty present").axis(position),
+                        &penalty_projected,
+                    );
+                }
+                out[column as usize] += value;
+            }
+        });
+        if result.is_err() {
+            out.fill(f64::NAN);
         }
     }
 
@@ -19864,32 +20054,6 @@ mod residual_stream_tests {
         );
     }
 
-    fn compare_uncertainty_diagonal(f: &Fixture, candidate: &PassOutput, label: &str) {
-        let lambda = 0.3;
-        let reference = crate::uncertainty::residual_terms(
-            &ResidualSamples::Slice(&f.reference.residual_samples),
-            lambda,
-            f.hessian_scale,
-        )
-        .expect("retained uncertainty diagonal");
-        let actual = crate::uncertainty::residual_terms(
-            &ResidualSamples::from_pass(candidate),
-            lambda,
-            f.hessian_scale,
-        )
-        .expect("streamed uncertainty diagonal");
-        assert_eq!(
-            bits(&reference.inverse_diagonal),
-            bits(&actual.inverse_diagonal),
-            "{label} residual inverse diagonal"
-        );
-        assert_eq!(
-            bits(&reference.barrier_gradient),
-            bits(&actual.barrier_gradient),
-            "{label} residual barrier gradient"
-        );
-    }
-
     #[test]
     fn residual_operators_match_retained_reference_across_cache_budgets() {
         for budget in BUDGETS {
@@ -19915,18 +20079,6 @@ mod residual_stream_tests {
                 bits(&regenerated),
                 "budget {budget} frozen residual regeneration"
             );
-        }
-    }
-
-    #[test]
-    fn residual_uncertainty_diagonal_matches_retained_reference_across_cache_budgets() {
-        for budget in BUDGETS {
-            let f = fixture(budget);
-            let ordinary = ordinary_pass(&f);
-            compare_uncertainty_diagonal(&f, &ordinary, "ordinary source");
-            drop(ordinary);
-            let streamed = residual_only_pass(&f);
-            compare_uncertainty_diagonal(&f, &streamed, "residual source");
         }
     }
 }

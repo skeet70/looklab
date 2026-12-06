@@ -222,6 +222,7 @@ type RowVisitor<'a> =
 /// mapped-column scratch and penalty Gauss-Newton matrix alongside it.
 struct NativeRow {
     image: u32,
+    cluster: usize,
     /// Student-t contribution `w·α`; the retained row's weight.
     weight: f64,
     /// `−2(ν+3)/q²` times the sample weight.
@@ -459,6 +460,7 @@ impl ComponentDefinition {
         F: FnMut(&[Mapped], &PenaltyGn, NativeRow) -> Option<()>,
     {
         let mut base = 0usize;
+        let mut cluster_base = 0;
         for block in &self.realizations {
             if base >= rows.end {
                 break;
@@ -468,6 +470,7 @@ impl ComponentDefinition {
             let local_end = (rows.end - base).min(count);
             if local_start >= local_end {
                 base += count;
+                cluster_base += block.problem.images.len();
                 continue;
             }
             let family = &self.families[block.family];
@@ -767,6 +770,7 @@ impl ComponentDefinition {
                     &penalty_gn,
                     NativeRow {
                         image: block.image_slot[position] as u32,
+                        cluster: cluster_base + position,
                         weight: contribution,
                         robust,
                         sample_weight: weight,
@@ -781,6 +785,7 @@ impl ComponentDefinition {
                 )?;
             }
             base += count;
+            cluster_base += block.problem.images.len();
         }
         Some(())
     }
@@ -1528,6 +1533,167 @@ impl ComponentProblem {
             sweep.fixed[index] += stiffness;
             sweep.floor[index] += stiffness;
         }
+    }
+
+    pub(super) fn uncertainty_inverse(
+        &self,
+        linear: &ComponentLinearization,
+    ) -> crate::Result<crate::uncertainty::ProjectedInverse> {
+        let mut held: Vec<bool> = self
+            .joint_bounds
+            .iter()
+            .zip(&self.theta)
+            .map(|(bound, &value)| {
+                bound.is_some_and(|bound| value <= bound.lower || value >= bound.upper)
+            })
+            .collect();
+        for capture in &self.captures {
+            if capture.pin.is_some() {
+                for slot in capture.slots {
+                    held[slot] = true;
+                }
+            }
+        }
+        linear.model.uncertainty_inverse(&held)
+    }
+
+    pub(super) fn probe_moments(
+        &self,
+        linear: &ComponentLinearization,
+        inverse: &crate::uncertainty::ProjectedInverse,
+        designated: &[bool],
+        historical: bool,
+    ) -> crate::Result<std::collections::BTreeMap<LookId, Vec<crate::uncertainty::JointProbeMoment>>>
+    {
+        use crate::uncertainty::JointProbeMoment;
+        let n = self.dim;
+        let cluster_count = self
+            .realizations
+            .iter()
+            .map(|block| block.problem.images.len())
+            .sum();
+        let mut scores = vec![vec![0.0; n]; cluster_count];
+        let mut active = vec![false; cluster_count];
+        let sample_count = self
+            .realizations
+            .iter()
+            .map(|block| block.problem.samples.len())
+            .sum();
+        self.definition
+            .visit_native(
+                &self.theta,
+                &self.sigma,
+                0..sample_count,
+                false,
+                &mut |mapped, _, row| {
+                    active[row.cluster] |= row.sample_weight > 0.0;
+                    for &(column, _, term, _) in mapped {
+                        scores[row.cluster][column as usize] += row.weight * term;
+                    }
+                    Some(())
+                },
+            )
+            .ok_or(crate::FitError::UncertaintySolve)?;
+        let factor = if self.options.fit.sandwich_correction {
+            crate::uncertainty::small_cluster_factor(
+                active.into_iter().filter(|&active| active).count(),
+            )
+        } else {
+            1.0
+        };
+        let mut prior_gradient: Vec<_> = linear.model.rhs.iter().map(|&value| -value).collect();
+        for score in &scores {
+            for (value, term) in prior_gradient.iter_mut().zip(score) {
+                *value -= term;
+            }
+        }
+        let mut z: [Vec<f64>; 4] = core::array::from_fn(|_| vec![0.0; n]);
+        let mut applied = vec![0.0; n];
+        let mut jac = Jac::default();
+        let mut entries = Vec::new();
+        let mut moments = std::collections::BTreeMap::new();
+        for (family_index, family) in self.families.iter().enumerate() {
+            let mut local = vec![0.0; family.layout.total];
+            for (position, &coordinate) in family.look_coords.iter().enumerate() {
+                local[coordinate] = self.theta[family.start + position];
+            }
+            let look = family.layout.look(&local);
+            let clip = historical.then(|| self.nominal_realization(family_index, designated).clip);
+            for i in 0..n {
+                z[3][i] = clip.map_or(0.0, |column| inverse[i * n + column]);
+            }
+            let mut family_moments = Vec::new();
+            for probe in &looklab_model::probes::v1().probes {
+                let _ = crate::predict::evaluate_probe(&look, &family.layout, probe.xyz, &mut jac);
+                let mut masked = [false; 3];
+                entries.clear();
+                for (&column, derivative) in jac.cols.iter().zip(&jac.derivs) {
+                    let slot = family.look_joint[column as usize];
+                    let derivative = core::array::from_fn(|a| {
+                        if derivative[a].is_finite() {
+                            derivative[a]
+                        } else {
+                            masked[a] = true;
+                            0.0
+                        }
+                    });
+                    if slot != u32::MAX {
+                        entries.push((slot as usize, derivative));
+                    }
+                }
+                let unknown = inverse.masked(entries.iter().copied());
+                for a in 0..3 {
+                    masked[a] |= unknown[a];
+                }
+                for i in 0..n {
+                    let mut sums = [0.0; 3];
+                    for &(column, derivative) in &entries {
+                        let value = inverse[i * n + column];
+                        for a in 0..3 {
+                            sums[a] += value * derivative[a];
+                        }
+                    }
+                    for a in 0..3 {
+                        z[a][i] = sums[a];
+                    }
+                }
+                let mut covariance = [[0.0; 4]; 4];
+                for score in &scores {
+                    let values: [f64; 4] =
+                        core::array::from_fn(|a| crate::solve::dot(score, &z[a]));
+                    for a in 0..4 {
+                        for b in 0..4 {
+                            covariance[a][b] += factor * values[a] * values[b];
+                        }
+                    }
+                }
+                if self.options.fit.prior_floor {
+                    for b in 0..4 {
+                        linear.model.uncertainty_prior_action(&z[b], &mut applied);
+                        for a in 0..4 {
+                            covariance[a][b] += crate::solve::dot(&z[a], &applied);
+                        }
+                    }
+                }
+                let bias: [f64; 4] =
+                    core::array::from_fn(|a| crate::solve::dot(&z[a], &prior_gradient));
+                family_moments.push(JointProbeMoment {
+                    covariance: core::array::from_fn(|a| {
+                        core::array::from_fn(|b| covariance[a][b])
+                    }),
+                    clip_cross: core::array::from_fn(|a| {
+                        0.5 * (covariance[a][3] + covariance[3][a])
+                    }),
+                    clip_variance: covariance[3][3],
+                    bias: [bias[0], bias[1], bias[2]],
+                    clip_bias: bias[3],
+                    masked,
+                    clip_unknown: clip.is_some_and(|slot| inverse.unknown_coordinate(slot)),
+                });
+            }
+            moments.insert(family.id.clone(), family_moments);
+        }
+        Ok(moments)
     }
 
     pub(super) fn sigma_log(&self) -> &[f64] {

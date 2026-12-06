@@ -41,6 +41,10 @@ pub enum FitError {
     Model(#[from] ModelError),
     #[error("regularization matrix is singular")]
     SingularRegularization,
+    #[error("probe uncertainty curvature factorization failed")]
+    UncertaintyFactorization,
+    #[error("uncertainty inverse action did not reach its residual tolerance")]
+    UncertaintySolve,
     #[error("control schema: {0}")]
     Schema(String),
     #[error("no native images remain after excluding unsupported settings")]

@@ -24,11 +24,14 @@ fn probe_bias(barrier_weight: f64) -> Vec<f64> {
     let problem = Problem::new_with(&data.images, None, &options).expect("problem");
     let params = params_from_look(&problem, &data.truth);
     let lambdas = StageLambdas::default();
-    let mut blocks = vec![
-        make_look_block(&problem.layout, FROZEN),
-        make_block(&problem, BlockKind::Residual, FROZEN),
-    ];
-    let mut pass = problem.pass_with_retained_rows(
+    let mut blocks = [make_joint_uncertainty_block(
+        &problem.layout,
+        FROZEN,
+        Some(std::borrow::Cow::Owned(
+            uncertainty_residual_mask(&problem, &params, FROZEN).expect("residual mask"),
+        )),
+    )];
+    let pass = problem.pass_with_retained_rows(
         &params,
         FROZEN,
         &mut blocks,
@@ -43,18 +46,7 @@ fn probe_bias(barrier_weight: f64) -> Vec<f64> {
     for value in &mut blocks[0].barrier_gradient {
         *value *= barrier_weight;
     }
-    for sample in &mut pass.residual_samples {
-        for value in &mut sample.penalty_gradient {
-            *value *= barrier_weight;
-        }
-    }
-    let penalty = double(combined_look_penalty(
-        &problem,
-        &problem.layout,
-        &lambdas,
-        blocks[0].len(),
-        false,
-    ));
+    let penalty = joint_uncertainty_penalty(&problem, &lambdas, &blocks[0], false);
     let density = crate::density::build(&problem, &params, options.density_floor);
     let probes = uncertainty::probe_uncertainty(
         &problem,
@@ -66,7 +58,6 @@ fn probe_bias(barrier_weight: f64) -> Vec<f64> {
         &lambdas,
         &pass.per_image_gradient,
         &density,
-        ResidualSamples::Slice(&pass.residual_samples),
         &options,
         None,
         None,
@@ -97,6 +88,197 @@ fn prior_bias_carries_the_domain_barrier() {
             third.abs() <= 1e-8 * scale,
             "probe {probe}: |b_p|² is not quadratic in the barrier weight: {third:.3e} of {scale:.3e}"
         );
+    }
+}
+
+#[cfg(feature = "long-tests")]
+#[test]
+fn joint_sandwich_matches_replicate_spread() {
+    const SEEDS: usize = 8;
+    let config = SynthConfig {
+        seed: 51,
+        images: 14,
+        samples_per_image: 120,
+        ..SynthConfig::default()
+    };
+    let options = FitOptions {
+        seed: 9,
+        hessian_samples: 8_000,
+        sweep_budget: 8_000_000.0,
+        ..FitOptions::default()
+    };
+    let probes = looklab_model::probes::v1();
+    let mut replicates = Vec::new();
+    for seed in 51..51 + SEEDS as u64 {
+        let data = crate::synth::dataset_with_noise_seed(&config, seed);
+        let (result, _) = run_inner(
+            &data.images,
+            &options,
+            None,
+            Vec::new(),
+            Some(&data.truth),
+            false,
+            None,
+            None,
+            FitMode::Main,
+            None,
+        )
+        .expect("fit");
+        assert!(
+            result.diagnostics.converged,
+            "seed {seed}: {:?}",
+            result.diagnostics.stationarity
+        );
+        let problem = Problem::new_with(&data.images, None, &options).expect("problem");
+        let mut params = initial_params(&problem, &options);
+        apply_look(&problem, &mut params, &result.look);
+        for (i, image) in result.images.iter().enumerate() {
+            params.theta[problem.layout.image(i)].copy_from_slice(&[
+                image.exposure,
+                image.wb_log_r,
+                image.wb_log_b,
+            ]);
+        }
+        for (i, (_, sigma)) in result.diagnostics.sigma_v.iter().enumerate() {
+            params.theta[problem.layout.sigma_of(i)] = libm::log(*sigma);
+        }
+        for (i, mode) in problem.modes.iter().enumerate() {
+            params.theta[problem.layout.mode_of(i)] = result
+                .realization
+                .exposure_offsets
+                .iter()
+                .find(|offset| offset.mode == *mode)
+                .expect("mode offset")
+                .offset;
+        }
+        params.theta[problem.layout.clip] = clip_coordinate(result.realization.clip_k);
+        let active = ActiveColumns {
+            response: false,
+            ..ActiveColumns::ALL
+        };
+        let mask = uncertainty_residual_mask(&problem, &params, active).expect("residual mask");
+        let mut blocks = [make_joint_uncertainty_block(
+            &problem.layout,
+            active,
+            Some(std::borrow::Cow::Owned(mask)),
+        )];
+        let pass =
+            joint_uncertainty_pass(&problem, &params, active, &mut blocks).expect("joint pass");
+        assert!(
+            !pass.infeasible,
+            "seed {seed}: fitted endpoint is infeasible"
+        );
+        let penalty = joint_uncertainty_penalty(&problem, &result.lambdas, &blocks[0], false);
+        let density = density::build(&problem, &params, options.density_floor);
+        let uncertainty = uncertainty::probe_uncertainty(
+            &problem,
+            &params,
+            &result.look,
+            &mut blocks[0],
+            &penalty,
+            1.0,
+            &result.lambdas,
+            &pass.per_image_gradient,
+            &density,
+            &options,
+            None,
+            None,
+            Some(result.output_space),
+        )
+        .expect("joint probe uncertainty");
+        let shift = libm::pow(
+            2.0,
+            data.images
+                .iter()
+                .zip(&data.nuisances)
+                .map(|(image, nuisance)| nuisance.exposure - image.exposure_hint)
+                .sum::<f64>()
+                / data.images.len() as f64,
+        );
+        let mut measured = Vec::new();
+        for (probe, estimate) in probes.probes.iter().zip(&uncertainty.probes) {
+            let truth = crate::post_clip(
+                &data.truth,
+                probe.xyz.scale(shift),
+                result.output_space,
+                data.clip_k,
+            );
+            let error: [f64; 3] =
+                core::array::from_fn(|a| estimate.post_ucs.to_array()[a] - truth.to_array()[a]);
+            let sigma = [
+                libm::sqrt(estimate.post_covariance[0][0].max(0.0)),
+                estimate.post_sigma_de,
+            ];
+            measured.push((error, sigma));
+        }
+        println!(
+            "seed {seed}: {} probes, {} free coordinates",
+            measured.len(),
+            blocks[0].len()
+        );
+        replicates.push(measured);
+    }
+    for gray in [true, false] {
+        for metric in 0..2 {
+            let mut count = 0;
+            let mut unknown = 0;
+            let mut spread_sum = 0.0;
+            let mut sigma_sum = 0.0;
+            let mut covered = 0;
+            for (i, probe) in probes.probes.iter().enumerate() {
+                if probe.id.as_str().starts_with("gray-") != gray {
+                    continue;
+                }
+                if replicates.iter().any(|seed| seed[i].1[metric] >= 1e14) {
+                    unknown += 1;
+                    continue;
+                }
+                let channels = if metric == 0 { 1 } else { 3 };
+                let mut mean = [0.0; 3];
+                for seed in &replicates {
+                    for a in 0..channels {
+                        mean[a] += seed[i].0[a] / SEEDS as f64;
+                    }
+                }
+                let mut variance = 0.0;
+                for seed in &replicates {
+                    let (error, sigma) = seed[i];
+                    let mut squared = 0.0;
+                    for a in 0..channels {
+                        variance += (error[a] - mean[a]).powi(2) / (SEEDS - 1) as f64;
+                        squared += error[a] * error[a];
+                    }
+                    covered += usize::from(libm::sqrt(squared) <= 2.0 * sigma[metric]);
+                    sigma_sum += sigma[metric] / SEEDS as f64;
+                }
+                spread_sum += libm::sqrt(variance);
+                count += 1;
+            }
+            let class = if gray { "gray" } else { "off-axis" };
+            let metric = if metric == 0 { "J'" } else { "Delta E" };
+            if count == 0 {
+                println!("{class} {metric}: unassessed ({unknown} unknown)");
+                assert!(gray, "off-axis probe uncertainty is unassessed");
+                continue;
+            }
+            let spread = spread_sum / count as f64;
+            let sampling_error = spread / libm::sqrt(2.0 * (SEEDS - 1) as f64);
+            let sigma = sigma_sum / count as f64;
+            let coverage = covered as f64 / (count * SEEDS) as f64;
+            println!(
+                "{class} {metric}: sigma {sigma:.4}, spread {spread:.4} +/- {sampling_error:.4}, coverage {coverage:.4}, probes {count}, unknown {unknown}"
+            );
+            if !gray {
+                assert!(
+                    (sigma - spread).abs() <= sampling_error,
+                    "{class} {metric}: stated sigma {sigma} differs from spread {spread} by more than {sampling_error}"
+                );
+                assert!(
+                    coverage >= 0.90,
+                    "{class} {metric}: 2sigma coverage {coverage}"
+                );
+            }
+        }
     }
 }
 

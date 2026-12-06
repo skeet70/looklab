@@ -137,6 +137,7 @@ impl ResidualRows {
 
     /// The frozen definition and original selected identities stay intact, so
     /// later visits regenerate the whole selected set.
+    #[cfg(test)]
     pub(super) fn release_cache(&self) {
         let _ = self.cache.take();
     }
