@@ -980,6 +980,36 @@ impl ProbeUncertaintyMethod {
     }
 }
 
+pub const RESPONSE_PRIOR_PRECISION: f64 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseCovarianceAbsence {
+    NotComputed,
+    FactorizationFailed,
+}
+
+impl ResponseCovarianceAbsence {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotComputed => "not computed",
+            Self::FactorizationFailed => "factorization failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingResponseCovariance {
+    pub parameter: crate::realization::ResponseParamId,
+    pub reason: ResponseCovarianceAbsence,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResponseCovarianceEstimate {
+    pub matrix: Vec<f64>,
+    pub missing: Vec<MissingResponseCovariance>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CalibrationCovarianceState {

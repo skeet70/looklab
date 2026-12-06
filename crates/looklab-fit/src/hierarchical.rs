@@ -3119,7 +3119,7 @@ fn fit_body_with_modes(
                 &block.problem,
                 &params,
                 block.problem.parameter_ids.clone(),
-                Vec::new(),
+                None,
             )
             .model;
             realization_states[block.state_index].response = Some(response);

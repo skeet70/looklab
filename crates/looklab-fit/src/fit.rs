@@ -3404,7 +3404,7 @@ fn run_inner_impl(
         outlier::score(&problem, &final_pass, options)
     };
     let mut grl_precision_ratio = Vec::new();
-    let (mut probe_result, parameter_ids, covariance) =
+    let (mut probe_result, covariance) =
         match (uncertainty_blocks.as_mut(), uncertainty_pass.as_ref()) {
             (Some(uncertainty_blocks), Some(uncertainty_pass)) => {
                 let uncertainty_penalty = joint_uncertainty_penalty(
@@ -3448,19 +3448,19 @@ fn run_inner_impl(
                 )?;
                 let hessian_scale =
                     final_pass.active_samples.max(1) as f64 / final_pass.hessian_rows.max(1) as f64;
-                let (parameter_ids, covariance) = if want_native_response_covariance {
-                    uncertainty::response_covariance(
+                let covariance = if want_native_response_covariance {
+                    Some(uncertainty::response_covariance(
                         &problem,
                         &mut blocks,
                         &penalties,
                         &lambdas,
                         hessian_scale,
                         &final_pass.per_image_gradient,
-                    )
+                    ))
                 } else {
-                    (Vec::new(), Vec::new())
+                    None
                 };
-                (probes, parameter_ids, covariance)
+                (probes, covariance)
             }
             _ => (
                 ProbeUncertainty {
@@ -3469,8 +3469,7 @@ fn run_inner_impl(
                     ids: Vec::new(),
                     supported_fraction: 0.0,
                 },
-                Vec::new(),
-                Vec::new(),
+                None,
             ),
         };
     endpoint::operation_completed("uncertainty", evaluations, sample_evaluations.get(), None)?;
@@ -3539,18 +3538,16 @@ fn run_inner_impl(
         None
     } else {
         model.map(|template| {
-            let (ids, covariance) = recipe_covariance.unwrap_or_else(|| {
-                if want_uncertainty {
-                    (parameter_ids, covariance)
-                } else {
-                    (realization_problem.parameter_ids.clone(), Vec::new())
-                }
-            });
+            let covariance = if recipe_result.is_some() {
+                recipe_covariance
+            } else {
+                covariance
+            };
             build_control_response(
                 template,
                 realization_problem,
                 realization_params,
-                ids,
+                realization_problem.parameter_ids.clone(),
                 covariance,
             )
         })
@@ -6315,7 +6312,7 @@ pub(crate) fn run_responses(
     );
     let hessian_scale =
         final_pass.active_samples.max(1) as f64 / final_pass.hessian_rows.max(1) as f64;
-    let (parameter_ids, covariance) = uncertainty::response_covariance(
+    let covariance = uncertainty::response_covariance(
         &problem,
         &mut blocks,
         &penalties,
@@ -6327,8 +6324,8 @@ pub(crate) fn run_responses(
         template,
         &problem,
         &params,
-        parameter_ids,
-        covariance,
+        problem.parameter_ids.clone(),
+        Some(covariance),
     ))
 }
 
@@ -6462,7 +6459,7 @@ pub(crate) fn build_control_response(
     problem: &Problem,
     params: &Params,
     parameter_ids: Vec<ResponseParamId>,
-    covariance: Vec<f64>,
+    covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
 ) -> ControlResponseFit {
     let index_of = |control: &looklab_schema::ControlKey,
                     value: &looklab_model::realization::ControlValue,
@@ -6552,6 +6549,7 @@ pub(crate) fn build_control_response(
         model,
         parameter_ids,
         covariance,
+        uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::ConditionalRidge,
     }
 }
 

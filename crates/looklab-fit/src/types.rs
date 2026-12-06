@@ -423,7 +423,8 @@ pub struct ControlResponseFit {
     pub model: ControlResponseModel,
     pub parameter_ids: Vec<ResponseParamId>,
     /// Row-major covariance over `parameter_ids`.
-    pub covariance: Vec<f64>,
+    pub covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

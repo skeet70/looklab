@@ -61,7 +61,7 @@ impl MatchModel {
         let inverse = transform.inverse().ok_or(MatchError::SingularTransform)?;
         let groups = match &covariance {
             Some(covariance) => covariance.groups(&base_look, &crm)?,
-            None => Vec::new(),
+            None => ControlCovariance::prior_groups(&base_look, &crm),
         };
         Ok(Self {
             base_look,
@@ -82,6 +82,16 @@ impl MatchModel {
             wb_mode: None,
             firmware: None,
         })
+    }
+
+    pub fn response_covariance_absence(
+        &self,
+        settings: &Settings,
+    ) -> Option<looklab_model::file::ResponseCovarianceAbsence> {
+        match &self.covariance {
+            Some(covariance) => covariance.absence(&self.crm, settings),
+            None => Some(looklab_model::file::ResponseCovarianceAbsence::NotComputed),
+        }
     }
 
     pub fn with_exposure_origin_sd(mut self, sd: Option<ExposureOriginSd>) -> Self {
@@ -443,7 +453,7 @@ impl MatchModel {
             .map_err(|error| MatchError::Schema(error.to_string()))?;
         let groups = match &self.covariance {
             Some(covariance) => covariance.groups(&self.base_look, &crm)?,
-            None => Vec::new(),
+            None => ControlCovariance::prior_groups(&self.base_look, &crm),
         };
         Ok(Self {
             base_look: self.base_look.clone(),

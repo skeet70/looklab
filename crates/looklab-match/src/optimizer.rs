@@ -58,6 +58,7 @@ pub struct Suggestion {
     pub p95_delta_e: f64,
     pub max_delta_e: f64,
     pub sigma_band: Option<f64>,
+    pub response_covariance_absence: Option<looklab_model::file::ResponseCovarianceAbsence>,
     pub weight_basis: looklab_schema::WeightBasisCounts,
     pub metric: ScoringMetric,
     pub output: Option<OutputContext>,
@@ -225,6 +226,7 @@ pub fn optimize(
         let output = target.optional_output_context(&models[sim], &settings)?;
         scored.push(Suggestion {
             sim: models[sim].sim().clone(),
+            response_covariance_absence: models[sim].response_covariance_absence(&settings),
             settings,
             objective: exact.objective,
             median_delta_e: quantile(&exact.deltas, 0.5),
@@ -283,6 +285,7 @@ pub fn evaluate(
     }
     Ok(Suggestion {
         sim: model.sim().clone(),
+        response_covariance_absence: model.response_covariance_absence(settings),
         settings: settings.clone(),
         objective: exact.objective,
         median_delta_e: quantile(&exact.deltas, 0.5),
@@ -755,6 +758,7 @@ pub fn optimize_scoped(
             let output = target.optional_output_context(model, settings)?;
             scored.push(Suggestion {
                 sim: model.sim().clone(),
+                response_covariance_absence: model.response_covariance_absence(settings),
                 settings: settings.clone(),
                 objective: exact.objective,
                 median_delta_e: quantile(&exact.deltas, 0.5),

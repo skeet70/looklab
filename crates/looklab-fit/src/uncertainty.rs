@@ -1416,9 +1416,13 @@ pub(crate) fn response_covariance(
     lambdas: &crate::types::StageLambdas,
     hessian_scale: f64,
     per_image_gradient: &[Vec<f64>],
-) -> (Vec<looklab_model::realization::ResponseParamId>, Vec<f64>) {
+) -> looklab_model::file::ResponseCovarianceEstimate {
     let n = problem.layout.response.len();
     let mut covariance = vec![0.0_f64; n * n];
+    use looklab_model::file::{
+        MissingResponseCovariance, ResponseCovarianceAbsence, ResponseCovarianceEstimate,
+    };
+    let mut missing = vec![Some(ResponseCovarianceAbsence::NotComputed); n];
     for (block, penalty) in blocks.iter_mut().zip(penalties.iter()) {
         let Some(lambda) = response_lambda(lambdas, block.kind) else {
             continue;
@@ -1438,7 +1442,14 @@ pub(crate) fn response_covariance(
             h[index * m + index] += 1e-9;
         }
         if !factor_in_place(&mut h, m) {
+            for &global in &block.params {
+                missing[global - problem.layout.response.start] =
+                    Some(ResponseCovarianceAbsence::FactorizationFailed);
+            }
             continue;
+        }
+        for &global in &block.params {
+            missing[global - problem.layout.response.start] = None;
         }
         let inverse = inverse_from_factor(&h, m);
         drop(h);
@@ -1481,10 +1492,22 @@ pub(crate) fn response_covariance(
     for index in 0..n {
         covariance[index * n + index] += 1.0 / RESPONSE_PRIOR_PRECISION;
     }
-    (problem.parameter_ids.clone(), covariance)
+    ResponseCovarianceEstimate {
+        matrix: covariance,
+        missing: missing
+            .into_iter()
+            .zip(&problem.parameter_ids)
+            .filter_map(|(reason, parameter)| {
+                reason.map(|reason| MissingResponseCovariance {
+                    parameter: parameter.clone(),
+                    reason,
+                })
+            })
+            .collect(),
+    }
 }
 
-const RESPONSE_PRIOR_PRECISION: f64 = 10.0;
+use looklab_model::file::RESPONSE_PRIOR_PRECISION;
 
 fn response_lambda(
     lambdas: &crate::types::StageLambdas,

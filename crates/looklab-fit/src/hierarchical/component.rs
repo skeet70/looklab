@@ -2883,7 +2883,7 @@ impl ComponentProblem {
                         &block.problem,
                         &params,
                         block.problem.parameter_ids.clone(),
-                        Vec::new(),
+                        None,
                     )
                     .model,
                 );

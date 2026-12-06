@@ -811,11 +811,12 @@ fn measure_recipe(
     if total_count == 0 {
         return Ok(None);
     }
-    let predicted_sigma = if band_count > 0 && model.covariance.is_some() {
-        Some(band_total / band_count as f64)
-    } else {
-        None
-    };
+    let predicted_sigma =
+        if band_count > 0 && model.response_covariance_absence(&image.settings).is_none() {
+            Some(band_total / band_count as f64)
+        } else {
+            None
+        };
     let regions = regions
         .into_iter()
         .map(|(cell, accum)| {

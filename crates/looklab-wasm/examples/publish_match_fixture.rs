@@ -172,6 +172,8 @@ fn diagonal_covariance(
         covariance[index * n + index] = 1.0e-4;
     }
     ControlCovariance {
+        uncertainty_method: Default::default(),
+        missing: Vec::new(),
         parameter_ids: ids,
         covariance,
     }
