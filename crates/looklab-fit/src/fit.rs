@@ -7023,7 +7023,12 @@ fn make_joint_uncertainty_block(
                 .filter_map(|(global, &free)| free.then_some(global)),
         );
     }
-    BlockAcc::with_banks(BlockKind::Tone, params, layout.total, HessianBanks::Uncertainty)
+    BlockAcc::with_banks(
+        BlockKind::Tone,
+        params,
+        layout.total,
+        HessianBanks::Uncertainty,
+    )
 }
 
 fn joint_uncertainty_penalty(
