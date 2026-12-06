@@ -374,7 +374,8 @@ impl Case {
                     |params| params.version,
                 ),
                 output_encoding,
-            )?;
+            )?
+            .with_exposure_origin_sd(base.file.uncertainty.exposure_origin_sd);
             if let Some(params) = &params {
                 model = model.with_params(params.clone())?;
             }
@@ -430,7 +431,8 @@ impl Case {
             PreparedTarget::experimental(spec, ImageCount::of_document(&self.target))?
         } else {
             PreparedTarget::new(spec)?
-        })
+        }
+        .with_exposure_origin_sd(self.target.file.uncertainty.exposure_origin_sd))
     }
 
     fn probes(
@@ -1504,12 +1506,20 @@ mod tests {
     #[test]
     fn a_rendered_match_pins_output_context_and_replays() {
         let mut fixture = qualified_request();
+        let reference_clip = looklab_model::output::REFERENCE_CLIP_K;
+        let mut target =
+            LookDocument::decode(&fixture.message.inputs.target_look).expect("target document");
+        target.file.output_clip.k = reference_clip;
+        target.layers.as_mut().expect("target layers").clip.k = reference_clip;
+        fixture.message.inputs.target_look = target.encode().expect("target encoding");
         fixture.message.inputs.metric = ScoringMetric::RenderedPostClipV1;
         fixture.message.inputs.output_encoding = Some(OutputEncoding::Srgb);
         let reply = crate::run_match(&fixture.wire()).expect("match");
         assert_eq!(reply.card.metric, ScoringMetric::RenderedPostClipV1);
         let context = reply.card.output.expect("output context");
         assert_eq!(context.camera.encoding, OutputEncoding::Srgb);
+        assert_eq!(context.target.clip_k, reference_clip);
+        assert_eq!(context.camera.clip_k, 0.03);
         let permalink = Permalink::parse(&reply.permalink).expect("permalink");
         assert_eq!(permalink.metric, ScoringMetric::RenderedPostClipV1);
         assert_eq!(permalink.output, Some(context));

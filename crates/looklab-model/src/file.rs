@@ -963,8 +963,48 @@ pub enum UncertaintyMethod {
     Sandwich,
 }
 
+/// Exposure-reference standard deviation in EV.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ExposureOriginSd(f64);
+
+impl ExposureOriginSd {
+    pub fn checked(value: f64) -> Option<Self> {
+        (value.is_finite() && value >= 0.0).then_some(Self(value))
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for ExposureOriginSd {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Self, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        Self::checked(value).ok_or_else(|| {
+            serde::de::Error::custom("expected finite nonnegative exposure origin sd")
+        })
+    }
+}
+
+/// Versions with equal identities share an exposure reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExposureOriginSetId(looklab_schema::Sha256Hex);
+
+impl ExposureOriginSetId {
+    pub const fn from_digest(digest: [u8; 32]) -> Self {
+        Self(looklab_schema::Sha256Hex::from_bytes(digest))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UncertaintyRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_origin_sd: Option<ExposureOriginSd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_origin_set: Option<ExposureOriginSetId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe_cov_ref: Option<BinRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1577,8 +1617,13 @@ impl LookDocument {
         base: Option<LookDocument>,
         output_clip: ClipSettings,
     ) -> Result<Self> {
+        let mut file = LookFile::composition(identity, definition, output_clip);
+        if let Some(base) = &base {
+            file.uncertainty.exposure_origin_sd = base.file.uncertainty.exposure_origin_sd;
+            file.uncertainty.exposure_origin_set = base.file.uncertainty.exposure_origin_set;
+        }
         Self {
-            file: LookFile::composition(identity, definition, output_clip),
+            file,
             layers: None,
             uncertainty: UncertaintyData::default(),
             lut: Some(lut),

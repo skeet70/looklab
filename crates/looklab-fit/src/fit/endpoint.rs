@@ -64,6 +64,7 @@ pub(crate) fn certificate_summary(report: &StationarityReport) -> CertificateSum
     let origin = match report.origin {
         CertificateOrigin::FinalStage => "final-stage",
         CertificateOrigin::PostFitRecertification => "post-fit-recertification",
+        CertificateOrigin::RecipeStage => "recipe-stage",
     };
     CertificateSummary {
         origin,

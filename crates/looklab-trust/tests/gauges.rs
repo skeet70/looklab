@@ -25,6 +25,8 @@ fn probes_at(look: &looklab_model::Look, delta_xi: f64) -> VersionProbes {
                     sigma_pre_clip: 0.2,
                     post_clip: jab,
                     sigma_post_clip: 0.2,
+                    origin_sigma_post_clip: 0.0,
+                    exposure_origin_set: None,
                     bias_de: 0.0,
                     support: ProbeSupport {
                         sigma: true,

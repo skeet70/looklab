@@ -31,7 +31,7 @@ pub struct MatchOptions {
     pub probe_subset: usize,
     pub max_relinearizations: usize,
     pub top_sims: usize,
-    /// Runner-up combinations per `affects` group rescored exactly.
+    /// Runner-up combinations per search group rescored exactly.
     pub alternatives: usize,
     pub top_results: usize,
 }
@@ -82,7 +82,7 @@ pub struct MatchOutcome {
     pub stats: RunStats,
 }
 
-/// Searches each kept sim's [`SearchSpace`]: every assessed combination within an `affects`
+/// Searches each kept sim's [`SearchSpace`]: every assessed combination within a dependency
 /// group on the linearized objective, coordinate descent between groups until none improves,
 /// an exact one- and two-control step descent on a coarse subset, then relinearization at the
 /// result until it is a fixed point. The results, each group's runners-up and the other sims'

@@ -31,6 +31,9 @@ pub fn certify_native_endpoint(
     options: &HierOptions,
     endpoint: &NativeEndpoint,
 ) -> Result<HierarchicalFit> {
+    let mut bound_options = options.clone();
+    bind_firmware_references(input, &mut bound_options)?;
+    let options = &bound_options;
     validate_endpoint(input, options, endpoint)?;
     tracing::info!(
         families = endpoint.family_clips.len(),
@@ -81,12 +84,13 @@ fn validate_endpoint(
     {
         return Err(FitError::ResumeMismatch);
     }
-    let groups = components(&input.bodies);
+    let groups = components(&input.bodies, &options.fit);
     let bindings = gauge_bindings(
         &input.bodies,
         &groups,
         &options.gauges,
         &options.gauge_scopes,
+        &options.fit,
     )?;
     for binding in &bindings {
         let gauge = &binding.gauge;
@@ -278,6 +282,7 @@ fn validate_endpoint(
         .flat_map(|realization| {
             realization.images.iter().map(|image| FamilyFirmwareId {
                 family: realization.target.family.clone(),
+                realization: realization.id.clone(),
                 firmware: image.firmware.clone(),
             })
         })

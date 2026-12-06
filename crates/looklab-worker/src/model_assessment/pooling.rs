@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use looklab_schema::{
     BodyId, BodyRealizationId, ControlEpochId, DependencyKind, DependencyRef, DependencyTarget,
     FamilyTargetId, ModelSubject, ModelVersionId, QualificationCapability, RealizationStatus,
-    ReportScope, SafetyCheck, SimKey, SupportedMask,
+    ReportScope, SimKey, SupportedMask,
 };
 use looklab_server::model_store::{self, RealizationEstimator, StoredRealizationRevision};
 use sqlx::SqlitePool;
@@ -261,10 +261,7 @@ fn select_revisions<'a>(
         }
         let (candidate, diagnostic) = by_realization.entry(&revision.subject).or_default();
         match revision.status {
-            RealizationStatus::Candidate
-                if revision.safety.numerical == SafetyCheck::Passed
-                    && revision.safety.release_gates == SafetyCheck::Passed =>
-            {
+            RealizationStatus::Candidate if revision.selectable_candidate() => {
                 keep_highest(candidate, revision);
             }
             RealizationStatus::Diagnostic

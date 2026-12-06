@@ -7,7 +7,7 @@ use crate::error::{MatchError, Result};
 use crate::model::MatchModel;
 use crate::settings::Plan;
 
-/// The largest product of candidate counts one `affects` group may enumerate.
+/// The largest product of candidate counts one search group may enumerate.
 pub const MAX_GROUP_COMBINATIONS: usize = 1 << 20;
 
 /// Per plan control, the value indices the search may choose: the default and every value
@@ -61,8 +61,8 @@ impl SearchSpace {
         self.values[control].len() < 2
     }
 
-    /// Controls with alternatives, joined when they share an `affects` entry directly or
-    /// through another control; groups and members follow the solve-plan order.
+    /// Controls with alternatives, joined by overlapping effects or a tone/exposure dependency.
+    /// Groups and members follow the solve-plan order.
     ///
     /// # Errors
     /// A group whose candidate product exceeds [`MAX_GROUP_COMBINATIONS`].
@@ -74,10 +74,15 @@ impl SearchSpace {
         let mut group_of: Vec<usize> = (0..free.len()).collect();
         for left in 0..free.len() {
             for right in left + 1..free.len() {
-                let shared = plan.controls[free[left]]
-                    .affects
+                let left_effects = &plan.controls[free[left]].affects;
+                let right_effects = &plan.controls[free[right]].affects;
+                let shared = left_effects
                     .iter()
-                    .any(|affect: &Affects| plan.controls[free[right]].affects.contains(affect));
+                    .any(|affect| right_effects.contains(affect))
+                    || (left_effects.contains(&Affects::Tone)
+                        && right_effects.contains(&Affects::Exposure))
+                    || (left_effects.contains(&Affects::Exposure)
+                        && right_effects.contains(&Affects::Tone));
                 if shared {
                     let (keep, merge) = (group_of[left], group_of[right]);
                     if keep != merge {

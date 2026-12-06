@@ -243,6 +243,10 @@ pub fn published_uncertainty(
             id_hint: index,
             ucs: prediction,
             covariance,
+            prior_covariance: sandwich
+                .probes
+                .get(index)
+                .and_then(|probe| probe.prior_covariance),
             sigma_de,
             post_ucs,
             post_covariance,
@@ -265,6 +269,7 @@ pub fn published_uncertainty(
         });
     }
     let mut published = ProbeUncertainty {
+        exposure_origin_sd: sandwich.exposure_origin_sd,
         probes,
         ids: probes_v1
             .probes

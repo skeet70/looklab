@@ -187,7 +187,10 @@ fn rebuild_pass(f: &mut Fixture) {
 
 fn perturb(f: &mut Fixture) {
     f.params.theta[f.layout.tone_c0] += 0.7;
-    f.params.theta[f.layout.image(0).start] += 0.4;
+    if f.problem.images.len() > 1 {
+        f.params.theta[f.layout.image(0).start] += 0.4;
+        f.params.theta[f.layout.image(1).start] -= 0.4;
+    }
     f.params.theta[f.layout.clip] += 0.02;
     rebuild_pass(f);
 }
@@ -663,6 +666,24 @@ fn dense_energy(system: &DenseSystem) -> (f64, Vec<f64>) {
     (energy, delta)
 }
 
+fn dense_family_energy(system: &DenseSystem, fixture: &Fixture) -> f64 {
+    let n = system.rhs.len();
+    let dim = n + 1;
+    let mut kkt = vec![0.0; dim * dim];
+    for row in 0..n {
+        kkt[row * dim..row * dim + n].copy_from_slice(&system.matrix[row * n..row * n + n]);
+    }
+    for image in 0..fixture.problem.images.len() {
+        let coordinate = system.index_of[fixture.layout.image(image).start];
+        kkt[coordinate * dim + n] = 1.0;
+        kkt[n * dim + coordinate] = 1.0;
+    }
+    let mut rhs = system.rhs.clone();
+    rhs.push(0.0);
+    let delta = dense_solve(&kkt, &rhs);
+    0.5 * crate::solve::dot(&rhs, &delta)
+}
+
 fn copy_rhs(model: &mut JointModel<'_>, dense: &mut DenseSystem) {
     for joint in 0..model.dim {
         dense.rhs[dense.index_of[model.globals[joint]]] = model.rhs[joint];
@@ -955,7 +976,7 @@ fn certificate_reports_nonstationary_with_a_lower_bound_below_the_dense_energy()
     perturb(&mut f);
     let model = f.model();
     let dense = dense_system(&f, &model, 0.0);
-    let (energy, _) = dense_energy(&dense);
+    let energy = dense_family_energy(&dense, &f);
     assert!(
         energy > 1e-2,
         "fixture stationarity energy too small: {energy}"
@@ -970,6 +991,19 @@ fn certificate_reports_nonstationary_with_a_lower_bound_below_the_dense_energy()
         }
         other => panic!("expected a nonstationary certificate, got {other:?}"),
     }
+}
+
+#[test]
+fn certificate_rejects_a_state_outside_the_exposure_gauge() {
+    let mut f = fixture(1, 8, 1.0, SEED ^ 0x45);
+    f.params.theta[f.layout.image(0).start] += 0.4;
+    rebuild_pass(&mut f);
+    assert_eq!(
+        f.report().certificate,
+        StationarityCertificate::Unresolved {
+            termination: CertificateTermination::InvalidObjective,
+        },
+    );
 }
 
 #[test]
@@ -1015,7 +1049,7 @@ fn certificate_bounds_track_the_refined_state_not_the_previous_one() {
     perturb(&mut f);
     let model = f.model();
     let dense = dense_system(&f, &model, 0.0);
-    let (energy, _) = dense_energy(&dense);
+    let energy = dense_family_energy(&dense, &f);
     assert!(energy > 1e-2, "refined state energy too small: {energy}");
     match f.report().certificate {
         StationarityCertificate::CertifiedNonstationary { lower } => {
@@ -1521,6 +1555,7 @@ impl CacheComparison {
             false,
             false,
             &self.mask,
+            super::ToneBasis::Raw,
             super::ordinary_rows::CachePayload::Metric,
         )
         .expect("metric-payload model")
@@ -1955,6 +1990,7 @@ fn metric_cache_keeps_analytic_admission_for_invalid_controls() {
         false,
         false,
         &gn_mask,
+        super::ToneBasis::Raw,
         super::ordinary_rows::CachePayload::Metric,
     )
     .expect("metric model over a Gauss-Newton source");
@@ -2007,6 +2043,7 @@ fn metric_cache_promotion_and_drop_return_the_shared_allowance() {
         false,
         false,
         &mask,
+        super::ToneBasis::Raw,
         super::ordinary_rows::CachePayload::Metric,
     )
     .expect("metric model under the measured allowance");
@@ -2038,6 +2075,7 @@ fn metric_cache_promotion_and_drop_return_the_shared_allowance() {
         false,
         false,
         &other_mask,
+        super::ToneBasis::Raw,
         super::ordinary_rows::CachePayload::Metric,
     )
     .expect("second metric model on the shared budget");
@@ -2099,6 +2137,7 @@ fn metric_cache_promotion_and_drop_return_the_shared_allowance() {
         false,
         false,
         &mask_again,
+        super::ToneBasis::Raw,
         super::ordinary_rows::CachePayload::Metric,
     )
     .expect("metric model after the cache owners dropped");

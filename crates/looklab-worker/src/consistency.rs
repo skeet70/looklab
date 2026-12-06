@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 
 use looklab_fit::{FitOptions, OutlierReason, Verdict, score_controlled};
 use looklab_schema::{
-    BodyRealizationId, ContributorRef, ImageRef, ModelReportId, ModelSubject, ModelVersionId,
-    ProjectionUse, QualificationCapability, RealizationRevisionId, ScopeKey, SubjectKey,
+    BodyRealizationId, ContributorRef, ImageRef, LookId, ModelReportId, ModelSubject,
+    ModelVersionId, ProjectionUse, QualificationCapability, RealizationRevisionId, ScopeKey,
+    SubjectKey,
 };
 use looklab_server::ContributionId;
 use looklab_trust::TrustParams;
@@ -47,6 +48,7 @@ pub async fn run(
     let contribution = db::contribution(db_pool, contribution_id).await?;
     if contribution.status == db::ContributionStatus::Withdrawn
         || contribution.intent == ContributionIntent::Card
+        || contribution.deferred_until.is_some()
         || contribution.render_class == looklab_upload::RenderClass::Monochrome
     {
         return Ok(ConsistencyOutcome::Skipped);
@@ -229,6 +231,7 @@ pub async fn run(
         let quarantined =
             model_store::prior_qualified_quarantines(&mut conn, &subject, candidate, scope).await?;
         drop(conn);
+        let mut chart_accepted = false;
         for ((index, stats), position) in indices
             .iter()
             .copied()
@@ -243,6 +246,12 @@ pub async fn run(
             let image_ref = ImageRef::new(image.image.id.as_str())
                 .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?;
             let verdict = Verdict::from_z(stats.z, quarantined.contains(&image_ref));
+            chart_accepted |= contribution.kind == looklab_upload::ContributionKind::Chart
+                && image.contribution.id == *contribution_id
+                && image.is_eligible()
+                && image.role == pool::EvidenceRole::Native
+                && verdict != Verdict::Quarantine
+                && scores.get(&image.image.id).is_none();
             let qualified_stats = QualifiedImageStats {
                 image: image_ref,
                 rms_de: stats.rms_de,
@@ -298,16 +307,28 @@ pub async fn run(
                 return Ok(ConsistencyOutcome::Superseded);
             }
         }
-        let mut conn = db_pool.acquire().await?;
-        // Releases a qualified fit held while this scoring was pending.
-        model_store::note_evidence_arrival(&mut conn, &subject, now).await?;
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        let family = LookId::new(look.as_str())
+            .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?;
+        let native_family = (contribution.intent == ContributionIntent::Native).then_some(&family);
+        model_store::note_fit_evidence(&mut tx, &realization, native_family, now).await?;
+        if chart_accepted {
+            model_store::note_body_calibration_change(&mut tx, &contribution.body, now).await?;
+        }
+        tx.commit().await?;
         return Ok(ConsistencyOutcome::Qualified);
     }
 
     let mut tx = model_store::begin_immediate(db_pool).await?;
     // Rows that predate the model store reach scoring before any refit registered them.
-    model_store::register_subject(&mut tx, &ModelSubject::BodyRealization { realization }, now)
-        .await?;
+    model_store::register_subject(
+        &mut tx,
+        &ModelSubject::BodyRealization {
+            realization: realization.clone(),
+        },
+        now,
+    )
+    .await?;
     let quarantined = |stats: &[DiagnosticImageStats]| -> BTreeSet<ImageRef> {
         stats
             .iter()
@@ -351,7 +372,10 @@ pub async fn run(
     }
     // Experimental fits leave out diagnostic quarantines, so a changed set schedules a refit.
     if quarantined(&stats) != previous {
-        model_store::note_evidence_arrival(&mut tx, &subject, now).await?;
+        let family = LookId::new(look.as_str())
+            .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?;
+        let native_family = (contribution.intent == ContributionIntent::Native).then_some(&family);
+        model_store::note_fit_evidence(&mut tx, &realization, native_family, now).await?;
     }
     tx.commit().await?;
     Ok(ConsistencyOutcome::Experimental)

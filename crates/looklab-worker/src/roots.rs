@@ -28,7 +28,7 @@ const HUE_TOLERANCE_DEGREES: f64 = 4.0;
 
 #[derive(Debug, Default, Clone)]
 pub struct RootWeights {
-    pub anchored_weight: BTreeMap<Region, f64>,
+    pub anchored_by_family: BTreeMap<looklab_upload::LookSlug, BTreeMap<Region, f64>>,
     pub rooted: bool,
 }
 
@@ -132,10 +132,13 @@ pub fn load_family<'a>(
         });
     }
 
-    let mut anchored_weight: BTreeMap<Region, f64> = BTreeMap::new();
+    let mut anchored_by_family: BTreeMap<_, BTreeMap<_, f64>> = BTreeMap::new();
     for session in &sessions {
-        for region in &session.covered_regions {
-            *anchored_weight.entry(*region).or_insert(0.0) += 1.0;
+        if let RootTarget::Look { look, .. } = &session.target {
+            let anchored = anchored_by_family.entry(look.clone()).or_default();
+            for &region in &session.covered_regions {
+                *anchored.entry(region).or_insert(0.0) += 1.0;
+            }
         }
     }
     let supported: BTreeSet<Region> = pools
@@ -174,7 +177,7 @@ pub fn load_family<'a>(
         admissions,
         observations,
         weights: RootWeights {
-            anchored_weight,
+            anchored_by_family,
             rooted: is_rooted,
         },
     })

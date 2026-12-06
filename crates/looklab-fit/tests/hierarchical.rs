@@ -960,7 +960,7 @@ fn firmware_offsets_have_the_observed_sign() {
     let offset = parameters
         .firmware
         .iter()
-        .find(|(id, _)| id.version.as_str() == "1.1")
+        .find(|(id, _)| id.firmware.version.as_str() == "1.1")
         .map(|(_, offset)| *offset)
         .expect("firmware 1 offset");
     assert!(offset[0] > 0.05, "tone offset {offset:?}");
@@ -1113,6 +1113,15 @@ fn recipe_images_do_not_move_the_published_look() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f64, f64::max);
     assert!(difference < 1e-9, "recipe moved the Look by {difference}");
+    for body in &with_recipe.bodies {
+        assert_eq!(
+            treated.body_warm(&body.id).expect("native body"),
+            treated
+                .published_body_warm(&body.id)
+                .expect("published body"),
+            "recipe moved shared body calibration"
+        );
+    }
 
     let mut mixed = data.body_data();
     let mut recipe = mixed.bodies[1].realizations[0].images[0].clone();
@@ -1127,6 +1136,15 @@ fn recipe_images_do_not_move_the_published_look() {
             .look
             .coef_vector()
     );
+    for body in &mixed.bodies {
+        assert_eq!(
+            mixed_fit.body_warm(&body.id).expect("native body"),
+            mixed_fit
+                .published_body_warm(&body.id)
+                .expect("published body"),
+            "mixed recipe moved shared body calibration"
+        );
+    }
 }
 
 #[test]
@@ -1146,7 +1164,7 @@ fn an_infeasible_recipe_preserves_the_native_realization_result() {
         fit: FitOptions {
             max_samples_per_image: 32,
             hessian_samples: 64,
-            max_sweeps: 3,
+            max_sweeps: 32,
             sweep_budget: 200_000.0,
             ..fit_options()
         },
@@ -1154,6 +1172,11 @@ fn an_infeasible_recipe_preserves_the_native_realization_result() {
         ..HierOptions::default()
     };
     let plain = fit_realizations(&input, &options).expect("native realization fit");
+    assert!(
+        plain.numerically_publishable(),
+        "native fixture must certify before the recipe stage: {:?}",
+        plain.diagnostics
+    );
     let mut recipe = input.bodies[0].realizations[0].images[0].clone();
     recipe.image.intent = ImageIntent::Recipe;
     let warm = RealizationWarmStart {
@@ -1334,7 +1357,10 @@ fn single_body_bootstrap_draws_images() {
         &[group],
         &result.probes,
         &result.density,
-        &fit_options(),
+        &FitOptions {
+            max_sweeps: 256,
+            ..fit_options()
+        },
         &BootstrapOptions {
             resamples: 8,
             seed: 0x5eed,
@@ -1359,10 +1385,10 @@ fn single_body_bootstrap_draws_images() {
 
 fn control_body(
     dataset: &looklab_fit::synth::ControlledDataset,
-    model: Option<looklab_fit::ControlResponseModel>,
+    model: looklab_fit::ControlResponseModel,
 ) -> BodyData {
-    let id = BodyId::new("test/controlled").expect("body id");
-    let body_id = looklab_body::BodyId::new("test/controlled").expect("body id");
+    let id = dataset.schema.body.clone();
+    let body_id = looklab_body::BodyId::new(id.as_str()).expect("body id");
     let a0 = dataset.images[0].transform;
     let prior = looklab_body::BodyPrior {
         source: looklab_body::A0Source::Dng,
@@ -1381,11 +1407,11 @@ fn control_body(
     let realization = RealizationData {
         id: BodyRealizationId {
             body: id.clone(),
-            epoch: ControlEpochId::new(1),
-            native_sim: SimKey::new("native").expect("native sim"),
+            epoch: ControlEpochId::new(model.epoch),
+            native_sim: model.base_sim.clone(),
         },
         target: target(0),
-        model,
+        model: Some(model),
         images,
         warm: None,
     };
@@ -1407,43 +1433,54 @@ fn control_body(
 #[cfg(feature = "long-tests")]
 #[test]
 fn hierarchical_body_block_fits_control_responses() {
+    use looklab_color::Xyz;
+    use looklab_color::ucs::Ucs;
+    use looklab_model::realization::{ExposureInput, realize};
+
     let schema = looklab_schema::validate_control_schema(include_str!(
         "../../../data/bodies/fujifilm-x-t5.yaml"
     ))
     .expect("schema validates");
     let mut settings = vec![looklab_fit::Settings::new(); 2];
-    for (name, value) in [
-        ("color", 4),
-        ("color", 2),
-        ("highlight_tone", 3),
-        ("shadow_tone", 3),
-        ("color", -2),
-        ("shadow_tone", -3),
-    ] {
+    for name in ["weak", "strong", "weak", "strong", "strong"] {
         let mut setting = looklab_fit::Settings::new();
         setting.set(
-            looklab_schema::ControlKey::new(name).expect("control key"),
-            looklab_fit::ControlValue::Step(value),
+            looklab_schema::ControlKey::new("color_chrome_fx_blue").expect("control key"),
+            looklab_fit::ControlValue::Enum(looklab_schema::EnumValue::new(name).expect("value")),
         );
         settings.push(setting);
     }
     let count = settings.len();
-    let dataset = looklab_fit::synth::controlled_dataset(&ControlSynthConfig {
+    let mut groups = vec![Some([7; 16]); count - 1];
+    groups.push(None);
+    let config = ControlSynthConfig {
         base: SynthConfig {
             seed: 0x51e2_0015,
             images: count,
             samples_per_image: 100,
             noise_ucs: 0.3,
+            exposure_sd: 0.0,
+            hint_sd: 0.0,
+            wb_sd: 0.0,
             ..SynthConfig::default()
         },
         schema,
         epoch: 1,
         base_sim: looklab_schema::SimKey::new("classic_chrome").expect("sim"),
         settings,
-        groups: vec![Some([7; 16]); count],
-        response_scale: 0.08,
+        groups,
+        response_scale: 0.35,
         truth_seed: 0x51e2_0c0d,
-    });
+    };
+    let truth = looklab_fit::synth::localized_hue_model(
+        &config.schema,
+        config.epoch,
+        &config.base_sim,
+        0,
+        config.response_scale,
+    );
+    let mut dataset = looklab_fit::synth::controlled_dataset_with(&config, truth);
+    let held = dataset.images.pop().expect("held scene");
     let options = HierOptions {
         fit: FitOptions {
             max_samples_per_image: 100,
@@ -1456,67 +1493,48 @@ fn hierarchical_body_block_fits_control_responses() {
         body_iterations: 4,
         ..HierOptions::default()
     };
-    let with_model = fit_hierarchical(
-        &free_input(vec![control_body(
-            &dataset,
-            Some(dataset.truth_model.clone()),
-        )]),
-        &options,
+    let initial = looklab_fit::ControlResponseModel::zeroed(
+        &config.schema,
+        config.epoch,
+        &config.base_sim,
+        1,
     )
-    .expect("controlled hierarchical fit");
-    let without_model = fit_hierarchical(&free_input(vec![control_body(&dataset, None)]), &options)
-        .expect("uncontrolled hierarchical fit");
-    assert!(
-        with_model.realizations[0].model.is_some(),
-        "body block produced no control response"
-    );
-    let error = |fit: &looklab_fit::hierarchical::HierarchicalFit| {
-        let fitted = &fit.family(&target(0)).expect("family 0").look;
-        median(
-            probes_v1()
-                .probes
-                .iter()
-                .map(|probe| {
-                    delta_e_ucs(fitted.eval(probe.xyz), dataset.truth_look.eval(probe.xyz))
-                })
-                .collect(),
+    .expect("zero model");
+    let fit = fit_hierarchical(&free_input(vec![control_body(&dataset, initial)]), &options)
+        .expect("controlled hierarchical fit");
+    let look = &fit.family(&target(0)).expect("family 0").look;
+    let model = fit.realizations[0].model.as_ref().expect("fitted model");
+    let realize_setting = |look, model| {
+        realize(
+            look,
+            Some(model),
+            &held.settings,
+            ExposureInput::CapturedRaw,
         )
-    };
-    let fitted = error(&with_model);
-    let bare = error(&without_model);
-    eprintln!("controlled look median dE: with model {fitted:.3}, without {bare:.3}");
-    let model = with_model.realizations[0]
-        .model
-        .as_ref()
-        .expect("fitted model");
-    assert!(
-        model.controls.iter().any(|control| control
-            .values
-            .iter()
-            .any(|value| !value.delta.layers.is_empty())),
-        "fitted control response is empty"
-    );
-    let difference = with_model
-        .family(&target(0))
-        .expect("family 0")
+        .expect("held setting realizes")
         .look
-        .coef_vector()
-        .iter()
-        .zip(
-            without_model
-                .family(&target(0))
-                .expect("family 0")
-                .look
-                .coef_vector()
-                .iter(),
-        )
-        .map(|(left, right)| (left - right).abs())
-        .fold(0.0_f64, f64::max);
+    };
+    let truth = realize_setting(&dataset.truth_look, &dataset.truth_model);
+    let fitted = realize_setting(look, model);
+    let contrast = |adjusted: &Look, base: &Look, xyz| {
+        let a = adjusted.eval(xyz);
+        let b = base.eval(xyz);
+        Ucs::new(a.j - b.j, a.a - b.a, a.b - b.b)
+    };
+    let mut errors = Vec::with_capacity(held.samples.n());
+    let mut baseline = Vec::with_capacity(held.samples.n());
+    for rgb in held.samples.in_rgb() {
+        let xyz = Xyz::from_array(held.transform.mul_vec(rgb.map(f64::from)));
+        let expected = contrast(&truth, &dataset.truth_look, xyz);
+        errors.push(delta_e_ucs(contrast(&fitted, look, xyz), expected));
+        baseline.push(delta_e_ucs(Ucs::new(0.0, 0.0, 0.0), expected));
+    }
+    let fitted = median(errors);
+    let baseline = median(baseline);
     assert!(
-        difference > 1e-6,
-        "control model did not change the Look fit"
+        fitted <= 0.75 && fitted < 0.5 * baseline,
+        "held-out response median ΔE: fitted {fitted}, no response {baseline}"
     );
-    assert!(fitted <= 0.75, "controlled look median {fitted}");
 }
 
 fn pinned_input(data: &looklab_fit::synth::MultiBodyDataset) -> HierInput {

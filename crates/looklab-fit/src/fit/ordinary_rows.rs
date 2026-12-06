@@ -18,6 +18,7 @@ type AnalyticVisitor<'a> =
 #[derive(PartialEq)]
 pub(super) struct Binding {
     pub(super) joint_of: Vec<u32>,
+    pub(super) tone_increments: super::ToneIncrements,
     pub(super) image_of: Rc<Vec<u32>>,
     pub(super) images: usize,
     pub(super) outer_count: usize,
@@ -31,6 +32,7 @@ impl Binding {
     fn project(&self, row: &HessianRow) -> Option<JointRow> {
         super::row_source::Projection {
             joint_of: &self.joint_of,
+            tone_increments: &self.tone_increments,
             image_of: &self.image_of,
             outer_count: self.outer_count,
             border_count: self.border_count,

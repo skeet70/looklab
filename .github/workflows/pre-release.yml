@@ -46,9 +46,17 @@ jobs:
             target/release/.fingerprint
 
   worker_integration:
-    name: worker fitter-to-trust integration
+    name: worker fitter-to-trust integration (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: publication
+            negate: ""
+          - group: remaining
+            negate: "not"
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -65,7 +73,22 @@ jobs:
             target/release/build
             target/release/.fingerprint
       - name: Worker fitter-to-trust contracts
-        run: nix develop -c cargo nextest run --locked -p looklab-worker --features integration --release --profile pre-release --test worker --test lut_rebase --test match_bundle --no-fail-fast --ignore-default-filter
+        env:
+          PUBLICATION_TESTS: >-
+            binary(match_bundle) | binary(lut_rebase) | binary(lut_import) |
+            test(=a_diagnostic_quarantine_after_an_experimental_release_refits_without_the_image) |
+            test(=a_revert_republishes_the_target_and_the_refit_drops_the_rejected_contribution) |
+            test(=gate_failure_holds_the_candidate_and_opens_a_moderation_item) |
+            test(=a_firmware_split_opens_a_worker_proposal_with_evidence) |
+            test(=a_qualified_fit_waits_for_scoring_and_consumes_only_images_scored_under_its_version) |
+            test(=reputation_is_applied_once_per_release) |
+            test(=a_quarantined_row_does_not_enter_a_split_proposal) |
+            test(=recipe_data_does_not_change_the_look_and_the_recipe_stage_is_persisted)
+        run: >-
+          nix develop -c cargo nextest run --locked -p looklab-worker --features integration --release
+          --profile pre-release --test worker --test lut_rebase --test lut_import --test match_bundle
+          --test-threads 2 --no-fail-fast --ignore-default-filter
+          -E "${{ matrix.negate }} ($PUBLICATION_TESTS)"
       - uses: ./.github/actions/cache
         if: ${{ !cancelled() }}
         with:
@@ -99,6 +122,8 @@ jobs:
             target/release/.fingerprint
       - name: Long fit recovery contracts, core
         run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --test controlled --test fit --test hierarchical --test sample_trust --test uncertainty_study -E '(binary(controlled) & not (test(capped_hessian_rows_converge_on_a_noisy_fit) | test(non_default_images_reduce_theta_uncertainty))) | binary(fit) | binary(hierarchical) | binary(sample_trust) | binary(uncertainty_study)' --no-fail-fast --ignore-default-filter
+      - name: Component and conditional objective agreement
+        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(a_member_recovers_the_roughness_penalized_component_at_its_own_pin)' --ignore-default-filter
       - uses: ./.github/actions/cache
         if: ${{ !cancelled() }}
         with:

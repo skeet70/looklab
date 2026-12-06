@@ -273,7 +273,7 @@ pub fn MatchPage() -> impl IntoView {
                 let Some(body_page) = body.get_untracked() else {
                     return Err("Your camera settings are still loading.".to_owned());
                 };
-                let scoped = match_data::inputs_for_camera(match_data::MatchRequest {
+                let candidates = match_data::inputs_for_camera(match_data::MatchRequest {
                     version: &loaded,
                     page: &page,
                     body_page: &body_page,
@@ -287,13 +287,38 @@ pub fn MatchPage() -> impl IntoView {
                     output_encoding: output_value,
                 })
                 .await?;
-                let reply = match_worker(&scoped.inputs).await?;
-                Ok::<_, String>(MatchCompletion {
-                    reply,
-                    inputs: scoped.inputs,
-                    scope: scoped.scope,
-                    blockers: scoped.blockers,
-                    camera_model_provenance: scoped.camera_model_provenance,
+                let mut best: Option<MatchCompletion> = None;
+                let mut failure = None;
+                for scoped in candidates {
+                    let reply = match match_worker(&scoped.inputs).await {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                            continue;
+                        }
+                    };
+                    let Some(first) = reply.results.first() else {
+                        continue;
+                    };
+                    if best.as_ref().is_none_or(|best| {
+                        let best = &best.reply.results[0];
+                        first
+                            .objective
+                            .total_cmp(&best.objective)
+                            .then_with(|| first.sim.cmp(&best.sim))
+                            .is_lt()
+                    }) {
+                        best = Some(MatchCompletion {
+                            reply,
+                            inputs: scoped.inputs,
+                            scope: scoped.scope,
+                            blockers: scoped.blockers,
+                            camera_model_provenance: scoped.camera_model_provenance,
+                        });
+                    }
+                }
+                best.ok_or_else(|| {
+                    failure.unwrap_or_else(|| "No camera settings matched this look.".to_owned())
                 })
             }
             .await;
@@ -1155,6 +1180,10 @@ fn recipe_text(
         }
         text.push('\n');
     }
+    if let Some(note) = &card.exposure_note {
+        text.push_str(note);
+        text.push('\n');
+    }
     for line in equivalent_lines(card) {
         text.push_str(&format!("Equally close: {line}\n"));
     }
@@ -1325,6 +1354,7 @@ pub fn Card(
                     }
                 })
             })}
+            {card.exposure_note.map(|note| view! { <p>{note}</p> })}
             <h4>"What won’t match exactly"</h4>
             <p>{reachability}</p>
             <p>"Lighting and scene colors can change the match. The split preview shows the differences predicted at these settings."</p>
@@ -1344,7 +1374,6 @@ pub fn Card(
                 <p>{output}</p>
                 <p>{band_text}</p>
                 <p>{joint_uncertainty_text(card.joint_uncertainty)}</p>
-                {card.exposure_note.map(|note| view! { <p>{note}</p> })}
                 <p>{card.residual_summary}</p>
                 {equivalent_detail.map(|detail| view! { <p>{detail}</p> })}
                 <p>{card.confidence_reason}</p>
@@ -1901,7 +1930,9 @@ impl MenuUnit {
 mod tests {
     use super::*;
     use looklab_match::{Emphasis, PreparedTarget, Suggestion, TargetSpec, settings_card, synth};
-    use looklab_model::realization::{ControlSupport, Settings, Support};
+    use looklab_model::realization::{
+        ControlSupport, ControlValueEvidence, EvidenceKind, Settings, Support,
+    };
 
     fn rendered_link(optimizer: &str) -> Permalink {
         Permalink {
@@ -2007,9 +2038,10 @@ mod tests {
                 key: domain.key.clone(),
                 default: default.clone(),
                 observed: vec![default],
+                evidence: Vec::new(),
             }],
         };
-        let settings = Settings::new().with(domain.key.clone(), chosen);
+        let settings = Settings::new().with(domain.key.clone(), chosen.clone());
         let suggestion = Suggestion {
             sim: body.model.sim().clone(),
             settings: settings.clone(),
@@ -2033,5 +2065,38 @@ mod tests {
             .expect("control line");
         assert!(line.ends_with(", prior-driven (no coverage)"), "{text}");
         assert_eq!(text.matches("prior-driven").count(), 1, "{text}");
+
+        body.model.crm.support.controls[0]
+            .observed
+            .push(chosen.clone());
+        for kind in [
+            None,
+            Some(EvidenceKind::Pinned),
+            Some(EvidenceKind::RecipeOnly),
+        ] {
+            body.model.crm.support.controls[0].evidence = kind
+                .map(|kind| ControlValueEvidence {
+                    value: chosen.clone(),
+                    kind,
+                })
+                .into_iter()
+                .collect();
+            let card = settings_card(&target, &plan, &body.model, &suggestion).expect("card");
+            let text = recipe_text(
+                &looklab_wasm::dto::CardDto::from_card(&card),
+                None,
+                &settings,
+            );
+            let line = text
+                .lines()
+                .find(|line| line.starts_with(&format!("{}:", menu_name(domain.key.as_str()))))
+                .expect("control line");
+            assert_eq!(
+                line.ends_with(", brightness at this setting is estimated, not measured"),
+                kind == Some(EvidenceKind::RecipeOnly),
+                "{text}"
+            );
+            assert!(!line.contains("prior-driven"));
+        }
     }
 }

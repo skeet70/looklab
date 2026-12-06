@@ -131,6 +131,7 @@ pub struct Version {
     pub exposures: BTreeMap<ImageRef, f64>,
     /// Per probe-set index, in this version's own gauge.
     pub probes: Vec<ProbeEstimate>,
+    pub exposure_origin_sd: Option<looklab_model::file::ExposureOriginSd>,
     /// The reference output encoding the post-clip prediction goes through.
     pub space: RgbSpace,
     pub clip_k: f64,
@@ -465,6 +466,7 @@ impl Sim {
             gauge: source.gauge,
             exposures: source.exposures,
             probes: source.probes,
+            exposure_origin_sd: source.exposure_origin_sd,
             space: source.space,
             clip_k: source.clip_k,
             status: VersionStatus::Published,
@@ -557,6 +559,20 @@ impl Sim {
                 } else {
                     f64::MAX
                 },
+                exposure_origin_set: None,
+                origin_sigma_post_clip: if feasible {
+                    crate::gates::origin_sigma_post_clip(result.probes.exposure_origin_sd, |ev| {
+                        post_clip(
+                            &result.look,
+                            probe.xyz.scale(libm::exp2(ev)),
+                            result.output_space,
+                            result.realization.clip_k,
+                        )
+                        .to_array()
+                    })
+                } else {
+                    0.0
+                },
                 bias_de: estimate.bias_de,
                 support: if feasible {
                     ProbeSupport {
@@ -595,6 +611,7 @@ impl Sim {
             gauge,
             exposures,
             probes,
+            exposure_origin_sd: result.probes.exposure_origin_sd,
             space: result.output_space,
             clip_k: result.realization.clip_k,
             status: VersionStatus::Provisional,
@@ -809,6 +826,19 @@ impl Sim {
                     post_clip: post_clip(&version.look, xyz, version.space, version.clip_k)
                         .to_array(),
                     sigma_post_clip: stored.sigma_post_clip,
+                    exposure_origin_set: None,
+                    origin_sigma_post_clip: crate::gates::origin_sigma_post_clip(
+                        version.exposure_origin_sd,
+                        |ev| {
+                            post_clip(
+                                &version.look,
+                                xyz.scale(libm::exp2(ev)),
+                                version.space,
+                                version.clip_k,
+                            )
+                            .to_array()
+                        },
+                    ),
                     bias_de: stored.bias_de,
                     support: stored.support,
                     pre_clip_identified: stored.pre_clip_identified,

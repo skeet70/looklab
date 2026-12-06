@@ -60,6 +60,11 @@ pub struct ProbeEstimate {
     pub post_clip: [f64; 3],
     /// `σ_ΔE` of the post-clip prediction.
     pub sigma_post_clip: f64,
+    /// Post-clip ΔE standard deviation from the exposure reference only.
+    #[serde(default)]
+    pub origin_sigma_post_clip: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_origin_set: Option<looklab_model::file::ExposureOriginSetId>,
     /// `|b_p|`: the identity-prior-attributable bias, ΔE.
     pub bias_de: f64,
     /// The fit's per-cause support flags (docs/05 §8).
@@ -191,6 +196,10 @@ pub enum Violation {
         probe: ProbeId,
     },
     MissingProbe {
+        role: VersionRole,
+        probe: ProbeId,
+    },
+    InvalidOriginUncertainty {
         role: VersionRole,
         probe: ProbeId,
     },
@@ -537,6 +546,12 @@ fn index<'a>(
                 probe: probe.id.clone(),
             });
         }
+        if !probe.origin_sigma_post_clip.is_finite() || probe.origin_sigma_post_clip < 0.0 {
+            violations.push(Violation::InvalidOriginUncertainty {
+                role,
+                probe: probe.id.clone(),
+            });
+        }
     }
     map
 }
@@ -656,8 +671,18 @@ fn drift_gate(
             }
         }
         let shift = distance(&candidate_probe.post_clip, &reference_probe.post_clip);
-        let sigma_squared = candidate_probe.sigma_post_clip * candidate_probe.sigma_post_clip
+        let conditional_squared = candidate_probe.sigma_post_clip * candidate_probe.sigma_post_clip
             + reference_probe.sigma_post_clip * reference_probe.sigma_post_clip;
+        let shared_origin = candidate_probe.exposure_origin_set.is_some()
+            && candidate_probe.exposure_origin_set == reference_probe.exposure_origin_set;
+        let sigma_squared = conditional_squared
+            + if shared_origin {
+                0.0
+            } else {
+                candidate_probe.origin_sigma_post_clip * candidate_probe.origin_sigma_post_clip
+                    + reference_probe.origin_sigma_post_clip
+                        * reference_probe.origin_sigma_post_clip
+            };
         let bound = (params.gate_bound_scale * sigma_squared.sqrt()).clamp(floor, ceiling);
         if shift > ceiling {
             over_ceiling.push(GatedProbe {
@@ -833,6 +858,18 @@ fn quantile(values: &[f64], q: f64) -> f64 {
         let rank = (q * n as f64).ceil() as usize;
         sorted[rank.clamp(1, n) - 1]
     }
+}
+
+/// Post-clip UCS slope in EV, contracted with the exposure reference sd.
+pub fn origin_sigma_post_clip(
+    sd: Option<looklab_model::file::ExposureOriginSd>,
+    evaluate: impl Fn(f64) -> [f64; 3],
+) -> f64 {
+    let Some(sd) = sd else { return 0.0 };
+    let step = 1e-4;
+    let left = evaluate(-step);
+    let right = evaluate(step);
+    distance(&left, &right) * sd.get() / (2.0 * step)
 }
 
 /// Converts an evaluation of the old Look into the candidate's exposure gauge

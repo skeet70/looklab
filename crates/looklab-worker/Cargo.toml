@@ -17,6 +17,10 @@ fit-replay = ["looklab-fit/replay"]
 name = "looklab-worker"
 path = "src/main.rs"
 
+[[example]]
+name = "conditional_replay"
+required-features = ["fit-replay"]
+
 [dependencies]
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }

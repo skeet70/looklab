@@ -26,6 +26,8 @@ Phases are ordered by dependency. Each task has an ID, the docs it implements an
 | P1.8 | `looklab-cli`: `prep`, `fit`, `report`, `compare`, `export`, `validate` | P1.3–P1.7 | End to end on fixtures |
 | **P1.9** | **Premise spike (G1):** rent a second body that shares a sim with the owner's; chart-anchor both; fit the sim independently on each; compare on supported probes | P1.8 | Report written. **Decision gate:** if median cross-body ΔE > 2.0 after input transforms *(tentative)*, revisit the shared-θ design (e.g. per-body realizations with a looser family prior) before Phase 4. The independent fits stay diagnostic and qualify agreement only on the assessed common-support region, which the report records; neither fit becomes a canonical target, and a passing result admits that evidence/domain without making a source-limited family wait before refitting its existing seed cohort |
 
+A published family trained on multiple bodies with no common supported diagnostic probe records `cross-body agreement unassessed`, with zero common supported probes and descriptive median and p95 disagreement at reference clip $k=0.005$ after shared-calibration $\xi$ alignment. This is an unassessed result, not a pass or fail at the decision threshold.
+
 **Milestone M1:** the owner can fit, compare and export every native sim on their body and their own firmware's sim. P1.9 tells us whether Looks generalize across sensors. M1 is the reference body's working baseline, not a camera allowlist or a camera-wide qualification; another body can be preparable, contributable and experimentally matchable without passing it.
 
 ## Phase 2: Matching on one body

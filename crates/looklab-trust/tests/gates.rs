@@ -42,6 +42,8 @@ fn probe(id: usize, jab: [f64; 3], sigma: f64) -> ProbeEstimate {
         sigma_pre_clip: sigma,
         post_clip: jab,
         sigma_post_clip: sigma,
+        origin_sigma_post_clip: 0.0,
+        exposure_origin_set: None,
         bias_de: 0.0,
         support: ProbeSupport {
             sigma: sigma <= SUPPORT_SIGMA,
@@ -131,6 +133,45 @@ fn violations_contain(
     matcher: impl Fn(&Violation) -> bool,
 ) -> bool {
     report.violations.iter().any(matcher)
+}
+
+#[test]
+fn independent_exposure_references_expand_both_drift_bounds() {
+    use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId};
+    use looklab_trust::gates::origin_sigma_post_clip;
+
+    let mut input = with_shift(baseline(), &(10..100).collect::<Vec<_>>(), 1.2);
+    let without = gate_release(&gate_params(), &input);
+    assert!(!without.drift_previous.pass && !without.drift_anchor.pass);
+
+    let sd = ExposureOriginSd::checked(0.25);
+    for version in [&mut input.candidate, &mut input.previous, &mut input.anchor] {
+        for probe in &mut version.probes {
+            probe.origin_sigma_post_clip =
+                origin_sigma_post_clip(sd, |ev| [50.0 + 2.0 * ev, 0.0, 0.0]);
+        }
+    }
+    let with = gate_release(&gate_params(), &input);
+    assert!(with.passed, "{:?}", with.violations);
+
+    let same = Some(ExposureOriginSetId::from_digest([1; 32]));
+    for probe in &mut input.candidate.probes {
+        probe.exposure_origin_set = same;
+    }
+    for probe in &mut input.previous.probes {
+        probe.exposure_origin_set = same;
+    }
+    for probe in &mut input.anchor.probes {
+        probe.exposure_origin_set = Some(ExposureOriginSetId::from_digest([2; 32]));
+    }
+    let shared = gate_release(&gate_params(), &input);
+    assert!(!shared.drift_previous.pass && shared.drift_anchor.pass);
+
+    for probe in &mut input.anchor.probes {
+        probe.exposure_origin_set = same;
+    }
+    let shared = gate_release(&gate_params(), &input);
+    assert!(!shared.drift_previous.pass && !shared.drift_anchor.pass);
 }
 
 #[test]

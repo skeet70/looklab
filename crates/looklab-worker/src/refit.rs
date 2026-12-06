@@ -52,6 +52,8 @@ pub enum HeldOutRefit {
     /// No held-out refit was recorded as unconverged, including records that predate this field.
     #[default]
     Unflagged,
+    /// K-fold model-error support holds the calibration pin fixed.
+    Conditional,
     /// A held-out refit did not converge; every probe publishes without held-out evidence.
     NotConverged,
 }
@@ -60,6 +62,7 @@ impl HeldOutRefit {
     pub fn of(evidence: looklab_fit::HeldOutEvidence) -> Self {
         match evidence {
             looklab_fit::HeldOutEvidence::RefitNotConverged => Self::NotConverged,
+            looklab_fit::HeldOutEvidence::AppliedConditional => Self::Conditional,
             looklab_fit::HeldOutEvidence::Applied | looklab_fit::HeldOutEvidence::Unavailable => {
                 Self::Unflagged
             }
@@ -109,6 +112,10 @@ pub struct ReleaseRecord {
     #[serde(default = "default_output_space")]
     pub output_space: RgbSpace,
     pub probes: Vec<StoredProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_origin_sd: Option<looklab_model::file::ExposureOriginSd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_origin_set: Option<looklab_model::file::ExposureOriginSetId>,
     /// Probes supported in any version published since [`Self::anchor`].
     #[serde(default)]
     pub gated_since_anchor: GatedUnion,

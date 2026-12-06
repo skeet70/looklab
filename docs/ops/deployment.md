@@ -70,11 +70,11 @@ sudo -u looklab looklab publish --db /var/lib/looklab/looklab.sqlite3 --blobs /v
   --transforms /var/lib/looklab/data/transforms --out /var/lib/looklab/site
 ```
 
-Server-side colour fitting requires `data/transforms/<make>-<model>.yaml`. Browser preparation uses the RAW's local camera matrices, so a missing server prior does not block camera discovery or contribution admission. Local decoder, matrix and published control-schema checks still apply. The shipped X-S10 and X-T4 files contain DNG ColorMatrix endpoints extracted from the licensed or authorized local sources; they are input priors, not native Look measurements or root admissions.
+Server-side colour fitting uses an installed `data/transforms/<make>-<model>.yaml` first, then a usable A or D65 matrix from the pinned rawler camera database. Browser preparation uses the RAW's local camera matrices and checks settings against the published control schema or the server's draft. The shipped X-S10 and X-T4 files contain DNG ColorMatrix endpoints extracted from licensed or authorized local sources. These are input priors, not native Look measurements or root admissions.
 
 For another camera, `looklab prep --raw <RAW> --jpeg <JPEG> --out <private-directory>` emits a `transform.yaml` from the RAW's DNG profile. Review its body and version, then install that file under the worker's transform directory with the body's filename. Keep the photographs, samples and sensitive seed file private. Scoring fails when a required camera prior is absent; it does not substitute an identity matrix.
 
-Publication derives each body's fit readiness from that file. A body without one stays catalogued and selectable, with its menu documentation and contribution support; the missing transform blocks stock-settings fitting and match output, not contribution admission or discovery. A nightly refit skips it without failing fits for other bodies. Target-card downloads remain available when the target and manifested card are publishable.
+Without either transform source, a body stays catalogued and can receive contributions. Its evidence waits for the named input transform while unrelated fits proceed. Target-card downloads remain available when the target and manifested card are publishable.
 
 The server creates the secret with OS randomness when the file is absent and keeps it stable across restarts. Changing it invalidates serial HMACs and every outstanding signed upload, so back it up with the database. Do not place the database, blob store, secret, `data/bodies` source tree or donation fixtures under `site.distDir`; only the worker output belongs at `/data/`.
 
@@ -251,7 +251,7 @@ sudo -u looklab looklab admin import-lut \
 
 A display-referred entry whose declared base is not a published Look, whether an intended family rendering or a body rendering with a missing field, publishes a labelled approximate preview on the neutral baseline rather than a matchable target.
 
-**Revert a Look and reject contributions.** The same audited CLI actor restores a published version as a new version, rejects named contributions and queues the refit. Each rejected id must belong to the reverted Look's evidence. The command reports whether the restored copy is current or a historical copy that needs rebuilding.
+**Revert a Look and reject contributions.** The same audited CLI actor restores a published version as a new version, rejects named contributions and queues repair for their families. Each rejected id must belong to the reverted Look's evidence. If calibration used it, numerical calibration repair is due at the next scheduled release. The command reports whether the restored copy is current or a historical copy that needs rebuilding.
 
 ```sh
 sudo -u looklab looklab admin revert \
@@ -263,7 +263,7 @@ sudo -u looklab looklab admin revert \
   --reason "the contribution mislabels the rendering"
 ```
 
-**Designate a component's gauge reference.** The audited CLI actor records which body, exposure mode and WB mode fix `ξ = 0` and `ω = 1` for the component containing the body ([02 §2.1](../02-color-pipeline.md#21-exposure-and-wb-gauges)). The exposure mode must be the body schema's default; the WB mode is a key (a schema WB value or a physical WB mode the body's contributions recorded, such as `Custom`), never a class number. The command writes a `gauge_designation` audit row and queues a nightly refit. The designation approves each Look's first release under it: that release passes the re-anchor gate (root non-regression against the previous version), publishes, becomes the Look's anchor and logs a `re_anchor` row naming the designation; a release that fails it is held with a gate failure.
+**Designate a component's gauge reference.** The audited CLI actor records which body, exposure mode and WB mode fix `ξ = 0` and `ω = 1` for the component containing the body ([02 §2.1](../02-color-pipeline.md#21-exposure-and-wb-gauges)). The exposure mode must be the body schema's default; the WB mode is a key (a schema WB value or a physical WB mode the body's contributions recorded, such as `Custom`), never a class number. The command writes a `gauge_designation` audit row and queues the affected calibration release. The release queues each family's first update under that designation. Each update must pass its own re-anchor gate (root non-regression against the previous version) before it publishes, becomes the Look's anchor and logs a `re_anchor` row naming the designation. A failing family update is held independently.
 
 ```sh
 sudo -u looklab looklab admin designate-gauge \
@@ -283,6 +283,19 @@ sudo -u looklab looklab admin block-intake \
   --db /var/lib/looklab/looklab.sqlite3 \
   --profile <internal-id> \
   --reason "repeated mislabelled uploads"
+```
+
+**Exclude or restore a credential's evidence.** Review the selected profile and possible serial-linked candidates first. Exclusion blocks intake and queues affected fits without changing tier or reputation. Restoration re-enables evidence and queues those subjects again; it does not remove an independent `block-intake` decision. Each serial-linked candidate requires its own decision. Both actions are audited.
+
+```sh
+sudo -u looklab looklab admin review-credential-evidence \
+  --db /var/lib/looklab/looklab.sqlite3 --profile <internal-id>
+sudo -u looklab looklab admin exclude-credential \
+  --db /var/lib/looklab/looklab.sqlite3 --profile <internal-id> \
+  --reason "suspected fabricated measurements"
+sudo -u looklab looklab admin restore-credential \
+  --db /var/lib/looklab/looklab.sqlite3 --profile <internal-id> \
+  --reason "measurements verified"
 ```
 
 ## Activate deferred monochrome intake

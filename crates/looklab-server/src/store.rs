@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use looklab_upload::{
     BodyId, LookSlug, ManifestMetadata, MonochromeAuthorization, Nonce, RenderClass, SimKey,
@@ -593,12 +593,13 @@ pub async fn intake_blocked_conn(
     conn: &mut SqliteConnection,
     credential: &CredentialId,
 ) -> Result<bool, sqlx::Error> {
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM credential_intake_blocks WHERE credential_id = ?")
-            .bind(credential.as_str())
-            .fetch_one(&mut *conn)
-            .await?;
-    Ok(count > 0)
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM credential_intake_blocks WHERE credential_id = ?1)
+             OR EXISTS(SELECT 1 FROM credential_evidence_exclusions WHERE credential_id = ?1)",
+    )
+    .bind(credential.as_str())
+    .fetch_one(conn)
+    .await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -713,7 +714,7 @@ pub async fn insert_session(
 }
 
 pub async fn enqueue_consistency_score(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut SqliteConnection,
     contribution_id: &ContributionId,
 ) -> Result<JobId, sqlx::Error> {
     #[derive(Serialize)]
@@ -816,6 +817,7 @@ pub struct NewContribution {
     pub settings_json: String,
     pub normalized_settings: looklab_upload::ControlSettings,
     pub community_snapshot_version: looklab_upload::CommunitySnapshotVersion,
+    pub schema_snapshot_version: Option<looklab_upload::CommunitySnapshotVersion>,
     pub render_class: RenderClass,
     pub monochrome_authorization: Option<MonochromeAuthorization>,
     pub deferred_until: Option<i64>,
@@ -827,14 +829,22 @@ pub async fn insert_contribution(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     contribution: &NewContribution,
 ) -> Result<(), sqlx::Error> {
-    let identity_before = crate::model_events::prepare_identity_link(tx, contribution).await?;
+    let identity_before = crate::model_events::prepare_serial_link(
+        tx,
+        &contribution.credential_id,
+        contribution
+            .serial_hmac
+            .as_ref()
+            .map(|hmac| hmac.as_slice()),
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO contributions
          (id, credential_id, batch_manifest_hash, send_nonce, session_token_hash, pow, kind,
           serial_hmac, intent, target_look_id, card, body_id, firmware_version, sim_key, settings,
-          normalized_settings, community_snapshot_version, render_class,
+          normalized_settings, community_snapshot_version, schema_snapshot_version, render_class,
           monochrome_authorization, deferred_until, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(contribution.id.as_str())
     .bind(contribution.credential_id.as_str())
@@ -856,6 +866,11 @@ pub async fn insert_contribution(
             .map_err(|_| sqlx::Error::Protocol("settings do not serialize".to_owned()))?,
     )
     .bind(i64::try_from(contribution.community_snapshot_version.get()).unwrap_or(i64::MAX))
+    .bind(
+        contribution
+            .schema_snapshot_version
+            .map(|version| i64::try_from(version.get()).unwrap_or(i64::MAX)),
+    )
     .bind(render_class_str(contribution.render_class))
     .bind(contribution.monochrome_authorization.map(authorization_str))
     .bind(contribution.deferred_until)
@@ -908,10 +923,6 @@ pub async fn insert_contribution(
 }
 
 /// Quarantines stored images whose metadata now classifies as excluded.
-///
-/// Idempotent. Withdrawn contributions and already-quarantined images are left
-/// untouched. A contribution that changes loses its scoped claims through the
-/// same exclusion event a moderator rejection uses.
 pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     let rows: Vec<(String, String, String)> = sqlx::query_as(
@@ -921,7 +932,7 @@ pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Err
     )
     .fetch_all(&mut *tx)
     .await?;
-    let mut changed = BTreeSet::new();
+    let mut changed = BTreeMap::<ContributionId, Vec<ContributionImageId>>::new();
     for (id, contribution, meta) in rows {
         let Ok(metadata) = serde_json::from_str::<ManifestMetadata>(&meta) else {
             continue;
@@ -929,23 +940,27 @@ pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Err
         let Some(reason) = crate::intake::Disposition::of(&metadata).reason() else {
             continue;
         };
+        let id = ContributionImageId::try_from(id)
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        let contribution = ContributionId::try_from(contribution)
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
         sqlx::query(
             "UPDATE contribution_images SET status = 'quarantined', status_reason = ?
              WHERE id = ? AND status != 'quarantined'",
         )
         .bind(reason)
-        .bind(id)
+        .bind(id.as_str())
         .execute(&mut *tx)
         .await?;
-        changed.insert(contribution);
+        changed.entry(contribution).or_default().push(id);
     }
-    let now = now_unix();
-    for contribution in changed {
+    let mut changes = Vec::with_capacity(changed.len());
+    for (contribution, images) in changed {
         let remaining: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM contribution_images
              WHERE contribution_id = ? AND status != 'quarantined'",
         )
-        .bind(&contribution)
+        .bind(contribution.as_str())
         .fetch_one(&mut *tx)
         .await?;
         if remaining == 0 {
@@ -953,20 +968,23 @@ pub async fn quarantine_excluded_images(db: &SqlitePool) -> Result<(), sqlx::Err
                 "UPDATE contributions SET status = 'quarantined'
                  WHERE id = ? AND status != 'withdrawn'",
             )
-            .bind(&contribution)
+            .bind(contribution.as_str())
             .execute(&mut *tx)
             .await?;
         }
-        let id = ContributionId::try_from(contribution.as_str())
-            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-        crate::model_events::contribution_rejected(&mut tx, &id, now).await?;
+        changes.push(crate::model_events::ExcludedReceiptImages {
+            contribution,
+            images,
+            exhausted: remaining == 0,
+        });
     }
+    crate::model_events::excluded_images(&mut tx, changes, now_unix()).await?;
     tx.commit().await?;
     Ok(())
 }
 
-async fn schedule_deferred_expiry(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+pub(crate) async fn schedule_deferred_expiry(
+    tx: &mut SqliteConnection,
     contribution_id: &ContributionId,
     due_at: i64,
 ) -> Result<(), sqlx::Error> {
@@ -978,7 +996,7 @@ async fn schedule_deferred_expiry(
     .bind(expiry_id.as_str())
     .bind(contribution_id.as_str())
     .bind(due_at)
-    .execute(&mut **tx)
+    .execute(&mut *tx)
     .await?;
     let payload = serde_json::to_string(&BlobDeletionPayload { contribution_id })
         .map_err(|_| sqlx::Error::Protocol("job payload does not serialize".to_owned()))?;
@@ -994,7 +1012,7 @@ pub(crate) fn render_class_from_db(value: &str) -> Option<RenderClass> {
     }
 }
 
-fn render_class_str(class: RenderClass) -> &'static str {
+pub(crate) fn render_class_str(class: RenderClass) -> &'static str {
     match class {
         RenderClass::Colour => "colour",
         RenderClass::Monochrome => "monochrome",
@@ -1007,7 +1025,7 @@ fn authorization_str(authorization: MonochromeAuthorization) -> &'static str {
     }
 }
 
-fn mono_filter_str(filter: looklab_schema::MonoFilter) -> &'static str {
+pub(crate) fn mono_filter_str(filter: looklab_schema::MonoFilter) -> &'static str {
     match filter {
         looklab_schema::MonoFilter::None => "none",
         looklab_schema::MonoFilter::Yellow => "yellow",
@@ -1173,6 +1191,7 @@ pub async fn request_publication(conn: &mut SqliteConnection) -> Result<(), sqlx
 #[derive(Debug, Clone, Serialize)]
 pub struct ScopedUse {
     pub report: looklab_schema::ModelReportId,
+    pub fit: looklab_schema::FamilyTargetId,
     pub capability: looklab_schema::QualificationCapability,
     pub outcome: looklab_schema::AssessmentOutcome,
     pub selection: Option<looklab_schema::SelectionScope>,
@@ -1190,6 +1209,14 @@ pub struct ImageFeed {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ContributionWait {
+    SettingsMapping,
+    InputTransform { source: &'static str },
+    NumericalProgress { message: &'static str },
+}
+
+#[derive(Debug, Serialize)]
 pub struct ContributionFeed {
     pub id: ContributionId,
     pub status: ContributionStatus,
@@ -1199,7 +1226,10 @@ pub struct ContributionFeed {
     pub body_id: BodyId,
     pub intent: IntentKind,
     pub target_look: Option<LookSlug>,
-    pub sim_key: SimKey,
+    pub sim_key: Option<SimKey>,
+    pub new_camera: bool,
+    pub body_rejected: bool,
+    pub waiting: Option<ContributionWait>,
     pub images: Vec<ImageFeed>,
     #[serde(default)]
     pub uses: Vec<ScopedUse>,
@@ -1228,6 +1258,14 @@ enum ActivityKey {
     Send(Nonce),
     Activity { day: i64, body: BodyId },
 }
+fn feedback_sim(value: String) -> Result<Option<SimKey>, sqlx::Error> {
+    let key = SimKey::try_from(value)
+        .map_err(|_| sqlx::Error::Protocol("contribution sim key is invalid".to_owned()))?;
+    Ok(match looklab_upload::SimSelection::from_wire(&key) {
+        looklab_upload::SimSelection::Resolved(_) => Some(key),
+        looklab_upload::SimSelection::Unresolved => None,
+    })
+}
 
 fn stored_send_nonce(value: &str) -> Result<Nonce, sqlx::Error> {
     let invalid = || sqlx::Error::Protocol("stored send nonce is invalid".to_owned());
@@ -1254,6 +1292,11 @@ struct FeedRow {
     intent: String,
     target_look_id: Option<String>,
     sim_key: String,
+    new_camera: bool,
+    body_rejected: bool,
+    missing_transform: bool,
+    waiting_settings: bool,
+    numerical_blocker: Option<String>,
     image_id: Option<String>,
     image_status: Option<String>,
     reason: Option<String>,
@@ -1268,9 +1311,26 @@ pub async fn status_feed(
         "SELECT c.id AS contribution_id, c.status AS contribution_status,
                 c.render_class, c.deferred_until, c.created_at, c.send_nonce,
                 c.body_id, c.intent, c.target_look_id, c.sim_key,
+                EXISTS (SELECT 1 FROM body_first_uploads f WHERE f.contribution_id = c.id)
+                    AS new_camera,
+                COALESCE(p.status = 'rejected', 0) AS body_rejected,
+                CASE WHEN a.seq IS NOT NULL AND json_extract(a.payload, '$.transform') IS NULL
+                    AND NOT EXISTS (
+                        SELECT 1 FROM published_input_transforms t WHERE t.body = c.body_id
+                    ) THEN 1 ELSE 0 END AS missing_transform,
+                EXISTS (SELECT 1 FROM unmapped_contributions w WHERE w.contribution_id = c.id AND w.waiting = 1) AS waiting_settings,
+                (SELECT b.kind FROM model_numerical_blockers b
+                 JOIN model_subjects s ON s.key = b.subject_key
+                 LEFT JOIN model_calibration_schedule cs ON b.kind = 'calibration' AND cs.scope = b.scope
+                 WHERE s.body = c.body_id AND s.native_sim = c.sim_key
+                   AND (b.kind = 'family' OR cs.active = 1)
+                 ORDER BY b.kind LIMIT 1) AS numerical_blocker,
                 i.id AS image_id, i.status AS image_status, i.status_reason AS reason,
                 i.rms_de
          FROM contributions c
+         LEFT JOIN audit_log a ON a.type = 'body_auto_registered'
+              AND json_extract(a.payload, '$.body') = c.body_id
+         LEFT JOIN proposals p ON p.id = json_extract(a.payload, '$.proposal')
          LEFT JOIN contribution_images i ON i.contribution_id = c.id
          WHERE c.credential_id = ?
          ORDER BY c.created_at DESC, c.id, i.id",
@@ -1286,13 +1346,21 @@ pub async fn status_feed(
         let entry = match contributions.last_mut() {
             Some(entry) if entry.id == id => entry,
             _ => {
+                let status =
+                    ContributionStatus::from_db(&row.contribution_status).ok_or_else(|| {
+                        sqlx::Error::Protocol("unknown contribution status".to_owned())
+                    })?;
+                let status = if row.waiting_settings && !row.body_rejected {
+                    ContributionStatus::Pending
+                } else {
+                    status
+                };
+                let render_class = render_class_from_db(&row.render_class)
+                    .ok_or_else(|| sqlx::Error::Protocol("unknown render class".to_owned()))?;
                 contributions.push(ContributionFeed {
                     id,
-                    status: ContributionStatus::from_db(&row.contribution_status).ok_or_else(
-                        || sqlx::Error::Protocol("unknown contribution status".to_owned()),
-                    )?,
-                    render_class: render_class_from_db(&row.render_class)
-                        .ok_or_else(|| sqlx::Error::Protocol("unknown render class".to_owned()))?,
+                    status,
+                    render_class,
                     deferred_until: row.deferred_until,
                     created_at: row.created_at,
                     body_id: BodyId::try_from(row.body_id).map_err(|_| {
@@ -1308,9 +1376,28 @@ pub async fn status_feed(
                         .map_err(|_| {
                             sqlx::Error::Protocol("contribution target look is invalid".to_owned())
                         })?,
-                    sim_key: SimKey::try_from(row.sim_key).map_err(|_| {
-                        sqlx::Error::Protocol("contribution sim key is invalid".to_owned())
-                    })?,
+                    sim_key: feedback_sim(row.sim_key)?,
+                    new_camera: row.new_camera,
+                    body_rejected: row.body_rejected,
+                    waiting: if row.waiting_settings && !row.body_rejected {
+                        Some(ContributionWait::SettingsMapping)
+                    } else {
+                        (row.missing_transform
+                            && !row.body_rejected
+                            && render_class == RenderClass::Colour
+                            && matches!(status, ContributionStatus::Pending | ContributionStatus::Accepted))
+                        .then_some(ContributionWait::InputTransform {
+                            source: "a usable A/D65 matrix from the pinned rawler camera database or an installed camera transform",
+                        })
+                        .or_else(|| {
+                            if row.body_rejected || !matches!(status, ContributionStatus::Pending | ContributionStatus::Accepted) {
+                                return None;
+                            }
+                            row.numerical_blocker.as_deref()
+                                .and_then(crate::model_store::NumericalBlocker::from_db)
+                                .map(|blocker| ContributionWait::NumericalProgress { message: blocker.message() })
+                        })
+                    },
                     images: Vec::new(),
                     uses: Vec::new(),
                     send_nonce: row
@@ -1327,8 +1414,12 @@ pub async fn status_feed(
                 id: ContributionImageId::try_from(image_id).map_err(|_| {
                     sqlx::Error::Protocol("contribution image id is not a UUID".to_owned())
                 })?,
-                status: ImageStatus::from_db(&image_status)
-                    .ok_or_else(|| sqlx::Error::Protocol("unknown image status".to_owned()))?,
+                status: if matches!(entry.waiting, Some(ContributionWait::SettingsMapping)) {
+                    ImageStatus::Pending
+                } else {
+                    ImageStatus::from_db(&image_status)
+                        .ok_or_else(|| sqlx::Error::Protocol("unknown image status".to_owned()))?
+                },
                 reason: row.reason,
                 rms_de: row.rms_de,
                 uses: Vec::new(),
@@ -1423,10 +1514,12 @@ async fn scoped_uses(
 ) -> Result<Vec<ScopedUse>, sqlx::Error> {
     let mut conn = db.acquire().await?;
     let rows = sqlx::query(
-        "SELECT r.id, r.capability, r.outcome,
+        "SELECT r.id, r.candidate_target, r.capability, r.outcome,
                 MAX(CASE
-                    WHEN p.\"use\" = 'qualified_match' AND p.selected_report_id = r.id
-                         AND r.outcome = 'pass' THEN 2
+                    WHEN r.outcome = 'pass' AND (
+                       (p.\"use\" = 'qualified_match' AND p.selected_report_id = r.id)
+                       OR EXISTS (SELECT 1 FROM model_effective_bundle_sims b WHERE b.report_id = r.id)
+                    ) THEN 2
                     WHEN p.\"use\" = 'experimental_match'
                          AND p.selected_candidate_kind = r.candidate_kind
                          AND p.selected_candidate_id = r.candidate_id
@@ -1440,6 +1533,7 @@ async fn scoped_uses(
                               WHERE rr.id = p.selected_candidate_id
                                 AND rr.numerical = 'passed'
                                 AND rr.release_gates = 'passed'
+                                AND rr.estimator <> 'diagnostic'
                                 AND rr.status = 'candidate'))
                            OR
                            (p.selected_candidate_kind = 'shared_family'
@@ -1506,6 +1600,10 @@ async fn scoped_uses(
         };
         uses.push(ScopedUse {
             report,
+            fit: looklab_schema::FamilyTargetId::parse(row.try_get::<&str, _>("candidate_target")?)
+                .map_err(|_| {
+                    sqlx::Error::Protocol("stored candidate target is invalid".to_owned())
+                })?,
             capability,
             outcome,
             selection,
@@ -1517,6 +1615,60 @@ async fn scoped_uses(
         });
     }
     Ok(uses)
+}
+
+pub(crate) async fn discard_unmapped_tags(
+    conn: &mut SqliteConnection,
+    contribution: &ContributionId,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM unmapped_contributions WHERE contribution_id = ?")
+        .bind(contribution.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) const DEFERRED_RETENTION_SECONDS: i64 = 180 * 86_400;
+
+pub(crate) async fn renew_settings_retention(
+    db: &SqlitePool,
+    contributions: &[ContributionId],
+    credential: &CredentialId,
+) -> Result<Option<i64>, sqlx::Error> {
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let now = now_unix();
+    let until = now + DEFERRED_RETENTION_SECONDS;
+    for id in contributions {
+        let eligible = sqlx::query(
+            "UPDATE contributions SET deferred_until = ?
+             WHERE id = ? AND credential_id = ? AND deferred_until > ? AND status != 'withdrawn'
+               AND EXISTS (SELECT 1 FROM unmapped_contributions WHERE contribution_id = ? AND waiting = 1)
+               AND NOT EXISTS (SELECT 1 FROM contribution_rejections WHERE contribution_id = ?)",
+        )
+        .bind(until)
+        .bind(id.as_str())
+        .bind(credential.as_str())
+        .bind(now)
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .execute(&mut *tx)
+        .await?;
+        if eligible.rows_affected() == 0 {
+            return Ok(None);
+        }
+        sqlx::query("UPDATE deferred_expiries SET due_at = ? WHERE contribution_id = ?")
+            .bind(until)
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await?;
+        let payload = serde_json::to_string(&BlobDeletionPayload {
+            contribution_id: id,
+        })
+        .map_err(|_| sqlx::Error::Protocol("job payload does not serialize".to_owned()))?;
+        enqueue_job(&mut tx, JobKind::HardDeleteBlobs, &payload, until).await?;
+    }
+    tx.commit().await?;
+    Ok(Some(until))
 }
 
 pub async fn withdraw(
@@ -1569,6 +1721,7 @@ pub async fn withdraw(
         .bind(contribution_id.as_str())
         .execute(&mut *tx)
         .await?;
+        discard_unmapped_tags(&mut tx, contribution_id).await?;
         crate::model_events::contribution_withdrawn(&mut tx, contribution_id, now_unix()).await?;
         let withdrawal_id = WithdrawalId::new();
         sqlx::query(

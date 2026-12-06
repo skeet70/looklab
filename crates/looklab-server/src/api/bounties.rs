@@ -305,6 +305,14 @@ pub async fn recipes(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult<
 struct BountyList {
     bounties: Vec<Bounty>,
     evidence_requests: Vec<looklab_schema::EvidenceRequestWire>,
+    settings_mapping_requests: Vec<SettingsMappingRequest>,
+}
+
+#[derive(Serialize)]
+struct SettingsMappingRequest {
+    body: BodyId,
+    make: String,
+    model: String,
 }
 
 fn parse_status(value: &str) -> Option<BountyStatus> {
@@ -429,9 +437,39 @@ pub async fn bounties(State(state): State<Arc<AppState>>, uri: Uri) -> ApiResult
             observed_groups: stored.observed_groups,
         });
     }
+    let settings_mapping_requests = if filter.look.is_some() {
+        Vec::new()
+    } else {
+        state
+            .refresh_body_snapshot()
+            .await
+            .map_err(super::upload::snapshot_refresh_error)?;
+        state
+            .bodies
+            .read()
+            .await
+            .records()
+            .map(|(_, body)| body)
+            .filter(|body| {
+                body.schema.needs_mapping()
+                    && looklab_meta::make_has_look_fields(Some(&body.make))
+                    && filter
+                        .body
+                        .as_ref()
+                        .is_none_or(|wanted| wanted == &body.schema.body)
+            })
+            .take(usize::try_from(limit).unwrap_or(20))
+            .map(|body| SettingsMappingRequest {
+                body: body.schema.body.clone(),
+                make: body.make.clone(),
+                model: body.model.clone(),
+            })
+            .collect()
+    };
     Ok(Json(BountyList {
         bounties,
         evidence_requests,
+        settings_mapping_requests,
     })
     .into_response())
 }

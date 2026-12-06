@@ -6,23 +6,34 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use looklab_schema::{
     Applicability, ArtifactBinding, ArtifactRole, ArtifactVisibility, AssessmentOutcome, BodyId,
     BodyRealizationId, BodyStatePins, BodyStateRecord, BodyStateStage, BodyStateVersion,
-    CandidateSafety, CellId, CohortAdmissionRequest, CohortBasis, CohortMember, CohortRevision,
-    CohortRole, ContributionRef, ControlEpochId, ControlSchema, DependencyGeneration,
-    DependencyKind, DependencyRef, DependencyTarget, EligibilitySnapshotId, EnginePrerequisite,
-    EnginePrerequisiteId, EvidenceRequest, EvidenceRequestKind, FamilyHead, FamilyTargetId,
-    ImageRef, InvalidationReason, LegacyScope, LegacyScopeKind, LegacyScopeReason, LegacyTarget,
-    LookId, MatchBundleRevision, MatchBundleRevisionId, ModelReport, ModelReportId, ModelSubject,
-    ModelVersionId, ModelVersionKind, PendingGeneration, ProbeSetId, ProjectionUse,
-    PublishedTargetId, QualificationCapability, QualificationValueError, RealizationRevisionId,
-    RealizationStatus, RealizationVersion, ReportScope, ReportValidationError, SafetyCheck,
-    ScopeKey, Sha256Hex, SimKey, SourceRef, SubjectKey, SupportedMask, TargetBasis,
-    TargetEligibility, TargetEligibilityReason, TargetEligibilityStatus, TargetVersion,
+    CalibrationLane, CalibrationVersionId, CandidateSafety, CellId, CohortAdmissionRequest,
+    CohortBasis, CohortMember, CohortRevision, CohortRole, ContributionRef, ControlEpochId,
+    ControlSchema, DependencyGeneration, DependencyKind, DependencyRef, DependencyTarget,
+    EligibilitySnapshotId, EnginePrerequisite, EnginePrerequisiteId, EvidenceRequest,
+    EvidenceRequestKind, FamilyHead, FamilyTargetId, ImageRef, InvalidationReason, LegacyScope,
+    LegacyScopeKind, LegacyScopeReason, LegacyTarget, LookId, MatchBundleRevision,
+    MatchBundleRevisionId, ModelReport, ModelReportId, ModelSubject, ModelVersionId,
+    ModelVersionKind, PendingGeneration, ProbeSetId, ProjectionUse, PublishedTargetId,
+    QualificationCapability, QualificationValueError, RealizationRevisionId, RealizationStatus,
+    RealizationVersion, ReportScope, ReportValidationError, SafetyCheck, ScopeKey, Sha256Hex,
+    SimKey, SourceRef, SubjectKey, SupportedMask, TargetBasis, TargetEligibility,
+    TargetEligibilityReason, TargetEligibilityStatus, TargetVersion,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 use crate::ids::{JobId, LookVersionId};
+
+mod calibration;
+mod holdout;
+pub use calibration::*;
+use calibration::{
+    body_realization_subjects, calibration_allows_new_selection, expedite_calibration,
+    parse_calibration_id, record_deferred_calibration_repair, report_independent_of_calibration,
+    retained_calibration_evidence, unusable_calibration_input,
+};
+pub use holdout::{HoldoutIdentity, HoldoutUnit};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -134,6 +145,41 @@ impl FitHoldStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumericalBlocker {
+    Calibration,
+    Family,
+}
+
+impl NumericalBlocker {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Calibration => "calibration",
+            Self::Family => "family",
+        }
+    }
+
+    pub const fn from_db(kind: &str) -> Option<Self> {
+        match kind.as_bytes() {
+            b"calibration" => Some(Self::Calibration),
+            b"family" => Some(Self::Family),
+            _ => None,
+        }
+    }
+
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Calibration => {
+                "Camera calibration could not make further progress with the available evidence."
+            }
+            Self::Family => {
+                "The shared Look fit could not make further progress with the available evidence."
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EvidenceGroupId(String);
@@ -156,7 +202,7 @@ impl EvidenceGroupId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceRole {
     Training,
@@ -368,6 +414,7 @@ pub enum SelectionRejection {
     ReportTargetMismatch(ModelReportId),
     ReportScopeMismatch(ModelReportId),
     ReportInapplicable(ModelReportId),
+    CalibrationHoldoutNotIndependent(ModelReportId),
     SupersessionStale(ScopeKey),
     DisjointSupersession(ScopeKey),
     SupersessionRequiresReport,
@@ -571,6 +618,12 @@ pub struct CurrentBundle {
     pub applicability: Applicability,
 }
 
+pub struct CurrentBundleSim {
+    pub subject: SubjectKey,
+    pub selection: CurrentBundle,
+    pub report: Option<ModelReportId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BundleSelectionRejection {
     LeaseLost,
@@ -578,6 +631,7 @@ pub enum BundleSelectionRejection {
     UnknownBundle(MatchBundleRevisionId),
     Invalidated(MatchBundleRevisionId),
     SupersededEstimator,
+    MissingQualification(RealizationRevisionId),
     BodyMismatch { expected: BodyId, actual: BodyId },
     EpochMismatch { expected: u32, actual: u32 },
     UseNotSelectable(ProjectionUse),
@@ -690,6 +744,7 @@ pub enum RealizationStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RealizationEstimator {
     ComponentJoint,
+    FamilyUpdate,
     Conditional,
     Diagnostic,
 }
@@ -698,6 +753,7 @@ impl RealizationEstimator {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ComponentJoint => "component_joint",
+            Self::FamilyUpdate => "family_update",
             Self::Conditional => "conditional",
             Self::Diagnostic => "diagnostic",
         }
@@ -706,6 +762,7 @@ impl RealizationEstimator {
     fn parse(value: &str) -> Result<Self> {
         match value {
             "component_joint" => Ok(Self::ComponentJoint),
+            "family_update" => Ok(Self::FamilyUpdate),
             "conditional" => Ok(Self::Conditional),
             "diagnostic" => Ok(Self::Diagnostic),
             _ => Err(StoreError::InvalidInput(format!(
@@ -739,6 +796,8 @@ pub struct StoredRealizationRevision {
     pub version: RealizationVersion,
     pub target: FamilyTargetId,
     pub estimator: RealizationEstimator,
+    estimator_superseded: bool,
+    invalidated: bool,
     pub body_state_version: BodyStateVersion,
     pub input_transform_version: u32,
     pub realization_params_version: u32,
@@ -750,18 +809,23 @@ pub struct StoredRealizationRevision {
     pub dependencies: Vec<DependencyRef>,
 }
 
+impl StoredRealizationRevision {
+    #[must_use]
+    pub fn selectable_candidate(&self) -> bool {
+        self.status == RealizationStatus::Candidate
+            && self.safety.accepted()
+            && self.estimator != RealizationEstimator::Diagnostic
+            && !self.estimator_superseded
+            && !self.invalidated
+    }
+}
+
 pub fn preferred_realization_revisions(
     revisions: &[StoredRealizationRevision],
 ) -> impl DoubleEndedIterator<Item = &StoredRealizationRevision> {
-    let joint: BTreeSet<_> = revisions
+    revisions
         .iter()
-        .filter(|revision| revision.estimator == RealizationEstimator::ComponentJoint)
-        .map(|revision| (&revision.subject, &revision.target))
-        .collect();
-    revisions.iter().filter(move |revision| {
-        revision.estimator != RealizationEstimator::Conditional
-            || !joint.contains(&(&revision.subject, &revision.target))
-    })
+        .filter(|revision| !revision.estimator_superseded)
 }
 
 pub struct StoredReport {
@@ -1320,6 +1384,18 @@ pub async fn component_fitted_realization(
     .await?)
 }
 
+pub async fn realization_estimator_superseded(
+    conn: &mut SqliteConnection,
+    revision: &RealizationRevisionId,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM model_superseded_realization_estimators WHERE id = ?)",
+    )
+    .bind(revision.as_str())
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
 pub async fn latest_body_state(
     conn: &mut SqliteConnection,
     body: &BodyId,
@@ -1369,6 +1445,11 @@ pub async fn insert_realization_revision(
     revision: &NewRealizationRevision<'_>,
     now: i64,
 ) -> Result<RealizationVersion> {
+    if revision.estimator == RealizationEstimator::ComponentJoint {
+        return Err(StoreError::InvalidInput(
+            "component_joint is a historical estimator".to_owned(),
+        ));
+    }
     if !(revision.clip_k.is_finite() && revision.clip_k > 0.0) {
         return Err(StoreError::InvalidInput(
             "clip_k must be finite and positive".to_owned(),
@@ -1488,8 +1569,13 @@ pub async fn realization_revision(
     let row = sqlx::query(
         "SELECT subject_key, version, family, target_version, body_state_version,
                 input_transform_version, realization_params_version, control_response_version,
-                clip_k, status, numerical, release_gates, estimator
-         FROM model_realization_revisions WHERE id = ?",
+                clip_k, status, numerical, release_gates, estimator,
+                EXISTS (SELECT 1 FROM model_superseded_realization_estimators s
+                        WHERE s.id = r.id) AS estimator_superseded,
+                EXISTS (SELECT 1 FROM model_dependency_generations g
+                        WHERE g.kind = 'realization_revision' AND g.target = r.id
+                          AND g.generation > 0) AS invalidated
+         FROM model_realization_revisions r WHERE r.id = ?",
     )
     .bind(id.as_str())
     .fetch_optional(&mut *conn)
@@ -1531,6 +1617,8 @@ pub async fn realization_revision(
         version,
         target,
         estimator: RealizationEstimator::parse(row.try_get::<&str, _>("estimator")?)?,
+        estimator_superseded: row.try_get("estimator_superseded")?,
+        invalidated: row.try_get("invalidated")?,
         body_state_version,
         input_transform_version: u32::try_from(row.try_get::<i64, _>("input_transform_version")?)
             .unwrap_or(0),
@@ -1602,6 +1690,49 @@ pub async fn artifacts(
     owner_id: &str,
 ) -> Result<Vec<ArtifactBinding>> {
     artifacts_all(conn, owner_kind, owner_id).await
+}
+
+pub async fn record_pinned_fit_inputs(
+    conn: &mut SqliteConnection,
+    target: &FamilyTargetId,
+    sha256: Sha256Hex,
+    now: i64,
+) -> Result<()> {
+    insert_artifact(
+        conn,
+        "family_target",
+        &target.to_key(),
+        ArtifactBinding {
+            sha256,
+            role: ArtifactRole::PinnedFitInputs,
+        },
+        now,
+    )
+    .await?;
+    if pinned_fit_inputs(conn, target).await? != Some(sha256) {
+        return Err(StoreError::InvalidInput(
+            "family version already binds different pinned fit inputs".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn pinned_fit_inputs(
+    conn: &mut SqliteConnection,
+    target: &FamilyTargetId,
+) -> Result<Option<Sha256Hex>> {
+    let hash: Option<String> = sqlx::query_scalar(
+        "SELECT artifact_sha256 FROM model_artifact_bindings
+         WHERE owner_kind = 'family_target' AND owner_id = ? AND role = ?",
+    )
+    .bind(target.to_key())
+    .bind(ArtifactRole::PinnedFitInputs.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    hash.map(|hash| {
+        Sha256Hex::parse(&hash).map_err(|error| StoreError::InvalidInput(error.to_string()))
+    })
+    .transpose()
 }
 
 async fn artifacts_with_visibility(
@@ -1939,6 +2070,7 @@ pub async fn sync_active_numerical_sources(
 async fn dependent_subjects(
     conn: &mut SqliteConnection,
     dependency: &DependencyRef,
+    include_historical_heads: bool,
 ) -> Result<BTreeSet<String>> {
     let mut subjects: BTreeSet<String> = sqlx::query_scalar(
         "SELECT r.subject_key FROM model_dependencies d
@@ -1957,13 +2089,17 @@ async fn dependent_subjects(
     .into_iter()
     .collect();
     let families: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT h.family FROM model_dependencies d
-         JOIN model_family_heads h
-           ON d.owner_kind = 'family_head' AND d.owner_id = h.family || '@' || h.head_version
-         WHERE d.kind = ? AND d.target = ? AND d.required = 1",
+        "SELECT DISTINCT substr(d.owner_id, 1, instr(d.owner_id, '@') - 1)
+         FROM model_dependencies d
+         WHERE d.owner_kind = 'family_head' AND d.kind = ? AND d.target = ? AND d.required = 1
+           AND (? OR EXISTS (
+               SELECT 1 FROM model_family_heads h
+               WHERE d.owner_id = h.family || '@' || h.head_version
+           ))",
     )
     .bind(dependency.kind.as_str())
     .bind(dependency.target.as_str())
+    .bind(include_historical_heads)
     .fetch_all(&mut *conn)
     .await?;
     for family in families {
@@ -2218,27 +2354,42 @@ async fn report_holds(
     .bind(id.to_hex())
     .fetch_all(&mut *conn)
     .await?;
+    let mut evidence = None;
     for row in &rows {
         let recorded: i64 = row.try_get("generation")?;
         let current: Option<i64> = row.try_get("current")?;
-        if current != Some(recorded) {
-            let reason = row
-                .try_get::<Option<String>, _>("reason")?
-                .map(|reason| InvalidationReason::parse(&reason))
-                .transpose()?;
-            let reinterpreted =
-                current.is_some() && reason.is_some_and(|reason| !reason.withdraws());
-            if use_ == ReportUse::Commit || !reinterpreted {
-                return Ok(false);
-            }
-        }
         let dependency = DependencyRef::required(
             DependencyKind::parse(row.try_get::<String, _>("kind")?.as_str())?,
             DependencyTarget::new(row.try_get::<String, _>("target")?)?,
         );
-        if let Some(reason) = revocation_reason(conn, &dependency).await?
-            && (use_ == ReportUse::Commit || reason.withdraws())
+        let revocation = revocation_reason(conn, &dependency).await?;
+        let change = row
+            .try_get::<Option<String>, _>("reason")?
+            .as_deref()
+            .map(InvalidationReason::parse)
+            .transpose()?;
+        if use_ == ReportUse::Served
+            && revocation
+                .or(change)
+                .is_some_and(|reason| retained_calibration_evidence(dependency.kind, reason))
         {
+            if evidence.is_none() {
+                evidence = Some(report_evidence(conn, id).await?.unwrap_or_default());
+            }
+            if evidence.as_ref().is_some_and(|evidence| {
+                evidence.is_training_only(dependency.kind, &dependency.target)
+            }) {
+                continue;
+            }
+        }
+        if current != Some(recorded)
+            && (use_ == ReportUse::Commit
+                || current.is_none()
+                || change.is_none_or(InvalidationReason::withdraws))
+        {
+            return Ok(false);
+        }
+        if revocation.is_some_and(|reason| use_ == ReportUse::Commit || reason.withdraws()) {
             return Ok(false);
         }
     }
@@ -2726,73 +2877,6 @@ pub async fn record_pool_fingerprint(
     Ok(())
 }
 
-/// Identity of a component's native-stage input (docs/02 §4.3, recipe stage).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NativeStageKey(Sha256Hex);
-
-impl NativeStageKey {
-    pub const fn new(digest: Sha256Hex) -> Self {
-        Self(digest)
-    }
-
-    pub const fn as_sha256(&self) -> &Sha256Hex {
-        &self.0
-    }
-}
-
-pub async fn component_native_stage(
-    conn: &mut SqliteConnection,
-    key: &NativeStageKey,
-) -> Result<Option<Vec<u8>>> {
-    Ok(
-        sqlx::query_scalar("SELECT state FROM model_component_native_stages WHERE key = ?")
-            .bind(key.0.to_hex())
-            .fetch_optional(&mut *conn)
-            .await?,
-    )
-}
-
-/// Stores `state` under `key` and drops every stored state linked to one of `families`.
-pub async fn record_component_native_stage(
-    conn: &mut SqliteConnection,
-    key: &NativeStageKey,
-    families: &[LookId],
-    state: &[u8],
-    now: i64,
-) -> Result<()> {
-    let key = key.0.to_hex();
-    for family in families {
-        sqlx::query(
-            "DELETE FROM model_component_native_stages WHERE key IN (
-                 SELECT key FROM model_component_native_stage_families WHERE family = ?
-             )",
-        )
-        .bind(family.as_str())
-        .execute(&mut *conn)
-        .await?;
-    }
-    sqlx::query(
-        "INSERT INTO model_component_native_stages (key, state, recorded_at) VALUES (?, ?, ?)
-         ON CONFLICT (key) DO UPDATE SET state = excluded.state, recorded_at = excluded.recorded_at",
-    )
-    .bind(&key)
-    .bind(state)
-    .bind(now)
-    .execute(&mut *conn)
-    .await?;
-    for family in families {
-        sqlx::query(
-            "INSERT INTO model_component_native_stage_families (family, key) VALUES (?, ?)
-             ON CONFLICT (family) DO UPDATE SET key = excluded.key",
-        )
-        .bind(family.as_str())
-        .bind(&key)
-        .execute(&mut *conn)
-        .await?;
-    }
-    Ok(())
-}
-
 pub async fn record_subject_revision(
     conn: &mut SqliteConnection,
     subject: &SubjectKey,
@@ -2873,6 +2957,92 @@ pub async fn set_subject_anchor(
     .await?
     .rows_affected();
     Ok(updated == 1)
+}
+
+pub async fn firmware_reference(
+    conn: &mut SqliteConnection,
+    realization: &BodyRealizationId,
+) -> Result<Option<looklab_schema::FirmwareVersion>> {
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT firmware_version FROM model_firmware_reference_history
+         WHERE subject_key = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(SubjectKey::for_realization(realization).as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    stored
+        .map(|version| version.parse::<looklab_schema::FirmwareVersion>())
+        .transpose()
+        .map_err(|error| StoreError::InvalidInput(error.to_string()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FirmwareReferenceBinding {
+    Unchanged(Option<looklab_schema::FirmwareVersion>),
+    Initial(looklab_schema::FirmwareVersion),
+    Reanchored(looklab_schema::FirmwareVersion),
+}
+
+impl FirmwareReferenceBinding {
+    pub fn into_version(self) -> Option<looklab_schema::FirmwareVersion> {
+        match self {
+            Self::Unchanged(reference) => reference,
+            Self::Initial(reference) | Self::Reanchored(reference) => Some(reference),
+        }
+    }
+}
+
+/// Select the reference in a write transaction. Equal capture counts prefer the lowest version.
+pub async fn bind_firmware_reference(
+    conn: &mut SqliteConnection,
+    realization: &BodyRealizationId,
+    captures: &BTreeMap<looklab_schema::FirmwareVersion, usize>,
+    now: i64,
+) -> Result<FirmwareReferenceBinding> {
+    let stored = firmware_reference(conn, realization).await?;
+    if let Some(reference) = &stored
+        && captures.get(reference).is_some_and(|count| *count > 0)
+    {
+        return Ok(FirmwareReferenceBinding::Unchanged(stored));
+    }
+    let Some((version, count)) = captures.iter().filter(|(_, count)| **count > 0).max_by(
+        |(left_version, left_count), (right_version, right_count)| {
+            left_count
+                .cmp(right_count)
+                .then_with(|| right_version.cmp(left_version))
+        },
+    ) else {
+        return Ok(FirmwareReferenceBinding::Unchanged(stored));
+    };
+    let subject = register_subject(
+        conn,
+        &ModelSubject::BodyRealization {
+            realization: realization.clone(),
+        },
+        now,
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO model_firmware_reference_history
+         (subject_key, firmware_version, native_captures, recorded_at, reason)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(subject.as_str())
+    .bind(version.as_str())
+    .bind(i64::try_from(*count).map_err(|error| StoreError::InvalidInput(error.to_string()))?)
+    .bind(now)
+    .bind(if stored.is_some() {
+        "reference_lost"
+    } else {
+        "initial_fit"
+    })
+    .execute(&mut *conn)
+    .await?;
+    Ok(if stored.is_some() {
+        FirmwareReferenceBinding::Reanchored(version.clone())
+    } else {
+        FirmwareReferenceBinding::Initial(version.clone())
+    })
 }
 
 pub async fn family_head(
@@ -3314,6 +3484,29 @@ pub async fn record_cohort_admission(
     request: &CohortAdmissionRequest,
     now: i64,
 ) -> Result<()> {
+    let mut tx = sqlx::Acquire::begin(conn).await?;
+    record_cohort_admission_in(&mut tx, request, now).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn record_cohort_admission_in(
+    conn: &mut SqliteConnection,
+    request: &CohortAdmissionRequest,
+    now: i64,
+) -> Result<()> {
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM model_cohort_admissions
+         WHERE family = ? AND target_version = ? AND report_id = ?)",
+    )
+    .bind(request.family.as_str())
+    .bind(i64::from(request.target.version.get()))
+    .bind(request.report.to_hex())
+    .fetch_one(&mut *conn)
+    .await?;
+    if recorded {
+        return Ok(());
+    }
     let stored = report(conn, &request.report)
         .await?
         .ok_or_else(|| StoreError::InvalidInput("unknown cohort admission report".to_owned()))?;
@@ -3429,6 +3622,34 @@ pub async fn record_cohort_admission(
         )
         .await?;
     }
+    let previous = family_cohort(conn, &request.family, CohortRole::Admitted).await?;
+    let scope_changed = previous.members.len() != admitted_members.len()
+        || admitted_members.iter().any(|candidate| {
+            let CohortMember::Admitted {
+                realization,
+                scope,
+                supported_mask,
+                ..
+            } = candidate
+            else {
+                return true;
+            };
+            !previous.members.iter().any(|member| {
+                matches!(member,
+                CohortMember::Admitted {
+                    realization: old, scope: old_scope, supported_mask: old_mask, ..
+                } if old.realization == realization.realization && old_scope == scope
+                    && old_mask == supported_mask)
+            })
+        });
+    let mut affected = BTreeSet::new();
+    if scope_changed {
+        for member in previous.members.iter().chain(&admitted_members) {
+            if let CohortMember::Admitted { realization, .. } = member {
+                affected.insert(realization.realization.clone());
+            }
+        }
+    }
     let digest = cohort_digest(&admitted_members);
     let revision = record_cohort_revision(
         conn,
@@ -3443,8 +3664,7 @@ pub async fn record_cohort_admission(
     sqlx::query(
         "INSERT INTO model_cohort_admissions
          (family, target_version, report_id, cohort_revision, assessed_domain, recorded_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT DO NOTHING",
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(request.family.as_str())
     .bind(i64::from(request.target.version.get()))
@@ -3454,7 +3674,155 @@ pub async fn record_cohort_admission(
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    note_evidence_arrival(conn, &SubjectKey::for_family(&request.family), now).await?;
+    if scope_changed {
+        let advanced = calibration::fence_changed_cohort(conn, &request.family, now).await?;
+        let mut bodies = BTreeSet::new();
+        for realization in affected {
+            bodies.insert(realization.body.clone());
+            note_evidence_arrival(
+                conn,
+                &ModelSubject::BodyRealization { realization }.key(),
+                now,
+            )
+            .await?;
+        }
+        for body in bodies.difference(&advanced) {
+            note_calibration_change(conn, body, CalibrationLane::Qualified, now).await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RealizationWorkPhase {
+    Native,
+    Recipe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RealizationWorkGenerations {
+    pub native: PendingGeneration,
+    pub recipe: PendingGeneration,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FitEvidenceWork {
+    FamilyNative(LookId),
+    Realization(BodyRealizationId, RealizationWorkPhase),
+}
+
+pub(crate) async fn advance_fit_evidence_work(
+    conn: &mut SqliteConnection,
+    work: FitEvidenceWork,
+    now: i64,
+) -> Result<()> {
+    let key = match work {
+        FitEvidenceWork::FamilyNative(family) => SubjectKey::for_family(&family),
+        FitEvidenceWork::Realization(realization, RealizationWorkPhase::Native) => {
+            SubjectKey::for_realization(&realization)
+        }
+        FitEvidenceWork::Realization(realization, RealizationWorkPhase::Recipe) => {
+            let key = SubjectKey::for_realization(&realization);
+            let mut tx = sqlx::Acquire::begin(conn).await?;
+            let generation = note_evidence_arrival(&mut tx, &key, now).await?;
+            let generation = i64::try_from(generation.get())
+                .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
+            sqlx::query(
+                "INSERT INTO model_realization_work_phases
+                 (subject_key, native_generation, recipe_generation) VALUES (?1, ?2 - 1, ?2)
+                 ON CONFLICT (subject_key) DO UPDATE SET
+                     native_generation = CASE
+                         WHEN excluded.native_generation > recipe_generation THEN excluded.native_generation
+                         ELSE native_generation END,
+                     recipe_generation = excluded.recipe_generation",
+            )
+            .bind(key.as_str())
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+    };
+    note_evidence_arrival(conn, &key, now).await?;
+    Ok(())
+}
+
+pub async fn pending_realization_phases(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+) -> Result<Option<RealizationWorkGenerations>> {
+    let phases: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT CASE WHEN p.generation > w.recipe_generation THEN p.generation
+                     ELSE w.native_generation END, w.recipe_generation
+         FROM model_realization_work_phases w JOIN model_pending_work p USING (subject_key)
+         WHERE w.subject_key = ?",
+    )
+    .bind(subject.as_str())
+    .fetch_optional(conn)
+    .await?;
+    Ok(phases.map(|(native, recipe)| RealizationWorkGenerations {
+        native: PendingGeneration::new(u64::try_from(native).unwrap_or(0)),
+        recipe: PendingGeneration::new(u64::try_from(recipe).unwrap_or(0)),
+    }))
+}
+
+pub(crate) async fn fit_evidence_work(
+    conn: &mut SqliteConnection,
+    realization: &BodyRealizationId,
+    native_family: Option<&LookId>,
+) -> Result<FitEvidenceWork> {
+    if let Some(family) = native_family {
+        let admitted = family_cohort(conn, family, CohortRole::Admitted).await?;
+        let admitted_current =
+            matches!(admitted.state, FamilyCohortState::Current) && !admitted.members.is_empty();
+        let member = if admitted_current {
+            admitted.members.iter().any(|member| {
+                matches!(member,
+                CohortMember::Admitted { realization: version, .. }
+                    if version.realization == *realization)
+            })
+        } else {
+            let seed = family_cohort(conn, family, CohortRole::Seed).await?;
+            if seed.members.is_empty() {
+                family_head(conn, family).await?.is_none()
+            } else {
+                seed.members.iter().any(
+                    |member| matches!(member, CohortMember::Seed { body } if body == &realization.body),
+                )
+            }
+        };
+        if member {
+            return Ok(FitEvidenceWork::FamilyNative(family.clone()));
+        }
+    }
+    let phase = if native_family.is_some() {
+        RealizationWorkPhase::Native
+    } else {
+        RealizationWorkPhase::Recipe
+    };
+    Ok(FitEvidenceWork::Realization(realization.clone(), phase))
+}
+
+pub async fn note_fit_evidence(
+    conn: &mut SqliteConnection,
+    realization: &BodyRealizationId,
+    native_family: Option<&LookId>,
+    now: i64,
+) -> Result<()> {
+    let work = fit_evidence_work(conn, realization, native_family).await?;
+    if matches!(&work, FitEvidenceWork::FamilyNative(_)) {
+        register_subject(
+            conn,
+            &ModelSubject::BodyRealization {
+                realization: realization.clone(),
+            },
+            now,
+        )
+        .await?;
+    }
+    advance_fit_evidence_work(conn, work, now).await?;
+    crate::model_events::request_refit(conn, now).await?;
     Ok(())
 }
 
@@ -3905,9 +4273,11 @@ async fn family_target_exists(
 
 struct RevisionRow {
     subject_key: SubjectKey,
+    body: BodyId,
     version: RealizationVersion,
     estimator: RealizationEstimator,
     target: FamilyTargetId,
+    body_calibration: Option<CalibrationVersionId>,
     status: RealizationStatus,
     safety: CandidateSafety,
 }
@@ -3917,8 +4287,11 @@ async fn revision_row(
     id: &RealizationRevisionId,
 ) -> Result<Option<RevisionRow>> {
     let row = sqlx::query(
-        "SELECT subject_key, version, family, target_version, status, numerical, release_gates, estimator
-         FROM model_realization_revisions WHERE id = ?",
+        "SELECT r.subject_key, r.body, r.version, r.family, r.target_version, r.status,
+                r.numerical, r.release_gates, r.estimator, b.calibration_id
+         FROM model_realization_revisions r
+         LEFT JOIN model_calibration_body_states b ON b.body = r.body AND b.body_state_version = r.body_state_version
+         WHERE r.id = ?",
     )
     .bind(id.as_str())
     .fetch_optional(&mut *conn)
@@ -3926,11 +4299,16 @@ async fn revision_row(
     row.map(|row| {
         Ok(RevisionRow {
             subject_key: SubjectKey::new(row.try_get::<&str, _>("subject_key")?)?,
+            body: body_id(row.try_get("body")?)?,
             version: RealizationVersion::new(
                 u32::try_from(row.try_get::<i64, _>("version")?).unwrap_or(0),
             )
             .ok_or_else(|| StoreError::InvalidInput("invalid realization version".to_owned()))?,
             estimator: RealizationEstimator::parse(row.try_get::<&str, _>("estimator")?)?,
+            body_calibration: row
+                .try_get::<Option<&str>, _>("calibration_id")?
+                .map(parse_calibration_id)
+                .transpose()?,
             target: FamilyTargetId {
                 family: look_id(&row.try_get::<String, _>("family")?)?,
                 version: TargetVersion::new(
@@ -4076,8 +4454,8 @@ pub async fn select_realization(
             SelectionRejection::SafetyFailed(revision.safety),
         ));
     }
-    if revision.estimator == RealizationEstimator::Conditional
-        && component_fitted_realization(conn, request.subject, request.target).await?
+    if revision.estimator == RealizationEstimator::Diagnostic
+        || realization_estimator_superseded(conn, request.revision).await?
     {
         return Ok(SelectionOutcome::Rejected(
             SelectionRejection::SupersededEstimator,
@@ -4097,6 +4475,20 @@ pub async fn select_realization(
         return Ok(SelectionOutcome::Rejected(
             SelectionRejection::TargetInvalidated(request.target.clone()),
         ));
+    }
+    let target_pin = family_calibration_pin(conn, request.target).await?;
+    let calibration_pins = [
+        target_pin,
+        revision
+            .body_calibration
+            .filter(|pin| Some(*pin) != target_pin),
+    ];
+    for pin in calibration_pins.into_iter().flatten() {
+        if !calibration_allows_new_selection(conn, pin, request.use_).await? {
+            return Ok(SelectionOutcome::Rejected(
+                SelectionRejection::TargetIneligible(request.target.clone()),
+            ));
+        }
     }
     let selected_report = match request.use_ {
         ProjectionUse::QualifiedMatch => {
@@ -4158,6 +4550,18 @@ pub async fn select_realization(
             {
                 return Ok(SelectionOutcome::Rejected(rejection));
             }
+            if !report_independent_of_calibration(
+                conn,
+                &revision.body,
+                report_id,
+                calibration_pins.into_iter().flatten(),
+            )
+            .await?
+            {
+                return Ok(SelectionOutcome::Rejected(
+                    SelectionRejection::CalibrationHoldoutNotIndependent(*report_id),
+                ));
+            }
             Some(*report_id)
         }
         ProjectionUse::ExperimentalMatch | ProjectionUse::Preview => None,
@@ -4211,10 +4615,7 @@ pub async fn select_realization(
          WHERE subject_key = ? AND \"use\" = ? AND capability = ? AND scope_key = ?
            AND selected_candidate_kind IS ? AND selected_candidate_id IS ?
            AND selected_report_id IS ?
-           AND (? <> 'conditional' OR NOT EXISTS (
-               SELECT 1 FROM model_realization_revisions
-               WHERE subject_key = ? AND family = ? AND target_version = ?
-                 AND estimator = 'component_joint'))
+           AND NOT EXISTS (SELECT 1 FROM model_superseded_realization_estimators WHERE id = ?)
            AND NOT (applicability = 'current' AND COALESCE(selected_candidate_target = ?, 0)
                AND selected_candidate_version > ?
                AND EXISTS (SELECT 1 FROM model_realization_revisions
@@ -4233,10 +4634,7 @@ pub async fn select_realization(
     .bind(expected_kind)
     .bind(expected_id)
     .bind(expected_report)
-    .bind(revision.estimator.as_str())
-    .bind(request.subject.as_str())
-    .bind(request.target.family.as_str())
-    .bind(i64::from(request.target.version.get()))
+    .bind(request.revision.as_str())
     .bind(request.target.to_key())
     .bind(i64::from(revision.version.get()))
     .bind(revision.estimator.as_str())
@@ -4329,6 +4727,14 @@ pub async fn select_family(
     if target_revoked(conn, request.target).await? {
         return Ok(FamilyProjectionOutcome::Rejected(
             SelectionRejection::TargetInvalidated(request.target.clone()),
+        ));
+    }
+    if let Some(pin) = family_calibration_pin(conn, request.target).await?
+        && (!calibration_allows_new_selection(conn, pin, ProjectionUse::QualifiedMatch).await?
+            || calibration_lane(conn, pin).await? != Some(CalibrationLane::Qualified))
+    {
+        return Ok(FamilyProjectionOutcome::Rejected(
+            SelectionRejection::TargetIneligible(request.target.clone()),
         ));
     }
     let Some(head) = family_head(conn, request.family).await? else {
@@ -4865,14 +5271,141 @@ pub async fn advance_family_head_from_moderator(
     Ok(true)
 }
 
-/// A withdrawing reason invalidates every assertion that transitively depends on `dependency`.
-/// Any other reason only fences the root against new commits and queues recomputation for
-/// its dependent subjects; published assertions stay served.
+impl EvidenceMembership {
+    fn is_training_only(&self, kind: DependencyKind, target: &DependencyTarget) -> bool {
+        fn training_only(mut roles: impl Iterator<Item = EvidenceRole>) -> bool {
+            roles.next() == Some(EvidenceRole::Training)
+                && roles.all(|role| role == EvidenceRole::Training)
+        }
+        let target = target.as_str();
+        match kind {
+            DependencyKind::Image => {
+                !self
+                    .evaluated_images
+                    .iter()
+                    .any(|image| image.as_str() == target)
+                    && training_only(
+                        self.blobs
+                            .iter()
+                            .filter(|entry| entry.image.as_str() == target)
+                            .map(|entry| entry.role),
+                    )
+            }
+            DependencyKind::Contribution => {
+                !self
+                    .evaluated_contributions
+                    .iter()
+                    .any(|id| id.as_str() == target)
+                    && training_only(
+                        self.roles
+                            .iter()
+                            .filter(|entry| entry.contribution.as_str() == target)
+                            .map(|entry| entry.role),
+                    )
+            }
+            DependencyKind::CaptureGroup => training_only(
+                self.groups
+                    .iter()
+                    .filter(|entry| entry.group.as_str() == target)
+                    .map(|entry| entry.role),
+            ),
+            _ => false,
+        }
+    }
+}
+
+async fn photo_loss_withdraws_owner(
+    conn: &mut SqliteConnection,
+    owner: DependencyOwner,
+    owner_id: &str,
+    kind: DependencyKind,
+    target: &DependencyTarget,
+) -> Result<bool> {
+    let eligibility = match owner {
+        DependencyOwner::Report => {
+            let Ok(report) = ModelReportId::parse(owner_id) else {
+                return Ok(true);
+            };
+            return Ok(!report_evidence(conn, &report)
+                .await?
+                .is_some_and(|evidence| evidence.is_training_only(kind, target)));
+        }
+        DependencyOwner::FamilyHead => {
+            return Ok(
+                family_calibration_pin(conn, &FamilyTargetId::parse(owner_id)?)
+                    .await?
+                    .is_none(),
+            );
+        }
+        DependencyOwner::RealizationRevision => {
+            return Ok(revision_row(conn, &RealizationRevisionId::new(owner_id)?)
+                .await?
+                .is_none_or(|revision| revision.body_calibration.is_none()));
+        }
+        DependencyOwner::TargetEligibility => {
+            let snapshot = EligibilitySnapshotId::parse(owner_id)
+                .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
+            target_eligibility_snapshot(conn, &snapshot).await?
+        }
+        DependencyOwner::BodyState => return Ok(false),
+        DependencyOwner::BundleRevision | DependencyOwner::CalibrationVersion => return Ok(true),
+    };
+    let Some(eligibility) = eligibility else {
+        return Ok(true);
+    };
+    if eligibility.basis != TargetBasis::NativeFamily {
+        return Ok(true);
+    }
+    Ok(
+        family_calibration_pin(conn, &FamilyTargetId::parse(&eligibility.target.to_key())?)
+            .await?
+            .is_none(),
+    )
+}
+
+#[derive(Default)]
+struct InvalidationWork {
+    subjects: BTreeSet<String>,
+    calibration_families: BTreeSet<LookId>,
+}
+
+impl InvalidationWork {
+    async fn enqueue(self, conn: &mut SqliteConnection, now: i64) -> Result<bool> {
+        let mut changed = false;
+        for subject in self.subjects {
+            if let ModelSubject::SharedFamily { family } = parse_subject(&subject)?
+                && self.calibration_families.contains(&family)
+            {
+                continue;
+            }
+            note_evidence_arrival(conn, &SubjectKey::new(subject)?, now).await?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+}
+
+/// Fences stale inputs and withdraws claims that no longer have qualifying evidence.
 pub async fn invalidate(
     conn: &mut SqliteConnection,
     dependency: &DependencyRef,
     reason: InvalidationReason,
     now: i64,
+) -> Result<InvalidationSummary> {
+    let mut work = InvalidationWork::default();
+    let summary = invalidate_inner(conn, dependency, reason, now, &mut work).await?;
+    if work.enqueue(conn, now).await? && reason == InvalidationReason::IdentityMerge {
+        crate::model_events::request_refit(conn, now).await?;
+    }
+    Ok(summary)
+}
+
+async fn invalidate_inner(
+    conn: &mut SqliteConnection,
+    dependency: &DependencyRef,
+    reason: InvalidationReason,
+    now: i64,
+    work: &mut InvalidationWork,
 ) -> Result<InvalidationSummary> {
     let mut summary = InvalidationSummary {
         projections: 0,
@@ -4881,15 +5414,53 @@ pub async fn invalidate(
         bundles: 0,
         reports: 0,
     };
-    if !reason.withdraws() {
+    record_invalidation_event(conn, dependency, reason, now).await?;
+    let photo_loss = retained_calibration_evidence(dependency.kind, reason);
+    let identity_merge = dependency.kind == DependencyKind::IdentityResolution
+        && reason == InvalidationReason::IdentityMerge;
+    let mut identity_subjects = if identity_merge {
+        dependent_subjects(conn, dependency, false).await?
+    } else {
+        BTreeSet::new()
+    };
+    if !reason.withdraws() && !photo_loss {
         fence_dependency(conn, dependency.kind, &dependency.target, reason, now).await?;
-        record_invalidation_event(conn, dependency, reason, now).await?;
-        for subject in dependent_subjects(conn, dependency).await? {
-            note_evidence_arrival(conn, &SubjectKey::new(subject)?, now).await?;
+        if unusable_calibration_input(reason) {
+            for (owner, id) in dependent_owners(conn, dependency.kind, &dependency.target).await? {
+                if owner == DependencyOwner::CalibrationVersion {
+                    let id = parse_calibration_id(&id)?;
+                    if expedite_calibration(conn, id, now).await? {
+                        for member in calibration_members(conn, id).await? {
+                            if current_calibration_binding(conn, &member.realization.body, CalibrationLane::Experimental)
+                                .await? != Some(id)
+                                || family_cohort(conn, &member.family, CohortRole::Seed).await?.members.iter().any(
+                                    |scope| matches!(scope, CohortMember::Seed { body } if body == &member.realization.body),
+                                )
+                            {
+                                work.calibration_families.insert(member.family);
+                            }
+                        }
+                    }
+                    let pin = calibration_dependency(id);
+                    work.subjects
+                        .extend(dependent_subjects(conn, &pin, false).await?);
+                    fence_dependency(
+                        conn,
+                        DependencyKind::CalibrationVersion,
+                        &DependencyTarget::calibration_version(id),
+                        reason,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        }
+        if reason != InvalidationReason::RootWeightingChange {
+            work.subjects
+                .extend(dependent_subjects(conn, dependency, false).await?);
         }
         return Ok(summary);
     }
-    record_invalidation_event(conn, dependency, reason, now).await?;
     let mut queue = VecDeque::new();
     queue.push_back((dependency.kind, dependency.target.clone(), true));
     let mut visited: BTreeSet<(DependencyKind, DependencyTarget)> = BTreeSet::new();
@@ -4897,33 +5468,55 @@ pub async fn invalidate(
         if !visited.insert((kind, target.clone())) {
             continue;
         }
-        if root || kind != DependencyKind::RealizationRevision {
-            fence_dependency(conn, kind, &target, reason, now).await?;
+        if kind == DependencyKind::CalibrationVersion {
+            expedite_calibration(conn, parse_calibration_id(target.as_str())?, now).await?;
         }
-        summary.merge(mark_invalidated(conn, kind, &target, reason, now).await?);
+        let claim_reason = if photo_loss && !reason.withdraws() {
+            InvalidationReason::Exclusion
+        } else {
+            reason
+        };
+        if root && !reason.withdraws() {
+            bump_dependency_generation(conn, kind, &target, reason, now).await?;
+        } else if root || kind != DependencyKind::RealizationRevision {
+            fence_dependency(
+                conn,
+                kind,
+                &target,
+                if root { reason } else { claim_reason },
+                now,
+            )
+            .await?;
+        }
+        if !root || !photo_loss {
+            summary.merge(mark_invalidated(conn, kind, &target, claim_reason, now).await?);
+        }
         for (owner_kind, owner_id) in dependent_owners(conn, kind, &target).await? {
-            let next = match owner_kind.as_str() {
-                "report" => Some((DependencyKind::Report, owner_id)),
-                "realization_revision" => Some((DependencyKind::RealizationRevision, owner_id)),
-                "bundle_revision" => Some((DependencyKind::BundleRevision, owner_id)),
-                "family_head" => Some((DependencyKind::FamilyVersion, owner_id)),
-                "body_state" => Some((DependencyKind::BodyState, owner_id)),
-                "target_eligibility" => {
-                    let snapshot = EligibilitySnapshotId::parse(&owner_id)
-                        .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
-                    target_eligibility_snapshot(conn, &snapshot)
-                        .await?
-                        .map(|eligibility| {
-                            (DependencyKind::PublishedTarget, eligibility.target.to_key())
-                        })
+            if owner_kind == DependencyOwner::CalibrationVersion
+                && (identity_merge || root && photo_loss)
+            {
+                let id = parse_calibration_id(&owner_id)?;
+                if identity_merge {
+                    for member in calibration_members(conn, id).await? {
+                        identity_subjects
+                            .insert(SubjectKey::for_family(&member.family).as_str().to_owned());
+                    }
                 }
-                _ => None,
-            };
-            if let Some((next_kind, next_target)) = next {
-                queue.push_back((next_kind, DependencyTarget::new(next_target)?, false));
+                record_deferred_calibration_repair(conn, id, now).await?;
+                continue;
+            }
+            if root
+                && photo_loss
+                && !photo_loss_withdraws_owner(conn, owner_kind, &owner_id, kind, &target).await?
+            {
+                continue;
+            }
+            if let Some((next_kind, next_target)) = owner_kind.edge(conn, owner_id).await? {
+                queue.push_back((next_kind, next_target, false));
             }
         }
     }
+    work.subjects.extend(identity_subjects);
     if summary.any() {
         bump_publication(conn).await?;
     }
@@ -5016,11 +5609,18 @@ pub async fn invalidate_schema_versions(
         bundles: 0,
         reports: 0,
     };
+    if unusable_calibration_input(reason) {
+        calibration::note_unbound_calibration_change(conn, body, now).await?;
+    }
+    let mut work = InvalidationWork::default();
     for target in targets {
         let dependency =
             DependencyRef::required(DependencyKind::Schema, DependencyTarget::new(target)?);
-        summary.merge(invalidate(conn, &dependency, reason, now).await?);
+        summary.merge(invalidate_inner(conn, &dependency, reason, now, &mut work).await?);
     }
+    work.subjects
+        .extend(body_realization_subjects(conn, body).await?);
+    work.enqueue(conn, now).await?;
     Ok(summary)
 }
 
@@ -5049,11 +5649,67 @@ async fn bump_dependency_generation(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DependencyOwner {
+    Report,
+    RealizationRevision,
+    FamilyHead,
+    TargetEligibility,
+    BundleRevision,
+    BodyState,
+    CalibrationVersion,
+}
+
+impl DependencyOwner {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "report" => Ok(Self::Report),
+            "realization_revision" => Ok(Self::RealizationRevision),
+            "family_head" => Ok(Self::FamilyHead),
+            "target_eligibility" => Ok(Self::TargetEligibility),
+            "bundle_revision" => Ok(Self::BundleRevision),
+            "body_state" => Ok(Self::BodyState),
+            "calibration_version" => Ok(Self::CalibrationVersion),
+            _ => Err(StoreError::InvalidInput(format!(
+                "unknown dependency owner {value}"
+            ))),
+        }
+    }
+
+    async fn edge(
+        self,
+        conn: &mut SqliteConnection,
+        id: String,
+    ) -> Result<Option<(DependencyKind, DependencyTarget)>> {
+        let kind = match self {
+            Self::Report => DependencyKind::Report,
+            Self::RealizationRevision => DependencyKind::RealizationRevision,
+            Self::FamilyHead => DependencyKind::FamilyVersion,
+            Self::BundleRevision => DependencyKind::BundleRevision,
+            Self::BodyState => DependencyKind::BodyState,
+            Self::CalibrationVersion => DependencyKind::CalibrationVersion,
+            Self::TargetEligibility => {
+                let snapshot = EligibilitySnapshotId::parse(&id)
+                    .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
+                return Ok(target_eligibility_snapshot(conn, &snapshot).await?.map(
+                    |eligibility| {
+                        (
+                            DependencyKind::PublishedTarget,
+                            DependencyTarget::published_target(&eligibility.target),
+                        )
+                    },
+                ));
+            }
+        };
+        Ok(Some((kind, DependencyTarget::new(id)?)))
+    }
+}
+
 async fn dependent_owners(
     conn: &mut SqliteConnection,
     kind: DependencyKind,
     target: &DependencyTarget,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(DependencyOwner, String)>> {
     let counterpart = match kind {
         DependencyKind::FamilyVersion => Some(DependencyKind::PublishedTarget),
         DependencyKind::PublishedTarget => Some(DependencyKind::FamilyVersion),
@@ -5082,7 +5738,12 @@ async fn dependent_owners(
         .await?
     };
     rows.iter()
-        .map(|row| Ok((row.try_get("owner_kind")?, row.try_get("owner_id")?)))
+        .map(|row| {
+            Ok((
+                DependencyOwner::parse(row.try_get("owner_kind")?)?,
+                row.try_get("owner_id")?,
+            ))
+        })
         .collect()
 }
 
@@ -5203,7 +5864,7 @@ async fn mark_invalidated(
         snapshots.extend(rows);
     }
     for (owner_kind, owner_id) in dependent_owners(conn, kind, target).await? {
-        if owner_kind == "target_eligibility" {
+        if owner_kind == DependencyOwner::TargetEligibility {
             snapshots.insert(owner_id);
         }
     }
@@ -5636,6 +6297,15 @@ pub async fn selection_inputs(
                 DependencyKind::FamilyVersion => "family_head",
                 DependencyKind::BodyState => "body_state",
                 DependencyKind::BundleRevision => "bundle_revision",
+                DependencyKind::CalibrationVersion => {
+                    let generation = dependency_generation(conn, &dependency).await?;
+                    leaves.insert((
+                        dependency.kind.as_str(),
+                        dependency.target.as_str().to_owned(),
+                        generation,
+                    ));
+                    "calibration_version"
+                }
                 _ => {
                     let generation = dependency_generation(conn, &dependency).await?;
                     leaves.insert((
@@ -6020,15 +6690,6 @@ pub async fn insert_bundle_revision(
             "bundle manifest epoch does not match the requested epoch".to_owned(),
         ));
     }
-    if body_state(conn, &revision.body, revision.body_state_version)
-        .await?
-        .is_none()
-    {
-        return Err(StoreError::UnknownBodyState {
-            body: revision.body.clone(),
-            version: revision.body_state_version,
-        });
-    }
     let mut sims = BTreeSet::new();
     let Some(bundle_body_state) =
         body_state(conn, &revision.body, revision.body_state_version).await?
@@ -6039,7 +6700,7 @@ pub async fn insert_bundle_revision(
         });
     };
     for sim in &revision.sims {
-        if !sims.insert(sim.native_sim.as_str().to_owned()) {
+        if !sims.insert(&sim.native_sim) {
             return Err(StoreError::InvalidInput(
                 "a bundle revision lists one entry per native sim".to_owned(),
             ));
@@ -6071,6 +6732,7 @@ pub async fn insert_bundle_revision(
             || realization.subject.native_sim != sim.native_sim
             || realization.target != sim.family_version
             || realization.body_state_version != revision.body_state_version
+            || realization.input_transform_version != revision.input_transform_version
             || realization.control_response_version != sim.control_response_version
             || realization.realization_params_version != sim.realization_params_version
             || realization.clip_k != sim.clip_k
@@ -6080,6 +6742,7 @@ pub async fn insert_bundle_revision(
             || artifact(ArtifactRole::RealizationParams) != sim.realization_params
             || sim.body_params != Some(bundle_body_state.pins.body_params.sha256)
             || realization.status != RealizationStatus::Candidate
+            || realization.estimator == RealizationEstimator::Diagnostic
             || !realization.safety.accepted()
         {
             return Err(StoreError::InvalidInput(format!(
@@ -6207,6 +6870,43 @@ pub async fn current_bundles(conn: &mut SqliteConnection) -> Result<Vec<CurrentB
         .collect()
 }
 
+pub async fn current_bundle_sims(conn: &mut SqliteConnection) -> Result<Vec<CurrentBundleSim>> {
+    let rows = sqlx::query(
+        "SELECT subject_key, \"use\", bundle_id, report_id, body, epoch
+         FROM model_effective_bundle_sims
+         ORDER BY subject_key, selection_generation DESC, \"use\"",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut selections = Vec::with_capacity(rows.len());
+    for row in rows {
+        let bundle = MatchBundleRevisionId::parse(row.try_get::<&str, _>("bundle_id")?)
+            .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
+        let report = row
+            .try_get::<Option<&str>, _>("report_id")?
+            .map(report_id)
+            .transpose()?;
+        if let Some(report) = report
+            && !report_applicable(conn, &report).await?
+        {
+            continue;
+        }
+        let subject: ModelSubject = parse_subject(row.try_get("subject_key")?)?;
+        selections.push(CurrentBundleSim {
+            subject: subject.key(),
+            selection: CurrentBundle {
+                body: body_id(row.try_get("body")?)?,
+                epoch: u32::try_from(row.try_get::<i64, _>("epoch")?).unwrap_or(0),
+                use_: ProjectionUse::parse(row.try_get("use")?)?,
+                bundle,
+                applicability: Applicability::Current,
+            },
+            report,
+        });
+    }
+    Ok(selections)
+}
+
 pub async fn select_bundle(
     conn: &mut SqliteConnection,
     request: &BundleSelection<'_>,
@@ -6267,6 +6967,48 @@ pub async fn select_bundle(
             },
         ));
     }
+    let mut pins = BTreeSet::new();
+    pins.extend(
+        body_state_calibration(
+            conn,
+            &stored.revision.body,
+            stored.revision.body_state_version,
+        )
+        .await?,
+    );
+    for sim in &stored.revision.sims {
+        pins.extend(family_calibration_pin(conn, &sim.family_version).await?);
+    }
+    if request.use_ == ProjectionUse::QualifiedMatch {
+        for sim in &stored.revision.sims {
+            let report: Option<String> = sqlx::query_scalar(
+                "SELECT selected_report_id FROM model_effective_projections
+                 WHERE \"use\" = 'qualified_match' AND capability = 'controls_matching'
+                   AND selected_candidate_id = ? AND applicability = 'current'
+                   AND selected_report_id IS NOT NULL
+                 ORDER BY updated_at DESC, selected_report_id LIMIT 1",
+            )
+            .bind(sim.realization.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+            let applicable = match report {
+                Some(report) => report_applicable(conn, &report_id(&report)?).await?,
+                None => false,
+            };
+            if !applicable {
+                return Ok(BundleSelectionOutcome::Rejected(
+                    BundleSelectionRejection::MissingQualification(sim.realization.clone()),
+                ));
+            }
+        }
+    }
+    for pin in pins {
+        if !calibration_allows_new_selection(conn, pin, request.use_).await? {
+            return Ok(BundleSelectionOutcome::Rejected(
+                BundleSelectionRejection::Invalidated(*request.id),
+            ));
+        }
+    }
     if let Some(rejection) = verify_owner_snapshot(
         conn,
         "bundle_revision",
@@ -6297,6 +7039,27 @@ pub async fn select_bundle(
     .bind(request.use_.as_str())
     .fetch_optional(&mut *conn)
     .await?;
+    let candidate_id = request.id.to_hex();
+    if request.expected == Some(request.id)
+        && current.as_deref() == Some(candidate_id.as_str())
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM model_effective_bundles
+             WHERE body = ?1 AND epoch = ?2 AND \"use\" = ?3 AND bundle_id = ?4 AND applicability = 'current')
+             AND NOT EXISTS (
+               SELECT 1 FROM model_bundle_head_sims h
+               LEFT JOIN model_bundle_sim_current s ON s.subject_key = h.subject_key AND s.\"use\" = h.\"use\"
+               WHERE h.body = ?1 AND h.epoch = ?2 AND h.\"use\" = ?3 AND h.bundle_id = ?4
+                 AND (s.bundle_id IS NOT h.bundle_id OR s.report_id IS NOT h.report_id))",
+        )
+        .bind(request.body.as_str())
+        .bind(i64::from(request.epoch))
+        .bind(request.use_.as_str())
+        .bind(&candidate_id)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(BundleSelectionOutcome::Selected);
+    }
     let selected = match (current.as_deref(), request.expected) {
         (None, None) => {
             let inserted = sqlx::query(

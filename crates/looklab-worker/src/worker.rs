@@ -300,13 +300,14 @@ impl Worker {
         use looklab_server::model_store;
 
         let contribution = db::contribution(&self.pool, contribution_id).await?;
-        if contribution.intent == db::ContributionIntent::Card {
-            return cards::validate(&self.pool, &self.config, contribution_id).await;
-        }
         if contribution.status == db::ContributionStatus::Withdrawn
+            || contribution.deferred_until.is_some()
             || contribution.render_class == looklab_upload::RenderClass::Monochrome
         {
             return Ok(());
+        }
+        if contribution.intent == db::ContributionIntent::Card {
+            return cards::validate(&self.pool, &self.config, contribution_id).await;
         }
         if crate::body::TransformDir::new(&self.config.transforms)
             .load_optional(&contribution.body)?
@@ -384,6 +385,30 @@ impl Worker {
             JobPayload::RevertRefit => {
                 let outcomes =
                     refit::run_forced(&self.pool, &self.config, &job.ownership()).await?;
+                self.finish_refit(&outcomes).await
+            }
+            JobPayload::CalibrationRelease(request) => {
+                crate::model_fit::calibrate(&self.pool, &self.config, &job.ownership(), &request)
+                    .await
+            }
+            JobPayload::FamilyUpdate(request) => {
+                let outcomes = crate::model_fit::fit_family_job(
+                    &self.pool,
+                    &self.config,
+                    &job.ownership(),
+                    &request,
+                )
+                .await?;
+                self.finish_refit(&outcomes).await
+            }
+            JobPayload::RealizationFit(request) => {
+                let outcomes = crate::model_fit::fit_realization_job(
+                    &self.pool,
+                    &self.config,
+                    &job.ownership(),
+                    &request,
+                )
+                .await?;
                 self.finish_refit(&outcomes).await
             }
             JobPayload::BlobGc { contribution_id } => {

@@ -161,6 +161,21 @@ fn prove_native_stage_reuse(controlled: bool) {
 }
 
 #[test]
+fn recipe_only_control_response_does_not_change_native_identity() {
+    let recipe = recipe_fixture(true);
+    let mut native = recipe.clone();
+    let realization = &mut native.bodies[0].realizations[0];
+    realization
+        .images
+        .retain(|tag| tag.image.intent == ImageIntent::Native);
+    realization.model = None;
+    assert_eq!(
+        native_stage_digest(&native, &options()),
+        native_stage_digest(&recipe, &options())
+    );
+}
+
+#[test]
 fn native_stage_digest_covers_solver_inputs() {
     let input = recipe_fixture(false);
     let options = options();

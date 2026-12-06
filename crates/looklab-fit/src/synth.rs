@@ -443,6 +443,12 @@ pub fn random_control_model(
     let mut rng = ChaCha12Rng::seed_from_u64(seed ^ 0xc0_11_ec_7e_d0_0d);
     let mut model = ControlResponseModel::zeroed(schema, epoch, base_sim, 1)
         .expect("synthetic schemas are validated before generation");
+    let exposure_controls: std::collections::BTreeSet<_> = model
+        .exposure
+        .modes
+        .iter()
+        .map(|mode| mode.control.clone())
+        .collect();
     for control in &mut model.controls {
         let count = control.values.len().max(1);
         let layers = control.layers();
@@ -468,13 +474,22 @@ pub fn random_control_model(
                 };
                 for feature in 0..features {
                     let jitter = 0.2 * gaussian(&mut rng);
-                    if layer.fitted_features().contains(&feature) {
-                        delta.add(
-                            *layer,
-                            feature,
-                            layer_scale * (a + b * t + c * t * t + jitter),
-                        );
-                    }
+                    let feature =
+                        if *layer == LayerKind::Tone && exposure_controls.contains(&control.key) {
+                            if feature == 0 {
+                                continue;
+                            }
+                            looklab_model::realization::TONE_ANCHORED.start + feature - 1
+                        } else if layer.fitted_features().contains(&feature) {
+                            feature
+                        } else {
+                            continue;
+                        };
+                    delta.add(
+                        *layer,
+                        feature,
+                        layer_scale * (a + b * t + c * t * t + jitter),
+                    );
                 }
                 value
                     .delta

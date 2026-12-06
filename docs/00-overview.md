@@ -43,6 +43,7 @@ Broad contribution intake and safe experimental results are not restricted to th
 | **Declared encoding** | What a submitted LUT consumes and emits: a scene-referred log (transfer + gamut), or a display-referred image with a pinned base rendering; plus the output encoding. |
 | **Base rendering** | For a display-referred LUT, the published Look version (`look@version`) or body realization that maps scene colorimetry to the image the LUT expects. Pinned, and a measured base Look is embedded in the LUT Look's document. |
 | **Realization** | A Look as produced by a specific body + epoch + native sim + settings. Its camera-model revision pins a target version, calibration and control-response artifacts; it does not redefine the target. |
+| **Calibration version** | A private, immutable native-fit snapshot of shared body physics, gauges and contributor noise. Each family update pins one exact version. |
 | **Input transform** | Per-body map from linear camera RGB (white-balanced) to scene XYZ. Initialized from published matrices, refined by the crowd and anchored by charts or spectral data. |
 | **Recipe** | Settings on a body that *attempt* a look not native to it (or a different one). Measured, never used to define the target. |
 | **Probe set** | Fixed, versioned set of synthetic scene colors on which looks are evaluated and compared. |
@@ -66,10 +67,11 @@ Broad contribution intake and safe experimental results are not restricted to th
 2. **Layered, interpretable models.** Parametric layers (tone, tint, chroma/hue/lightness by hue) plus a regularized residual LUT. The layers make the diagnostics and the "what to change" answers possible.
 3. **Uncertainty is first-class.** Every prediction carries a variance from data density, fit uncertainty and cross-body disagreement. Matching weights by it, and release gates scale their tolerances by it.
 4. **Bound what you can't verify.** The client is open source and can be modified, so its claims are trusted only up to the new-tier group cap. More influence requires a human endorsement. Damage that gets through is bounded by release gates and repaired by rollback, at hobby scale rather than against determined attackers.
-5. **Recipes never define targets.** Recipe data may refine body input transforms and control-response models, and drives bounties. It never feeds any Look's coefficients.
+5. **Recipes never define targets.** Recipe data refines realization control response and clip only, and drives bounties. It changes neither shared body calibration nor Look coefficients.
 6. **Nothing spatial leaves the client.** Alignment and masking happen locally. Uploaded samples are coordinate-free and shuffled.
 7. **Test the central premise early.** G1 assumes one sim behaves the same across sensors once input transforms are accounted for. A two-body spike (P1.9) tests this right after the single-body milestone.
 8. **Broad availability, scoped claims.** Any supported camera may contribute and seed a new family's provisional target under existing policy. A publishable experimental realization is usable without claiming every camera or setting is verified.
 9. **Qualification advances mechanically.** The common worker assesses independent evidence, promotes eligible revisions, invalidates affected claims and requests missing shots. New bodies require data/resources, not camera-specific fitting code or routine moderator promotion.
+10. **Moderation repairs; it doesn't gate.** Humans raise trust and repair damage. Contributing never waits on a human decision: a camera is registered by its first upload, a valid measurement is always accepted, and bounds and labels protect the shared Looks ([05 §8.4](05-trust-and-integrity.md#84-moderation-after-the-fact)).
 
 The [qualification implementation plan](model-qualification-plan.md) records the integration rationale and acceptance cases; the linked canonical sections own the contracts.

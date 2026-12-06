@@ -39,7 +39,8 @@ pub use epoch::{
     detect_split, detect_split_with_effect, predicted_effect, project_images,
 };
 pub use gauge::{
-    ComponentGauge, ExposureGauge, GaugeChange, WbGaugeChange, WbModeClass, merge_gauges,
+    CaptureGauge, ComponentGauge, ExposureGauge, GaugeChange, WbGaugeChange, WbModeClass,
+    merge_gauges,
 };
 pub use hierarchical::{
     BodyData, BodyGroup, BodyParameters, BodyPin, BodyResume, BodyWarmStart, FIRMWARE_PARAMETERS,
@@ -47,9 +48,16 @@ pub use hierarchical::{
     FitThreads, GaugeBinding, GaugeScope, HeldOutEvidence, HierDiagnostics, HierFingerprint,
     HierImage, HierInput, HierLimitation, HierOptions, HierState, HierStateGeneration,
     HierarchicalFit, LookProvenance, NativeEndpoint, NativeEndpointFamilyClip,
-    NativeEndpointResidualMask, PinnedFamily, RealizationData, RealizationFit,
-    RealizationParameters, RealizationResume, RealizationWarmStart, certify_native_endpoint,
-    firmware_images, firmware_look, firmware_probe_basis, fit_hierarchical, fit_realizations,
+    NativeEndpointResidualMask, PinnedFamily, PinnedNativeExposure, RealizationCaptureNuisance,
+    RealizationData, RealizationFit, RealizationParameters, RealizationResume,
+    RealizationWarmStart, certify_native_endpoint, firmware_images, firmware_look,
+    firmware_probe_basis, fit_hierarchical, fit_realizations,
+};
+pub use hierarchical::{
+    CalibrationPin, CaptureOriginSet, CheckpointProgress, FamilyNativeEndpoint, FamilyNativeFit,
+    NativeAttempt, NativeCalibration, RecipeFit, RecipeHold, RecipeModeOffset,
+    RecipeRealizationFit, fit_calibration_release, fit_experimental_body_calibration,
+    fit_family_recipe, fit_family_update,
 };
 pub use looklab_color::{Mat3, RgbSpace, Xyz};
 pub use looklab_model::realization::{
@@ -63,14 +71,14 @@ pub use model_error::{
 pub use predict::post_clip;
 pub use trust_region::TrustRadius;
 pub use types::{
-    CertificateOrigin, CertificateTermination, CertificateWork, ContributorId, ControlResponseFit,
-    Density, Diagnostics, ExcludeReason, ExcludedImage, ExposureModeId, ExposureOffset,
-    FinalStageState, FitError, FitImage, FitOptions, FitResult, FitStage, FitState,
-    FitStateGeneration, ImageFitStats, ImageIntent, ImageNuisances, ImageScores, ImageWeights,
-    Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES, PlateauHistory, PlateauObjective,
-    PreviousSupport, ProbeEstimate, ProbeUncertainty, Realization, Result, SampleEvaluations,
-    StageImageWeights, StageLambdas, StationarityBounds, StationarityCertificate,
-    StationarityReport, Verdict, WarmStartBlock,
+    CalibrationPinError, CaptureId, CaptureNuisance, CertificateOrigin, CertificateTermination,
+    CertificateWork, ContributorId, ControlResponseFit, Density, Diagnostics, ExcludeReason,
+    ExcludedImage, ExposureModeId, ExposureOffset, FinalStageState, FitError, FitImage, FitOptions,
+    FitResult, FitStage, FitState, FitStateGeneration, HoldoutGroupId, ImageFitStats, ImageIntent,
+    ImageNuisances, ImageScores, ImageWeights, Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES,
+    PlateauHistory, PlateauObjective, PreviousSupport, ProbeEstimate, ProbeUncertainty,
+    Realization, Result, SampleEvaluations, StageImageWeights, StageLambdas, StationarityBounds,
+    StationarityCertificate, StationarityReport, Verdict, WarmStartBlock,
 };
 pub use uncertainty::small_cluster_factor;
 
@@ -104,6 +112,18 @@ pub fn fit_controlled(
     fit::run_with(&kept, options, Some(model), excluded)
 }
 
+/// Joint θ/D estimate without publication covariance or held-out model-error refits.
+#[cfg(feature = "synth")]
+pub fn estimate_controlled(
+    images: &[FitImage],
+    schema: &looklab_schema::ControlSchema,
+    epoch: u32,
+    base_sim: &looklab_schema::SimKey,
+    options: &FitOptions,
+) -> Result<FitResult> {
+    fit_controlled_for_scoring(images, schema, epoch, base_sim, options)
+}
+
 /// Joint θ/D fit for per-image scores, without publication covariance.
 pub fn score_controlled(
     images: &[FitImage],
@@ -112,17 +132,27 @@ pub fn score_controlled(
     base_sim: &looklab_schema::SimKey,
     options: &FitOptions,
 ) -> Result<ImageScores> {
-    let model = ControlResponseModel::zeroed(schema, epoch.id, base_sim, 1)?;
-    let (kept, excluded) = fit::filter_spatial(images, schema, epoch.id)?;
-    if !kept.iter().any(|image| image.intent == ImageIntent::Native) {
-        return Err(FitError::NoNativeImages);
-    }
-    let result = fit::run_scoring(&kept, options, model, excluded)?;
+    let result = fit_controlled_for_scoring(images, schema, epoch.id, base_sim, options)?;
     Ok(ImageScores {
         image_stats: result.image_stats,
         excluded: result.excluded,
         diagnostics: result.diagnostics,
     })
+}
+
+fn fit_controlled_for_scoring(
+    images: &[FitImage],
+    schema: &looklab_schema::ControlSchema,
+    epoch: u32,
+    base_sim: &looklab_schema::SimKey,
+    options: &FitOptions,
+) -> Result<FitResult> {
+    let model = ControlResponseModel::zeroed(schema, epoch, base_sim, 1)?;
+    let (kept, excluded) = fit::filter_spatial(images, schema, epoch)?;
+    if !kept.iter().any(|image| image.intent == ImageIntent::Native) {
+        return Err(FitError::NoNativeImages);
+    }
+    fit::run_scoring(&kept, options, model, excluded)
 }
 
 pub fn fit_with_history_resumable(

@@ -38,8 +38,8 @@ pub use looklab_meta::{
 pub use looklab_samples::RerenderGroupId;
 pub use manifest::{
     BatchManifest, BlobKind, IntentError, ManifestImage, MonochromeAuthorization, RenderClass,
-    RenderClassError, SettingReach, SettingsSourceError, canonical_manifest_bytes, manifest_hash,
-    validate_setting_sources,
+    RenderClassError, SettingReach, SettingsSourceError, SimSelection, canonical_manifest_bytes,
+    manifest_hash, validate_setting_sources,
 };
 pub use metadata::{
     BadMonth, CaptureMonth, DynamicRange, DynamicRangeSetting, EffectStrength, FilmMode,

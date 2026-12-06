@@ -104,6 +104,16 @@ pub struct IntakeBlockRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CredentialEvidenceRequest {
+    nonce: String,
+    session_signature: SessionSignature,
+    credential: String,
+    action: looklab_publish::CredentialEvidenceAction,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReAnchorRequest {
     nonce: String,
     session_signature: SessionSignature,
@@ -240,6 +250,7 @@ pub struct DecisionRequest {
     proposal_id: String,
     decision: ModDecision,
     reason: String,
+    correction: Option<String>,
 }
 
 pub async fn decision(
@@ -250,6 +261,12 @@ pub async fn decision(
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
     let proposal = ProposalId::try_from(payload.proposal_id)
         .map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
+    let mut parts = vec![
+        proposal.as_str().as_bytes(),
+        payload.decision.as_str().as_bytes(),
+        payload.reason.as_bytes(),
+    ];
+    parts.extend(payload.correction.as_deref().map(str::as_bytes));
     let actor = authorize_bound(
         &state,
         &session,
@@ -257,11 +274,7 @@ pub async fn decision(
         &payload.session_signature,
         Action::Moderation,
         RequestDomain::ModDecision,
-        &[
-            proposal.as_str().as_bytes(),
-            payload.decision.as_str().as_bytes(),
-            payload.reason.as_bytes(),
-        ],
+        &parts,
     )
     .await?;
     auth::require_moderator(&state, &actor).await?;
@@ -271,6 +284,7 @@ pub async fn decision(
         &proposal,
         payload.decision,
         &payload.reason,
+        payload.correction.as_deref(),
     )
     .await
 }
@@ -302,4 +316,61 @@ pub async fn block_intake(
     )
     .await?;
     Ok(Json(record).into_response())
+}
+
+pub async fn review_credential_evidence(
+    State(state): State<Arc<AppState>>,
+    session: SessionAuth,
+    uri: Uri,
+    Path(credential): Path<String>,
+) -> ApiResult<Response> {
+    let actor = authorize_bodyless(
+        &session,
+        "GET",
+        uri.path(),
+        RequestDomain::ModCredentialReview,
+    )
+    .await?;
+    let credential = CredentialId::try_from(credential)
+        .map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
+    let review = admin::review_credential_evidence(
+        &state.db,
+        Actor::Credential(admin::trust_id(actor.credential())?),
+        &credential,
+    )
+    .await?;
+    Ok(Json(review).into_response())
+}
+
+pub async fn set_credential_evidence(
+    State(state): State<Arc<AppState>>,
+    session: SessionAuth,
+    payload: Result<Json<CredentialEvidenceRequest>, JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
+    let credential = CredentialId::try_from(payload.credential)
+        .map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
+    let actor = authorize_bound(
+        &state,
+        &session,
+        &payload.nonce,
+        &payload.session_signature,
+        Action::Moderation,
+        RequestDomain::ModCredentialEvidence,
+        &[
+            credential.as_str().as_bytes(),
+            payload.action.as_str().as_bytes(),
+            payload.reason.as_bytes(),
+        ],
+    )
+    .await?;
+    let status = admin::set_credential_evidence(
+        &state.db,
+        Actor::Credential(admin::trust_id(actor.credential())?),
+        &credential,
+        payload.action,
+        &payload.reason,
+    )
+    .await?;
+    Ok(Json(status).into_response())
 }

@@ -333,6 +333,7 @@ fn truth_support(crm: &ControlResponseModel, settings: &Settings) -> Support {
             key: key.clone(),
             default: default.clone(),
             observed,
+            evidence: Vec::new(),
         });
     };
     for control in &crm.controls {

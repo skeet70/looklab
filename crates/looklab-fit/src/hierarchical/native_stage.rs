@@ -19,7 +19,7 @@ use crate::{
     types::{FitImage, FitStage, ImageWeights},
 };
 
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 4;
 
 /// Bitwise identity of the input to the native stages of a component fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,6 +46,10 @@ impl NativeStageMemo {
             digest,
             start: Arc::new(start),
         }
+    }
+
+    pub(super) fn bound_state(&self) -> (NativeStageDigest, &RecipeStart) {
+        (self.digest, &self.start)
     }
 
     /// Postcard encodes the floating-point fields as little-endian IEEE 754 bits.
@@ -77,6 +81,9 @@ pub fn fit_hierarchical_from_native_stage(
     memo: &NativeStageMemo,
 ) -> Result<HierarchicalFit> {
     validate(input)?;
+    let mut bound_options = options.clone();
+    super::bind_firmware_references(input, &mut bound_options)?;
+    let options = &bound_options;
     if options.resume.is_some()
         || memo.start.fixed_endpoint
         || native_stage_digest(input, options) != memo.digest
@@ -89,12 +96,13 @@ pub fn fit_hierarchical_from_native_stage(
 }
 
 pub fn native_stage_digest(input: &HierInput, options: &HierOptions) -> NativeStageDigest {
-    let groups = components(&input.bodies);
+    let groups = components(&input.bodies, &options.fit);
     let bindings = gauge_bindings(
         &input.bodies,
         &groups,
         &options.gauges,
         &options.gauge_scopes,
+        &options.fit,
     );
     let gauges = bindings.map(|bindings| {
         bindings
@@ -180,11 +188,25 @@ pub(super) fn digest_with_gauges(
     gauges: Result<&[ComponentGauge], &FitError>,
 ) -> NativeStageDigest {
     let mut digest = Sha256::new();
-    digest.update(b"looklab/native-stage\x02");
+    digest.update(b"looklab/native-stage\x06");
     let fit = FitOptions {
         recipe_sweeps: 0,
         ..options.fit
     };
+    let native_captures: BTreeSet<_> = input
+        .bodies
+        .iter()
+        .flat_map(|body| &body.realizations)
+        .flat_map(|realization| &realization.images)
+        .filter(|tag| tag.image.intent == ImageIntent::Native)
+        .filter_map(|tag| tag.image.capture_id)
+        .collect();
+    let mut capture_pins: Vec<_> = options
+        .pinned_captures
+        .iter()
+        .filter(|pin| native_captures.contains(&pin.id))
+        .collect();
+    capture_pins.sort_by_key(|pin| pin.id);
     hash(
         &mut digest,
         &(
@@ -195,8 +217,23 @@ pub(super) fn digest_with_gauges(
             options.anchor,
             &options.body_pin,
             &options.firmware,
+            &capture_pins,
+            options.pinned_origin_sd,
         ),
     );
+    hash(
+        &mut digest,
+        &super::resolved_firmware_references(input, &options.firmware_references)
+            .unwrap_or_else(|_| options.firmware_references.clone()),
+    );
+    let effective_gauges = if options.body_pin.fixed() {
+        options.capture_gauges.clone()
+    } else if let Ok(gauges) = gauges {
+        super::scoped::resolved_capture_gauges(input, gauges, &options.capture_gauges, &options.fit)
+    } else {
+        options.capture_gauges.clone()
+    };
+    hash(&mut digest, &effective_gauges);
     hash_resume(&mut digest, options.resume.as_ref());
     match gauges {
         Ok(gauges) => hash(&mut digest, &(true, gauges)),
@@ -260,6 +297,7 @@ pub(super) fn digest_with_gauges(
                         weights(image, image.stage_weights.look()),
                         image.exposure_mode,
                         image.contributor,
+                        image.capture_id,
                         &image.settings,
                         &image.setting_source,
                         image.samples.header(),
@@ -327,7 +365,9 @@ pub(super) struct RecipeStart {
     pub designated: Vec<bool>,
     pub body_states: Vec<BodyState>,
     pub realization_states: Vec<RealizationState>,
+    pub captures: Vec<crate::CaptureNuisance>,
     pub sigma: BTreeMap<ContributorId, f64>,
+    pub estimated_noise: BTreeSet<ContributorId>,
     pub firmware: BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     pub native_families: BTreeMap<LookId, NativeFamily>,
     pub publications: BTreeMap<LookId, FamilyPublication>,
@@ -355,6 +395,7 @@ pub(super) fn pack_rows(
     contributors: Vec<ContributorId>,
     sigma: Vec<f64>,
     compact: bool,
+    options: &FitOptions,
 ) -> (Vec<RealizationState>, BTreeMap<ContributorId, f64>) {
     let mut sigma: BTreeMap<_, _> = contributors.into_iter().zip(sigma).collect();
     if compact {
@@ -367,9 +408,10 @@ pub(super) fn pack_rows(
         {
             let mut slot = 0;
             state.nuisances.retain(|_| {
-                let image = &realization.images[slot].image;
+                let tag = &realization.images[slot];
+                let image = &tag.image;
                 slot += 1;
-                let native = image.intent == ImageIntent::Native;
+                let native = super::scoped::has_native_mass(tag, options);
                 if native {
                     native_contributors.insert(image.contributor);
                 }
@@ -411,9 +453,14 @@ impl RecipeStart {
                 let nuisances = realization
                     .images
                     .iter()
-                    .map(|tag| match tag.image.intent {
-                        ImageIntent::Native => native.next().expect("native image layout matched"),
-                        ImageIntent::Recipe => [0.0; 3],
+                    .map(|tag| {
+                        if super::scoped::has_native_mass(tag, &options.fit) {
+                            native.next().expect("native image layout matched")
+                        } else if tag.image.intent == ImageIntent::Native {
+                            [tag.image.exposure_hint.clamp(-8.0, 8.0), 0.0, 0.0]
+                        } else {
+                            [0.0; 3]
+                        }
                     })
                     .collect();
                 RealizationState {

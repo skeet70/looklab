@@ -61,6 +61,7 @@ impl WorkerError {
             | Self::MissingProvenance { .. }
             | Self::Lut(_)
             | Self::TransformUnavailable { .. } => true,
+            Self::Fit(error) => terminal_fit_error(error),
             Self::Admin(error) => !matches!(error, looklab_server::admin::AdminError::Database(_)),
             Self::ModelStore(error) => matches!(
                 error,
@@ -74,6 +75,57 @@ impl WorkerError {
             ),
             _ => false,
         }
+    }
+}
+
+pub(crate) fn terminal_fit_error(error: &looklab_fit::FitError) -> bool {
+    use looklab_fit::FitError;
+    use looklab_model::{ModelError, realization::RealizationError};
+
+    match error {
+        FitError::Model(error) | FitError::Realization(RealizationError::Model(error)) => {
+            matches!(
+                error,
+                ModelError::NegativeToneBeta
+                    | ModelError::Knots
+                    | ModelError::CoefficientLength { .. }
+                    | ModelError::MissingCoefficient(_)
+                    | ModelError::UnknownCoefficient(_)
+                    | ModelError::Format(_)
+                    | ModelError::Invalid(_)
+                    | ModelError::ViewingConditions
+            )
+        }
+        FitError::NoImages
+        | FitError::EmptyImage { .. }
+        | FitError::NoSamples
+        | FitError::NoModelErrorEvidence
+        | FitError::ModelErrorFailed
+        | FitError::HeldOutRefitNotConverged
+        | FitError::NonFiniteProbeEstimate { .. }
+        | FitError::SampleTrustLength { .. }
+        | FitError::UnknownExposureMode { .. }
+        | FitError::Samples(_)
+        | FitError::SingularRegularization
+        | FitError::Schema(_)
+        | FitError::NoNativeImages
+        | FitError::Realization(
+            RealizationError::ColorimetricToneDelta | RealizationError::Invalid(_),
+        )
+        | FitError::Hierarchy(_)
+        | FitError::MultiBodyPinnedExposure { .. }
+        | FitError::BodyInverseDomain
+        | FitError::EntryOutOfDomain
+        | FitError::WarmStartOutOfDomain(_)
+        | FitError::ResumeMismatch
+        | FitError::NativeStageMismatch
+        | FitError::NativeStageMemo(_)
+        | FitError::RowContext(_)
+        | FitError::Firmware(_)
+        | FitError::MissingGauge(_)
+        | FitError::CalibrationPin { .. }
+        | FitError::CalibrationNoise(_) => true,
+        _ => false,
     }
 }
 

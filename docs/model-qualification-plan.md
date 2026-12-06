@@ -42,9 +42,9 @@ Use a closed, typed model-subject identity:
 - `SharedFamily(family)`: the canonical sensor-independent target, with one stable family identity and immutable coefficient versions. Its estimate can be provisional, source-limited or cross-body qualified.
 - `BodyRealization(body, epoch, native_sim)`: camera-specific parameters and control responses bound to an exact family target version. This is not another Look target.
 
-The schema content hash, firmware interpretation, profile, gauge/component identity and cohort revision are dependencies of a subject's candidate, not a reason to rename that subject on every update. An epoch split creates a new realization scope. A cohort membership update does not reset a shared family's anchor or supported-probe history.
+The schema content hash, firmware interpretation, profile, exact calibration and gauge, and cohort revision are dependencies of a subject's candidate, not a reason to rename that subject on every update. An epoch split creates a new realization scope. A cohort membership update does not reset a shared family's anchor or supported-probe history.
 
-A family candidate binds immutable Look coefficients and their evidence/dependencies. A realization candidate binds a pinned family version, body calibration, realization parameters and CRM. Realization versions can change without redefining the family target. Keep the existing Look/CRM coefficient representation and family `look/version` locators; give realization revisions their own explicit identity. No new Look kind is needed for each camera.
+A native family candidate uses the `family_update` estimator and binds immutable Look coefficients, the exact calibration pin and the other evidence and dependencies. A realization candidate binds a pinned family version, compatible body calibration, realization parameters and CRM. Realization versions can change without redefining the family target. Keep the existing Look/CRM coefficient representation and family `look/version` locators; give realization revisions their own explicit identity. No new Look kind is needed for each camera.
 
 Camera-bundle snapshots have an independent immutable `MatchBundleRevision` identity and manifest for `(body, epoch)`. Each source sim pins its own native-family realization; the requested target is separate. This lets a new camera/realization become usable against an unchanged target without rewriting an old target manifest or publishing an artificial target version. Historical target-owned bundles remain resolvable.
 
@@ -76,11 +76,11 @@ Use the canonical [realization and matching contract](04-matching-and-export.md#
 
 ### 5.3 Cross-body pooling
 
-Use the canonical [hierarchical fit](02-color-pipeline.md#43-global-hierarchical-fit-multi-body) and [admission policy](05-trust-and-integrity.md#81-scoped-qualification). P4.3 qualifies the engine version using known-reference evidence; it does not require unavailable latent truth for every incoming camera. Camera/domain admission uses independent scoped agreement/discrepancy evidence and schedules a new family fit, rather than copying an independent camera diagnostic target. Q18 remains an empirical premise.
+Use the canonical [calibration and family fits](02-color-pipeline.md#43-calibration-releases-family-updates-and-recipe-fits) and [admission policy](05-trust-and-integrity.md#81-scoped-qualification). P4.3 qualifies the engine version using known-reference evidence; it does not require unavailable latent truth for every incoming camera. Camera/domain admission uses independent scoped agreement/discrepancy evidence and schedules a calibration release and dependent family updates, without copying an independent camera diagnostic target. Q18 remains an empirical premise.
 
 ## 6. Isolation before computation
 
-The normative influence and stage boundaries are in [05 §8.2](05-trust-and-integrity.md#82-experimental-isolation) and [02 §4.3](02-color-pipeline.md#43-global-hierarchical-fit-multi-body). Enforce them before graph, loss, contributor-noise and normalized weight construction, not just at publication. Test indirect paths through gauges, reputation and contributor noise as well as direct Look weights.
+The normative influence and stage boundaries are in [05 §8.2](05-trust-and-integrity.md#82-experimental-isolation) and [02 §4.3](02-color-pipeline.md#43-calibration-releases-family-updates-and-recipe-fits). Enforce them before graph, loss, contributor-noise and normalized weight construction, not just at publication. Test indirect paths through gauges, reputation and contributor noise as well as direct Look weights.
 
 The inspected hierarchical interface's single CRM/clip state per body and D65-only transform uses require reconciliation with the canonical realization-keyed parameters and per-image illuminant handling. This is an integration requirement, not authorization for a solver or colour-model rewrite.
 
@@ -107,7 +107,7 @@ Keep qualification provenance outside unchanged card bytes. Later qualification 
 3. Add reports, dependency links, current projections, invalidation hooks and fenced successor scheduling.
 4. Integrate common native/control assessment and automatic scoped promotion with existing refit, uncertainty and gates.
 5. Wire authenticated independent camera-bundle publication, all selectors/UI, assessment-pinned replay and evidence requests end to end.
-6. Integrate qualified multi-body refitting through the common hierarchy, preserving realization/illuminant interfaces, gauge persistence and caps. Automatic cohort admission creates and assesses a new family candidate; it never overwrites the target with an independent body fit.
+6. Integrate qualified multi-body refitting through the common hierarchy, preserving realization/illuminant interfaces, gauge persistence and caps. Automatic cohort admission schedules a calibration release; the release queues family updates whose candidates are then assessed. Admission never overwrites the target with an independent body fit.
 
 This assignment includes the mechanical target/realization pipeline and automatic admission/refit lifecycle. Do not claim completion from a badge-only release, the library entry point alone, or a set of independently published per-camera targets. Production activation of qualified multi-body updates requires its numerical and cross-body gates to pass. Broad experimental availability does not require every camera to pass them; unavailable evidence leaves the relevant claim experimental rather than starting a bespoke per-camera implementation project.
 

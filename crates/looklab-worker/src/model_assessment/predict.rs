@@ -21,6 +21,26 @@ pub(crate) struct Nuisance {
     pub wb_b: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CaptureCorrection([f64; 3]);
+
+impl CaptureCorrection {
+    pub(crate) fn apply(self, rgb: [f64; 3]) -> [f64; 3] {
+        core::array::from_fn(|channel| rgb[channel] * self.0[channel])
+    }
+}
+
+impl Nuisance {
+    pub(crate) fn camera_correction(self) -> CaptureCorrection {
+        let exposure = libm::exp2(self.exposure);
+        CaptureCorrection([
+            exposure * libm::exp(self.wb_r),
+            exposure,
+            exposure * libm::exp(self.wb_b),
+        ])
+    }
+}
+
 pub(crate) struct ExactModel {
     look: Look,
     crm: Option<ControlResponseModel>,

@@ -58,6 +58,8 @@ const WITHDRAW_PATH: &str = "/api/withdraw";
 const MOD_QUEUE_PATH: &str = "/api/mod/queue";
 const MOD_DECISION_PATH: &str = "/api/mod/decision";
 const MOD_BLOCK_PATH: &str = "/api/mod/credential/block";
+const MOD_CREDENTIAL_EVIDENCE_PATH: &str = "/api/mod/credential/evidence";
+const MOD_CREDENTIAL_REVIEW_PREFIX: &str = "/api/mod/credential/evidence/";
 const MOD_MESSAGE_PATH: &str = "/api/mod/proposal-message";
 const MOD_PROPOSAL_PREFIX: &str = "/api/mod/proposal/";
 const MOD_LOOK_PREFIX: &str = "/api/mod/look/";
@@ -525,7 +527,7 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
             )
         })
     });
-    let manuals = if has_manual_requests {
+    let manuals = if has_manual_requests || (has_uploads && args.data.join("manuals").is_dir()) {
         Some(load_manual_catalog(&args.data)?)
     } else {
         None
@@ -1016,17 +1018,23 @@ struct BatchFields {
     version: CommunitySnapshotVersion,
     body: BodyId,
     firmware: FirmwareVersionString,
-    sim: SimKey,
     render_class: RenderClass,
-    family: LookId,
-    mono_filter: Option<MonoFilter>,
+    simulation: Option<SimulationFields>,
     settings: ControlSettings,
     settings_sources: Vec<BatchSetting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SimulationFields {
+    sim: SimKey,
+    family: LookId,
+    mono_filter: Option<MonoFilter>,
 }
 
 struct DerivationInputs<'a> {
     version: CommunitySnapshotVersion,
     declarations: &'a BTreeMap<ControlKey, StepIndex>,
+    manuals: Option<&'a ManualCatalog>,
     card: bool,
     card_family: Option<&'a LookId>,
     card_render_class: Option<RenderClass>,
@@ -1095,10 +1103,62 @@ fn derive_one(
         .model
         .as_deref()
         .ok_or("the image carries no EXIF model")?;
-    let body = match_body(records, make, model)?;
-    let record = records
-        .get(body.as_str())
-        .ok_or_else(|| format!("snapshot {version} has no control schema for {body}"))?;
+    let identified = match_body(records, make, model)?;
+    let mut draft_record = None;
+    let body = match identified {
+        Some(body) => body,
+        None => {
+            if !looklab_meta::make_has_look_fields(Some(make)) {
+                return Err(format!(
+                    "no body in the data snapshot matches EXIF make {make:?} and model {model:?}; pass --data with the snapshot that contains it"
+                ));
+            }
+            let body = looklab_schema::body_id_from_name(make, model)
+                .map_err(|error| error.to_string())?;
+            if let Some(camera) = inputs.manuals.and_then(|manuals| manuals.camera(&body)) {
+                use looklab_server::body_draft::DraftError;
+                match looklab_server::body_draft::derive(camera) {
+                    Ok(draft) => {
+                        let schema = looklab_schema::validate_control_schema(&draft.schema)
+                            .map_err(|errors| validation_error_text(&errors))?;
+                        draft_record = Some(BodyRecord {
+                            make: camera.make.clone(),
+                            model: camera.model.clone(),
+                            exif_aliases: Vec::new(),
+                            schema,
+                        });
+                    }
+                    Err(DraftError::Missing(..)) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            body
+        }
+    };
+    let available = records.get(body.as_str()).or(draft_record.as_ref());
+    let record = match available.filter(|record| !record.schema.needs_mapping()) {
+        Some(record) => record,
+        None => {
+            if !looklab_meta::make_has_look_fields(Some(make)) {
+                return Err(format!("no makernote reader for {make}"));
+            }
+            let render_class = if metadata.makernote_reports_monochrome() {
+                RenderClass::Monochrome
+            } else {
+                RenderClass::Colour
+            };
+            return Ok(BatchFields {
+                version,
+                body,
+                firmware: FirmwareVersionString::new(metadata.firmware_for_unmapped())
+                    .map_err(|error| error.to_string())?,
+                render_class,
+                simulation: None,
+                settings: ControlSettings::new(Vec::new()).map_err(|error| error.to_string())?,
+                settings_sources: Vec::new(),
+            });
+        }
+    };
     let firmware_text = metadata
         .firmware
         .as_deref()
@@ -1241,10 +1301,12 @@ fn derive_one(
         version,
         body,
         firmware,
-        sim: native_sim,
         render_class,
-        family,
-        mono_filter,
+        simulation: Some(SimulationFields {
+            sim: native_sim,
+            family,
+            mono_filter,
+        }),
         settings,
         settings_sources: sources,
     })
@@ -1261,7 +1323,7 @@ fn match_body(
     records: &BTreeMap<String, BodyRecord>,
     make: &str,
     model: &str,
-) -> Result<BodyId, String> {
+) -> Result<Option<BodyId>, String> {
     let make = make.trim();
     let model = model.trim();
     let mut matches = Vec::new();
@@ -1277,10 +1339,8 @@ fn match_body(
         }
     }
     match matches.as_slice() {
-        [] => Err(format!(
-            "no body in the data snapshot matches EXIF make {make:?} and model {model:?}; pass --data with the snapshot that contains it"
-        )),
-        [id] => BodyId::new(id).map_err(|error| error.to_string()),
+        [] => Ok(None),
+        [id] => BodyId::new(id).map(Some).map_err(|error| error.to_string()),
         _ => Err(format!(
             "several bodies in the data snapshot match EXIF make {make:?} and model {model:?}: {matches:?}"
         )),
@@ -1310,17 +1370,21 @@ fn print_batch_fields(
                 "  firmware: {} (reproduced from EXIF)",
                 fields.firmware
             ));
-            findings.note(format!(
-                "  sim: {} (reproduced from the {FILM_MODE_TAG} makernote)",
-                fields.sim
-            ));
-            findings.note(format!(
-                "  render class: {:?} (reproduced from the schema and makernotes)",
-                fields.render_class
-            ));
-            findings.note(format!("  family: {} (schema family)", fields.family));
-            if let Some(filter) = fields.mono_filter {
-                findings.note(format!("  mono filter: {filter:?} (reproduced)"));
+            if let Some(simulation) = &fields.simulation {
+                findings.note(format!(
+                    "  sim: {} (reproduced from the {FILM_MODE_TAG} makernote)",
+                    simulation.sim
+                ));
+                findings.note(format!(
+                    "  render class: {:?} (reproduced from the schema and makernotes)",
+                    fields.render_class
+                ));
+                findings.note(format!("  family: {} (schema family)", simulation.family));
+                if let Some(filter) = simulation.mono_filter {
+                    findings.note(format!("  mono filter: {filter:?} (reproduced)"));
+                }
+            } else {
+                findings.note("  sim: unresolved (no camera settings mapping is available)");
             }
             let reproduced = fields
                 .settings_sources
@@ -1398,7 +1462,13 @@ fn expected_manifest(
         },
         body: fields.body.clone(),
         firmware_version: fields.firmware.clone(),
-        sim_key: fields.sim.clone(),
+        sim_key: fields.simulation.as_ref().map_or_else(
+            || {
+                SimKey::new(looklab_upload::SimSelection::UNRESOLVED_WIRE)
+                    .expect("reserved wire value")
+            },
+            |simulation| simulation.sim.clone(),
+        ),
         community_snapshot_version: fields.version,
         settings: fields.settings.clone(),
         images: images
@@ -2356,6 +2426,7 @@ fn verify_upload(
                 let inputs = DerivationInputs {
                     version: service.snapshot,
                     declarations: service.declarations,
+                    manuals: service.manuals,
                     card: matches!(declared.intent, Intent::Card(_)),
                     card_family: card_family.as_ref(),
                     card_render_class: matches!(declared.intent, Intent::Card(_))
@@ -3584,16 +3655,27 @@ fn audit_request(
     }
     match class {
         RequestClass::Nonce
+        | RequestClass::BodyDraft
         | RequestClass::SessionRead
         | RequestClass::SessionStatus
         | RequestClass::SessionRevoke
         | RequestClass::ModQueue
+        | RequestClass::ModCredentialReview
         | RequestClass::ModProposal => audit_bodyless(request, findings),
         RequestClass::Session => audit_sign_in(request, service, findings),
-        RequestClass::Withdraw => audit_withdraw(request, session, findings),
+        RequestClass::Withdraw => {
+            audit_contribution_action(request, RequestDomain::Withdraw, session, findings)
+        }
+        RequestClass::RenewSettingsRetention => audit_contribution_action(
+            request,
+            RequestDomain::RenewSettingsRetention,
+            session,
+            findings,
+        ),
         RequestClass::ModDecision
         | RequestClass::ModLook
         | RequestClass::ModBlock
+        | RequestClass::ModCredentialEvidence
         | RequestClass::ModMessage => audit_json_action(request, class, session, findings),
         RequestClass::RegisterStart => {
             audit_registration(request, &["display_handle"], findings);
@@ -3885,8 +3967,16 @@ fn audit_json_action(
             "proposal_id",
             "decision",
             "reason",
+            "correction",
         ],
         RequestClass::ModBlock => &["nonce", "session_signature", "credential", "reason"],
+        RequestClass::ModCredentialEvidence => &[
+            "nonce",
+            "session_signature",
+            "credential",
+            "action",
+            "reason",
+        ],
         RequestClass::ModMessage => &["nonce", "session_signature", "proposal_id", "body"],
         RequestClass::ModLook => {
             let Some(parts) = UrlParts::parse(&request.url) else {
@@ -4031,16 +4121,42 @@ fn moderation_payload(
                 ));
                 return None;
             }
-            vec![
+            let mut parts = vec![
                 required_string(object, request, "proposal_id", findings)?.into_bytes(),
                 decision.into_bytes(),
                 required_string(object, request, "reason", findings)?.into_bytes(),
-            ]
+            ];
+            if object
+                .get("correction")
+                .is_some_and(|value| !value.is_null())
+            {
+                parts.push(required_string(object, request, "correction", findings)?.into_bytes());
+            }
+            parts
         }
         RequestClass::ModBlock => vec![
             required_string(object, request, "credential", findings)?.into_bytes(),
             required_string(object, request, "reason", findings)?.into_bytes(),
         ],
+        RequestClass::ModCredentialEvidence => {
+            let credential = required_string(object, request, "credential", findings)?;
+            let Ok(id) = looklab_server::CredentialId::try_from(credential) else {
+                findings.fail("credential evidence moderation needs a credential UUID");
+                return None;
+            };
+            let action = required_string(object, request, "action", findings)?;
+            let Ok(action) = serde_json::from_value::<looklab_publish::CredentialEvidenceAction>(
+                serde_json::Value::String(action),
+            ) else {
+                findings.fail("credential evidence moderation action is not known");
+                return None;
+            };
+            vec![
+                id.as_str().as_bytes().to_vec(),
+                action.as_str().as_bytes().to_vec(),
+                required_string(object, request, "reason", findings)?.into_bytes(),
+            ]
+        }
         RequestClass::ModMessage => vec![
             required_string(object, request, "proposal_id", findings)?.into_bytes(),
             required_string(object, request, "body", findings)?.into_bytes(),
@@ -4120,8 +4236,9 @@ fn moderation_payload(
     Some(looklab_upload::bind(&refs))
 }
 
-fn audit_withdraw(
+fn audit_contribution_action(
     request: &HarRequest,
+    domain: RequestDomain,
     session: Option<SessionPublicKey>,
     findings: &mut Findings,
 ) {
@@ -4210,10 +4327,7 @@ fn audit_withdraw(
     canonical.sort_unstable();
     canonical.dedup();
     let payload = canonical.join("\n");
-    let challenge = Challenge::new(
-        &nonce,
-        &request_digest(RequestDomain::Withdraw, payload.as_bytes()),
-    );
+    let challenge = Challenge::new(&nonce, &request_digest(domain, payload.as_bytes()));
     let what = format!(
         "request {} {} session signature",
         request.method, request.url
@@ -4517,6 +4631,7 @@ fn audit_registration_credential(credential: &serde_json::Value, findings: &mut 
 enum RequestClass {
     Nonce,
     Upload,
+    BodyDraft,
     ManualConfirmation,
     ManualWithdrawal,
     ManualModeration,
@@ -4526,11 +4641,14 @@ enum RequestClass {
     SessionStatus,
     SessionRevoke,
     Withdraw,
+    RenewSettingsRetention,
     ModQueue,
     ModProposal,
     ModDecision,
     ModLook,
     ModBlock,
+    ModCredentialEvidence,
+    ModCredentialReview,
     ModMessage,
     RegisterStart,
     RegisterFinish,
@@ -4550,11 +4668,14 @@ impl RequestClass {
                 | Self::SessionStatus
                 | Self::SessionRevoke
                 | Self::Withdraw
+                | Self::RenewSettingsRetention
                 | Self::ModQueue
                 | Self::ModProposal
                 | Self::ModDecision
                 | Self::ModLook
                 | Self::ModBlock
+                | Self::ModCredentialEvidence
+                | Self::ModCredentialReview
                 | Self::ModMessage
         )
     }
@@ -4567,6 +4688,7 @@ impl RequestClass {
             Self::SessionRevoke if path.ends_with("/revoke") => Some(RequestDomain::SessionRevoke),
             Self::SessionRevoke => Some(RequestDomain::SessionRevokeOne),
             Self::ModQueue => Some(RequestDomain::ModQueue),
+            Self::ModCredentialReview => Some(RequestDomain::ModCredentialReview),
             Self::ModProposal => Some(RequestDomain::ModProposal),
             _ => None,
         }
@@ -4578,6 +4700,7 @@ impl RequestClass {
             Self::ModDecision => Some(RequestDomain::ModDecision),
             Self::ModLook => Some(RequestDomain::ModLook),
             Self::ModBlock => Some(RequestDomain::ModBlock),
+            Self::ModCredentialEvidence => Some(RequestDomain::ModCredentialEvidence),
             Self::ModMessage => Some(RequestDomain::ModMessage),
             _ => None,
         }
@@ -4591,6 +4714,7 @@ impl RequestClass {
                 | Self::SessionStatus
                 | Self::SessionRevoke
                 | Self::ModQueue
+                | Self::ModCredentialReview
                 | Self::ModProposal
         )
     }
@@ -4617,11 +4741,21 @@ fn classify(request: &HarRequest, origin: &Origin) -> RequestClass {
         ("POST", SESSION_REVOKE_PATH) => RequestClass::SessionRevoke,
         ("DELETE", SESSION_PATH) => RequestClass::SessionRevoke,
         ("POST", WITHDRAW_PATH) => RequestClass::Withdraw,
+        ("POST", "/api/contributions/renew") => RequestClass::RenewSettingsRetention,
+        ("GET", path)
+            if path
+                .strip_prefix("/api/body-draft/")
+                .is_some_and(|id| BodyId::new(id).is_ok()) =>
+        {
+            RequestClass::BodyDraft
+        }
         ("GET", MOD_QUEUE_PATH) => RequestClass::ModQueue,
+        ("GET", path) if mod_credential_id(path).is_some() => RequestClass::ModCredentialReview,
         ("GET", path) if mod_proposal_id(path).is_some() => RequestClass::ModProposal,
         ("POST", MOD_DECISION_PATH) => RequestClass::ModDecision,
         ("POST", path) if mod_look_action(path).is_some() => RequestClass::ModLook,
         ("POST", MOD_BLOCK_PATH) => RequestClass::ModBlock,
+        ("POST", MOD_CREDENTIAL_EVIDENCE_PATH) => RequestClass::ModCredentialEvidence,
         ("POST", MOD_MESSAGE_PATH) => RequestClass::ModMessage,
         ("POST", REGISTER_START_PATH) => RequestClass::RegisterStart,
         ("POST", REGISTER_FINISH_PATH) => RequestClass::RegisterFinish,
@@ -4635,6 +4769,10 @@ fn manual_summary_camera(path: &str) -> Option<&str> {
     let camera = path.strip_prefix(MANUAL_SUMMARY_PREFIX)?;
     let (make, model) = camera.split_once('/')?;
     (!make.is_empty() && !model.is_empty() && !model.contains('/')).then_some(camera)
+}
+
+fn mod_credential_id(path: &str) -> Option<looklab_server::CredentialId> {
+    looklab_server::CredentialId::try_from(path.strip_prefix(MOD_CREDENTIAL_REVIEW_PREFIX)?).ok()
 }
 
 fn mod_proposal_id(path: &str) -> Option<&str> {

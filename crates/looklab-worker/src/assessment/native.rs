@@ -156,6 +156,11 @@ pub fn assess_native(input: NativeAssessmentInput) -> ProtocolAssessment {
         .map(|entry| entry.cell.clone())
         .collect();
     let refit_not_converged = held_out_refit == HeldOutRefit::NotConverged;
+    if held_out_refit == HeldOutRefit::Conditional {
+        limitations.push(limitation(
+            "K-fold probe support is conditional on the pinned calibration",
+        ));
+    }
     if supported_cells.is_empty() {
         insufficient = true;
         if refit_not_converged {

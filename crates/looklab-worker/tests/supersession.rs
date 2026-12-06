@@ -1330,6 +1330,16 @@ async fn revert_and_intake_block_rows_reach_the_public_audit_log() {
                 "reason": "repeated mislabelled uploads",
             }),
         ),
+        (
+            "credential_evidence_moderated",
+            serde_json::json!({
+                "event": "credential_evidence_moderated",
+                "actor": "cli",
+                "subject": "excluded-credential",
+                "action": "restore",
+                "reason": "evidence verified",
+            }),
+        ),
     ];
     for (kind, payload) in rows {
         sqlx::query("INSERT INTO audit_log (type, payload, ts) VALUES (?, ?, 0)")
@@ -1387,4 +1397,18 @@ async fn revert_and_intake_block_rows_reach_the_public_audit_log() {
     assert_eq!(block.0.as_str(), "cli");
     assert_eq!(block.1.as_str(), "blocked-credential");
     assert_eq!(block.2, "repeated mislabelled uploads");
+
+    assert!(log.entries.iter().any(|entry| {
+        matches!(
+            &entry.event,
+            looklab_publish::AuditEvent::CredentialEvidenceModerated {
+                moderator,
+                subject,
+                action: looklab_publish::CredentialEvidenceAction::Restore,
+                reason,
+            } if moderator.as_str() == "cli"
+                && subject.as_str() == "excluded-credential"
+                && reason == "evidence verified"
+        )
+    }));
 }

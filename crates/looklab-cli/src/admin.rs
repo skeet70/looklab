@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Offline admin path for grants, Look anchors and LUT admissions.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -34,12 +35,43 @@ enum AdminCommand {
     ReAnchor(ReAnchorArgs),
     /// Set the gauge reference of the component containing a body.
     DesignateGauge(DesignateGaugeArgs),
+    /// Request an early calibration release for a body.
+    RequestCalibration(RequestCalibrationArgs),
     /// Admit a community LUT as an approved custom look.
     ImportLut(Box<ImportLutArgs>),
     /// Revert a Look to a published version and reject named contributions.
     Revert(RevertArgs),
     /// Block a profile from every future intake route.
     BlockIntake(BlockIntakeArgs),
+    /// Review evidence eligibility and possible serial-linked credentials.
+    ReviewCredentialEvidence(ReviewCredentialEvidenceArgs),
+    /// Block intake and exclude one credential's evidence from fits.
+    ExcludeCredential(CredentialEvidenceArgs),
+    /// Restore one credential's evidence and intake eligibility.
+    RestoreCredential(CredentialEvidenceArgs),
+    /// Register and publish a provisional body from server sources. Stop the server first.
+    RegisterBody(RegisterBodyArgs),
+}
+
+#[derive(Debug, Args)]
+struct RegisterBodyArgs {
+    #[arg(value_parser = looklab_schema::BodyId::new)]
+    body: looklab_schema::BodyId,
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long)]
+    snapshot_dir: PathBuf,
+    #[arg(long)]
+    data: PathBuf,
+    #[arg(long)]
+    manuals: PathBuf,
+    #[arg(long)]
+    blobs: PathBuf,
+    #[arg(long)]
+    server_secret: PathBuf,
+    /// Print the pinned transform document.
+    #[arg(long)]
+    print_transform: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -131,8 +163,19 @@ struct DesignateGaugeArgs {
     /// A schema WB value or a recorded physical WB mode key of the body, e.g. `Custom`.
     #[arg(long)]
     wb_mode: String,
+    /// Family approved for re-anchoring under the existing reference. Repeat for each family; omit to approve the component.
+    #[arg(long = "family", value_parser = LookSlug::new)]
+    families: Option<Vec<LookSlug>>,
     #[arg(long)]
     reason: String,
+}
+
+#[derive(Debug, Args)]
+struct RequestCalibrationArgs {
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long)]
+    body: String,
 }
 
 #[derive(Debug, Args)]
@@ -160,6 +203,22 @@ struct BlockIntakeArgs {
     /// The internal credential id of the profile to block.
     #[arg(long)]
     profile: String,
+    #[arg(long)]
+    reason: String,
+}
+
+#[derive(Debug, Args)]
+struct ReviewCredentialEvidenceArgs {
+    #[arg(long)]
+    db: PathBuf,
+    #[arg(long)]
+    profile: String,
+}
+
+#[derive(Debug, Args)]
+struct CredentialEvidenceArgs {
+    #[command(flatten)]
+    review: ReviewCredentialEvidenceArgs,
     #[arg(long)]
     reason: String,
 }
@@ -370,10 +429,54 @@ async fn run_async(args: &AdminArgs) -> Result<()> {
         AdminCommand::List(args) => list(args).await,
         AdminCommand::ReAnchor(args) => reanchor(args).await,
         AdminCommand::DesignateGauge(args) => designate_gauge(args).await,
+        AdminCommand::RequestCalibration(args) => request_calibration(args).await,
         AdminCommand::ImportLut(args) => import_lut(args).await,
         AdminCommand::Revert(args) => revert(args).await,
         AdminCommand::BlockIntake(args) => block_intake(args).await,
+        AdminCommand::ReviewCredentialEvidence(args) => review_credential_evidence(args).await,
+        AdminCommand::ExcludeCredential(args) => {
+            set_credential_evidence(args, looklab_publish::CredentialEvidenceAction::Exclude).await
+        }
+        AdminCommand::RestoreCredential(args) => {
+            set_credential_evidence(args, looklab_publish::CredentialEvidenceAction::Restore).await
+        }
+        AdminCommand::RegisterBody(args) => register_body(args).await,
     }
+}
+
+async fn register_body(args: &RegisterBodyArgs) -> Result<()> {
+    for path in [&args.db, &args.server_secret] {
+        if !path.is_file() {
+            bail!("{} is not an existing file", path.display());
+        }
+    }
+    let mut config = looklab_server::Config::load(None)?;
+    config.db_path.clone_from(&args.db);
+    config.snapshot_dir.clone_from(&args.snapshot_dir);
+    config.bodies_dir = args.data.join("bodies");
+    config.manuals_dir.clone_from(&args.manuals);
+    config.blob_dir.clone_from(&args.blobs);
+    config.server_secret_path.clone_from(&args.server_secret);
+    let registered = looklab_server::register_body_offline(config, &args.body).await?;
+    println!(
+        "Registered {} in snapshot v{} ({}); moderation proposal {}.",
+        args.body,
+        registered.snapshot.version,
+        registered.snapshot.content_hash,
+        registered.proposal
+    );
+    for missing in registered.missing {
+        println!("Missing: {missing}");
+    }
+    if args.print_transform
+        && let Some(transform) = registered.transform
+    {
+        print!("{transform}");
+    }
+    println!(
+        "Restart looklab-server to load the new snapshot; looklab-publisher will publish the catalog."
+    );
+    Ok(())
 }
 
 async fn open(path: &Path) -> Result<sqlx::SqlitePool> {
@@ -483,9 +586,19 @@ async fn designate_gauge(args: &DesignateGaugeArgs) -> Result<()> {
         active.map(|(version, _)| version),
     )
     .context("loading body schemas")?;
-    let record =
-        looklab_server::admin::designate_gauge(&db, &bodies, Actor::Cli, &reference, &args.reason)
-            .await?;
+    let families = args
+        .families
+        .as_ref()
+        .map(|families| families.iter().cloned().collect::<BTreeSet<_>>());
+    let record = looklab_server::admin::designate_gauge(
+        &db,
+        &bodies,
+        Actor::Cli,
+        &reference,
+        families.as_ref(),
+        &args.reason,
+    )
+    .await?;
     println!(
         "designated {} {} {} as the gauge reference (audit {}, {})",
         record.reference.body,
@@ -494,6 +607,16 @@ async fn designate_gauge(args: &DesignateGaugeArgs) -> Result<()> {
         record.id,
         record.reason
     );
+    Ok(())
+}
+
+async fn request_calibration(args: &RequestCalibrationArgs) -> Result<()> {
+    let db = open(&args.db).await?;
+    let body =
+        BodyId::new(&args.body).with_context(|| format!("{} is not a body id", args.body))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    looklab_server::admin::request_calibration(&db, &body, i64::try_from(now.as_secs())?).await?;
+    println!("requested calibration for {body}");
     Ok(())
 }
 
@@ -584,6 +707,40 @@ async fn block_intake(args: &BlockIntakeArgs) -> Result<()> {
         "blocked intake for {} at {} (approved by cli)",
         record.credential, record.blocked_at
     );
+    Ok(())
+}
+
+async fn open_credential_evidence(
+    args: &ReviewCredentialEvidenceArgs,
+) -> Result<(sqlx::SqlitePool, looklab_server::CredentialId)> {
+    if !args.db.is_file() {
+        bail!("{} is not an existing database file", args.db.display());
+    }
+    Ok((open(&args.db).await?, subject(&args.profile)?))
+}
+
+async fn review_credential_evidence(args: &ReviewCredentialEvidenceArgs) -> Result<()> {
+    let (db, profile) = open_credential_evidence(args).await?;
+    let review =
+        looklab_server::admin::review_credential_evidence(&db, Actor::Cli, &profile).await?;
+    println!("{}", serde_json::to_string_pretty(&review)?);
+    Ok(())
+}
+
+async fn set_credential_evidence(
+    args: &CredentialEvidenceArgs,
+    action: looklab_publish::CredentialEvidenceAction,
+) -> Result<()> {
+    let (db, profile) = open_credential_evidence(&args.review).await?;
+    let status = looklab_server::admin::set_credential_evidence(
+        &db,
+        Actor::Cli,
+        &profile,
+        action,
+        &args.reason,
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&status)?);
     Ok(())
 }
 

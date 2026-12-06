@@ -106,6 +106,15 @@ pub(super) fn event_sentence(event: &AuditEvent) -> String {
             subject,
             reason,
         } => format!("{moderator} blocked {subject} from new contributions: {reason}"),
+        AuditEvent::CredentialEvidenceModerated {
+            moderator,
+            subject,
+            action,
+            reason,
+        } => format!(
+            "{moderator} {}: {reason}",
+            credential_evidence_summary(subject, *action)
+        ),
         AuditEvent::Split { kind, detail } => format!(
             "{} separated: {detail}",
             match kind {
@@ -535,6 +544,7 @@ enum LiveEventKind {
     ReAnchor,
     Revert,
     CredentialIntakeBlocked,
+    CredentialEvidenceModerated,
     Split,
     ReleaseManifest,
     ManualConfirmation,
@@ -768,6 +778,17 @@ async fn load_activity() -> Result<Vec<ActivityItem>, String> {
                         None,
                         ActivityFilter::All,
                     ),
+                    AuditEvent::CredentialEvidenceModerated {
+                        moderator,
+                        subject,
+                        action,
+                        reason,
+                    } => (
+                        format!("{moderator} {}.", credential_evidence_summary(subject, *action)),
+                        reason.clone(),
+                        None,
+                        ActivityFilter::All,
+                    ),
                     AuditEvent::Split { detail, .. } => (
                         "Camera data was separated for review.".to_owned(),
                         detail.clone(),
@@ -976,6 +997,10 @@ async fn load_activity() -> Result<Vec<ActivityItem>, String> {
                     format!("{actor} blocked a contributor from new contributions."),
                     ActivityFilter::All,
                 ),
+                LiveEventKind::CredentialEvidenceModerated => (
+                    format!("{actor} changed a contributor's evidence eligibility."),
+                    ActivityFilter::All,
+                ),
                 LiveEventKind::Split => (
                     format!("{look} separated into distinct looks."),
                     ActivityFilter::All,
@@ -1090,4 +1115,18 @@ async fn load_activity() -> Result<Vec<ActivityItem>, String> {
         }
     }
     Ok(items)
+}
+
+fn credential_evidence_summary(
+    subject: &looklab_publish::CredentialRef,
+    action: looklab_publish::CredentialEvidenceAction,
+) -> String {
+    match action {
+        looklab_publish::CredentialEvidenceAction::Exclude => {
+            format!("excluded evidence from {subject} and blocked new contributions")
+        }
+        looklab_publish::CredentialEvidenceAction::Restore => {
+            format!("restored evidence eligibility for {subject}")
+        }
+    }
 }

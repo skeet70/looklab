@@ -11,12 +11,20 @@ use crate::composite::{CompositeDerivative, evaluate as evaluate_composite};
 use crate::error::{ModelError, Result};
 use crate::file::{LookDocument, OutputEncoding as FileOutputEncoding};
 
+/// Soft clip of the shared target reference encoding.
+pub const REFERENCE_CLIP_K: f64 = 0.005;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "OutputPinWire")]
 pub struct OutputPin {
     pub encoding: OutputEncoding,
     pub clip_k: f64,
 }
+
+pub const REFERENCE_OUTPUT_PIN: OutputPin = OutputPin {
+    encoding: OutputEncoding::Srgb,
+    clip_k: REFERENCE_CLIP_K,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,7 +69,7 @@ impl OutputPin {
             .as_ref()
             .map(|definition| definition.output)
         {
-            Some(FileOutputEncoding::Srgb) | None => OutputEncoding::Srgb,
+            Some(FileOutputEncoding::Srgb) | None => REFERENCE_OUTPUT_PIN.encoding,
         };
         Self::new(encoding, document.file.output_clip.k)
     }

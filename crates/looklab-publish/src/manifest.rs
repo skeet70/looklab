@@ -82,6 +82,8 @@ pub struct BodyUse {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceSummary {
     pub bodies: Vec<BodyUse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_body_agreement_unassessed: Option<looklab_schema::CrossBodyAgreementUnassessed>,
     pub root_admissions: Vec<String>,
     pub anchor_version: String,
     /// The community snapshot whose schemas the release was built from.
@@ -364,6 +366,46 @@ mod tests {
         let entry = manifest.artifact(&name).expect("entry");
         assert_eq!(entry.bytes, 3);
         assert_eq!(entry.sha256, ArtifactHash::of(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn cross_body_agreement_unassessed_survives_manifest_round_trip() {
+        let provenance = ProvenanceSummary {
+            cross_body_agreement_unassessed: Some(looklab_schema::CrossBodyAgreementUnassessed {
+                median_de_hundredths: 345,
+                p95_de_hundredths: 678,
+                common_supported_probes: 0,
+                compared_probes: 1057,
+            }),
+            ..ProvenanceSummary::default()
+        };
+        let manifest = VersionManifest::from_files(
+            Slug::new("provia").expect("slug"),
+            LookVersion::new("1.0.0").expect("version"),
+            LookStatus::Published,
+            GateSummary::default(),
+            provenance,
+            &[ArtifactBlob::new(
+                ArtifactName::new("look.looklab").expect("name"),
+                vec![1, 2, 3],
+            )],
+        )
+        .expect("manifest");
+        let bytes = serde_json::to_vec(&manifest).expect("encode");
+        let decoded: VersionManifest = serde_json::from_slice(&bytes).expect("decode");
+        let limitation = decoded
+            .provenance
+            .cross_body_agreement_unassessed
+            .expect("unassessed agreement");
+        assert_eq!(limitation.median_de(), 3.45);
+        assert_eq!(limitation.p95_de(), 6.78);
+        assert_eq!(limitation.common_supported_probes, 0);
+        assert_eq!(limitation.compared_probes, 1057);
+        assert!(
+            !serde_json::to_string(&ProvenanceSummary::default())
+                .expect("encode")
+                .contains("cross_body_agreement_unassessed")
+        );
     }
 
     #[test]

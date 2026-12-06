@@ -241,6 +241,160 @@ fn run(a: &dyn LookFunction, b: &dyn LookFunction, set: &ProbeSet) -> Comparison
     })
 }
 
+#[test]
+fn an_origin_shift_is_within_the_combined_tone_uncertainty() {
+    struct GaugedLook {
+        look: Look,
+        shift: f64,
+        sd: looklab_model::file::ExposureOriginSd,
+        set: Option<looklab_model::file::ExposureOriginSetId>,
+    }
+    impl LookFunction for GaugedLook {
+        fn predict(&self, xyz: Xyz) -> Ucs {
+            self.look.eval(xyz.scale(libm::exp2(self.shift)))
+        }
+        fn exposure_origin_sd(&self) -> Option<looklab_model::file::ExposureOriginSd> {
+            Some(self.sd)
+        }
+        fn exposure_origin_set(&self) -> Option<looklab_model::file::ExposureOriginSetId> {
+            self.set
+        }
+    }
+    let sd = looklab_model::file::ExposureOriginSd::checked(0.15).expect("valid sd");
+    let first = GaugedLook {
+        look: base_look(),
+        shift: 0.0,
+        sd,
+        set: Some(looklab_model::file::ExposureOriginSetId::from_digest(
+            [1; 32],
+        )),
+    };
+    let second = GaugedLook {
+        look: base_look(),
+        shift: 0.1,
+        sd,
+        set: None,
+    };
+    let comparison = run(&first, &second, &probes());
+    let midtone = comparison
+        .tone
+        .points
+        .iter()
+        .find(|point| point.s == 0.0)
+        .expect("midtone");
+    assert!(midtone.delta.abs() > 0.1);
+    assert_eq!(midtone.distinguishable_delta(), 0.0);
+    assert!(comparison.summary.contains("within combined uncertainty"));
+    let mut second = second;
+    second.set = Some(looklab_model::file::ExposureOriginSetId::from_digest(
+        [2; 32],
+    ));
+    let independent = run(&first, &second, &probes());
+    assert_eq!(independent.tone, comparison.tone);
+    second.set = first.set;
+    let shared = run(&first, &second, &probes());
+    let shared_midtone = shared
+        .tone
+        .points
+        .iter()
+        .find(|point| point.s == 0.0)
+        .expect("midtone");
+    assert_eq!(shared_midtone.distinguishable_delta(), midtone.delta);
+    assert_eq!(shared_midtone.sigma, [None, None]);
+    assert!(shared.delta_e.worst.iter().all(|probe| probe.sigma == 0.0));
+    let diagnostics = look_diagnostics(&first, &probes());
+    assert!(
+        diagnostics
+            .tone
+            .points
+            .iter()
+            .all(|point| point.sigma.is_none())
+    );
+    assert_eq!(diagnostics.exposure_origin_sd, Some(sd));
+    assert!(
+        look_page(&ReportSource::default(), &diagnostics).contains("Exposure reference ± 0.15 EV")
+    );
+}
+
+#[test]
+fn tone_difference_uncertainty_combines_conditional_and_independent_origin_variances() {
+    use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId};
+
+    struct LinearLook {
+        slope: f64,
+        offset: f64,
+        conditional_sd: f64,
+        origin_sd: ExposureOriginSd,
+        set: Option<ExposureOriginSetId>,
+    }
+
+    impl LookFunction for LinearLook {
+        fn predict(&self, xyz: Xyz) -> Ucs {
+            Ucs::new(
+                self.offset + self.slope * libm::log2(xyz.y / 0.18),
+                0.0,
+                0.0,
+            )
+        }
+
+        fn layer_covariance(&self, _: &LookInput) -> Option<LayerCovariance> {
+            Some(LayerCovariance {
+                j: self.conditional_sd * self.conditional_sd,
+                ..LayerCovariance::default()
+            })
+        }
+
+        fn exposure_origin_sd(&self) -> Option<ExposureOriginSd> {
+            Some(self.origin_sd)
+        }
+
+        fn exposure_origin_set(&self) -> Option<ExposureOriginSetId> {
+            self.set
+        }
+    }
+
+    let id = ExposureOriginSetId::from_digest([1; 32]);
+    let other = ExposureOriginSetId::from_digest([2; 32]);
+    let mut a = LinearLook {
+        slope: 2.0,
+        offset: 50.0,
+        conditional_sd: 3.0,
+        origin_sd: ExposureOriginSd::checked(2.0).expect("sd"),
+        set: Some(id),
+    };
+    let mut b = LinearLook {
+        slope: 3.0,
+        offset: 56.0,
+        conditional_sd: 4.0,
+        origin_sd: ExposureOriginSd::checked(1.0).expect("sd"),
+        set: Some(id),
+    };
+    let probes = probes();
+    for (a_id, b_id, expected, distinguishable) in [
+        (Some(id), Some(id), [3.0, 4.0], true),
+        (Some(id), Some(other), [5.0, 5.0], false),
+        (Some(id), None, [5.0, 5.0], false),
+        (None, Some(id), [5.0, 5.0], false),
+        (None, None, [5.0, 5.0], false),
+    ] {
+        a.set = a_id;
+        b.set = b_id;
+        let comparison = run(&a, &b, &probes);
+        let midtone = comparison
+            .tone
+            .points
+            .iter()
+            .find(|point| point.s == 0.0)
+            .expect("midtone");
+        for (actual, expected) in midtone.sigma.into_iter().zip(expected) {
+            assert!((actual.expect("sigma") - expected).abs() < 1e-8);
+        }
+        assert_eq!(comparison.shared_exposure_origin, distinguishable);
+        let expected_delta = if distinguishable { 6.0 } else { 0.0 };
+        assert!((midtone.distinguishable_delta() - expected_delta).abs() < 1e-8);
+    }
+}
+
 fn top_layer(comparison: &Comparison) -> LayerId {
     comparison.attribution[0].layer
 }
@@ -481,13 +635,12 @@ fn look_and_comparison_pages_label_prior_driven_splits() {
         &ReportSource::default(),
         &ReportSource::default(),
     );
-    for split in [PriorDrivenSplit::ExposureTone, PriorDrivenSplit::WbTint] {
-        assert!(page.contains(split.note()), "look page lacks {split:?}");
-        assert!(
-            compared.contains(split.note()),
-            "comparison lacks {split:?}"
-        );
-    }
+    let split = PriorDrivenSplit::WbTint;
+    assert!(page.contains(split.note()), "look page lacks {split:?}");
+    assert!(
+        compared.contains(split.note()),
+        "comparison lacks {split:?}"
+    );
 }
 
 #[test]

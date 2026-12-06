@@ -28,6 +28,9 @@ use looklab_server::{JobId, open_database};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
+#[path = "model_store/calibration.rs"]
+mod calibration;
+
 async fn fixture() -> (TempDir, SqlitePool) {
     let dir = TempDir::new().expect("temp dir");
     let pool = open_database(&dir.path().join("looklab.sqlite3"))
@@ -79,6 +82,100 @@ fn realization(epoch: u32, sim: &str) -> BodyRealizationId {
         epoch: ControlEpochId::new(epoch),
         native_sim: SimKey::new(sim).expect("sim"),
     }
+}
+
+#[tokio::test]
+async fn firmware_reference_survives_count_changes_and_audits_loss() {
+    use std::collections::BTreeMap;
+    let (_dir, pool) = fixture().await;
+    let subject = realization(1, "classic_chrome");
+    let other = realization(1, "provia");
+    let old: FirmwareVersion = "1.00".parse().unwrap();
+    let new: FirmwareVersion = "2.00".parse().unwrap();
+    let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+    let selected = model_store::bind_firmware_reference(
+        &mut tx,
+        &subject,
+        &BTreeMap::from([(old.clone(), 4), (new.clone(), 2)]),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        selected,
+        model_store::FirmwareReferenceBinding::Initial(old.clone())
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        model_store::firmware_reference(&mut pool.acquire().await.unwrap(), &subject)
+            .await
+            .unwrap(),
+        Some(old.clone())
+    );
+
+    let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+    let selected = model_store::bind_firmware_reference(
+        &mut tx,
+        &subject,
+        &BTreeMap::from([(old.clone(), 1), (new.clone(), 8)]),
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        selected,
+        model_store::FirmwareReferenceBinding::Unchanged(Some(old.clone()))
+    );
+    let selected = model_store::bind_firmware_reference(
+        &mut tx,
+        &other,
+        &BTreeMap::from([(old.clone(), 1)]),
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        selected,
+        model_store::FirmwareReferenceBinding::Initial(old.clone())
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+    let selected = model_store::bind_firmware_reference(
+        &mut tx,
+        &subject,
+        &BTreeMap::from([(new.clone(), 8)]),
+        3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        selected,
+        model_store::FirmwareReferenceBinding::Reanchored(new.clone())
+    );
+    tx.commit().await.unwrap();
+
+    let history: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT firmware_version, reason, native_captures, recorded_at
+         FROM model_firmware_reference_history WHERE subject_key = ? ORDER BY id",
+    )
+    .bind(SubjectKey::for_realization(&subject).as_str())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        history,
+        vec![
+            (old.as_str().to_owned(), "initial_fit".to_owned(), 4, 1),
+            (new.as_str().to_owned(), "reference_lost".to_owned(), 8, 3),
+        ]
+    );
+    assert!(
+        sqlx::query("DELETE FROM model_firmware_reference_history")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
 }
 
 fn family_target(version: u32) -> FamilyTargetId {
@@ -1937,6 +2034,112 @@ async fn cohort_admission_requires_exact_member_bindings() {
             if realization.realization == pass.member
     ));
     assert_eq!(admitted.report, Some(pass.admission));
+    let member = SubjectKey::for_realization(&pass.member);
+    let family = SubjectKey::for_family(&target.family);
+    let outsider = realization(2, "classic_chrome");
+    let outsider_key = SubjectKey::for_realization(&outsider);
+    let pending = |value| PendingGeneration::new(value);
+    let calibration: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT body, lane, generation FROM model_calibration_pending")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("calibration work");
+    assert_eq!(
+        calibration,
+        vec![(pass.member.body.to_string(), "qualified".to_owned(), 1)]
+    );
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &member)
+            .await
+            .unwrap(),
+        pending(1)
+    );
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &family)
+            .await
+            .unwrap(),
+        pending(0)
+    );
+
+    model_store::note_fit_evidence(&mut conn, &pass.member, Some(&target.family), 1)
+        .await
+        .expect("member native evidence");
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &member)
+            .await
+            .unwrap(),
+        pending(1)
+    );
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &family)
+            .await
+            .unwrap(),
+        pending(1)
+    );
+
+    model_store::note_fit_evidence(&mut conn, &outsider, Some(&target.family), 2)
+        .await
+        .expect("nonmember native evidence");
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &outsider_key)
+            .await
+            .unwrap(),
+        pending(1)
+    );
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &family)
+            .await
+            .unwrap(),
+        pending(1)
+    );
+
+    model_store::note_fit_evidence(&mut conn, &pass.member, None, 3)
+        .await
+        .expect("recipe evidence");
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &member)
+            .await
+            .unwrap(),
+        pending(2)
+    );
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &outsider_key)
+            .await
+            .unwrap(),
+        pending(1)
+    );
+    assert_eq!(
+        model_store::pending_generation(&mut conn, &family)
+            .await
+            .unwrap(),
+        pending(1)
+    );
+    let phases = model_store::pending_realization_phases(&mut conn, &member)
+        .await
+        .expect("member work phases")
+        .expect("recipe work");
+    assert_eq!((phases.native, phases.recipe), (pending(1), pending(2)));
+
+    model_store::note_fit_evidence(&mut conn, &outsider, None, 4)
+        .await
+        .expect("nonmember recipe evidence");
+    model_store::note_fit_evidence(&mut conn, &outsider, None, 5)
+        .await
+        .expect("another nonmember recipe");
+    model_store::note_fit_evidence(&mut conn, &outsider, Some(&target.family), 6)
+        .await
+        .expect("later nonmember native evidence");
+    let phases = model_store::pending_realization_phases(&mut conn, &outsider_key)
+        .await
+        .expect("nonmember work phases")
+        .expect("recipe work");
+    assert_eq!((phases.native, phases.recipe), (pending(4), pending(3)));
+    let work: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT body, lane, generation FROM model_calibration_pending")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("calibration work after arrivals");
+    assert_eq!(work, calibration);
 }
 
 #[tokio::test]
@@ -2816,12 +3019,26 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
         &dependencies,
     )
     .await;
-    let realization = RealizationRevisionId::for_version(&BodyRealizationVersionId {
+    let realization_id = RealizationRevisionId::for_version(&BodyRealizationVersionId {
         realization: subject,
         version,
         target: target.clone(),
     });
-    let bundle = MatchBundleRevision {
+    let sibling = realization(1, "provia");
+    let sibling_version = insert_revision(
+        &pool,
+        &sibling,
+        &target,
+        RealizationStatus::Candidate,
+        &dependencies,
+    )
+    .await;
+    let sibling_id = RealizationRevisionId::for_version(&BodyRealizationVersionId {
+        realization: sibling.clone(),
+        version: sibling_version,
+        target: target.clone(),
+    });
+    let mut bundle = MatchBundleRevision {
         id: MatchBundleRevisionId::from_digest([0; 32]),
         body: body("fujifilm/x-t5"),
         epoch: ControlEpochId::new(1),
@@ -2831,7 +3048,7 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
         body_realization_params_version: 1,
         sims: vec![BundleSimEntry {
             native_sim: SimKey::new("classic_chrome").expect("sim"),
-            realization,
+            realization: realization_id,
             family_version: target,
             base_artifact: Sha256Hex::from_bytes([2; 32]),
             control_response: Sha256Hex::from_bytes([3; 32]),
@@ -2846,8 +3063,13 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
         manifest_hash: MatchBundleRevisionId::from_digest([0; 32]),
         producer: SourceRef::new("worker@1").expect("producer"),
         created_at: 0,
-    }
-    .sealed();
+    };
+    bundle.sims.push(BundleSimEntry {
+        native_sim: sibling.native_sim.clone(),
+        realization: sibling_id,
+        ..bundle.sims[0].clone()
+    });
+    let bundle = bundle.sealed();
     let manifest = bundle.manifest();
     let mut conn = pool.acquire().await.expect("connection");
     let id = model_store::insert_bundle_revision(
@@ -2869,7 +3091,7 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
         .expect("stored")
         .expect("bundle");
     assert_eq!(stored.manifest, manifest);
-    assert_eq!(stored.revision.sims.len(), 1);
+    assert_eq!(stored.revision.sims.len(), 2);
     let bundle_dependencies = model_store::dependencies(&mut conn, "bundle_revision", &id.to_hex())
         .await
         .expect("bundle dependencies");
@@ -2903,13 +3125,38 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
         .expect("current");
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].bundle, id);
+    let mut successor = bundle;
+    successor
+        .sims
+        .retain(|sim| sim.native_sim != sibling.native_sim);
+    let successor = successor.sealed();
+    let successor_id = model_store::insert_bundle_revision(
+        &mut conn,
+        &NewBundleRevision {
+            body: &successor.body,
+            epoch: 1,
+            manifest: &successor.manifest(),
+            artifacts: &[],
+            dependencies: &dependencies,
+        },
+        1,
+    )
+    .await
+    .expect("partial successor");
+    let dependencies =
+        model_store::dependencies(&mut conn, "bundle_revision", &successor_id.to_hex())
+            .await
+            .expect("successor dependencies");
+    let snapshot = model_store::dependency_snapshot(&mut conn, &dependencies)
+        .await
+        .expect("successor snapshot");
     let reselected = model_store::select_bundle(
         &mut conn,
         &model_store::BundleSelection {
             body: &body("fujifilm/x-t5"),
             epoch: 1,
             use_: ProjectionUse::ExperimentalMatch,
-            id: &id,
+            id: &successor_id,
             expected: Some(&id),
             lease: JobLease {
                 job: &job,
@@ -2923,6 +3170,20 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
     .await
     .expect("reselection");
     assert_eq!(reselected, BundleSelectionOutcome::Selected);
+    let selections = model_store::current_bundle_sims(&mut conn)
+        .await
+        .expect("sim selections");
+    assert_eq!(selections.len(), 2);
+    assert!(selections.iter().any(|selection| {
+        selection.subject == SubjectKey::for_realization(&sibling)
+            && selection.selection.bundle == id
+            && selection.selection.applicability.is_current()
+    }));
+    assert!(
+        selections
+            .iter()
+            .any(|selection| selection.selection.bundle == successor_id)
+    );
     model_store::invalidate(
         &mut conn,
         &transform_dependency(),
@@ -2939,6 +3200,12 @@ async fn bundle_revisions_have_their_own_identity_and_current_pointer() {
         Applicability::Invalidated {
             reason: looklab_schema::InvalidationReason::EvidenceLoss
         }
+    );
+    assert!(
+        model_store::current_bundle_sims(&mut conn)
+            .await
+            .expect("sim selections")
+            .is_empty()
     );
     let rewrite = sqlx::query("UPDATE model_bundle_revisions SET manifest = '{}'")
         .execute(&mut *conn)
@@ -3544,76 +3811,4 @@ async fn a_source_change_keeps_published_versions_served_and_schedules_refits() 
         .await,
         SelectionOutcome::Rejected(model_store::SelectionRejection::SupersededSources)
     ));
-}
-
-async fn native_stage(conn: &mut sqlx::SqliteConnection, byte: u8) -> Option<Vec<u8>> {
-    model_store::component_native_stage(
-        conn,
-        &model_store::NativeStageKey::new(Sha256Hex::from_bytes([byte; 32])),
-    )
-    .await
-    .expect("native stage")
-}
-
-#[tokio::test]
-async fn a_component_keeps_only_its_latest_native_stage() {
-    let (_dir, pool) = fixture().await;
-    let mut conn = pool.acquire().await.expect("connection");
-    let look = |name: &str| looklab_schema::LookId::new(name).expect("look");
-    let key = |byte: u8| model_store::NativeStageKey::new(Sha256Hex::from_bytes([byte; 32]));
-
-    model_store::record_component_native_stage(
-        &mut conn,
-        &key(1),
-        &[look("astia"), look("provia")],
-        b"first",
-        1,
-    )
-    .await
-    .expect("record first");
-    model_store::record_component_native_stage(&mut conn, &key(2), &[look("velvia")], b"other", 1)
-        .await
-        .expect("record other");
-    assert_eq!(
-        native_stage(&mut conn, 1).await.as_deref(),
-        Some(&b"first"[..])
-    );
-
-    model_store::record_component_native_stage(
-        &mut conn,
-        &key(3),
-        &[look("provia"), look("eterna")],
-        b"merged",
-        2,
-    )
-    .await
-    .expect("record merged");
-    assert_eq!(
-        native_stage(&mut conn, 1).await,
-        None,
-        "a component sharing a family replaces the earlier state"
-    );
-    assert_eq!(
-        native_stage(&mut conn, 3).await.as_deref(),
-        Some(&b"merged"[..])
-    );
-    assert_eq!(
-        native_stage(&mut conn, 2).await.as_deref(),
-        Some(&b"other"[..]),
-        "a disjoint component keeps its state"
-    );
-
-    model_store::record_component_native_stage(
-        &mut conn,
-        &key(3),
-        &[look("provia"), look("eterna")],
-        b"merged",
-        3,
-    )
-    .await
-    .expect("record again");
-    assert_eq!(
-        native_stage(&mut conn, 3).await.as_deref(),
-        Some(&b"merged"[..])
-    );
 }

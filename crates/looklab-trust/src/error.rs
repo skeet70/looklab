@@ -22,6 +22,8 @@ pub enum TrustError {
     InvalidShare,
     #[error("region coverage shares sum to {0}, not a positive number")]
     EmptyShares(f64),
+    #[error("shared weight caps did not converge")]
+    SharedWeightCapsNotConverged,
     #[error("version {0} is not in the history")]
     UnknownVersion(VersionId),
     #[error("credential {0} is a seeder and takes its scope only from an admin grant")]

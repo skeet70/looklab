@@ -56,6 +56,31 @@ fn fixture(controlled: bool) -> HierInput {
     input
 }
 
+#[test]
+fn holdout_groups_preserve_legacy_replay_shape() {
+    use ciborium::value::Value;
+
+    let input = fixture(false);
+    let mut image = input.bodies[0].realizations[0].images[0].image.clone();
+    for group in [None, Some(crate::HoldoutGroupId::new([17; 32]))] {
+        image.holdout_group = group;
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&image, &mut bytes).unwrap();
+        let Value::Map(entries) = ciborium::from_reader::<Value, _>(bytes.as_slice()).unwrap()
+        else {
+            panic!("expected image map");
+        };
+        assert_eq!(
+            entries
+                .iter()
+                .any(|(key, _)| key.as_text() == Some("holdout_group")),
+            group.is_some()
+        );
+        let decoded: crate::FitImage = ciborium::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.holdout_group, group);
+    }
+}
+
 #[expect(clippy::disallowed_types, reason = "native replay timings")]
 fn run_originals(controlled: bool) {
     let mut input = fixture(controlled);
@@ -99,12 +124,20 @@ fn run_originals(controlled: bool) {
         digest(&fit).unwrap()
     );
 
+    let pinned_lambdas = fit
+        .families
+        .iter()
+        .map(|family| (family.target.clone(), family.lambdas))
+        .collect();
+    let pinned_sigma = fit.estimated_noise;
     for (family, fitted) in input.families.iter_mut().zip(fit.families) {
         family.mode = FamilyMode::Pinned(Box::new(fitted.look));
     }
     let mut options = HierOptions {
         body_pin: BodyPin::Native(fit.state.bodies),
         firmware: fit.state.firmware,
+        pinned_lambdas,
+        pinned_sigma,
         ..options
     };
     if controlled {

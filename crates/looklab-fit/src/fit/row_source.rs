@@ -4,6 +4,7 @@ use super::{DOMAIN_AXES, HessianRow, JointRow, JointRowPenalty, JointRowSecond};
 
 pub(super) struct Projection<'a> {
     pub(super) joint_of: &'a [u32],
+    pub(super) tone_increments: &'a super::ToneIncrements,
     pub(super) image_of: &'a [u32],
     pub(super) outer_count: usize,
     pub(super) border_count: usize,
@@ -55,6 +56,39 @@ impl Projection<'_> {
                     layers.push(row.layers[index]);
                     layer_weights.push(row.layer_weights[index]);
                     layer_slopes.push(row.layer_slopes[index]);
+                }
+            }
+        }
+        if !self.tone_increments.is_empty() {
+            debug_assert!(!self.second);
+            for (index, (global, derivative)) in row.columns.iter().enumerate() {
+                let Some(beta) = self.tone_increments.beta(*global as usize) else {
+                    continue;
+                };
+                let joint = self.joint_of[beta];
+                if joint == u32::MAX {
+                    continue;
+                }
+                if let Some(position) = columns.iter().position(|(column, _)| *column == joint) {
+                    for (transformed, raw) in columns[position].1.iter_mut().zip(derivative) {
+                        *transformed -= raw;
+                    }
+                    robust_terms[position] -= row.robust_terms[index];
+                    if penalty_present {
+                        let start = position * DOMAIN_AXES;
+                        for (transformed, raw) in penalty_values[start..start + DOMAIN_AXES]
+                            .iter_mut()
+                            .zip(&row.axis_terms[index])
+                        {
+                            *transformed -= raw;
+                        }
+                    }
+                } else {
+                    columns.push((joint, derivative.map(|value| -value)));
+                    robust_terms.push(-row.robust_terms[index]);
+                    if penalty_present {
+                        penalty_values.extend(row.axis_terms[index].map(|value| -value));
+                    }
                 }
             }
         }

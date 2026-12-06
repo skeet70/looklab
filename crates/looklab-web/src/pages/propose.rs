@@ -412,6 +412,7 @@ struct Form {
     mapping_name: RwSignal<String>,
     mapping_existing: RwSignal<Option<SimIdentity>>,
     mapping_epoch: RwSignal<u32>,
+    mapping_firmware_from: RwSignal<String>,
     mapping_tag: RwSignal<String>,
     mapping_value: RwSignal<String>,
     mapping_monochrome: RwSignal<bool>,
@@ -506,6 +507,7 @@ impl Form {
             mapping_name: RwSignal::new(String::new()),
             mapping_existing: RwSignal::new(None),
             mapping_epoch: RwSignal::new(1),
+            mapping_firmware_from: RwSignal::new(String::new()),
             mapping_tag: RwSignal::new("FilmMode".to_owned()),
             mapping_value: RwSignal::new(String::new()),
             mapping_monochrome: RwSignal::new(false),
@@ -666,11 +668,20 @@ fn mapping_payload(form: &Form) -> Result<String, String> {
         .mapping_schema
         .get()
         .ok_or_else(|| "Choose a camera.".to_owned())?;
-    let epoch = schema
-        .epochs
-        .iter()
-        .find(|epoch| epoch.id == form.mapping_epoch.get())
-        .ok_or_else(|| "Choose a firmware range.".to_owned())?;
+    let (epoch, firmware_from) = if schema.epochs.is_empty() {
+        let firmware = form.mapping_firmware_from.get();
+        let firmware = firmware.trim().parse().map_err(|_| {
+            "Enter the first firmware version that offers this film simulation.".to_owned()
+        })?;
+        (1, firmware)
+    } else {
+        let epoch = schema
+            .epochs
+            .iter()
+            .find(|epoch| epoch.id == form.mapping_epoch.get())
+            .ok_or_else(|| "Choose a firmware range.".to_owned())?;
+        (epoch.id, epoch.firmware.from.clone())
+    };
     let (sim_key, look, tag, value, monochrome) = match form.mapping_mode.get() {
         MappingMode::New => {
             let name = form.mapping_name.get();
@@ -691,7 +702,7 @@ fn mapping_payload(form: &Form) -> Result<String, String> {
                 .mapping_existing
                 .get()
                 .ok_or_else(|| "Choose the simulation to correct.".to_owned())?;
-            let sim = proposal_form::sim_correction(&schema, &identity, epoch.id)?;
+            let sim = proposal_form::sim_correction(&schema, &identity, epoch)?;
             (
                 sim.key,
                 sim.look,
@@ -703,10 +714,10 @@ fn mapping_payload(form: &Form) -> Result<String, String> {
     };
     proposal_form::MappingDraft {
         body: schema.body.clone(),
-        epoch: epoch.id,
+        epoch,
         sim_key,
         look,
-        firmware_from: epoch.firmware.from.clone(),
+        firmware_from,
         tag,
         value,
         monochrome,
@@ -1115,6 +1126,7 @@ fn load_camera(form: Form, id: BodyId, for_schema: bool) {
         form.mapping_schema.set(None);
         form.mapping_error.set(None);
         form.mapping_existing.set(None);
+        form.mapping_firmware_from.set(String::new());
     }
     spawn_local(async move {
         let result = async {
@@ -1136,6 +1148,9 @@ fn load_camera(form: Form, id: BodyId, for_schema: bool) {
                         .set(schema.epochs.first().map(|epoch| epoch.id).unwrap_or(1));
                 } else {
                     let epoch = schema.epochs.first().map(|epoch| epoch.id).unwrap_or(1);
+                    if schema.epochs.is_empty() {
+                        form.mapping_mode.set(MappingMode::New);
+                    }
                     form.mapping_schema.set(Some(schema));
                     form.mapping_error.set(None);
                     form.mapping_epoch.set(epoch);
@@ -1477,7 +1492,11 @@ pub fn ProposePage() -> impl IntoView {
                 let href = crate::base::site_url(&format!("/proposals/{}", proposal.id.as_str()));
                 view! {
                     <div class="valid">
-                        <p>"Submitted. It is now in the review queue."</p>
+                        <p>{if proposal.experimental {
+                            "Applied experimentally. It is still in the review queue."
+                        } else {
+                            "Submitted. It is now in the review queue."
+                        }}</p>
                         <a id="submitted-link" href=href>"Open the proposal"</a>
                     </div>
                 }
@@ -1643,8 +1662,9 @@ fn MappingFields(form: Form, cameras: Vec<looklab_publish::BodySummary>) -> impl
                 let sims_for_change = StoredValue::new(sims.clone());
                 let epochs_for_change = StoredValue::new(epochs.clone());
                 let suggestion_schema = schema.clone();
+                let first_mapping = epochs.is_empty();
                 view! {
-                    <div class="field-row">
+                    <div class="field-row" hidden=first_mapping>
                         <label><input type="radio" name="mapping-mode" prop:checked=move || form.mapping_mode.get() == MappingMode::New on:change=move |_| { form.manual.set(None); form.mapping_mode.set(MappingMode::New); }/>"Add a film simulation"</label>
                         <label><input type="radio" name="mapping-mode" prop:checked=move || form.mapping_mode.get() == MappingMode::Existing on:change=move |_| { form.manual.set(None); form.mapping_mode.set(MappingMode::Existing); }/>"Correct when an existing simulation became available"</label>
                     </div>
@@ -1723,15 +1743,26 @@ fn MappingFields(form: Form, cameras: Vec<looklab_publish::BodySummary>) -> impl
                             <p class="muted">"The existing menu value and Look link are kept. Choose the firmware range where the simulation actually appeared."</p>
                         </div>
                     })}
-                    <label for="mapping-epoch">"Firmware range"</label>
-                    <select id="mapping-epoch" on:change=move |event| {
-                        form.manual.set(None);
-                        if let Ok(epoch) = event_target_value(&event).parse::<u32>() { form.mapping_epoch.set(epoch); }
-                    }>
-                        {epochs.into_iter().map(|(id, from, to)| view! {
-                            <option value=id.to_string() prop:selected=move || form.mapping_epoch.get() == id>{format!("{from} to {to}")}</option>
-                        }).collect_view()}
-                    </select>
+                    {if first_mapping {
+                        view! {
+                            <label for="mapping-firmware-from">"First firmware version with this film simulation"</label>
+                            <input id="mapping-firmware-from" placeholder="1.00"
+                                prop:value=move || form.mapping_firmware_from.get()
+                                on:input=move |event| form.mapping_firmware_from.set(event_target_value(&event))/>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <label for="mapping-epoch">"Firmware range"</label>
+                            <select id="mapping-epoch" on:change=move |event| {
+                                form.manual.set(None);
+                                if let Ok(epoch) = event_target_value(&event).parse::<u32>() { form.mapping_epoch.set(epoch); }
+                            }>
+                                {epochs.into_iter().map(|(id, from, to)| view! {
+                                    <option value=id.to_string() prop:selected=move || form.mapping_epoch.get() == id>{format!("{from} to {to}")}</option>
+                                }).collect_view()}
+                            </select>
+                        }.into_any()
+                    }}
                     {move || (form.mapping_mode.get() == MappingMode::New).then(|| view! {
                         <div>
                             <label for="mapping-tag">"Makernote tag"</label>
@@ -1741,7 +1772,7 @@ fn MappingFields(form: Form, cameras: Vec<looklab_publish::BodySummary>) -> impl
                             <label class="consent"><input type="checkbox" prop:checked=move || form.mapping_monochrome.get() on:change=move |event| { form.manual.set(None); form.mapping_monochrome.set(event_target_checked(&event)); }/>"This simulation renders black and white"</label>
                         </div>
                     })}
-                    <p class="muted">{move || format!("Selected firmware range: epoch {}.", form.mapping_epoch.get())}</p>
+                    <p class="muted" hidden=first_mapping>{move || format!("Selected firmware range: epoch {}.", form.mapping_epoch.get())}</p>
                     <crate::ui::Disclosure summary="Read the menu value from camera files".to_owned()>
                         <p>"Choose several original camera files, then label each with its film simulation. Photos stay on this device."</p>
                         <crate::ui::DropZone on_files=Callback::new(move |selected| {

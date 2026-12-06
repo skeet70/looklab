@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::collections::BTreeSet;
+
 use looklab_schema::{
-    BodyId, ContributionRef, DependencyKind, DependencyRef, DependencyTarget,
-    IdentityResolutionRef, InvalidationReason, LookId, RootAdmissionRef, RootWeightingRef,
-    StandingRef, SubjectKey,
+    BodyId, BodyRealizationId, ContributionRef, ControlEpochId, ControlSchema, DependencyKind,
+    DependencyRef, DependencyTarget, IdentityResolutionRef, ImageRef, InvalidationReason, LookId,
+    ModelSubject, RootAdmissionRef, RootWeightingRef, SimKey, StandingRef, SubjectKey,
 };
 use looklab_trust::Scope;
 use serde::Serialize;
 use sqlx::SqliteConnection;
 
-use crate::ids::{ContributionId, CredentialId, RootAdmissionId};
+use crate::ids::{ContributionId, ContributionImageId, CredentialId, RootAdmissionId};
+use crate::model_store::{FitEvidenceWork, RealizationWorkPhase};
 use crate::{model_store, store};
 
 fn database_error(error: impl core::fmt::Display) -> sqlx::Error {
@@ -25,13 +28,12 @@ async fn invalidate(
     let affected = model_store::invalidate(conn, &dependency, reason, now)
         .await
         .map_err(database_error)?;
-    finish_invalidation(conn, affected, now).await
+    finish_invalidation(conn, affected).await
 }
 
 async fn finish_invalidation(
     conn: &mut SqliteConnection,
     affected: model_store::InvalidationSummary,
-    now: i64,
 ) -> Result<(), sqlx::Error> {
     if affected.projections != 0
         || affected.family_heads != 0
@@ -41,7 +43,7 @@ async fn finish_invalidation(
     {
         store::request_publication(conn).await?;
     }
-    request_refit(conn, now).await
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -49,11 +51,16 @@ struct NativeRefitPayload<'a> {
     bodies: &'a [BodyId],
 }
 
-async fn request_refit(conn: &mut SqliteConnection, now: i64) -> Result<(), sqlx::Error> {
+pub(crate) async fn request_refit(
+    conn: &mut SqliteConnection,
+    now: i64,
+) -> Result<(), sqlx::Error> {
     let queued: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE kind = ? AND status = 'queued')",
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE kind = ? AND status = 'queued' AND run_after <= ?
+                       AND COALESCE(json_array_length(payload, '$.bodies'), 0) = 0)",
     )
     .bind(store::JobKind::NightlyRefit.as_str())
+    .bind(now)
     .fetch_one(&mut *conn)
     .await?;
     if !queued {
@@ -70,17 +77,230 @@ async fn contribution_changed(
     reason: InvalidationReason,
     now: i64,
 ) -> Result<(), sqlx::Error> {
-    let id = ContributionRef::new(contribution.as_str()).map_err(database_error)?;
-    invalidate(
-        conn,
-        DependencyRef::required(
-            DependencyKind::Contribution,
-            DependencyTarget::contribution(&id),
-        ),
-        reason,
-        now,
+    let work = receipt_subjects(conn, contribution).await?;
+    invalidate_receipt(conn, contribution, reason, now).await?;
+    wake_subjects(conn, work, now).await
+}
+
+fn contribution_dependency(id: &ContributionRef) -> DependencyRef {
+    DependencyRef::required(
+        DependencyKind::Contribution,
+        DependencyTarget::contribution(id),
     )
-    .await
+}
+
+async fn invalidate_receipt(
+    conn: &mut SqliteConnection,
+    contribution: &ContributionId,
+    reason: InvalidationReason,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    let id = ContributionRef::new(contribution.as_str()).map_err(database_error)?;
+    invalidate(conn, contribution_dependency(&id), reason, now).await?;
+    let images: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM contribution_images WHERE contribution_id = ?")
+            .bind(contribution.as_str())
+            .fetch_all(&mut *conn)
+            .await?;
+    for image in images {
+        let image = ImageRef::new(image).map_err(database_error)?;
+        invalidate(
+            conn,
+            DependencyRef::required(DependencyKind::Image, DependencyTarget::image(&image)),
+            reason,
+            now,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn record_photo_fit_scope(
+    conn: &mut SqliteConnection,
+    contribution: &ContributionId,
+    realization: &BodyRealizationId,
+    native_family: Option<&LookId>,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    model_store::note_fit_evidence(conn, realization, native_family, now)
+        .await
+        .map_err(database_error)?;
+    let key = SubjectKey::for_realization(realization);
+    set_photo_fit_scope(conn, contribution, Some(&key), native_family).await
+}
+
+async fn set_photo_fit_scope(
+    conn: &mut SqliteConnection,
+    contribution: &ContributionId,
+    key: Option<&SubjectKey>,
+    native_family: Option<&LookId>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO model_photo_fit_scopes (contribution_id, realization_key, native_family)
+         VALUES (?, ?, ?) ON CONFLICT(contribution_id) DO UPDATE
+         SET realization_key = excluded.realization_key, native_family = excluded.native_family",
+    )
+    .bind(contribution.as_str())
+    .bind(key.map(SubjectKey::as_str))
+    .bind(native_family.map(LookId::as_str))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn rebind_photo_fit_scopes(
+    conn: &mut SqliteConnection,
+    body: &BodyId,
+    schema: Option<&ControlSchema>,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    let contributions: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT c.id, c.firmware_version, c.sim_key, c.intent = ?2
+         FROM contributions c
+         WHERE c.body_id = ?1 AND c.status IN ('pending', 'accepted') AND c.render_class = 'colour'
+           AND c.intent != ?3 AND EXISTS (
+               SELECT 1 FROM contribution_images i
+               WHERE i.contribution_id = c.id AND i.status != 'quarantined')",
+    )
+    .bind(body.as_str())
+    .bind(store::IntentKind::Native.as_str())
+    .bind(store::IntentKind::Card.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, firmware, sim, native) in contributions {
+        let contribution = ContributionId::try_from(id).map_err(database_error)?;
+        let sim = SimKey::new(&sim).map_err(database_error)?;
+        let scope = schema
+            .and_then(|schema| schema.epoch_for(&firmware))
+            .and_then(|epoch| {
+                epoch
+                    .native_sim(&sim)
+                    .map(|mapping| (epoch.id, &mapping.look))
+            });
+        let (key, family) = if let Some((epoch, family)) = scope {
+            let subject = ModelSubject::BodyRealization {
+                realization: BodyRealizationId {
+                    body: body.clone(),
+                    epoch: ControlEpochId::new(epoch),
+                    native_sim: sim,
+                },
+            };
+            model_store::register_subject(conn, &subject, now)
+                .await
+                .map_err(database_error)?;
+            (Some(subject.key()), native.then_some(family))
+        } else {
+            (None, None)
+        };
+        set_photo_fit_scope(conn, &contribution, key.as_ref(), family).await?;
+    }
+    Ok(())
+}
+
+async fn receipt_subjects(
+    conn: &mut SqliteConnection,
+    contribution: &ContributionId,
+) -> Result<BTreeSet<FitEvidenceWork>, sqlx::Error> {
+    let rows: Vec<(String, i64, String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT s.body, s.epoch, s.native_sim, p.native_family, p.native_family IS NOT NULL
+         FROM model_photo_fit_scopes p JOIN model_subjects s ON s.key = p.realization_key
+         WHERE p.contribution_id = ?1
+         UNION
+         SELECT s.body, s.epoch, s.native_sim, CASE WHEN c.intent = ?2 THEN
+             COALESCE(i.family, (
+                 SELECT r.family FROM model_realization_revisions r
+                 WHERE r.subject_key = s.key ORDER BY r.version DESC LIMIT 1
+             ))
+         END, c.intent = ?2
+         FROM contributions c
+         JOIN contribution_images i ON i.contribution_id = c.id
+         JOIN model_subjects s ON s.body = c.body_id
+                              AND s.native_sim = COALESCE(i.native_sim, c.sim_key)
+         WHERE c.id = ?1 AND c.render_class = 'colour' AND c.intent != ?3
+           AND NOT EXISTS (SELECT 1 FROM model_photo_fit_scopes WHERE contribution_id = c.id)",
+    )
+    .bind(contribution.as_str())
+    .bind(store::IntentKind::Native.as_str())
+    .bind(store::IntentKind::Card.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut subjects = BTreeSet::new();
+    for (body, epoch, sim, family, native) in rows {
+        let realization = BodyRealizationId {
+            body: BodyId::new(&body).map_err(database_error)?,
+            epoch: ControlEpochId::new(u32::try_from(epoch).map_err(database_error)?),
+            native_sim: SimKey::new(&sim).map_err(database_error)?,
+        };
+        let family = family
+            .as_deref()
+            .map(LookId::new)
+            .transpose()
+            .map_err(database_error)?;
+        let work = if native && family.is_none() {
+            FitEvidenceWork::Realization(realization, RealizationWorkPhase::Native)
+        } else {
+            model_store::fit_evidence_work(conn, &realization, family.as_ref())
+                .await
+                .map_err(database_error)?
+        };
+        subjects.insert(work);
+    }
+    Ok(subjects)
+}
+
+async fn wake_subjects(
+    conn: &mut SqliteConnection,
+    subjects: BTreeSet<FitEvidenceWork>,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    if !subjects.is_empty() {
+        for subject in subjects {
+            model_store::advance_fit_evidence_work(conn, subject, now)
+                .await
+                .map_err(database_error)?;
+        }
+        request_refit(conn, now).await?;
+    }
+    Ok(())
+}
+
+pub(crate) struct ExcludedReceiptImages {
+    pub contribution: ContributionId,
+    pub images: Vec<ContributionImageId>,
+    pub exhausted: bool,
+}
+
+pub(crate) async fn excluded_images(
+    conn: &mut SqliteConnection,
+    changes: Vec<ExcludedReceiptImages>,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    let mut subjects = BTreeSet::new();
+    for change in changes {
+        subjects.extend(receipt_subjects(conn, &change.contribution).await?);
+        for image in change.images {
+            let image = ImageRef::new(image.as_str()).map_err(database_error)?;
+            invalidate(
+                conn,
+                DependencyRef::required(DependencyKind::Image, DependencyTarget::image(&image)),
+                InvalidationReason::Exclusion,
+                now,
+            )
+            .await?;
+        }
+        if change.exhausted {
+            let id = ContributionRef::new(change.contribution.as_str()).map_err(database_error)?;
+            invalidate(
+                conn,
+                contribution_dependency(&id),
+                InvalidationReason::Exclusion,
+                now,
+            )
+            .await?;
+            contribution_identity_changed(conn, &change.contribution, now).await?;
+        }
+    }
+    wake_subjects(conn, subjects, now).await
 }
 
 pub(crate) async fn contribution_withdrawn(
@@ -121,9 +341,25 @@ pub async fn contribution_identity_changed(
     }
     let credential = CredentialId::try_from(credential).map_err(database_error)?;
     for member in identity_members(conn, &credential).await? {
-        identity_changed(conn, &member, now).await?;
+        invalidate_identity(
+            conn,
+            &member,
+            InvalidationReason::StandingReinterpretation,
+            now,
+        )
+        .await?;
     }
-    Ok(())
+    request_refit(conn, now).await
+}
+
+pub(crate) async fn schema_receipt_reinterpreted(
+    conn: &mut SqliteConnection,
+    contribution: &ContributionId,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    let subjects = receipt_subjects(conn, contribution).await?;
+    set_photo_fit_scope(conn, contribution, None, None).await?;
+    wake_subjects(conn, subjects, now).await
 }
 
 pub(crate) async fn contribution_rejected(
@@ -150,7 +386,16 @@ pub(crate) async fn root_revoked(
         InvalidationReason::RootRevocation,
         now,
     )
-    .await
+    .await?;
+    let contribution: String =
+        sqlx::query_scalar("SELECT contribution_id FROM root_admissions WHERE id = ?")
+            .bind(root.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+    let contribution = ContributionId::try_from(contribution).map_err(database_error)?;
+    let work = receipt_subjects(conn, &contribution).await?;
+    wake_subjects(conn, work, now).await?;
+    request_refit(conn, now).await
 }
 
 pub(crate) async fn standing_changed(
@@ -166,12 +411,63 @@ pub(crate) async fn standing_changed(
         reason,
         now,
     )
-    .await
+    .await?;
+    if reason == InvalidationReason::StandingRevocation {
+        let mut work = BTreeSet::new();
+        for contribution in active_evidence_receipts(conn, credential).await? {
+            work.extend(receipt_subjects(conn, &contribution).await?);
+        }
+        wake_subjects(conn, work, now).await?;
+    }
+    request_refit(conn, now).await
 }
 
-pub(crate) async fn identity_changed(
+async fn active_evidence_receipts(
     conn: &mut SqliteConnection,
     credential: &CredentialId,
+) -> Result<Vec<ContributionId>, sqlx::Error> {
+    let contributions: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM contributions
+         WHERE credential_id = ? AND status IN ('pending', 'accepted') AND render_class = 'colour'",
+    )
+    .bind(credential.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    contributions
+        .into_iter()
+        .map(|id| ContributionId::try_from(id).map_err(database_error))
+        .collect()
+}
+
+pub(crate) async fn credential_evidence_changed(
+    conn: &mut SqliteConnection,
+    credential: &CredentialId,
+    action: looklab_publish::CredentialEvidenceAction,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    let contributions = active_evidence_receipts(conn, credential).await?;
+    let mut work = BTreeSet::new();
+    for contribution in &contributions {
+        work.extend(receipt_subjects(conn, contribution).await?);
+    }
+    if action == looklab_publish::CredentialEvidenceAction::Exclude {
+        for contribution in contributions {
+            invalidate_receipt(
+                conn,
+                &contribution,
+                InvalidationReason::EvidenceEligibilityChanged,
+                now,
+            )
+            .await?;
+        }
+    }
+    wake_subjects(conn, work, now).await
+}
+
+async fn invalidate_identity(
+    conn: &mut SqliteConnection,
+    credential: &CredentialId,
+    reason: InvalidationReason,
     now: i64,
 ) -> Result<(), sqlx::Error> {
     let id = IdentityResolutionRef::new(credential.as_str()).map_err(database_error)?;
@@ -181,7 +477,7 @@ pub(crate) async fn identity_changed(
             DependencyKind::IdentityResolution,
             DependencyTarget::identity_resolution(&id),
         ),
-        InvalidationReason::IdentityMerge,
+        reason,
         now,
     )
     .await
@@ -192,7 +488,7 @@ pub(crate) struct IdentityPartition {
     members: std::collections::BTreeSet<CredentialId>,
 }
 
-async fn identity_members(
+pub(crate) async fn identity_members(
     conn: &mut SqliteConnection,
     credential: &CredentialId,
 ) -> Result<std::collections::BTreeSet<CredentialId>, sqlx::Error> {
@@ -217,27 +513,28 @@ async fn identity_members(
         .collect()
 }
 
-pub(crate) async fn prepare_identity_link(
+pub(crate) async fn prepare_serial_link(
     conn: &mut SqliteConnection,
-    contribution: &store::NewContribution,
+    credential: &CredentialId,
+    serial_hmac: Option<&[u8]>,
 ) -> Result<Option<IdentityPartition>, sqlx::Error> {
-    let Some(hmac) = contribution.serial_hmac else {
+    let Some(hmac) = serial_hmac else {
         return Ok(None);
     };
     let connects_another: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM contributions
          WHERE serial_hmac = ? AND credential_id != ?)",
     )
-    .bind(hmac.as_slice())
-    .bind(contribution.credential_id.as_str())
+    .bind(hmac)
+    .bind(credential.as_str())
     .fetch_one(&mut *conn)
     .await?;
     if !connects_another {
         return Ok(None);
     }
     Ok(Some(IdentityPartition {
-        credential: contribution.credential_id.clone(),
-        members: identity_members(conn, &contribution.credential_id).await?,
+        credential: credential.clone(),
+        members: identity_members(conn, credential).await?,
     }))
 }
 
@@ -252,8 +549,9 @@ pub(crate) async fn finish_identity_link(
     let current = identity_members(conn, &previous.credential).await?;
     if previous.members != current {
         for credential in previous.members.union(&current) {
-            identity_changed(conn, credential, now).await?;
+            invalidate_identity(conn, credential, InvalidationReason::IdentityMerge, now).await?;
         }
+        request_refit(conn, now).await?;
     }
     Ok(())
 }
@@ -261,6 +559,7 @@ pub(crate) async fn finish_identity_link(
 pub(crate) async fn root_admitted(
     conn: &mut SqliteConnection,
     scope: &Scope,
+    contribution: &ContributionId,
     now: i64,
 ) -> Result<(), sqlx::Error> {
     let mut weightings: std::collections::BTreeSet<RootWeightingRef> =
@@ -289,42 +588,8 @@ pub(crate) async fn root_admitted(
         )
         .await?;
     }
-    let mut subjects: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for rule in &scope.rules {
-        if let Some(look) = &rule.look {
-            let family = LookId::new(look.as_str()).map_err(database_error)?;
-            subjects.insert(SubjectKey::for_family(&family).as_str().to_owned());
-            let realizations: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT subject_key FROM model_realization_revisions WHERE family = ?",
-            )
-            .bind(look.as_str())
-            .fetch_all(&mut *conn)
-            .await?;
-            subjects.extend(realizations);
-        }
-        if let Some(body) = &rule.body {
-            let keys: Vec<String> = sqlx::query_scalar(
-                "SELECT key FROM model_subjects
-                 WHERE kind = 'body_realization' AND body = ?",
-            )
-            .bind(body.as_str())
-            .fetch_all(&mut *conn)
-            .await?;
-            subjects.extend(keys);
-        }
-        if rule.body.is_none() && rule.look.is_none() {
-            let keys: Vec<String> = sqlx::query_scalar("SELECT key FROM model_subjects")
-                .fetch_all(&mut *conn)
-                .await?;
-            subjects.extend(keys);
-        }
-    }
-    for subject in subjects {
-        let subject = SubjectKey::new(subject).map_err(database_error)?;
-        model_store::note_evidence_arrival(conn, &subject, now)
-            .await
-            .map_err(database_error)?;
-    }
+    let subjects = receipt_subjects(conn, contribution).await?;
+    wake_subjects(conn, subjects, now).await?;
     request_refit(conn, now).await
 }
 
@@ -342,5 +607,6 @@ pub(crate) async fn schema_reinterpreted(
     )
     .await
     .map_err(database_error)?;
-    finish_invalidation(conn, affected, now).await
+    finish_invalidation(conn, affected).await?;
+    request_refit(conn, now).await
 }

@@ -78,14 +78,18 @@ pub(crate) fn run(
             &image.context.wb_mode,
             &exposure_mode,
         )?;
-        let nuisance = condition_nuisances(
-            &loaded.model,
-            &realization,
-            transform,
-            &pool_image.samples,
-            &pool_image.admitted,
-            space,
-        );
+        let nuisance = loaded
+            .capture_nuisance(pool_image.capture_id())
+            .unwrap_or_else(|| {
+                condition_nuisances(
+                    &loaded.model,
+                    &realization,
+                    transform,
+                    &pool_image.samples,
+                    &pool_image.admitted,
+                    space,
+                )
+            });
         let admitted: Vec<usize> = pool_image
             .admitted
             .iter()
@@ -179,6 +183,7 @@ fn probe_uncertainty(loaded: &LoadedRealization) -> Result<ProbeUncertainty, Str
             id_hint: index,
             ucs: loaded.model.look().eval(probe.xyz),
             covariance: [[0.0; 3]; 3],
+            prior_covariance: None,
             sigma_de: stored.sigma,
             post_ucs: post,
             post_covariance: [[0.0; 3]; 3],
@@ -199,6 +204,7 @@ fn probe_uncertainty(loaded: &LoadedRealization) -> Result<ProbeUncertainty, Str
         ids.push(stored.id.clone());
     }
     Ok(ProbeUncertainty {
+        exposure_origin_sd: loaded.release.exposure_origin_sd,
         probes: estimates,
         ids,
         supported_fraction: 0.0,

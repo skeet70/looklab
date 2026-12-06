@@ -804,10 +804,25 @@ async fn revocations_are_bounded_by_the_revoker_scope() {
         .await
         .expect_err("out-of-scope endorsement revocation");
     assert!(matches!(error, AdminError::NotAuthorized));
+    sqlx::query("UPDATE jobs SET status = 'done' WHERE kind = 'nightly_refit'")
+        .execute(db)
+        .await
+        .expect("retire the earlier standing jobs");
     let revoked = admin::revoke_endorsement(db, actor(&seeder_b), &subject, "issuer")
         .await
         .expect("issuer revocation");
     assert_eq!(revoked.ids, vec![endorsement.id]);
+    let (tier, refit_queued): (String, bool) = sqlx::query_as(
+        "SELECT tier, EXISTS(SELECT 1 FROM jobs
+                            WHERE kind = 'nightly_refit' AND status = 'queued')
+         FROM credentials WHERE id = ?",
+    )
+    .bind(subject.as_str())
+    .fetch_one(db)
+    .await
+    .expect("standing and queued work");
+    assert_eq!(tier, "new");
+    assert!(refit_queued);
 
     let contribution = add_contribution(db, &seeder_b, BODY_B, "chart", None).await;
     let root = admin::admit_root(
@@ -3473,6 +3488,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         &bodies,
         actor(&outsider),
         &reference("dr100", "Custom"),
+        None,
         reason,
     )
     .await
@@ -3483,6 +3499,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         &bodies,
         actor(&moderator),
         &reference("dr200", "Custom"),
+        None,
         reason,
     )
     .await
@@ -3496,6 +3513,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         &bodies,
         actor(&moderator),
         &reference("dr100", "Daylight"),
+        None,
         reason,
     )
     .await
@@ -3507,11 +3525,76 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         .expect("audit count");
     assert_eq!(audited, 0);
 
+    let families = [
+        LookSlug::new("astia").unwrap(),
+        LookSlug::new("classic-negative").unwrap(),
+    ]
+    .into_iter()
+    .collect();
+    let error = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr100", "Custom"),
+        Some(&families),
+        reason,
+    )
+    .await
+    .expect_err("initial designation cannot be scoped");
+    assert!(matches!(error, AdminError::ScopedGaugeReferenceChange));
+
+    sqlx::query("INSERT INTO audit_log (type, payload, ts) VALUES ('gauge_designation', ?, 5)")
+        .bind(
+            serde_json::json!({
+                "event": "gauge_designation",
+                "actor": "cli",
+                "body": "fujifilm/x-t4",
+                "exposure_mode": "dr100",
+                "wb_mode": "Custom",
+                "reason": reason,
+            })
+            .to_string(),
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    let mut conn = db.acquire().await.expect("connection");
+    let legacy = admin::gauge_designations(&mut conn)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(legacy.families, None);
+    assert_eq!(legacy.reference, reference("dr100", "Custom"));
+
+    sqlx::query(
+        "INSERT INTO contribution_images
+         (id, contribution_id, samples_hash, n_samples, meta, status)
+         VALUES (?, ?, x'00', 1, ?, 'accepted')",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(contribution.as_str())
+    .bind(r#"{"look":{"white_balance":{"value":"Daylight"}}}"#)
+    .execute(db)
+    .await
+    .unwrap();
+    let error = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr100", "Daylight"),
+        Some(&families),
+        reason,
+    )
+    .await
+    .expect_err("a changed reference cannot be scoped");
+    assert!(matches!(error, AdminError::ScopedGaugeReferenceChange));
     let record = admin::designate_gauge(
         db,
         &bodies,
         actor(&moderator),
         &reference("dr100", "Custom"),
+        Some(&families),
         reason,
     )
     .await
@@ -3526,17 +3609,141 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
     assert_eq!(payload["body"], "fujifilm/x-t4");
     assert_eq!(payload["exposure_mode"], "dr100");
     assert_eq!(payload["wb_mode"], "Custom");
+    assert_eq!(
+        payload["families"],
+        serde_json::json!(["astia", "classic-negative"])
+    );
+    assert_eq!(record.families.as_ref(), Some(&families));
     assert_eq!(payload["reason"], reason);
-    let mut conn = db.acquire().await.expect("connection");
+    assert!(matches!(
+        admin::record_gauge_reanchor_conn(
+            &mut conn,
+            record.id,
+            &LookSlug::new("provia").unwrap(),
+            2,
+            Some(1),
+            6,
+        )
+        .await,
+        Err(AdminError::NotAuthorized)
+    ));
     assert_eq!(
         admin::gauge_designations(&mut conn)
             .await
             .expect("designations"),
-        vec![record]
+        vec![legacy, record]
     );
     let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'nightly_refit'")
         .fetch_one(db)
         .await
         .expect("jobs");
     assert_eq!(queued, 1);
+    let work: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT body, lane, generation FROM model_calibration_pending")
+            .fetch_all(db)
+            .await
+            .expect("calibration work");
+    assert_eq!(
+        work,
+        vec![("fujifilm/x-t4".to_owned(), "seed".to_owned(), 1)]
+    );
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pending_work")
+        .fetch_one(db)
+        .await
+        .expect("fit work");
+    assert_eq!(pending, 0);
+
+    model_store::record_cohort_revision(
+        &mut conn,
+        &LookId::new("astia").unwrap(),
+        looklab_schema::CohortRole::Seed,
+        looklab_schema::CohortBasis::SeedEvidence,
+        Sha256Hex::from_bytes([0; 32]),
+        &[
+            looklab_schema::CohortMember::Seed {
+                body: body("fujifilm/x-t4"),
+            },
+            looklab_schema::CohortMember::Seed {
+                body: body("fujifilm/x-t5"),
+            },
+        ],
+        7,
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO audit_log (type, payload, ts) VALUES ('gauge_designation', ?, 8)")
+        .bind(
+            serde_json::json!({
+                "event": "gauge_designation",
+                "actor": "cli",
+                "body": "fujifilm/x-t5",
+                "exposure_mode": "dr100",
+                "wb_mode": "Custom",
+                "reason": "Change the component's reference",
+            })
+            .to_string(),
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let error = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr100", "Custom"),
+        Some(&families),
+        reason,
+    )
+    .await
+    .expect_err("the component now designates another body");
+    assert!(matches!(error, AdminError::ScopedGaugeReferenceChange));
+}
+
+#[tokio::test]
+async fn requesting_calibration_only_advances_the_requested_body_and_records_the_actor() {
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let requested = body(BODY_A);
+    let unrelated = body(BODY_B);
+    let mut conn = db.acquire().await.expect("connection");
+    for body in [&requested, &unrelated] {
+        looklab_server::model_store::note_calibration_change(
+            &mut conn,
+            body,
+            looklab_schema::CalibrationLane::Qualified,
+            1,
+        )
+        .await
+        .expect("calibration work");
+    }
+    drop(conn);
+    admin::request_calibration(db, &requested, 2)
+        .await
+        .expect("moderator request");
+    let work: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT body, generation FROM model_calibration_pending ORDER BY generation",
+    )
+    .fetch_all(db)
+    .await
+    .expect("calibration work");
+    assert_eq!(
+        work,
+        vec![(unrelated.to_string(), 1), (requested.to_string(), 2)]
+    );
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pending_work")
+        .fetch_one(db)
+        .await
+        .expect("fit work");
+    assert_eq!(pending, 0);
+    let (actor, body, time): (String, String, i64) = sqlx::query_as(
+        "SELECT json_extract(payload, '$.actor'), json_extract(payload, '$.body'), ts
+         FROM audit_log WHERE type = 'calibration_requested'",
+    )
+    .fetch_one(db)
+    .await
+    .expect("audit");
+    assert_eq!(
+        (actor.as_str(), body.as_str(), time),
+        ("cli", requested.as_str(), 2)
+    );
 }

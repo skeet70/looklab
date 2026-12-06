@@ -53,6 +53,7 @@ const POW: PowParams = PowParams {
     difficulty_bits_per_image: 0.0,
 };
 
+#[derive(Clone)]
 struct Fixture {
     dir: PathBuf,
     data: PathBuf,
@@ -1624,6 +1625,46 @@ fn reproduces_an_upload_and_passes() {
 }
 
 #[test]
+fn unresolved_payload_reproduces_only_without_a_settings_mapping() {
+    let installed = fixture();
+    let site = Site::new()
+        .with_sim(looklab_upload::SimSelection::UNRESOLVED_WIRE)
+        .with_settings(ControlSettings::new(Vec::new()).unwrap());
+    let har = har_path("unresolved", &default_har(&site).json());
+
+    let (success, output) = run(installed, &[&har], &state_path("unresolved-mapped"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("sim key is unresolved, reproduced provia"),
+        "{output}"
+    );
+
+    let data = tempfile::tempdir().unwrap();
+    let bodies = data.path().join("bodies");
+    std::fs::create_dir(&bodies).unwrap();
+    std::fs::copy(
+        installed.data.join("bodies/fujifilm-x-s10.body.yaml"),
+        bodies.join("fujifilm-x-s10.body.yaml"),
+    )
+    .unwrap();
+    std::fs::write(
+        bodies.join("fujifilm-x-s10.yaml"),
+        "body: fujifilm/x-s10\nepochs: []\n",
+    )
+    .unwrap();
+    let unresolved = Fixture {
+        data: data.path().to_owned(),
+        ..installed.clone()
+    };
+    let (success, output) = run(&unresolved, &[&har], &state_path("unresolved-unmapped"));
+    assert!(success, "{output}");
+    assert!(
+        output.contains("reproduced and declared fields match, byte for byte"),
+        "{output}"
+    );
+}
+
+#[test]
 fn the_file_order_within_a_group_does_not_change_the_reproduction() {
     let fixture = fixture();
     let site = Site::new();
@@ -2942,6 +2983,40 @@ fn accepts_a_moderation_action_with_nonce_and_signature() {
         output.contains("[expected] POST https://looklab.test/api/mod/decision"),
         "{output}"
     );
+}
+
+#[test]
+fn moderation_signature_covers_the_corrected_yaml() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let corrected = "body: fujifilm/x-t5\n";
+    let payload =
+        looklab_upload::bind(&[b"proposal-1", b"approve", b"reviewed", corrected.as_bytes()]);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::ModDecision, &payload),
+    );
+    for (case, sent, accepted) in [
+        ("mod-corrected", corrected, true),
+        ("mod-correction-tampered", "body: fujifilm/x-pro3\n", false),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+            "session_signature": site.sign(&challenge).to_base64url(),
+            "proposal_id": "proposal-1",
+            "decision": "approve",
+            "reason": "reviewed",
+            "correction": sent,
+        }))
+        .expect("moderation body");
+        let har = default_har(&site)
+            .post_auth("https://looklab.test/api/mod/decision", &body)
+            .json();
+        let har = har_path(case, &har);
+        let (success, output) = run(fixture, &[har.as_path()], &state_path(case));
+        assert_eq!(success, accepted, "{output}");
+    }
 }
 
 #[test]

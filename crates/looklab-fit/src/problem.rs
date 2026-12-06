@@ -56,6 +56,18 @@ pub(crate) struct ImageEntry {
     pub contributor: usize,
     pub samples: Range<usize>,
     pub intent: ImageIntent,
+    #[cfg_attr(
+        feature = "replay",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub capture_key: Option<crate::types::CaptureKey>,
+}
+
+impl ImageEntry {
+    /// Construction truncates an image whose retained samples all have zero weight, so the range stays valid after the samples are released.
+    pub(crate) fn has_likelihood_mass(&self) -> bool {
+        !self.samples.is_empty()
+    }
 }
 
 /// Per-image realization context: rows sharing `group` share one clip and one control response.
@@ -155,6 +167,56 @@ fn eligible(transform: Mat3, rgb: [f64; 3], hint: f64, options: &FitOptions) -> 
     true
 }
 
+pub(crate) fn has_likelihood_mass(
+    image: &FitImage,
+    weights: Option<&crate::types::ImageWeights>,
+    options: &FitOptions,
+) -> bool {
+    let (trust, sample_trust) = weights.map_or(
+        (image.trust_weight, image.sample_trust.as_deref()),
+        |weights| (weights.trust_weight, weights.sample_trust.as_deref()),
+    );
+    if trust <= 0.0 {
+        return false;
+    }
+    let n = image.samples.n();
+    if sample_trust.is_some_and(|weights| weights.len() != n) || n == 0 {
+        return true;
+    }
+    let density = image.samples.density_w();
+    let rgb = image.samples.in_rgb();
+    let positive = |index: usize| {
+        density[index] > 0.0
+            && sample_trust.is_none_or(|weights| weights[index] > 0.0)
+            && eligible(
+                image.transform,
+                rgb[index].map(|value| value as f64),
+                image.exposure_hint.clamp(-8.0, 8.0),
+                options,
+            )
+    };
+    if n <= options.max_samples_per_image {
+        (0..n).any(positive)
+    } else {
+        sample_order(image, options)
+            .into_iter()
+            .any(|index| positive(index as usize))
+    }
+}
+
+fn sample_order(image: &FitImage, options: &FitOptions) -> Vec<u32> {
+    let n = image.samples.n();
+    let take = n.min(options.max_samples_per_image);
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    let seed = image.samples.header().rerender_group.map_or_else(
+        || image_sample_seed(options.seed, image),
+        |group| group_seed(*group.as_bytes()),
+    );
+    shuffle(&mut order, &mut Xorshift::new(seed), take);
+    order.truncate(take);
+    order
+}
+
 fn exclusion_bin(s: f64, hue: f64, chroma: f64) -> (i32, i32, i32) {
     (
         (s * 4.0).round() as i32,
@@ -185,6 +247,8 @@ pub(crate) struct ProblemDefinition {
     pub row_clip: Option<Vec<f64>>,
     /// Contributor variance is supplied by the caller and is not a free coordinate.
     pub sigma_frozen: bool,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub family_exposure_pinned: bool,
     /// Per-image constant firmware offset on `(T, log G)`.
     pub firmware: Vec<[f64; 2]>,
     pub terms: Vec<Vec<ResponseTerm>>,
@@ -1319,19 +1383,7 @@ impl Problem {
                 });
             }
             let take = n.min(options.max_samples_per_image);
-            let mut order: Vec<u32> = (0..n as u32).collect();
-            // Re-render groups share one pixel set, so one order keeps their rows aligned.
-            match image.samples.header().rerender_group {
-                Some(group) => {
-                    let mut group_rng = Xorshift::new(group_seed(*group.as_bytes()));
-                    shuffle(&mut order, &mut group_rng, take);
-                }
-                None => {
-                    let mut image_rng = Xorshift::new(image_sample_seed(options.seed, image));
-                    shuffle(&mut order, &mut image_rng, take);
-                }
-            }
-            order.truncate(take);
+            let order = sample_order(image, options);
             let start = samples.len();
             let trust = image.trust_weight.max(0.0);
             let temper = options.n_eff / take as f64;
@@ -1407,6 +1459,9 @@ impl Problem {
                     ),
                 });
             }
+            if !samples[start..].iter().any(|sample| sample.weight > 0.0) {
+                samples.truncate(start);
+            }
             entries.push(ImageEntry {
                 transform: image.transform,
                 space,
@@ -1421,6 +1476,7 @@ impl Problem {
                     .unwrap_or(0),
                 samples: start..samples.len(),
                 intent: image.intent,
+                capture_key: image.capture_key(),
             });
         }
         if samples.is_empty() {
@@ -1433,11 +1489,7 @@ impl Problem {
         }
         let active_images = entries
             .iter()
-            .filter(|entry| {
-                samples[entry.samples.clone()]
-                    .iter()
-                    .any(|sample| sample.weight > 0.0)
-            })
+            .filter(|entry| entry.has_likelihood_mass())
             .count()
             .max(1);
         let mut layout = Layout::with_response(
@@ -1482,6 +1534,7 @@ impl Problem {
                 response_groups,
                 row_clip,
                 sigma_frozen: per_row_clip,
+                family_exposure_pinned: false,
                 firmware,
                 terms,
                 settings,
@@ -1605,6 +1658,20 @@ impl Problem {
 
     pub(crate) fn with_cache_budget_of(mut self, parent: &Problem) -> Self {
         self.cache_budget = OnceLock::from(parent.cache_budget());
+        self
+    }
+
+    pub(crate) fn with_frozen_sigma(mut self) -> Self {
+        Arc::get_mut(&mut self.definition)
+            .expect("unshared problem definition")
+            .sigma_frozen = true;
+        self
+    }
+
+    pub(crate) fn with_pinned_family_exposure(mut self) -> Self {
+        Arc::get_mut(&mut self.definition)
+            .expect("unshared problem definition")
+            .family_exposure_pinned = true;
         self
     }
 

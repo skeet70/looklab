@@ -628,6 +628,19 @@ pub struct ExposureEffect {
     pub steps: Vec<ExposureStep>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    Pinned,
+    RecipeOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControlValueEvidence {
+    pub value: ControlValue,
+    pub kind: EvidenceKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlSupport {
     pub key: ControlKey,
@@ -635,6 +648,9 @@ pub struct ControlSupport {
     /// Values images stated. The default is listed only when an image stated it; a
     /// fixed-EV exposure step always lists it.
     pub observed: Vec<ControlValue>,
+    /// Capture evidence for each observed value; absent entries have unknown provenance.
+    #[serde(default)]
+    pub evidence: Vec<ControlValueEvidence>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

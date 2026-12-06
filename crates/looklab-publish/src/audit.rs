@@ -136,6 +136,12 @@ pub enum AuditEvent {
         held: bool,
         reason: String,
     },
+    CredentialEvidenceModerated {
+        moderator: CredentialRef,
+        subject: CredentialRef,
+        action: CredentialEvidenceAction,
+        reason: String,
+    },
     CredentialIntakeBlocked {
         moderator: CredentialRef,
         subject: CredentialRef,
@@ -197,6 +203,7 @@ impl AuditEvent {
             Self::ReAnchor { .. } => "re_anchor",
             Self::Revert { .. } => "revert",
             Self::CredentialIntakeBlocked { .. } => "credential_intake_blocked",
+            Self::CredentialEvidenceModerated { .. } => "credential_evidence_moderated",
             Self::Split { .. } => "split",
             Self::LookListing { .. } => "look_listing",
             Self::Release { .. } => "release",
@@ -224,5 +231,21 @@ impl AuditLog {
     pub fn new(mut entries: Vec<AuditEntry>) -> Self {
         entries.sort_by_key(|entry| entry.seq);
         Self { entries }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialEvidenceAction {
+    Exclude,
+    Restore,
+}
+
+impl CredentialEvidenceAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exclude => "exclude",
+            Self::Restore => "restore",
+        }
     }
 }

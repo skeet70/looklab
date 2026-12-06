@@ -4,9 +4,13 @@
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::A;
+use looklab_publish::CredentialEvidenceAction;
 use looklab_schema::{ManualCheckReviewStatus, ManualOwnerLinkage, ProposalRef};
 
-use crate::data::{self, Decision, DecisionReceipt, Load, ModeratorProposal, ReviewQueue};
+use crate::data::{
+    self, Decision, DecisionReceipt, Load, ModeratorProposal, NumericalBlocker,
+    NumericalBlockerKind, ReviewQueue,
+};
 use crate::ui;
 
 #[path = "review_actions.rs"]
@@ -104,6 +108,7 @@ pub fn ModQueuePage() -> impl IntoView {
     let profile = crate::session::use_session();
     let dialog = RwSignal::new(false);
     let pending_decision = RwSignal::new(Decision::Approve);
+    let correction = RwSignal::new(None::<String>);
     let look_slug = RwSignal::new(String::new());
     let listing_notice = RwSignal::new(None::<String>);
     let revert_slug = RwSignal::new(String::new());
@@ -114,6 +119,10 @@ pub fn ModQueuePage() -> impl IntoView {
     let block_credential = RwSignal::new(String::new());
     let block_reason = RwSignal::new(String::new());
     let block_notice = RwSignal::new(None::<String>);
+    let evidence_credential = RwSignal::new(String::new());
+    let evidence_reason = RwSignal::new(String::new());
+    let evidence_notice = RwSignal::new(None::<String>);
+    let evidence_review = RwSignal::new(None::<data::CredentialEvidenceReview>);
     let reanchor_slug = RwSignal::new(String::new());
     let reanchor_version = RwSignal::new(String::new());
     let reanchor_reason = RwSignal::new(String::new());
@@ -244,6 +253,7 @@ pub fn ModQueuePage() -> impl IntoView {
     };
 
     let decide = move |decision: Decision| {
+        let replacement = correction.get();
         let Some(id) = selected_id.get() else {
             notice.set(Some("Choose a queue item first.".to_owned()));
             return;
@@ -257,7 +267,7 @@ pub fn ModQueuePage() -> impl IntoView {
         notice.set(None);
         receipt.set(None);
         spawn_local(async move {
-            match data::decide(&id, decision, &reason).await {
+            match data::decide(&id, decision, &reason, replacement.as_deref()).await {
                 Ok(outcome) => {
                     receipt.set(Some(outcome));
                     dialog.set(false);
@@ -373,6 +383,61 @@ pub fn ModQueuePage() -> impl IntoView {
                 ),
                 Err(error) => error,
             }));
+        });
+    };
+
+    let review_evidence = move |text: String| {
+        let Ok(credential) = uuid::Uuid::parse_str(text.trim()) else {
+            evidence_notice.set(Some("Enter a valid profile internal ID.".to_owned()));
+            return;
+        };
+        evidence_credential.set(credential.to_string());
+        evidence_review.set(None);
+        evidence_notice.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            match data::review_credential_evidence(credential).await {
+                Ok(review) => evidence_review.set(Some(review)),
+                Err(error) => evidence_notice.set(Some(error)),
+            }
+            busy.set(false);
+        });
+    };
+
+    let moderate_evidence = move |action: CredentialEvidenceAction| {
+        let Ok(credential) = uuid::Uuid::parse_str(evidence_credential.get_untracked().trim())
+        else {
+            return;
+        };
+        let reason = evidence_reason.get_untracked().trim().to_owned();
+        if reason.is_empty() {
+            evidence_notice.set(Some("A reason is required.".to_owned()));
+            return;
+        }
+        evidence_notice.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            match data::set_credential_evidence(credential, action, &reason).await {
+                Ok(status) => {
+                    evidence_review.update(|review| {
+                        if let Some(review) = review.as_mut() {
+                            review.selected = status;
+                        }
+                    });
+                    evidence_reason.set(String::new());
+                    let message = match action {
+                        CredentialEvidenceAction::Exclude => {
+                            "Evidence excluded and new contributions blocked."
+                        }
+                        CredentialEvidenceAction::Restore => {
+                            "Evidence eligibility restored. Separate intake blocks still apply."
+                        }
+                    };
+                    evidence_notice.set(Some(message.to_owned()));
+                }
+                Err(error) => evidence_notice.set(Some(error)),
+            }
+            busy.set(false);
         });
     };
 
@@ -509,6 +574,67 @@ pub fn ModQueuePage() -> impl IntoView {
                         </div>
                         {move || block_notice.get().map(|text| view! { <p class="muted" role="status">{text}</p> })}
                     </section>
+                    <section aria-labelledby="profile-evidence">
+                        <h2 id="profile-evidence">"Contributor evidence"</h2>
+                        <p class="muted">"Exclude one profile's evidence from future fits and block its new contributions, or restore its eligibility. Sign-in, withdrawal and standing are unchanged."</p>
+                        <div class="review-form-grid">
+                            <label for="mod-evidence-credential">"Profile internal ID"
+                                <input id="mod-evidence-credential" type="text"
+                                    prop:value=move || evidence_credential.get()
+                                    disabled=move || busy.get()
+                                    on:input=move |event| {
+                                        evidence_credential.set(event_target_value(&event));
+                                        evidence_review.set(None);
+                                        evidence_notice.set(None);
+                                    }/>
+                            </label>
+                        </div>
+                        <div class="field-row">
+                            <button type="button" disabled=move || busy.get()
+                                on:click=move |_| review_evidence(evidence_credential.get_untracked())>"Review profile"</button>
+                        </div>
+                        {move || evidence_review.get().map(|review| {
+                            let excluded = review.selected.excluded_at.is_some();
+                            let action = if excluded {
+                                CredentialEvidenceAction::Restore
+                            } else {
+                                CredentialEvidenceAction::Exclude
+                            };
+                            let candidates = (!review.serial_candidates.is_empty()).then(|| {
+                                view! {
+                                    <p>"Profiles linked by reported camera serials. A link is not proof of shared ownership. Review each profile separately."</p>
+                                    <ul>
+                                        {review.serial_candidates.into_iter().map(|candidate| {
+                                            let credential = candidate.credential.as_str().to_owned();
+                                            let name = evidence_profile_name(&candidate);
+                                            let state = if candidate.excluded_at.is_some() { "excluded" } else { "eligible" };
+                                            view! {
+                                                <li><button type="button" disabled=move || busy.get()
+                                                    on:click=move |_| review_evidence(credential.clone())>{format!("{name} ({state})")}</button></li>
+                                            }
+                                        }).collect_view()}
+                                    </ul>
+                                }
+                            });
+                            view! {
+                                <p>{format!("{}: {}", evidence_profile_name(&review.selected), if excluded { "evidence excluded" } else { "evidence eligible" })}</p>
+                                {candidates}
+                                <label for="mod-evidence-reason">"Reason"
+                                    <input id="mod-evidence-reason" type="text"
+                                        prop:value=move || evidence_reason.get()
+                                        disabled=move || busy.get()
+                                        on:input=move |event| evidence_reason.set(event_target_value(&event))/>
+                                </label>
+                                <div class="field-row">
+                                    <button type="button" disabled=move || busy.get()
+                                        on:click=move |_| moderate_evidence(action)>
+                                        {if excluded { "Restore eligibility" } else { "Exclude evidence" }}
+                                    </button>
+                                </div>
+                            }
+                        })}
+                        {move || evidence_notice.get().map(|text| view! { <p class="muted" role="status">{text}</p> })}
+                    </section>
                     <section aria-labelledby="look-reanchor">
                         <h2 id="look-reanchor">"Re-anchor a Look"</h2>
                         <p class="muted">"Start the cumulative release gate at a released version. The action is logged with its reason."</p>
@@ -583,7 +709,7 @@ pub fn ModQueuePage() -> impl IntoView {
             match queue.get() {
                 Load::Loading => ui::loading().into_any(),
                 Load::Failed(error) => ui::failure(&error).into_any(),
-                Load::Ready(queue) if queue.proposals.is_empty() && queue.failed_gates.is_empty() && queue.fit_holds.is_empty() && queue.serial_reuse.is_empty() && pending_manual_check_count(&queue) == 0 => {
+                Load::Ready(queue) if queue.proposals.is_empty() && queue.failed_gates.is_empty() && queue.fit_holds.is_empty() && queue.numerical_blockers.is_empty() && queue.serial_reuse.is_empty() && pending_manual_check_count(&queue) == 0 => {
                     view! { <p class="muted">"Nothing is waiting for moderation."</p> }.into_any()
                 }
                 Load::Ready(queue) => {
@@ -714,6 +840,7 @@ pub fn ModQueuePage() -> impl IntoView {
                                 }
                             }).collect_view()}
                         </ul>
+                        {numerical_blockers(queue.numerical_blockers, || (js_sys::Date::now() / 1000.0) as i64, ui::timestamp)}
                         </div>
                     }
                         .into_any()
@@ -726,6 +853,7 @@ pub fn ModQueuePage() -> impl IntoView {
                 .map(|selected| {
                     let id = selected.proposal.id.clone();
                     let summary = crate::proposal_form::menu_summary(selected.proposal.kind, &selected.proposal.summary);
+                    let replacement = selected.proposal.experimental.then(|| selected.payload.clone());
                     view! {
                         <section aria-labelledby="mod-proposal">
                             <button type="button" class="review-back" on:click=move |_| { selected_id.set(None); selected_proposal.set(None); }>"Back to queue"</button>
@@ -737,6 +865,9 @@ pub fn ModQueuePage() -> impl IntoView {
                                     selected.proposal.evidence.len(),
                                 )}
                             </p>
+                            {selected.proposal.experimental.then(|| view! {
+                                <p>"Experimental. This change is already in use."</p>
+                            })}
                             <h3 hidden=summary.details.is_empty()>"What changes"</h3>
                             <ul>{summary.details.iter().map(|detail| view! { <li>{detail.clone()}</li> }).collect_view()}</ul>
                             <h3>"Evidence"</h3>
@@ -798,7 +929,7 @@ pub fn ModQueuePage() -> impl IntoView {
                                     type="button"
                                     id="mod-approve"
                                     disabled=move || busy.get()
-                                    on:click=move |_| { pending_decision.set(Decision::Approve); dialog.set(true); }
+                                    on:click=move |_| { correction.set(None); pending_decision.set(Decision::Approve); dialog.set(true); }
                                 >
                                     "Approve"
                                 </button>
@@ -806,7 +937,7 @@ pub fn ModQueuePage() -> impl IntoView {
                                     type="button"
                                     id="mod-reject"
                                     disabled=move || busy.get()
-                                    on:click=move |_| { pending_decision.set(Decision::Reject); dialog.set(true); }
+                                    on:click=move |_| { correction.set(None); pending_decision.set(Decision::Reject); dialog.set(true); }
                                 >
                                     "Reject"
                                 </button>
@@ -814,10 +945,20 @@ pub fn ModQueuePage() -> impl IntoView {
                                     type="button"
                                     id="mod-request-info"
                                     disabled=move || busy.get()
-                                    on:click=move |_| { pending_decision.set(Decision::RequestInfo); dialog.set(true); }
+                                    on:click=move |_| { correction.set(None); pending_decision.set(Decision::RequestInfo); dialog.set(true); }
                                 >
                                     "Request info"
                                 </button>
+                                {replacement.map(|payload| {
+                                    view! {
+                                        <button type="button" disabled=move || busy.get()
+                                            on:click=move |_| {
+                                                correction.set(Some(payload.clone()));
+                                                pending_decision.set(Decision::Approve);
+                                                dialog.set(true);
+                                            }>"Correct and approve"</button>
+                                    }
+                                })}
                             </div>
                             <p class="muted">{format!("Proposal {}", id.as_str())}</p>
                         </section>
@@ -999,6 +1140,12 @@ pub fn ModQueuePage() -> impl IntoView {
             <label for="mod-reason">"Reason (required)"</label>
             <textarea id="mod-reason" rows="3" prop:value=move || reason.get()
                 on:input=move |event| reason.set(event_target_value(&event))></textarea>
+            {move || correction.with(Option::is_some).then(|| view! {
+                <label for="mod-correction">"Corrected YAML"</label>
+                <textarea id="mod-correction" rows="10"
+                    prop:value=move || correction.get().unwrap_or_default()
+                    on:input=move |event| correction.set(Some(event_target_value(&event)))></textarea>
+            })}
             <h3>"Public audit-log preview"</h3>
             <p id="mod-log-preview">{move || format!("Moderator {} proposal {}: {}", match pending_decision.get() {
                 Decision::Approve => "approved",
@@ -1006,6 +1153,7 @@ pub fn ModQueuePage() -> impl IntoView {
                 Decision::RequestInfo => "requested information on",
             }, selected_id.get().map(|id| id.as_str().to_owned()).unwrap_or_default(), reason.get())}</p>
             <button type="button" id="mod-confirm-decision" disabled=move || busy.get() || reason.get().trim().is_empty()
+                || correction.with(|value| value.as_ref().is_some_and(|text| text.trim().is_empty()))
                 on:click=move |_| decide(pending_decision.get())>"Submit decision"</button>
         </ui::Dialog>
         {move || {
@@ -1039,6 +1187,81 @@ pub fn ModQueuePage() -> impl IntoView {
         </Show>
         </div>
     }
+}
+
+fn numerical_blockers(
+    blockers: Vec<NumericalBlocker>,
+    now: impl FnOnce() -> i64,
+    timestamp: impl Fn(i64) -> String,
+) -> impl IntoView {
+    numerical_blocker_rows(blockers, now, timestamp).map(|rows| {
+        view! {
+            <section aria-labelledby="numerical-blockers-heading">
+                <h2 id="numerical-blockers-heading">"Numerical blockers"</h2>
+                <ul class="activity-list">
+                    {rows.map(|row| {
+                        let datetime = row.absolute.clone();
+                        view! {
+                            <li>
+                                <strong>{row.kind_label}</strong>
+                                {row.camera.map(|camera| view! { <p>{camera}</p> })}
+                                {row.look.map(|look| view! { <p>{look}</p> })}
+                                <p>"Scope: " <code>{row.scope}</code></p>
+                                <small>"Blocked " <time datetime=datetime>{row.relative} " (" {row.absolute} ")"</time></small>
+                                <p>{row.message}</p>
+                            </li>
+                        }
+                    }).collect_view()}
+                </ul>
+            </section>
+        }
+    })
+}
+
+struct NumericalBlockerRow {
+    kind_label: &'static str,
+    camera: Option<String>,
+    look: Option<String>,
+    scope: String,
+    relative: String,
+    absolute: String,
+    message: String,
+}
+
+fn numerical_blocker_rows(
+    blockers: Vec<NumericalBlocker>,
+    now: impl FnOnce() -> i64,
+    timestamp: impl Fn(i64) -> String,
+) -> Option<impl Iterator<Item = NumericalBlockerRow>> {
+    (!blockers.is_empty()).then(|| {
+        let now = now();
+        blockers.into_iter().map(move |blocker| {
+            let blocked_at = blocker.blocked_at.unix_seconds();
+            NumericalBlockerRow {
+                kind_label: match blocker.kind {
+                    NumericalBlockerKind::Calibration => "Calibration",
+                    NumericalBlockerKind::Family => "Look family",
+                },
+                camera: blocker.body.map(|body| format!("Camera: {body}")),
+                look: blocker.look.map(|look| format!("Look: {look}")),
+                scope: blocker.scope.into_inner(),
+                relative: time_blocked(now.saturating_sub(blocked_at)),
+                absolute: timestamp(blocked_at),
+                message: blocker.message,
+            }
+        })
+    })
+}
+
+fn time_blocked(elapsed_seconds: i64) -> String {
+    let (count, unit) = match elapsed_seconds {
+        ..60 => return "just now".to_owned(),
+        60..3_600 => (elapsed_seconds / 60, "minute"),
+        3_600..86_400 => (elapsed_seconds / 3_600, "hour"),
+        _ => (elapsed_seconds / 86_400, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
 }
 
 fn review_targets(queue: &ReviewQueue, filter: QueueFilter) -> Vec<ReviewTarget> {
@@ -1081,6 +1304,7 @@ fn violation_summary(violation: &looklab_trust::Violation) -> &'static str {
     match violation {
         Violation::DuplicateProbe { .. } => "A measurement appears more than once.",
         Violation::MissingProbe { .. } => "A required measurement is missing.",
+        Violation::InvalidOriginUncertainty { .. } => "Exposure reference uncertainty is invalid.",
         Violation::RootMedian { .. } | Violation::RootP95 { .. } => {
             "The fit moved too far from the reference photos."
         }
@@ -1095,5 +1319,60 @@ fn violation_summary(violation: &looklab_trust::Violation) -> &'static str {
         Violation::SupportedToUnsupported { .. } => {
             "A previously measured region is no longer supported."
         }
+    }
+}
+
+fn evidence_profile_name(profile: &data::CredentialEvidenceStatus) -> String {
+    match &profile.display_handle {
+        Some(handle) => format!("{handle} ({})", profile.credential),
+        None => profile.credential.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_lists_blockers_with_their_subjects_and_times() {
+        let queue: ReviewQueue = serde_json::from_str(
+            r#"{"proposals":[],"numerical_blockers":[
+                {"kind":"calibration","scope":"calibration-scope","body":"fujifilm/x-t5","look":null,"blocked_at":1700000000,"message":"Calibration has not finished."},
+                {"kind":"family","scope":"classic-chrome-family","body":null,"look":"classic-chrome","blocked_at":1700002700,"message":"The Look fit has not finished."}
+            ]}"#,
+        )
+        .unwrap();
+        let mut rows = numerical_blocker_rows(
+            queue.numerical_blockers,
+            || 1_700_003_600,
+            |seconds| match seconds {
+                1_700_000_000 => "2023-11-14T22:13:20.000Z".to_owned(),
+                1_700_002_700 => "2023-11-14T22:58:20.000Z".to_owned(),
+                _ => panic!("unexpected timestamp: {seconds}"),
+            },
+        )
+        .unwrap();
+        let calibration = rows.next().unwrap();
+        assert_eq!(calibration.kind_label, "Calibration");
+        assert_eq!(calibration.camera.as_deref(), Some("Camera: fujifilm/x-t5"));
+        assert_eq!(calibration.look, None);
+        assert_eq!(calibration.scope, "calibration-scope");
+        assert_eq!(calibration.relative, "1 hour ago");
+        assert_eq!(calibration.absolute, "2023-11-14T22:13:20.000Z");
+        assert_eq!(calibration.message, "Calibration has not finished.");
+        let family = rows.next().unwrap();
+        assert_eq!(family.kind_label, "Look family");
+        assert_eq!(family.camera, None);
+        assert_eq!(family.look.as_deref(), Some("Look: classic-chrome"));
+        assert_eq!(family.scope, "classic-chrome-family");
+        assert_eq!(family.relative, "15 minutes ago");
+        assert_eq!(family.absolute, "2023-11-14T22:58:20.000Z");
+        assert_eq!(family.message, "The Look fit has not finished.");
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn empty_blocker_list_has_no_section() {
+        assert!(numerical_blocker_rows(Vec::new(), || 1_700_003_600, |_| String::new()).is_none());
     }
 }
