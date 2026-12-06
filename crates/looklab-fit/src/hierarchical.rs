@@ -4768,17 +4768,12 @@ struct FirmwareEstimate {
     evaluations: usize,
 }
 
-enum ProbeBinding {
-    /// No fitted result or no native images.
-    Skipped,
-    Unbound,
-    Bound {
-        probes: ProbeUncertainty,
-        density: Density,
-        output_space: RgbSpace,
-        held_out: Result<HeldOutEvidence>,
-        holdout_measurements: HoldoutMeasurements,
-    },
+struct ProbeBinding {
+    probes: ProbeUncertainty,
+    density: Density,
+    output_space: RgbSpace,
+    held_out: Result<HeldOutEvidence>,
+    holdout_measurements: HoldoutMeasurements,
 }
 
 impl<'a> FamilyStage<'a> {
@@ -5203,19 +5198,17 @@ impl<'a> FamilyStage<'a> {
         theta: Option<&[f64]>,
         historical_endpoint: bool,
         lambdas: Option<StageLambdas>,
-    ) -> ProbeBinding {
+    ) -> Result<Option<ProbeBinding>> {
         let pool = self.pool(&family.target.family, false);
         if pool.images.is_empty() {
-            return ProbeBinding::Skipped;
+            return Ok(None);
         }
         tracing::info!(images = pool.images.len(), "family probe binding started");
         let options = &self.options.fit;
-        let Ok(problem) = Problem::new_with_rows(&pool.images, &pool.rows, options) else {
-            return ProbeBinding::Unbound;
-        };
+        let problem = Problem::new_with_rows(&pool.images, &pool.rows, options)?;
         let nuisances = pool_nuisances(&pool, self.realization_states);
         let lambdas = lambdas.unwrap_or(options.initial_lambdas);
-        let Ok(params) = fit::seed_look_only_params(
+        let params = fit::seed_look_only_params(
             &problem,
             options,
             Some(&result.look),
@@ -5228,10 +5221,8 @@ impl<'a> FamilyStage<'a> {
             theta,
             Some(&nuisances),
             &sigma_pairs(self.contributors, self.sigma),
-        ) else {
-            return ProbeBinding::Unbound;
-        };
-        let Ok((mut probes, density, output_space)) = fit::look_only_probes(
+        )?;
+        let (mut probes, density, output_space) = fit::look_only_probes(
             &problem,
             &params,
             &lambdas,
@@ -5246,9 +5237,7 @@ impl<'a> FamilyStage<'a> {
                 })
                 .then_some(self.options.pinned_origin_sd),
             (!historical_endpoint).then_some(looklab_model::output::REFERENCE_OUTPUT_PIN.space()),
-        ) else {
-            return ProbeBinding::Unbound;
-        };
+        )?;
         // The look-only parent fit is complete; its sample/hessian
         // working set is not an input to the held-out refits.
         drop(problem);
@@ -5327,13 +5316,13 @@ impl<'a> FamilyStage<'a> {
                 family.previous_support.as_ref(),
             )
         };
-        ProbeBinding::Bound {
+        Ok(Some(ProbeBinding {
             probes,
             density,
             output_space,
             held_out,
             holdout_measurements,
-        }
+        }))
     }
 }
 
@@ -7999,19 +7988,19 @@ fn prepare_hierarchical(
                     fixed_endpoint,
                     family_lambdas.get(family_id).copied(),
                 ),
-                None => ProbeBinding::Skipped,
+                None => Ok(None),
             }
         };
         match binding {
-            ProbeBinding::Skipped => {}
-            ProbeBinding::Unbound => probes_bound = false,
-            ProbeBinding::Bound {
+            Ok(None) => {}
+            Err(_) => probes_bound = false,
+            Ok(Some(ProbeBinding {
                 probes,
                 density,
                 output_space,
                 held_out,
                 holdout_measurements,
-            } => {
+            })) => {
                 evaluations += 1;
                 let held_out = held_out.unwrap_or_else(|_| {
                     probes_bound = false;
