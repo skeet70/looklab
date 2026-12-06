@@ -1286,6 +1286,7 @@ fn cross_body(
             prediction(&first, ucs(50.0, 0.0, 0.0)),
             prediction(&second, ucs(50.0 + disagreement, 0.0, 0.0)),
         ],
+        transfer: looklab_worker::assessment::TransferSummary::NotMeasured,
     }
 }
 
@@ -1321,6 +1322,29 @@ fn cross_body_agreement_passes_with_a_cohort_request() {
         .report
         .validate(&assessment.dependencies)
         .expect("passing cross-body report");
+}
+
+#[test]
+fn transfer_discrepancy_is_descriptive_only() {
+    let mut input = cross_body(0.5, None);
+    input.transfer = looklab_worker::assessment::TransferSummary::Measured {
+        median_de: 20.0,
+        p95_de: 30.0,
+        upper_p95_de: 40.0,
+        bodies: 2,
+        captures: 4,
+        cells: 10,
+    };
+    let assessment = assess_cross_body(input);
+    assert_eq!(assessment.report.outcome, AssessmentOutcome::Pass);
+    assert!(assessment.cohort.is_some());
+    assert_eq!(
+        assessment
+            .report
+            .metrics
+            .get(looklab_schema::MetricKey::TransferDiscrepancyP95De),
+        Some(30.0),
+    );
 }
 
 #[test]

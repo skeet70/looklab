@@ -751,6 +751,12 @@ closed_enum!(
         CrossBodyDescriptiveP95De => "cross_body_descriptive_p95_de",
         CrossBodyCommonSupportedProbes => "cross_body_common_supported_probes",
         CrossBodyComparedProbes => "cross_body_compared_probes",
+        TransferDiscrepancyMedianDe => "transfer_discrepancy_median_de",
+        TransferDiscrepancyP95De => "transfer_discrepancy_p95_de",
+        TransferDiscrepancyUpperP95De => "transfer_discrepancy_upper_p95_de",
+        TransferDiscrepancyBodies => "transfer_discrepancy_bodies",
+        TransferDiscrepancyCaptures => "transfer_discrepancy_captures",
+        TransferDiscrepancyCells => "transfer_discrepancy_cells",
         RecoveryRate => "recovery_rate",
     }
 );

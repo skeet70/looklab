@@ -743,6 +743,7 @@ fn composition_release(
         approximation_p95: None,
         target: ReleaseTarget::LutComposition,
         held_out_refit: HeldOutRefit::Unflagged,
+        holdout_measurements: None,
         gauge_designation: None,
         provenance,
         created_at: now,

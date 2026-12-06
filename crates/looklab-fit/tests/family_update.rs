@@ -85,10 +85,16 @@ fn render(tag: &mut HierImage, look: &Look, delta: Delta6, xi: f64, wb: [f64; 2]
 }
 
 fn pin_fixture() -> (HierInput, CalibrationPin, ControlResponseModel) {
+    pin_fixture_with_images(4)
+}
+
+fn pin_fixture_with_images(
+    images_per_body: usize,
+) -> (HierInput, CalibrationPin, ControlResponseModel) {
     let mut input = multi_body(&MultiBodyConfig {
         seed: 0x5ca1_3c2a,
         bodies: 3,
-        images_per_body: 4,
+        images_per_body,
         samples_per_image: 40,
         look_families: 1,
         firmware: 2,
@@ -157,7 +163,9 @@ fn pin_fixture() -> (HierInput, CalibrationPin, ControlResponseModel) {
         ];
         for (index, tag) in realization.images.iter_mut().enumerate() {
             if index >= 2 {
-                tag.image.samples = raw[index % 2].clone();
+                if index < 4 {
+                    tag.image.samples = raw[index % 2].clone();
+                }
                 tag.image
                     .settings
                     .set(control.clone(), ControlValue::Step(3));
@@ -201,6 +209,74 @@ fn certified(attempt: NativeAttempt<FamilyNativeFit>) -> FamilyNativeFit {
             state.outer_iterations
         ),
     }
+}
+
+#[cfg(feature = "long-tests")]
+#[test]
+fn reserved_member_support_and_conditional_transfer_are_separate() {
+    use looklab_fit::HoldoutGroupId;
+    use looklab_fit::hierarchical::{ReservedRealization, TransferCalibration};
+    use looklab_fit::model_error::UnsupportedHoldout;
+
+    let (mut input, pin, _) = pin_fixture_with_images(8);
+    let mut options = options();
+    for (body_index, body) in input.bodies.iter_mut().enumerate() {
+        body.realizations.truncate(1);
+        let realization = &mut body.realizations[0];
+        let unit = HoldoutGroupId::new([body_index as u8 + 1; 32]);
+        let mut images = realization.images.split_off(4);
+        for tag in &mut images {
+            tag.image.holdout_group = Some(unit);
+        }
+        options.reserved_holdouts.push(ReservedRealization {
+            realization: realization.id.clone(),
+            units: std::collections::BTreeSet::from([unit]),
+            images,
+        });
+    }
+    let native = certified(fit_family_update(&input, &options, &pin).unwrap());
+    let family = &native.fit.families[0];
+    let cohort = family.holdout_measurements.cohort.as_ref().unwrap();
+    assert_eq!(cohort.bodies.len(), 2);
+    assert!(
+        cohort
+            .bodies
+            .iter()
+            .all(|body| body.captures == 4 && body.supported_cells > 0)
+    );
+    assert!(cohort.field.evidence.iter().any(|&evidence| evidence));
+    let transfer = family.holdout_measurements.transfer.as_ref().unwrap();
+    assert_eq!(transfer.calibration, TransferCalibration::CohortPinned);
+    assert!(transfer.discrepancy.bodies.iter().all(|body| {
+        body.captures == 4
+            && body.supported_cells > 0
+            && body.unsupported != Some(UnsupportedHoldout::ConditionalRefitFailed)
+    }));
+    assert!(
+        transfer
+            .discrepancy
+            .field
+            .evidence
+            .iter()
+            .any(|&evidence| evidence)
+    );
+    let probe_set = looklab_model::probes::v1();
+    assert!(
+        family
+            .probes
+            .probes
+            .iter()
+            .zip(&probe_set.probes)
+            .any(|(probe, definition)| {
+                let input = looklab_model::LookInput::new(definition.xyz);
+                let transfer = &transfer.discrepancy.field;
+                cohort.field.evidence_at(&input, family.output_space)
+                    && transfer.evidence_at(&input, family.output_space)
+                    && probe.post_sigma_de * probe.post_sigma_de
+                        < transfer.radial(&input, family.output_space)
+            }),
+        "transfer variance was included in every shared measured probe"
+    );
 }
 
 fn response_effect(

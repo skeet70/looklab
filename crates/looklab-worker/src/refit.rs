@@ -134,6 +134,8 @@ pub struct ReleaseRecord {
     #[serde(default, skip_serializing_if = "HeldOutRefit::is_unflagged")]
     pub held_out_refit: HeldOutRefit,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_measurements: Option<looklab_fit::hierarchical::HoldoutMeasurements>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gauge_designation: Option<GaugeDesignationUse>,
     pub provenance: ProvenanceSummary,
     pub created_at: i64,

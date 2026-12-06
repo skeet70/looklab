@@ -947,29 +947,6 @@ pub(crate) async fn calibrate(
     let scores = apply_consistency_scores(db_pool, &mut pools).await?;
     admit_calibration_pools(&mut pools)?;
     let identity = crate::pool::HoldoutIdentity::load(&mut *db_pool.acquire().await?).await?;
-    if !experimental {
-        let (_, root) = crate::body::published_snapshot(db_pool, config).await?;
-        let mut conn = db_pool.acquire().await?;
-        for (plan, _) in scope.members.values() {
-            let count = native_group_count(
-                pools
-                    .iter()
-                    .filter(|(_, pool)| pool.look == plan.family)
-                    .map(|(_, pool)| pool),
-                &identity,
-            )?;
-            let names = body_display_names(&root, &plan.members);
-            note_missing_capture_groups(
-                &mut conn,
-                &plan.family_id,
-                &plan.members,
-                &names,
-                count,
-                now,
-            )
-            .await?;
-        }
-    }
     let partitions = pools
         .iter()
         .map(|(member, pool)| {
@@ -979,6 +956,30 @@ pub(crate) async fn calibrate(
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
+    if !experimental {
+        let (_, root) = crate::body::published_snapshot(db_pool, config).await?;
+        let mut conn = db_pool.acquire().await?;
+        for (plan, _) in scope.members.values() {
+            let inventory = native_holdout_inventory(
+                pools
+                    .iter()
+                    .filter(|(_, pool)| pool.look == plan.family)
+                    .map(|(_, pool)| pool),
+                &identity,
+                &partitions,
+            )?;
+            let names = body_display_names(&root, &plan.members);
+            note_missing_capture_groups(
+                &mut conn,
+                &plan.family_id,
+                &plan.members,
+                &names,
+                &inventory,
+                now,
+            )
+            .await?;
+        }
+    }
     let training = pools
         .iter()
         .map(|(member, pool)| {
@@ -1188,6 +1189,7 @@ pub(crate) async fn calibrate(
             &fit_options,
             &partitions,
             BodyStateStage::Native,
+            EvidenceDependencyPartition::Training,
         )?);
         if experimental {
             dependencies.push(DependencyRef::required(
@@ -2211,12 +2213,31 @@ async fn fit_recipe(
         .collect::<Vec<_>>();
     let fit_options = fit_options(config);
     let roots = roots::load_family(&native, &scores)?;
-    let contributors = weights::family_contributor_index(&training, &scores);
-    stored.pin.log_sigma = local_sigma(&stored.sigma, &contributors);
+    let mut contributors = weights::family_contributor_index(&native, &scores);
     let trust = TrustParams {
         support_sigma_exit: fit_options.support_sigma_exit,
         ..TrustParams::default()
     };
+    let reserved = reserved_holdouts(
+        &native_pools,
+        &partitions,
+        &identity,
+        &modes,
+        &trust,
+        &roots.weights,
+        &scores,
+        &mut contributors,
+    )?;
+    let mut all_contributors: Vec<_> = weights::family_contributor_index(&training, &scores)
+        .into_iter()
+        .collect();
+    all_contributors.sort_by_key(|(_, index)| *index);
+    for (contributor, _) in all_contributors {
+        let index = u32::try_from(contributors.len())
+            .map_err(|_| WorkerError::Data("too many contributors".into()))?;
+        contributors.entry(contributor).or_insert(index);
+    }
+    stored.pin.log_sigma = local_sigma(&stored.sigma, &contributors);
     let weighted = weights::weigh_family(&training, &trust, &roots.weights, &scores)?;
     let targets = pools
         .iter()
@@ -2238,6 +2259,7 @@ async fn fit_recipe(
         previous_support: serde_json::from_str(&support)?,
     };
     let mut options = hier_options(config, &Lineage::default(), &bodies, None, BodyPin::Free);
+    options.reserved_holdouts = reserved;
     let input = HierInput {
         families: vec![family],
         bodies,
@@ -2394,6 +2416,7 @@ async fn fit_recipe(
         &fit_options,
         &partitions,
         BodyStateStage::Native,
+        EvidenceDependencyPartition::Training,
     )?;
     dependencies.extend(crate::pool::stage_dependencies(
         [recipe_pool],

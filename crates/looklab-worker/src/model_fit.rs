@@ -13,8 +13,9 @@ use looklab_fit::hierarchical::{
     BodyData, BodyParameters, BodyPin, BodyResume, BodyWarmStart, CheckpointProgress, FamilyData,
     FamilyFirmwareId, FamilyMode, FamilyParameters, FirmwareId, GaugeScope, HierImage, HierInput,
     HierOptions, HierState, NativeAttempt, NativeEndpoint, NativeEndpointFamilyClip,
-    NativeEndpointResidualMask, RealizationData, RealizationWarmStart, certify_native_endpoint,
-    fit_family_update, fit_hierarchical, fit_realizations, native_stage_digest,
+    NativeEndpointResidualMask, RealizationData, RealizationWarmStart, ReservedRealization,
+    certify_native_endpoint, fit_family_update, fit_hierarchical, fit_realizations,
+    native_stage_digest,
 };
 use looklab_fit::{
     ContributorId, ExposureGauge, ExposureModeId, FitOptions, ImageIntent, ImageNuisances,
@@ -633,19 +634,40 @@ pub async fn enqueue_pending(
     Ok(Some(id))
 }
 
-fn native_group_count<'a>(
+struct NativeHoldoutInventory {
+    units: usize,
+    reserved_captures: BTreeMap<UploadBodyId, usize>,
+}
+
+fn native_holdout_inventory<'a>(
     pools: impl IntoIterator<Item = &'a LookPool>,
     identity: &crate::pool::HoldoutIdentity,
-) -> Result<usize> {
+    partitions: &BTreeMap<(UploadBodyId, BodyRealizationId), Partition>,
+) -> Result<NativeHoldoutInventory> {
     let mut units = BTreeSet::new();
+    let mut captures: BTreeMap<UploadBodyId, BTreeSet<looklab_fit::CaptureId>> = BTreeMap::new();
     for pool in pools {
+        let partition = &partitions[&(pool.body.clone(), pool.realization.clone())];
         for image in &pool.images {
             if image.role == EvidenceRole::Native && image.is_eligible() {
-                units.insert(identity.unit(image)?);
+                let unit = identity.unit(image)?;
+                if unit.is_reserved() && partition.assessment.contains(&evidence_group(image)?) {
+                    captures
+                        .entry(pool.body.clone())
+                        .or_default()
+                        .insert(image.capture_id());
+                }
+                units.insert(unit);
             }
         }
     }
-    Ok(units.len())
+    Ok(NativeHoldoutInventory {
+        units: units.len(),
+        reserved_captures: captures
+            .into_iter()
+            .map(|(body, captures)| (body, captures.len()))
+            .collect(),
+    })
 }
 
 async fn ack_subject_generation(
@@ -680,9 +702,10 @@ async fn note_missing_capture_groups(
     family: &LookId,
     members: &[ScopeMember],
     names: &BTreeMap<UploadBodyId, String>,
-    count: usize,
+    inventory: &NativeHoldoutInventory,
     now: i64,
 ) -> Result<()> {
+    let count = inventory.units;
     let observed = Some(u32::try_from(count).unwrap_or(u32::MAX));
     let name_of = |body: &UploadBodyId| {
         names
@@ -696,14 +719,14 @@ async fn note_missing_capture_groups(
         };
         let subject = subject_model.key();
         model_store::register_subject(conn, &subject_model, now).await?;
-        if count < 2 {
-            let needed = if count == 0 {
-                "An independent capture from a different scene is needed"
-            } else {
-                "More independent evidence is needed"
-            };
+        let reserved = inventory
+            .reserved_captures
+            .get(&member.body)
+            .copied()
+            .unwrap_or(0);
+        if reserved < 2 {
             let detail = format!(
-                "{}: {count} independent holdout unit(s) exist. {needed} to check the look against photos it was not fitted to. Photos from the same contributor, camera body and capture month count as one unit.",
+                "{}: {count} independent holdout unit(s) exist; {reserved} independent reserved capture(s) are available on this body. At least two reserved captures in a colour/exposure cell are needed for support. Photos from the same contributor, camera body and capture month count as one holdout unit.",
                 name_of(&member.body),
             );
             model_store::record_active_evidence_request(
@@ -732,7 +755,13 @@ async fn note_missing_capture_groups(
     };
     let family_subject = family_model.key();
     model_store::register_subject(conn, &family_model, now).await?;
-    if count < 2 {
+    let reserved = inventory
+        .reserved_captures
+        .values()
+        .copied()
+        .max()
+        .unwrap_or(0);
+    if reserved < 2 {
         let bodies: Vec<String> = members
             .iter()
             .map(|member| name_of(&member.body))
@@ -744,18 +773,8 @@ async fn note_missing_capture_groups(
         } else {
             bodies.join(", ")
         };
-        let captures = if count == 1 {
-            "1 independent holdout unit exists".to_owned()
-        } else {
-            format!("{count} independent holdout units exist")
-        };
-        let needed = if count == 0 {
-            "An independent capture from a different scene is needed"
-        } else {
-            "More independent evidence is needed"
-        };
         let detail = format!(
-            "{bodies}: {captures}. {needed} to check the look against photos it was not fitted to. Photos from the same contributor, camera body and capture month count as one unit."
+            "{bodies}: {count} independent holdout unit(s) exist; at most {reserved} independent reserved capture(s) are available on any one body. At least two reserved captures in a colour/exposure cell are needed for support. Photos from the same contributor, camera body and capture month count as one holdout unit."
         );
         model_store::record_active_evidence_request(
             conn,
@@ -1544,7 +1563,20 @@ async fn fit_pinned_family(
 
     admit_calibration_pools(&mut member_pools)?;
     let identity = crate::pool::HoldoutIdentity::load(&mut *db_pool.acquire().await?).await?;
-    let capture_groups = native_group_count(member_pools.iter().map(|(_, pool)| pool), &identity)?;
+    let partitions = member_pools
+        .iter()
+        .map(|(member, pool)| {
+            Ok((
+                (member.body.clone(), member.realization.clone()),
+                scoped_work::reserved_partition(pool, &identity)?,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let inventory = native_holdout_inventory(
+        member_pools.iter().map(|(_, pool)| pool),
+        &identity,
+        &partitions,
+    )?;
     {
         let mut conn = db_pool.acquire().await?;
         let names = body_display_names(snapshot_root, &plan.members);
@@ -1553,12 +1585,12 @@ async fn fit_pinned_family(
             &plan.family_id,
             &plan.members,
             &names,
-            capture_groups,
+            &inventory,
             now_unix(),
         )
         .await?;
     }
-    if capture_groups == 0 {
+    if inventory.units == 0 {
         ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
         return Ok((
             plan.members
@@ -1578,14 +1610,15 @@ async fn fit_pinned_family(
     let mut observed_evidence = crate::pool::EvidenceObservation::merge(
         member_pools.iter().map(|(_, pool)| &pool.observation),
     )?;
-    let mut training_pools: Vec<LookPool> = Vec::new();
-    let mut partitions: BTreeMap<(UploadBodyId, BodyRealizationId), Partition> = BTreeMap::new();
-    for (member, pool) in &member_pools {
-        let partition = scoped_work::reserved_partition(pool, &identity)?;
-        training_pools.push(training_pool(pool, &partition)?);
-        partitions.insert((member.body.clone(), member.realization.clone()), partition);
-    }
-    let training_units = native_group_count(&training_pools, &identity)?;
+    let training_pools = member_pools
+        .iter()
+        .map(|(member, pool)| {
+            training_pool(
+                pool,
+                &partitions[&(member.body.clone(), member.realization.clone())],
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     let prepared_modes = scoped_work::align_modes(
         body_modes_for_pools(&training_pools)?,
         &stored_calibration.modes,
@@ -1597,8 +1630,19 @@ async fn fit_pinned_family(
     let roots = roots::load_family(&training_pools, &scores)?;
     let weighted = weights::weigh_family(&training_pools, &params, &roots.weights, &scores)?;
     let contributors = weights::family_contributor_index(&training_pools, &scores);
+    let mut holdout_contributors = contributors.clone();
+    let reserved_holdouts = reserved_holdouts(
+        &member_pools,
+        &partitions,
+        &identity,
+        &prepared_modes,
+        &params,
+        &roots.weights,
+        &scores,
+        &mut holdout_contributors,
+    )?;
     stored_calibration.pin.log_sigma =
-        scoped_work::local_sigma(&stored_calibration.sigma, &contributors);
+        scoped_work::local_sigma(&stored_calibration.sigma, &holdout_contributors);
     let options = fit_options(config);
     let weighting = weighting_dependencies(plan, &member_pools);
     let prefit_native = prefit_body_dependencies(
@@ -1618,6 +1662,7 @@ async fn fit_pinned_family(
         &options,
         &partitions,
         BodyStateStage::Native,
+        EvidenceDependencyPartition::TrainingAndReserved,
     )?;
     target_deps.push(model_store::calibration_dependency(calibration));
     let mut split_deps = {
@@ -1772,6 +1817,7 @@ async fn fit_pinned_family(
         resume,
         BodyPin::Free,
     );
+    hier_options.reserved_holdouts = reserved_holdouts;
     let mut input = HierInput {
         families: vec![family_data],
         bodies: bodies_data,
@@ -1896,7 +1942,7 @@ async fn fit_pinned_family(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut fit = evaluated.fit;
+    let fit = evaluated.fit;
     let now = now_unix();
     log_fit_result(&fit.diagnostics, fit.numerically_publishable());
     if !fit.numerically_publishable() {
@@ -1922,15 +1968,6 @@ async fn fit_pinned_family(
         scoped_work::clear_family_blocker(&mut conn, &plan.family_id).await?;
     }
 
-    if training_units < 2
-        && let Some(family) = fit
-            .families
-            .iter_mut()
-            .find(|family| family.target.family == plan.family_id)
-    {
-        clear_family_support(family);
-        family.held_out = looklab_fit::HeldOutEvidence::Unavailable;
-    }
     let family = fit
         .family_of(&plan.family_id)
         .ok_or_else(|| WorkerError::Data("the hierarchical fit produced no family".to_owned()))?;
@@ -2171,6 +2208,7 @@ async fn fit_pinned_family(
         approximation_p95: None,
         target: ReleaseTarget::Fitted,
         held_out_refit: HeldOutRefit::of(family.held_out),
+        holdout_measurements: Some(family.holdout_measurements.clone()),
         gauge_designation: gauge_use,
         provenance: summary.clone(),
         created_at: now,
@@ -3362,7 +3400,7 @@ fn eligible_native_only(pool: &LookPool) -> LookPool {
     native
 }
 
-/// The standalone family fit identity over a plan's training pools.
+/// The standalone family fit identity over a plan's native training and reserved evidence.
 fn standalone_family_fingerprint(
     plan: &FamilyPlan,
     member_pools: &[(ScopeMember, LookPool)],
@@ -3390,7 +3428,7 @@ fn standalone_family_fingerprint(
         sweep_budget: 0.0,
         ..*options
     };
-    subject_fingerprint(
+    let training = subject_fingerprint(
         &subject,
         &native_pools,
         roots,
@@ -3399,7 +3437,25 @@ fn standalone_family_fingerprint(
         &native_partitions,
         &qualification,
         scores,
-    )
+    )?;
+    let mut hash = Sha256::new();
+    hash.update(training.as_bytes());
+    for (member, pool) in member_pools {
+        let partition = &native_partitions[&(member.body.clone(), member.realization.clone())];
+        for image in &pool.images {
+            if image.role == EvidenceRole::Native
+                && image.is_eligible()
+                && partition.assessment.contains(&evidence_group(image)?)
+            {
+                let unit = identity.unit(image)?;
+                if unit.is_reserved() {
+                    hash_fit_image_identity(&mut hash, pool, image, scores)?;
+                    hash.update(unit.key());
+                }
+            }
+        }
+    }
+    Ok(db::hex(&hash.finalize()))
 }
 
 fn with_recipe_evidence(
@@ -3930,6 +3986,7 @@ async fn fit_pinned(
         &options,
         &partitions,
         BodyStateStage::Native,
+        EvidenceDependencyPartition::Training,
     )?;
     target_deps.push(model_store::calibration_dependency(calibration));
     let projection_pool = native_only(&pool);
@@ -4243,6 +4300,87 @@ fn training_pool(pool: &LookPool, partition: &Partition) -> Result<LookPool> {
         data: pool.data.clone(),
         observation: pool.observation.clone(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserved_holdouts(
+    members: &[(ScopeMember, LookPool)],
+    partitions: &BTreeMap<(UploadBodyId, BodyRealizationId), Partition>,
+    identity: &crate::pool::HoldoutIdentity,
+    modes: &BTreeMap<UploadBodyId, BodyModes>,
+    params: &TrustParams,
+    roots: &crate::roots::RootWeights,
+    scores: &ConsistencyScores,
+    contributors: &mut std::collections::HashMap<looklab_trust::EffectiveContributorId, u32>,
+) -> Result<Vec<ReservedRealization>> {
+    let mut pools = Vec::with_capacity(members.len());
+    for (member, pool) in members {
+        let partition = &partitions[&(member.body.clone(), member.realization.clone())];
+        let mut reserved = pool.clone();
+        reserved.images.clear();
+        for image in &pool.images {
+            if image.role == EvidenceRole::Native
+                && image.is_eligible()
+                && partition.assessment.contains(&evidence_group(image)?)
+                && identity.unit(image)?.is_reserved()
+            {
+                reserved.images.push(image.clone());
+            }
+        }
+        pools.push(reserved);
+    }
+    let held_contributors: BTreeSet<_> = weights::family_contributor_index(&pools, scores)
+        .into_keys()
+        .collect();
+    for contributor in held_contributors {
+        let id = u32::try_from(contributors.len())
+            .map_err(|_| WorkerError::Data("too many holdout contributors".into()))?;
+        contributors.entry(contributor).or_insert(id);
+    }
+    let weighted = weights::weigh_family(&pools, params, roots, scores)?;
+    let mut result = Vec::new();
+    for ((member, _), pool) in members.iter().zip(&pools) {
+        let epoch = realization_epoch(&pool.resources.schema, &member.realization)?;
+        let Some(body_modes) = modes.get(&member.body) else {
+            continue;
+        };
+        let units = pool
+            .images
+            .iter()
+            .map(|image| {
+                Ok(looklab_fit::HoldoutGroupId::new(
+                    identity.unit(image)?.key(),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let mut images = Vec::new();
+        for (index, _) in weighted.body_entries_native(pool) {
+            let image = &pool.images[index];
+            let Some((exposure, wb_mode)) = fit_calibration_modes(epoch, image, body_modes) else {
+                continue;
+            };
+            let mut fit = weights::stage_fit_image(pool, &weighted, contributors, index);
+            fit.exposure_mode = exposure;
+            fit.holdout_group = Some(looklab_fit::HoldoutGroupId::new(
+                identity.unit(image)?.key(),
+            ));
+            images.push(HierImage {
+                image: fit,
+                firmware: FirmwareId::new(
+                    member.body.clone(),
+                    ControlEpochId::new(member.realization.epoch.get()),
+                    &image.contribution.firmware,
+                )?,
+                wb_mode,
+            });
+        }
+        result.push(ReservedRealization {
+            realization: member.realization.clone(),
+            units,
+            images,
+        });
+    }
+    Ok(result)
 }
 
 fn membership(pool: &LookPool, partition: &Partition) -> Result<EvidenceMembership> {
@@ -6967,6 +7105,12 @@ fn weighting_dependencies(
     dependencies
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvidenceDependencyPartition {
+    Training,
+    TrainingAndReserved,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn target_dependencies(
     _config: &WorkerConfig,
@@ -6977,6 +7121,7 @@ fn target_dependencies(
     options: &FitOptions,
     partitions: &BTreeMap<(UploadBodyId, BodyRealizationId), Partition>,
     stage: BodyStateStage,
+    selection: EvidenceDependencyPartition,
 ) -> Result<Vec<DependencyRef>> {
     let mut dependencies = source_identity::sources().dependencies();
     for (member, pool) in members {
@@ -7008,7 +7153,11 @@ fn target_dependencies(
             let group = evidence_group(image)?;
             if partitions
                 .get(&(member.body.clone(), member.realization.clone()))
-                .is_some_and(|partition| !partition.training_groups.contains(&group))
+                .is_some_and(|partition| {
+                    !partition.training_groups.contains(&group)
+                        && !(selection == EvidenceDependencyPartition::TrainingAndReserved
+                            && partition.assessment.contains(&group))
+                })
             {
                 continue;
             }
@@ -7406,17 +7555,6 @@ fn published_support(look: &Look, probes: &ProbeUncertainty) -> Vec<f64> {
             }
         })
         .collect()
-}
-
-fn clear_family_support(family: &mut looklab_fit::hierarchical::FamilyParameters) {
-    for probe in &mut family.probes.probes {
-        probe.supported = false;
-        probe.supported_sigma = false;
-        probe.supported_density = false;
-        probe.supported_clusters = false;
-        probe.supported_bias = false;
-        probe.supported_evidence = false;
-    }
 }
 
 fn stored_probes(look: &Look, probes: &ProbeUncertainty) -> Vec<StoredProbe> {
@@ -9329,6 +9467,7 @@ camera_to_xyz:
             approximation_p95: None,
             target: ReleaseTarget::Fitted,
             held_out_refit: HeldOutRefit::Unflagged,
+            holdout_measurements: None,
             gauge_designation: None,
             provenance: ProvenanceSummary::default(),
             created_at: 0,
@@ -11094,6 +11233,7 @@ camera_to_xyz:
             approximation_p95: None,
             target: ReleaseTarget::Fitted,
             held_out_refit: HeldOutRefit::Unflagged,
+            holdout_measurements: None,
             gauge_designation: None,
             provenance: ProvenanceSummary::default(),
             created_at: 0,
@@ -11648,6 +11788,7 @@ camera_to_xyz:
             approximation_p95: None,
             target: ReleaseTarget::Fitted,
             held_out_refit: HeldOutRefit::Unflagged,
+            holdout_measurements: None,
             gauge_designation: None,
             provenance: ProvenanceSummary::default(),
             created_at: 0,
@@ -12325,9 +12466,15 @@ camera_to_xyz:
 
         let training_id = training.image.id;
         pool.images.push(training);
-        assert_eq!(native_group_count([&pool], &identity).unwrap(), 2);
-        let partition = scoped_work::reserved_partition(&pool, &identity).unwrap();
-        let selected = training_pool(&pool, &partition).unwrap();
+        let partitions = BTreeMap::from([(
+            (pool.body.clone(), pool.realization.clone()),
+            scoped_work::reserved_partition(&pool, &identity).unwrap(),
+        )]);
+        let inventory = native_holdout_inventory([&pool], &identity, &partitions).unwrap();
+        assert_eq!(inventory.units, 2);
+        assert_eq!(inventory.reserved_captures[&pool.body], 3);
+        let partition = &partitions[&(pool.body.clone(), pool.realization.clone())];
+        let selected = training_pool(&pool, partition).unwrap();
         assert_eq!(
             selected
                 .images
@@ -12336,7 +12483,7 @@ camera_to_xyz:
                 .collect::<Vec<_>>(),
             [training_id]
         );
-        let evidence = membership(&pool, &partition).unwrap();
+        let evidence = membership(&pool, partition).unwrap();
         assert_eq!(
             evidence
                 .blobs
@@ -12344,6 +12491,41 @@ camera_to_xyz:
                 .filter(|row| row.role == StoredEvidenceRole::Assessment)
                 .count(),
             3
+        );
+        let member = ScopeMember {
+            body: fixture.body.clone(),
+            realization: fixture.realization.clone(),
+            scope: EvidenceScope::Experimental,
+            admission: None,
+        };
+        let plan = FamilyPlan {
+            family: fixture.family.clone(),
+            family_id: fixture.family_id.clone(),
+            head: None,
+            kind: PlanKind::Seed,
+            members: vec![member.clone()],
+            nonmembers: Vec::new(),
+            missing: Vec::new(),
+            cohort_report: None,
+        };
+        let fingerprint = |pool: &LookPool| {
+            standalone_family_fingerprint(
+                &plan,
+                &[(member.clone(), pool.clone())],
+                std::slice::from_ref(&selected),
+                &RootData::default(),
+                &ConsistencyScores::default(),
+                &FitOptions::default(),
+                &identity,
+            )
+            .unwrap()
+        };
+        let original = fingerprint(&pool);
+        pool.images[0].image.samples_hash[0] ^= 1;
+        assert_ne!(
+            fingerprint(&pool),
+            original,
+            "reserved evidence must invalidate the family publication cache"
         );
     }
 
@@ -13658,6 +13840,7 @@ epochs:
                 approximation_p95: None,
                 target: ReleaseTarget::Fitted,
                 held_out_refit: HeldOutRefit::Unflagged,
+                holdout_measurements: None,
                 gauge_designation: None,
                 provenance: ProvenanceSummary::default(),
                 created_at: 0,

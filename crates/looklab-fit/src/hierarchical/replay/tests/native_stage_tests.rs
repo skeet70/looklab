@@ -176,6 +176,26 @@ fn recipe_only_control_response_does_not_change_native_identity() {
 }
 
 #[test]
+fn native_identity_binds_reserved_capture_evidence() {
+    let input = recipe_fixture(false);
+    let mut options = options();
+    let realization = &input.bodies[0].realizations[0];
+    let no_reserved = native_stage_digest(&input, &options);
+    options
+        .reserved_holdouts
+        .push(crate::hierarchical::ReservedRealization {
+            realization: realization.id.clone(),
+            units: Default::default(),
+            images: vec![realization.images[0].clone()],
+        });
+    let reserved = native_stage_digest(&input, &options);
+    assert_ne!(no_reserved, reserved);
+    options.reserved_holdouts[0].images[0].image.holdout_group =
+        Some(crate::HoldoutGroupId::new([1; 32]));
+    assert_ne!(native_stage_digest(&input, &options), reserved);
+}
+
+#[test]
 fn native_stage_digest_covers_solver_inputs() {
     let input = recipe_fixture(false);
     let options = options();

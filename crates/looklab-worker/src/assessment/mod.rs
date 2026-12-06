@@ -16,7 +16,7 @@ pub use native::{
     NativeAssessmentInput, NativeObservation, NativeProbeSupport, assess_native, support_from_fit,
 };
 pub use pooling::{
-    CrossBodyAssessmentInput, CrossBodyEvidence, GaugeBindingId, ProbePrediction,
+    CrossBodyAssessmentInput, CrossBodyEvidence, GaugeBindingId, ProbePrediction, TransferSummary,
     assess_cross_body, predictions_from_fit,
 };
 
