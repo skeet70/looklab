@@ -386,7 +386,8 @@ pub(crate) fn projected_inverse(
     let diagonal: Vec<_> = (0..n).map(|i| h[i * n + i]).collect();
     let factored = factor_in_place(&mut h, n);
     let tolerance = 64.0 * f64::EPSILON * n.max(1) as f64;
-    let full_rank = factored && (0..n).all(|i| h[i * n + i].powi(2) > tolerance * diagonal[i]);
+    let full_rank =
+        factored && (0..n).all(|i| h[i * n + i] * h[i * n + i] > tolerance * diagonal[i]);
     let unknown = if full_rank {
         crate::fit::ExposureGauge::default()
     } else {

@@ -245,7 +245,8 @@ fn joint_sandwich_matches_replicate_spread() {
                     let (error, sigma) = seed[i];
                     let mut squared = 0.0;
                     for a in 0..channels {
-                        variance += (error[a] - mean[a]).powi(2) / (SEEDS - 1) as f64;
+                        let centered = error[a] - mean[a];
+                        variance += centered * centered / (SEEDS - 1) as f64;
                         squared += error[a] * error[a];
                     }
                     covered += usize::from(libm::sqrt(squared) <= 2.0 * sigma[metric]);

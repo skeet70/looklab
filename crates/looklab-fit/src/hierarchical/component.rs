@@ -3546,7 +3546,17 @@ mod tests {
             .expect("component moments");
         let family = &component.families[0];
         let block = &component.realizations[0];
-        let problem = &block.problem;
+        let images: Vec<_> = block
+            .tags
+            .iter()
+            .map(|tag| {
+                tag.image
+                    .with_weights(tag.image.stage_weights.body(FitStage::Native))
+            })
+            .collect();
+        let scalar_problem =
+            Problem::new_with(&images, None, &options.fit).expect("scalar problem");
+        let problem = &scalar_problem;
         let mut params =
             crate::layout::Params::initial(problem.layout.clone(), problem.contributors.len());
         for (position, &coordinate) in family.look_coords.iter().enumerate() {
