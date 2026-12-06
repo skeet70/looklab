@@ -986,7 +986,7 @@ fn confidence(
     let fraction = target.support_fraction();
     let target_uncertainty = target.target_uncertainty == AssessmentStatus::Assessed;
     let experimental = matches!(target.support, TargetSupport::Experimental(_));
-    let level = if experimental {
+    let level = if experimental || !target.calibration_covariance.is_complete() {
         ConfidenceLevel::Low
     } else if covered == planned
         && extrapolated == 0
@@ -1026,5 +1026,13 @@ fn confidence(
             ""
         }
     );
+    let reason = if target.calibration_covariance.is_complete() {
+        reason
+    } else {
+        format!(
+            "{reason}; target probe uncertainty: {}",
+            target.calibration_covariance.label()
+        )
+    };
     Confidence { level, reason }
 }

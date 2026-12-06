@@ -471,6 +471,7 @@ fn prepared_target<'a>(
     Ok(target
         .with_exposure_origin_sd(document.file.uncertainty.exposure_origin_sd)
         .with_exposure_origin_set(document.file.uncertainty.exposure_origin_set)
+        .with_probe_uncertainty(&document.file.uncertainty)
         .with_declared_points(declared_points)?)
 }
 

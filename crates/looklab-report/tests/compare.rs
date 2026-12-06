@@ -242,6 +242,43 @@ fn run(a: &dyn LookFunction, b: &dyn LookFunction, set: &ProbeSet) -> Comparison
 }
 
 #[test]
+fn comparisons_label_mixed_uncertainty_without_changing_descriptive_statistics() {
+    use looklab_model::file::ProbeUncertaintyMethod;
+
+    struct Stamped(ProbeUncertaintyMethod);
+
+    impl LookFunction for Stamped {
+        fn predict(&self, _xyz: Xyz) -> Ucs {
+            Ucs::new(50.0, 0.0, 0.0)
+        }
+
+        fn covariance(&self, _probe: &Probe) -> Option<Covariance3> {
+            Some(Covariance3::diagonal([0.2; 3]))
+        }
+
+        fn probe_uncertainty_method(&self) -> Option<ProbeUncertaintyMethod> {
+            Some(self.0)
+        }
+    }
+
+    let old = Stamped(ProbeUncertaintyMethod::ConditionalRidge);
+    let new = Stamped(ProbeUncertaintyMethod::Joint);
+    let probes = looklab_model::probes::v1();
+    let mixed = run(&old, &new, &probes);
+    let same = run(&old, &old, &probes);
+    assert_eq!(
+        mixed.probe_uncertainty_methods,
+        [
+            Some(ProbeUncertaintyMethod::ConditionalRidge),
+            Some(ProbeUncertaintyMethod::Joint),
+        ]
+    );
+    assert!(mixed.mixed_uncertainty_methods);
+    assert!(!same.mixed_uncertainty_methods);
+    assert_eq!(mixed.delta_e, same.delta_e);
+}
+
+#[test]
 fn an_origin_shift_is_within_the_combined_tone_uncertainty() {
     struct GaugedLook {
         look: Look,

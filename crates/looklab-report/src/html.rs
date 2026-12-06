@@ -312,6 +312,18 @@ pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> St
         "<p>{}</p>\n",
         crate::compare::exposure_reference_label(diagnostics.exposure_origin_sd)
     ));
+    if let Some(method) = diagnostics.probe_uncertainty_method {
+        body.push_str(&format!(
+            "<p>Probe uncertainty method: {}</p>\n",
+            method.label()
+        ));
+    }
+    if let Some(state) = diagnostics
+        .calibration_covariance
+        .filter(|state| !state.is_complete())
+    {
+        body.push_str(&format!("<p>{}</p>\n", state.label()));
+    }
     body.push_str(&tone_section(&diagnostics.tone));
     body.push_str(&tint_section(&diagnostics.tint));
     body.push_str(&grl_section(diagnostics.grl.as_ref()));
@@ -358,6 +370,31 @@ pub fn comparison_page(
     }
     if comparison.shared_exposure_origin {
         body.push_str("<p>The shared exposure reference cancels in tone differences.</p>\n");
+    }
+    for (name, method) in [&comparison.a, &comparison.b]
+        .into_iter()
+        .zip(comparison.probe_uncertainty_methods)
+    {
+        body.push_str(&format!(
+            "<p>{}: Probe uncertainty method: {}</p>\n",
+            escape(&name.to_string()),
+            method.map_or("Unknown", |method| method.label())
+        ));
+    }
+    if comparison.mixed_uncertainty_methods {
+        body.push_str("<p>Mixed uncertainty methods; the comparison is descriptive.</p>\n");
+    }
+    for (name, state) in [&comparison.a, &comparison.b]
+        .into_iter()
+        .zip(comparison.calibration_covariance)
+    {
+        if let Some(state) = state.filter(|state| !state.is_complete()) {
+            body.push_str(&format!(
+                "<p>{}: {}</p>\n",
+                escape(&name.to_string()),
+                state.label()
+            ));
+        }
     }
     body.push_str(&tone_comparison_section(&comparison.tone));
     body.push_str(&tint_comparison_section(&comparison.tint));

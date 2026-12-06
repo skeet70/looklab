@@ -52,6 +52,10 @@ impl ProbeSupport {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProbeEstimate {
     pub id: ProbeId,
+    #[serde(default)]
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    #[serde(default)]
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     /// Pre-clip `J'a'b'` the Look defines.
     pub pre_clip: [f64; 3],
     /// `σ_ΔE` of the pre-clip prediction.
@@ -75,13 +79,27 @@ pub struct ProbeEstimate {
 
 impl ProbeEstimate {
     pub fn supported(&self) -> bool {
-        self.support.supported()
+        self.calibration_covariance.is_complete() && self.support.supported()
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VersionProbes {
     pub probes: Vec<ProbeEstimate>,
+}
+
+impl VersionProbes {
+    pub fn uncertainty_method(&self) -> looklab_model::file::ProbeUncertaintyMethod {
+        self.probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.uncertainty_method)
+    }
+
+    pub fn calibration_covariance(&self) -> looklab_model::file::CalibrationCovarianceState {
+        self.probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.calibration_covariance)
+    }
 }
 
 /// An admitted root session's measured `J'a'b'` at one probe.
@@ -119,6 +137,17 @@ impl GatedUnion {
 
     pub fn contains(&self, probe: &ProbeId) -> bool {
         self.probes.contains(probe)
+    }
+
+    pub fn for_transition(&self, candidate: &VersionProbes, previous: &VersionProbes) -> Self {
+        if candidate.uncertainty_method() == previous.uncertainty_method()
+            && candidate.calibration_covariance().is_complete()
+            && previous.calibration_covariance().is_complete()
+        {
+            self.clone()
+        } else {
+            Self::default()
+        }
     }
 }
 
@@ -170,6 +199,21 @@ pub struct GatedProbe {
     pub bound: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum SigmaBoundSkip {
+    DifferentUncertaintyMethods {
+        probe: ProbeId,
+        candidate: looklab_model::file::ProbeUncertaintyMethod,
+        reference: looklab_model::file::ProbeUncertaintyMethod,
+    },
+    IncompleteCalibrationCovariance {
+        probe: ProbeId,
+        candidate: looklab_model::file::CalibrationCovarianceState,
+        reference: looklab_model::file::CalibrationCovarianceState,
+    },
+}
+
 /// Bounded-drift comparison of the candidate against one reference version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DriftGateReport {
@@ -182,6 +226,8 @@ pub struct DriftGateReport {
     pub allowed_over_bound: usize,
     pub over_ceiling: Vec<GatedProbe>,
     pub over_bound: Vec<GatedProbe>,
+    #[serde(default)]
+    pub sigma_bound_skips: Vec<SigmaBoundSkip>,
     pub pre_clip_over_ceiling: Vec<GatedProbe>,
     pub hue_over_ceiling: Vec<GatedProbe>,
     pub p95_ratio: f64,
@@ -340,11 +386,14 @@ pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
         GateReference::Anchor,
         input_valid,
     );
+    let sticky = input
+        .gated_since_anchor
+        .for_transition(&input.candidate, &input.previous);
     let drift_previous = drift_gate(
         params,
         &candidate,
         &previous,
-        &input.gated_since_anchor,
+        &sticky,
         GateReference::Previous,
         input_valid,
     );
@@ -352,17 +401,13 @@ pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
         params,
         &candidate,
         &anchor,
-        &input.gated_since_anchor,
+        &sticky,
         GateReference::Anchor,
         input_valid,
     );
 
-    let (coverage_changes, regressions) = support_changes(
-        params,
-        &candidate,
-        &[&previous, &anchor],
-        &input.gated_since_anchor,
-    );
+    let (coverage_changes, regressions) =
+        support_changes(params, &candidate, &[&previous, &anchor], &sticky);
     let supported_regressions: Vec<ProbeId> = regressions
         .iter()
         .map(|(probe, _, _)| probe.clone())
@@ -494,17 +539,25 @@ fn support_changes(
     let mut regressions: Vec<SupportRegression> = Vec::new();
     let threshold_scale = 1.0 + params.gate_support_margin;
     for (id, probe) in candidate {
-        if probe.supported() {
+        if probe.supported() || !probe.calibration_covariance.is_complete() {
             continue;
         }
         let sigma_reference = references
             .iter()
             .filter_map(|reference| reference.get(id))
             .filter(|estimate| estimate.supported())
+            .filter(|estimate| estimate.uncertainty_method == probe.uncertainty_method)
             .map(|estimate| estimate.sigma_post_clip)
             .max_by(f64::total_cmp);
         let Some(sigma_reference) = sigma_reference else {
-            if gated.contains(id) {
+            if gated.contains(id)
+                && references.iter().any(|reference| {
+                    reference.get(id).is_some_and(|estimate| {
+                        estimate.calibration_covariance.is_complete()
+                            && estimate.uncertainty_method == probe.uncertainty_method
+                    })
+                })
+            {
                 coverage_changes.insert(id.clone());
             }
             continue;
@@ -652,6 +705,7 @@ fn drift_gate(
     let mut carried = 0usize;
     let mut over_ceiling = Vec::new();
     let mut over_bound = Vec::new();
+    let mut sigma_bound_skips = Vec::new();
     let mut pre_clip_over_ceiling = Vec::new();
     let mut hue_over_ceiling = Vec::new();
     let mut ratios = Vec::new();
@@ -662,8 +716,25 @@ fn drift_gate(
         else {
             continue;
         };
+        let same_method = candidate_probe.uncertainty_method == reference_probe.uncertainty_method;
+        let complete = candidate_probe.calibration_covariance.is_complete()
+            && reference_probe.calibration_covariance.is_complete();
         let supported = candidate_probe.supported() || reference_probe.supported();
-        let bounded = supported || sticky.contains(probe_id);
+        let bounded = same_method && complete && (supported || sticky.contains(probe_id));
+        if !same_method {
+            sigma_bound_skips.push(SigmaBoundSkip::DifferentUncertaintyMethods {
+                probe: probe_id.clone(),
+                candidate: candidate_probe.uncertainty_method,
+                reference: reference_probe.uncertainty_method,
+            });
+        }
+        if !complete {
+            sigma_bound_skips.push(SigmaBoundSkip::IncompleteCalibrationCovariance {
+                probe: probe_id.clone(),
+                candidate: candidate_probe.calibration_covariance,
+                reference: reference_probe.calibration_covariance,
+            });
+        }
         if bounded {
             gated += 1;
             if !supported {
@@ -671,19 +742,6 @@ fn drift_gate(
             }
         }
         let shift = distance(&candidate_probe.post_clip, &reference_probe.post_clip);
-        let conditional_squared = candidate_probe.sigma_post_clip * candidate_probe.sigma_post_clip
-            + reference_probe.sigma_post_clip * reference_probe.sigma_post_clip;
-        let shared_origin = candidate_probe.exposure_origin_set.is_some()
-            && candidate_probe.exposure_origin_set == reference_probe.exposure_origin_set;
-        let sigma_squared = conditional_squared
-            + if shared_origin {
-                0.0
-            } else {
-                candidate_probe.origin_sigma_post_clip * candidate_probe.origin_sigma_post_clip
-                    + reference_probe.origin_sigma_post_clip
-                        * reference_probe.origin_sigma_post_clip
-            };
-        let bound = (params.gate_bound_scale * sigma_squared.sqrt()).clamp(floor, ceiling);
         if shift > ceiling {
             over_ceiling.push(GatedProbe {
                 probe: probe_id.clone(),
@@ -691,6 +749,20 @@ fn drift_gate(
                 bound: ceiling,
             });
         } else if bounded {
+            let conditional_squared = candidate_probe.sigma_post_clip
+                * candidate_probe.sigma_post_clip
+                + reference_probe.sigma_post_clip * reference_probe.sigma_post_clip;
+            let shared_origin = candidate_probe.exposure_origin_set.is_some()
+                && candidate_probe.exposure_origin_set == reference_probe.exposure_origin_set;
+            let sigma_squared = conditional_squared
+                + if shared_origin {
+                    0.0
+                } else {
+                    candidate_probe.origin_sigma_post_clip * candidate_probe.origin_sigma_post_clip
+                        + reference_probe.origin_sigma_post_clip
+                            * reference_probe.origin_sigma_post_clip
+                };
+            let bound = (params.gate_bound_scale * sigma_squared.sqrt()).clamp(floor, ceiling);
             ratios.push(shift / bound);
             if shift > bound {
                 over_bound.push(GatedProbe {
@@ -744,6 +816,7 @@ fn drift_gate(
         allowed_over_bound: allowed,
         over_ceiling,
         over_bound,
+        sigma_bound_skips,
         pre_clip_over_ceiling,
         hue_over_ceiling,
         p95_ratio,

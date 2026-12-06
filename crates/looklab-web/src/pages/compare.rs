@@ -996,6 +996,11 @@ fn ComparisonMeasurements(comparison: Arc<Comparison>) -> impl IntoView {
             <p>{measurement_summary}</p>
             <p>{format!("{}: {}", comparison.a, looklab_report::compare::exposure_reference_label(comparison.exposure_origin_sd[0]))}</p>
             <p>{format!("{}: {}", comparison.b, looklab_report::compare::exposure_reference_label(comparison.exposure_origin_sd[1]))}</p>
+            <p>{format!("{}: Probe uncertainty method: {}", comparison.a, comparison.probe_uncertainty_methods[0].map_or("Unknown", |method| method.label()))}</p>
+            <p>{format!("{}: Probe uncertainty method: {}", comparison.b, comparison.probe_uncertainty_methods[1].map_or("Unknown", |method| method.label()))}</p>
+            {comparison.mixed_uncertainty_methods.then(|| view! { <p>"Mixed uncertainty methods; the comparison is descriptive."</p> })}
+            {comparison.calibration_covariance[0].filter(|state| !state.is_complete()).map(|state| view! { <p>{format!("{}: {}", comparison.a, state.label())}</p> })}
+            {comparison.calibration_covariance[1].filter(|state| !state.is_complete()).map(|state| view! { <p>{format!("{}: {}", comparison.b, state.label())}</p> })}
             <div class="compare-measurements-table" hidden=!has_measurements><table class="data-table"><caption>"Difference measurements"</caption>
                 <thead><tr><th>"Metric"</th><th>"Median"</th><th>"p95"</th><th>"Max"</th><th>"Weighted mean"</th><th>"Samples"</th></tr></thead>
                 <tbody>{measurement_rows}</tbody>

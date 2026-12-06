@@ -227,6 +227,16 @@ fn build_document(
         density: Some(looklab_model::Density::new(density)?),
     };
     document = document.with_uncertainty(uncertainty)?;
+    document.file.uncertainty.probe_uncertainty_method = result
+        .probes
+        .probes
+        .first()
+        .map_or_else(Default::default, |probe| probe.uncertainty_method);
+    document.file.uncertainty.calibration_covariance = result
+        .probes
+        .probes
+        .first()
+        .map_or_else(Default::default, |probe| probe.calibration_covariance);
 
     let mut prep_versions: Vec<u32> = train
         .iter()

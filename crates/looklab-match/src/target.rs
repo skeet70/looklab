@@ -113,6 +113,8 @@ pub struct PreparedTarget<'a> {
     pub target_uncertainty: AssessmentStatus,
     pub exposure_origin_sd: Option<ExposureOriginSd>,
     pub exposure_origin_set: Option<looklab_model::file::ExposureOriginSetId>,
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
+    pub probe_uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     pub supported: Vec<usize>,
     pub sigma2: Vec<f64>,
     /// `probe.weight × emphasis × c_p`; zero for unsupported probes.
@@ -250,6 +252,8 @@ impl<'a> PreparedTarget<'a> {
             target_uncertainty,
             exposure_origin_sd: None,
             exposure_origin_set: None,
+            calibration_covariance: Default::default(),
+            probe_uncertainty_method: Default::default(),
             supported: selection.supported,
             sigma2,
             weight: selection.weight,
@@ -270,6 +274,15 @@ impl<'a> PreparedTarget<'a> {
         set: Option<looklab_model::file::ExposureOriginSetId>,
     ) -> Self {
         self.exposure_origin_set = set;
+        self
+    }
+
+    pub fn with_probe_uncertainty(
+        mut self,
+        uncertainty: &looklab_model::file::UncertaintyRecord,
+    ) -> Self {
+        self.calibration_covariance = uncertainty.calibration_covariance;
+        self.probe_uncertainty_method = uncertainty.probe_uncertainty_method;
         self
     }
 

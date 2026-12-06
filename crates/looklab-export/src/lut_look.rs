@@ -125,6 +125,12 @@ pub fn import_lut_look(
     } else {
         None
     };
+    let method = base.as_ref().map_or_else(Default::default, |base| {
+        base.file.uncertainty.probe_uncertainty_method
+    });
+    let calibration_covariance = base.as_ref().map_or_else(Default::default, |base| {
+        base.file.uncertainty.calibration_covariance
+    });
     let clip = ClipSettings {
         function: ClipFunction::TanhSoftV1,
         k: options.clip_k,
@@ -135,10 +141,12 @@ pub fn import_lut_look(
         Err(CompositionError::Unpinned) => None,
         Err(error) => return Err(error.into()),
     };
-    let document = match uncertainty {
+    let mut document = match uncertainty {
         Some(uncertainty) => document.with_uncertainty(uncertainty)?,
         None => document,
     };
+    document.file.uncertainty.probe_uncertainty_method = method;
+    document.file.uncertainty.calibration_covariance = calibration_covariance;
     let supported = document.uncertainty.support.as_ref().map_or(0, |mask| {
         mask.values.iter().filter(|value| **value > 0.5).count()
     });

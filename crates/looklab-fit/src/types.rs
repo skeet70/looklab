@@ -459,6 +459,10 @@ pub struct ImageFitStats {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeEstimate {
     pub id_hint: usize,
+    #[serde(default)]
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    #[serde(default)]
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     /// Pre-clip `J'a'b'` the Look defines.
     pub ucs: Ucs,
     /// Pre-clip covariance, UCS units squared.
@@ -499,6 +503,10 @@ pub struct ProbeEstimate {
 /// Previous published state, for support hysteresis (docs/02 §5).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PreviousSupport {
+    #[serde(default)]
+    pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    #[serde(default)]
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     pub sigma: Vec<bool>,
     pub bias: Vec<bool>,
 }
