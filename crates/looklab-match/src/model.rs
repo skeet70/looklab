@@ -38,6 +38,14 @@ pub struct MatchModel {
 }
 
 impl MatchModel {
+    pub(crate) fn objective_groups(&self) -> &[CovarianceGroup] {
+        if self.covariance.is_none() {
+            &[]
+        } else {
+            &self.groups
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         schema: &ControlSchema,

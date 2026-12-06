@@ -649,7 +649,7 @@ fn exact_objective(
     scratch: &mut crate::linear::RealizationScratch,
 ) -> Result<Option<f64>> {
     let settings = settings_at(plan, values);
-    if cache.model.groups.is_empty() {
+    if cache.model.objective_groups().is_empty() {
         let (gains, exposure) = cache.realize_into(plan, &settings, scratch)?;
         let mut total = 0.0_f64;
         for (slot, index) in subset.indices.iter().enumerate() {
@@ -892,7 +892,7 @@ fn exact_score(
     let mut objective = 0.0_f64;
     let mut deltas = Vec::with_capacity(subset.indices.len());
     let mut traces = Vec::with_capacity(subset.indices.len());
-    let use_scratch = cache.model.groups.is_empty();
+    let use_scratch = cache.model.objective_groups().is_empty();
     let realization = if use_scratch {
         None
     } else {
@@ -945,6 +945,18 @@ fn exact_score(
     }
     deltas.sort_by(f64::total_cmp);
     let rankable = traces.iter().all(Option::is_some);
+    if cache.model.covariance.is_none() && !cache.model.groups.is_empty() {
+        let realization = cache.realization(plan, settings)?;
+        for (trace, index) in traces.iter_mut().zip(&subset.indices) {
+            *trace = crate::covariance::trace_with(
+                &cache.model,
+                &realization,
+                settings,
+                cache.metric,
+                target.probes.probes[*index].xyz,
+            )?;
+        }
+    }
     Ok(ExactScore {
         objective,
         rankable,

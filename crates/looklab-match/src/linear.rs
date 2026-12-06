@@ -508,7 +508,7 @@ fn covariance_at(
     render_jacobian: Option<&looklab_color::Mat3>,
 ) -> Option<f64> {
     let mut trace = 0.0_f64;
-    for group in &model.groups {
+    for group in model.objective_groups() {
         if &group.key != key {
             continue;
         }
