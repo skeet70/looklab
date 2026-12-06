@@ -184,7 +184,14 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
     let mut max_bias = 0.0_f64;
     let probes = v1();
     let mut replicates = Vec::new();
+    let only_seed = std::env::var("LOOKLAB_REPLICATE_NOISE_SEED")
+        .ok()
+        .map(|value| value.parse::<u64>().expect("noise seed"));
+    assert!(only_seed.is_none_or(|seed| (51..51 + SEEDS as u64).contains(&seed)));
     for seed in 51..51 + SEEDS as u64 {
+        if only_seed.is_some_and(|selected| selected != seed) {
+            continue;
+        }
         let data = crate::synth::dataset_with_noise_seed(&config, seed);
         let (result, _) = run_inner(
             &data.images,
@@ -324,6 +331,13 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
         );
         max_bias = max_bias.max(bias.max_barrier_de);
         replicates.push(measured);
+    }
+    if only_seed.is_some() {
+        assert!(
+            max_bias <= 0.05,
+            "maximum canonical probe barrier shift {max_bias}"
+        );
+        return;
     }
     let required = EXPOSURES.map(|s| ProbeId::new(format!("gray-s{s:+.2}")));
     assert!(required.iter().all(|id| readings.contains_key(id)));
