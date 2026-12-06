@@ -257,14 +257,74 @@ impl EvalOutput {
 #[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Target {
     pub ucs: Ucs,
-    pub internal: [f64; 2],
+    internal: [f64; 2],
+    outer_weight: f64,
+    internal_scale: f64,
 }
 
 impl Target {
-    pub fn new(ucs: Ucs) -> Self {
+    pub fn new(ucs: Ucs, outer_weight: f64) -> Self {
+        static REFERENCE_J: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
+            ucs_to_jmh(
+                ucs_of_xyz(looklab_model::solve::reference_white().scale(0.18)),
+                UcsSpace::Ucs,
+            )
+            .j
+        });
+        let join = looklab_model::basis::NEUTRAL_JOIN_C;
+        let c2 = UcsSpace::Ucs.coefficients().c2;
+        let j = ucs_to_jmh(
+            Ucs::new(
+                ucs.j.clamp(0.0, reference_model().inverse_j_prime_limit()),
+                0.0,
+                0.0,
+            ),
+            UcsSpace::Ucs,
+        )
+        .j;
+        let scale = libm::log1p(libm::expm1(c2 * join) * (j / *REFERENCE_J).sqrt()) / (c2 * join);
         Self {
             ucs,
             internal: looklab_model::look::internal_chroma_from_ucs([ucs.a, ucs.b], ucs.j),
+            outer_weight,
+            internal_scale: scale,
+        }
+    }
+
+    fn barrier(
+        &self,
+        values: &LayerValues,
+        paths: looklab_model::ChromaPaths,
+    ) -> Result<PenaltyDerivatives, DomainViolation> {
+        domain_penalty::evaluate(
+            values,
+            &looklab_model::ChromaPaths {
+                blend: self.outer_weight,
+                ..paths
+            },
+        )
+    }
+
+    fn inner_units(&self, row: [f64; 3]) -> [f64; 3] {
+        [
+            row[0],
+            self.internal_scale * row[1],
+            self.internal_scale * row[2],
+        ]
+    }
+
+    fn inner_weight(&self, row: [f64; 3]) -> [f64; 3] {
+        scale(self.inner_units(row), 1.0 - self.outer_weight)
+    }
+
+    fn blend_residual(&self, outer: Option<[f64; 3]>, inner: Option<[f64; 3]>) -> [f64; 3] {
+        match (outer, inner) {
+            (Some(outer), Some(inner)) => {
+                add(scale(outer, self.outer_weight), self.inner_weight(inner))
+            }
+            (Some(outer), None) => outer,
+            (None, Some(inner)) => self.inner_units(inner),
+            (None, None) => unreachable!("at least one residual chart"),
         }
     }
 }
@@ -929,11 +989,11 @@ pub(crate) fn evaluate_sample(
         return EvalOutput::infeasible(violation);
     }
     let paths = look.chroma_paths(&input, &values);
-    let penalty = match domain_penalty::evaluate(&values, &paths) {
+    let w = target.outer_weight;
+    let penalty = match target.barrier(&values, paths) {
         Ok(penalty) => penalty,
         Err(violation) => return EvalOutput::infeasible(violation),
     };
-    let w = paths.blend;
     let near = 1.0 - w;
     let space = image.space;
 
@@ -1037,27 +1097,16 @@ pub(crate) fn evaluate_sample(
             chroma[1] - target.internal[1],
         ]
     });
-    let residual = match (r_ucs, r_int) {
-        (Some(_outer), Some(inner)) if w == 0.0 => inner,
-        (Some(outer), Some(inner)) => add(scale(outer, w), scale(inner, near)),
-        (Some(outer), None) => outer,
-        (None, Some(inner)) => inner,
-        (None, None) => [0.0; 3],
-    };
-    let delta_residual = match (r_ucs, r_int) {
-        (Some(outer), Some(inner)) => add(outer, scale(inner, -1.0)),
-        _ => [0.0; 3],
-    };
-    let prediction = match (ucs_post, internal_post) {
-        (Some(_outer), Some((_, inner))) if w == 0.0 => inner,
-        (Some(outer), Some((_, inner))) => Ucs::new(
-            w * outer.j + near * inner.j,
-            w * outer.a + near * inner.a,
-            w * outer.b + near * inner.b,
-        ),
-        (Some(outer), None) => outer,
-        (None, Some((_, inner))) => inner,
-        (None, None) => Ucs::new(0.0, 0.0, 0.0),
+    let residual = target.blend_residual(r_ucs, r_int);
+    let prediction = match joined_prediction(
+        paths,
+        space,
+        clip_k,
+        ucs_post,
+        internal_post.map(|(_, post)| post),
+    ) {
+        Ok(prediction) => prediction,
+        Err(violation) => return EvalOutput::infeasible(violation),
     };
 
     // At neutral the reference chroma is zero, so its derivatives are zero, but the
@@ -1156,7 +1205,7 @@ pub(crate) fn evaluate_sample(
         if let (Some(path), Some((_, _, post))) = (&int_path, &inner) {
             for (index, value) in post.iter().enumerate() {
                 for channel in 0..3 {
-                    prediction[channel][index] += near * value[channel];
+                    prediction[channel][index] += target.inner_weight(*value)[channel];
                 }
             }
             for (k, value) in gradient.iter_mut().enumerate() {
@@ -1166,7 +1215,7 @@ pub(crate) fn evaluate_sample(
                 } else {
                     path.post.mul_vec(column)
                 };
-                *value = add(*value, scale(contribution, near));
+                *value = add(*value, target.inner_weight(contribution));
             }
         }
         let tint_curvature = {
@@ -1246,29 +1295,6 @@ pub(crate) fn evaluate_sample(
             xyz,
         )
     });
-    let dw_dxyz = if input.blend.dw_dn == 0.0 {
-        [0.0; 3]
-    } else {
-        let (neutral, jacobian) =
-            looklab_model::look::neutral_chroma_jacobian(input.unit_xyz.scale(0.18));
-        let inv_y = 1.0 / input.y;
-        let d_unit = Mat3([
-            [inv_y, -xyz.x / (input.y * input.y), 0.0],
-            [0.0, 0.0, 0.0],
-            [0.0, -xyz.z / (input.y * input.y), inv_y],
-        ]);
-        let dn_a = row_mat(scale(jacobian[0], 0.18), &d_unit);
-        let dn_b = row_mat(scale(jacobian[1], 0.18), &d_unit);
-        let magnitude = neutral.magnitude();
-        let mut out = [0.0_f64; 3];
-        if magnitude > 0.0 {
-            for axis in 0..3 {
-                out[axis] = input.blend.dw_dn * (neutral.a * dn_a[axis] + neutral.b * dn_b[axis])
-                    / magnitude;
-            }
-        }
-        out
-    };
     let mut axis_x = [[0.0_f64; 3]; DOMAIN_AXES];
     axis_x[0] = scale([0.0, 1.0 / (input.y * core::f64::consts::LN_2), 0.0], dt_ds);
     // Both paths differentiate the same shared output lightness in row zero.
@@ -1283,7 +1309,6 @@ pub(crate) fn evaluate_sample(
         axis_x[4] = jacobian.0[1];
         axis_x[5] = jacobian.0[2];
     }
-    axis_x[6] = dw_dxyz;
     if w == 0.0 {
         axis_x[2] = [0.0; 3];
         axis_x[3] = [0.0; 3];
@@ -1392,7 +1417,7 @@ pub(crate) fn evaluate_sample(
             {
                 jac.push_record(
                     *column as usize,
-                    add(scale(*outer, w), scale(*inner, near)),
+                    add(scale(*outer, w), target.inner_weight(*inner)),
                     jac_ucs.axes[position],
                     jac_ucs.layers[position],
                     jac_ucs.layer_weights[position],
@@ -1420,7 +1445,7 @@ pub(crate) fn evaluate_sample(
             {
                 jac.push_record(
                     *column as usize,
-                    *derivative,
+                    target.inner_units(*derivative),
                     jac_int.axes[position],
                     jac_int.layers[position],
                     jac_int.layer_weights[position],
@@ -1452,10 +1477,12 @@ pub(crate) fn evaluate_sample(
     let ds_column = match (&ucs_path, &int_path) {
         (Some(outer), Some(inner)) => add(
             scale(outer.post.mul_vec(d_out_ds_ucs), w),
-            scale(inner.post.mul_vec(d_out_ds_int.unwrap_or([0.0; 3])), near),
+            target.inner_weight(inner.post.mul_vec(d_out_ds_int.unwrap_or([0.0; 3]))),
         ),
         (Some(outer), None) => outer.post.mul_vec(d_out_ds_ucs),
-        (None, Some(inner)) => inner.post.mul_vec(d_out_ds_int.unwrap_or([0.0; 3])),
+        (None, Some(inner)) => {
+            target.inner_units(inner.post.mul_vec(d_out_ds_int.unwrap_or([0.0; 3])))
+        }
         (None, None) => [0.0; 3],
     };
 
@@ -1471,20 +1498,6 @@ pub(crate) fn evaluate_sample(
         jac.push_axis(index, ds_column, axis_for(exposure_xyz));
     }
 
-    if w > 0.0 && near > 0.0 {
-        for term in terms {
-            let component = match term.component {
-                ResponseComponent::WbR => 0usize,
-                ResponseComponent::WbB => 2,
-                _ => continue,
-            };
-            let index = layout.response.start + term.index;
-            if let Some(position) = jac.cols.iter().position(|column| *column as usize == index) {
-                let blend = scale(delta_residual, dot3(dw_dxyz, xyz_derivative(component)));
-                jac.derivs[position] = add(jac.derivs[position], scale(blend, term.phi));
-            }
-        }
-    }
     let nuisance = |dxyz: [f64; 3]| -> [f64; 3] {
         let mut derivative = [0.0_f64; 3];
         if let (Some(outer), Some(jacobian)) = (&ucs_path, &d_ucs_xyz) {
@@ -1496,11 +1509,8 @@ pub(crate) fn evaluate_sample(
         if let (Some(inner), Some(jacobian)) = (&int_path, &d_int_xyz) {
             derivative = add(
                 derivative,
-                scale(inner.post.mul_vec(jacobian.mul_vec(dxyz)), near),
+                target.inner_weight(inner.post.mul_vec(jacobian.mul_vec(dxyz))),
             );
-        }
-        if w > 0.0 && near > 0.0 {
-            derivative = add(derivative, scale(delta_residual, dot3(dw_dxyz, dxyz)));
         }
         derivative
     };
@@ -1525,17 +1535,36 @@ pub(crate) fn evaluate_sample(
     }
 
     let clip_jacobian = match (&ucs_path, &int_path) {
-        (Some(outer), Some(inner)) => {
-            mat_add(&scale_mat(&outer.post, w), &scale_mat(&inner.post, near))
-        }
+        (Some(outer), Some(inner)) => mat_add(
+            &scale_mat(&outer.post, w),
+            &Mat3(core::array::from_fn(|channel| {
+                scale(
+                    inner.post.0[channel],
+                    if channel == 0 {
+                        near
+                    } else {
+                        near * target.internal_scale
+                    },
+                )
+            })),
+        ),
         (Some(outer), None) => outer.post,
-        (None, Some(inner)) => inner.post,
+        (None, Some(inner)) => Mat3(core::array::from_fn(|channel| {
+            scale(
+                inner.post.0[channel],
+                if channel == 0 {
+                    1.0
+                } else {
+                    target.internal_scale
+                },
+            )
+        })),
         (None, None) => Mat3::IDENTITY,
     };
     let dk = match (&ucs_path, &int_path) {
-        (Some(outer), Some(inner)) => add(scale(outer.dk, w), scale(inner.dk, near)),
+        (Some(outer), Some(inner)) => add(scale(outer.dk, w), target.inner_weight(inner.dk)),
         (Some(outer), None) => outer.dk,
-        (None, Some(inner)) => inner.dk,
+        (None, Some(inner)) => target.inner_units(inner.dk),
         (None, None) => [0.0; 3],
     };
     for index in [columns.clip, columns.clip_extra].into_iter().flatten() {
@@ -1826,6 +1855,40 @@ pub fn post_clip(look: &Look, xyz: Xyz, space: RgbSpace, clip_k: f64) -> Ucs {
     ucs_of_xyz(space.rgb_linear_to_xyz(Rgb::new(clipped[0], clipped[1], clipped[2])))
 }
 
+fn joined_prediction(
+    paths: looklab_model::ChromaPaths,
+    space: RgbSpace,
+    clip_k: f64,
+    outer: Option<Ucs>,
+    inner: Option<Ucs>,
+) -> Result<Ucs, DomainViolation> {
+    let w = paths.blend;
+    let inner = || {
+        inner.unwrap_or_else(|| {
+            let xyz = looklab_model::look::internal_chroma_to_xyz(paths.internal, paths.ucs.j);
+            let clipped = xyz_channels(space, xyz).map(|value| soft_clip(value, clip_k));
+            ucs_of_xyz(space.rgb_linear_to_xyz(Rgb::from_array(clipped)))
+        })
+    };
+    if w == 0.0 {
+        return Ok(inner());
+    }
+    let outer = match outer {
+        Some(outer) => outer,
+        None => outer_path_state(space, paths.ucs, clip_k)?.value(),
+    };
+    if w == 1.0 {
+        return Ok(outer);
+    }
+    let inner = inner();
+    let near = 1.0 - w;
+    Ok(Ucs::new(
+        w * outer.j + near * inner.j,
+        w * outer.a + near * inner.a,
+        w * outer.b + near * inner.b,
+    ))
+}
+
 /// Post-clip fitting residual without the Jacobian, for samples outside the
 /// Hessian set, and its domain penalty.
 pub(crate) fn predict_only(
@@ -1846,10 +1909,19 @@ pub(crate) fn predict_only(
     let values = look.layer_values(&input);
     domain_penalty::check_reference_tone(&values)?;
     let paths = look.chroma_paths(&input, &values);
-    let penalty = domain_penalty::evaluate(&values, &paths)?;
-    let w = paths.blend;
+    predict_paths(&values, paths, image.space, clip_k, target)
+}
+
+fn predict_paths(
+    values: &LayerValues,
+    paths: looklab_model::ChromaPaths,
+    space: RgbSpace,
+    clip_k: f64,
+    target: &Target,
+) -> Result<(Ucs, [f64; 3], PenaltyDerivatives), DomainViolation> {
+    let w = target.outer_weight;
+    let penalty = target.barrier(values, paths)?;
     let near = 1.0 - w;
-    let space = image.space;
     let ucs_post = if w > 0.0 {
         outer_path_state(space, paths.ucs, clip_k)?;
         let channels = output_channels(paths.ucs, space);
@@ -1868,47 +1940,29 @@ pub(crate) fn predict_only(
         let chroma = looklab_model::look::neutral_chroma_jacobian(xyz_post).0;
         (ucs_of_xyz(xyz_post), [chroma.a, chroma.b])
     });
-    let prediction = match (ucs_post, internal_post) {
-        (Some(_outer), Some((inner, _))) if w == 0.0 => inner,
-        (Some(outer), Some((inner, _))) => Ucs::new(
-            w * outer.j + near * inner.j,
-            w * outer.a + near * inner.a,
-            w * outer.b + near * inner.b,
-        ),
-        (Some(outer), None) => outer,
-        (None, Some((inner, _))) => inner,
-        (None, None) => Ucs::new(0.0, 0.0, 0.0),
-    };
-    let residual = match (ucs_post, internal_post) {
-        (Some(outer), Some((inner, chroma))) => {
-            let fitting = [
+    let prediction = joined_prediction(
+        paths,
+        space,
+        clip_k,
+        ucs_post,
+        internal_post.map(|(inner, _)| inner),
+    )?;
+    let residual = target.blend_residual(
+        ucs_post.map(|outer| {
+            [
+                outer.j - target.ucs.j,
+                outer.a - target.ucs.a,
+                outer.b - target.ucs.b,
+            ]
+        }),
+        internal_post.map(|(inner, chroma)| {
+            [
                 inner.j - target.ucs.j,
                 chroma[0] - target.internal[0],
                 chroma[1] - target.internal[1],
-            ];
-            if w == 0.0 {
-                fitting
-            } else {
-                let outer = [
-                    outer.j - target.ucs.j,
-                    outer.a - target.ucs.a,
-                    outer.b - target.ucs.b,
-                ];
-                add(scale(outer, w), scale(fitting, near))
-            }
-        }
-        (Some(outer), None) => [
-            outer.j - target.ucs.j,
-            outer.a - target.ucs.a,
-            outer.b - target.ucs.b,
-        ],
-        (None, Some((inner, chroma))) => [
-            inner.j - target.ucs.j,
-            chroma[0] - target.internal[0],
-            chroma[1] - target.internal[1],
-        ],
-        (None, None) => [0.0; 3],
-    };
+            ]
+        }),
+    );
     Ok((prediction, residual, penalty))
 }
 
@@ -2092,8 +2146,130 @@ pub(crate) mod tests {
         out
     }
 
-    fn target() -> Target {
-        Target::new(Ucs::new(55.0, 0.5, -0.3))
+    fn target(weight: f64) -> Target {
+        Target::new(Ucs::new(55.0, 0.5, -0.3), weight)
+    }
+
+    #[test]
+    fn fixed_path_predictions_have_a_fixed_data_and_barrier_cost() {
+        let space = RgbSpace::Srgb;
+        let white = looklab_model::solve::reference_white();
+        let prior_rgb = [white.x * 0.18 * 1.003, 0.18, white.z * 0.18];
+        let prior_input = LookInput::new(Xyz::from_array(prior_rgb));
+        let weight = prior_input.blend.w;
+        assert!(weight > 0.0 && weight < 1.0);
+        let outside_input = LookInput::new(Xyz::new(white.x * 0.18 * 1.05, 0.18, white.z * 0.18));
+        assert_eq!(outside_input.blend.w, 1.0);
+        let values = Look::colorimetric().layer_values(&prior_input);
+        let truth = ucs_of_xyz(space.rgb_linear_to_xyz(Rgb::new(0.25, 0.21, 0.20)));
+        let truth_paths = looklab_model::ChromaPaths {
+            ucs: truth,
+            internal: looklab_model::look::internal_chroma_from_ucs([truth.a, truth.b], truth.j),
+            blend: weight,
+        };
+        let cost = |paths, clip, observation: &crate::observation::Observation, target: &Target| {
+            let (_, residual, barrier) =
+                predict_paths(&values, paths, space, clip, target).expect("feasible truth");
+            let data = match observation.slab() {
+                Some(slab) => {
+                    crate::observation::value(slab, 1.0, residual, 1.0, 4.0)
+                        .expect("finite likelihood")
+                        .value
+                }
+                None => 3.5 * libm::log1p(dot3(residual, residual) / 4.0),
+            };
+            (data, barrier.value)
+        };
+        let coordinates = [
+            "x", "w_r", "w_b", "omega_r", "omega_b", "xi", "delta0", "delta1", "delta2", "delta3",
+            "delta4", "delta5", "clip", "D_r", "D_b",
+        ];
+        for stored in [[0.24_f32, 0.22, 0.19], [0.0, 0.22, 0.19], [1.0, 0.22, 0.19]] {
+            let observed =
+                ucs_of_xyz(space.rgb_linear_to_xyz(Rgb::from_array(stored.map(f64::from))));
+            for w_fix in [weight, outside_input.blend.w] {
+                let target = Target::new(observed, w_fix);
+                for sigma_reference in [1.0, 1e6] {
+                    let observation =
+                        crate::observation::Observation::of(stored, space, sigma_reference);
+                    let expected = cost(
+                        looklab_model::ChromaPaths {
+                            blend: w_fix,
+                            ..truth_paths
+                        },
+                        0.03,
+                        &observation,
+                        &target,
+                    );
+                    assert_eq!(cost(truth_paths, 0.03, &observation, &target), expected);
+                    for (index, label) in coordinates.iter().enumerate() {
+                        let mut exposure = 0.0;
+                        let mut red = 0.0;
+                        let mut blue = 0.0;
+                        let mut delta = [0.0; 6];
+                        let mut clip = 0.03;
+                        match index {
+                            0 | 5 => exposure = 0.15,
+                            1 | 3 | 13 => red = 0.015,
+                            2 | 4 | 14 => blue = -0.015,
+                            6..=11 => delta[index - 6] = 0.03,
+                            12 => clip = 0.005,
+                            _ => unreachable!(),
+                        }
+                        let scale = libm::pow(2.0, exposure);
+                        let rgb = [
+                            prior_rgb[0] * libm::exp(red) * scale,
+                            prior_rgb[1] * scale,
+                            prior_rgb[2] * libm::exp(blue) * scale,
+                        ];
+                        let xyz = looklab_body::Delta6::new(delta)
+                            .unwrap()
+                            .transform()
+                            .mul_vec(rgb);
+                        let fitted_input = LookInput::new(Xyz::from_array(xyz));
+                        let paths = looklab_model::ChromaPaths {
+                            blend: fitted_input.blend.w,
+                            ..truth_paths
+                        };
+                        let actual = cost(paths, clip, &observation, &target);
+                        assert_eq!(
+                            actual, expected,
+                            "{label}, stored {stored:?}, weight {w_fix}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn internal_scale_matches_join_radius_at_observed_lightness() {
+        let join = looklab_model::basis::NEUTRAL_JOIN_C;
+        let reference = ucs_of_xyz(looklab_model::solve::reference_white().scale(0.18));
+        assert!((Target::new(reference, 0.0).internal_scale - 1.0).abs() < 1e-12);
+        for lightness in [0.0, 1.0, 10.0, 40.0, 80.0, 100.0, 101.0] {
+            let scale = Target::new(Ucs::new(lightness, 0.0, 0.0), 0.0).internal_scale;
+            let expected = (0..360)
+                .map(|hue| {
+                    let angle = hue as f64 * PI / 180.0;
+                    let chroma = looklab_model::look::ucs_chroma_from_internal(
+                        [join * libm::cos(angle), join * libm::sin(angle)],
+                        lightness,
+                    );
+                    (chroma[0] * chroma[0] + chroma[1] * chroma[1]).sqrt() / join
+                })
+                .sum::<f64>()
+                / 360.0;
+            assert!(scale.is_finite() && scale >= 0.0);
+            assert!(
+                (scale - expected).abs() <= 0.004 * expected,
+                "{lightness}: {scale} vs {expected}"
+            );
+        }
+        assert_eq!(
+            Target::new(Ucs::new(-0.001, 0.0, 0.0), 0.0).internal_scale,
+            0.0
+        );
     }
 
     fn shoulder_look() -> Look {
@@ -2144,8 +2320,14 @@ pub(crate) mod tests {
             "the deep clip shoulder left the outer path domain: {:?}",
             paths.ucs
         );
-        let (_, _, penalty) = predict_only(&look, &context, rgb, clip_k, &Target::new(paths.ucs))
-            .expect("the deep clip shoulder must stay feasible");
+        let (_, _, penalty) = predict_only(
+            &look,
+            &context,
+            rgb,
+            clip_k,
+            &Target::new(paths.ucs, paths.blend),
+        )
+        .expect("the deep clip shoulder must stay feasible");
         assert!(
             penalty.value.is_finite(),
             "the deep clip shoulder must stay feasible"
@@ -2170,8 +2352,14 @@ pub(crate) mod tests {
             matches!(violation.kind, DomainViolationKind::Lightness { .. }),
             "the outer path violation is not the output-lightness bound: {violation:?}"
         );
-        let error = predict_only(&lifted, &context, rgb, clip_k, &Target::new(paths.ucs))
-            .expect_err("predict_only accepted an outer path the full evaluation rejects");
+        let error = predict_only(
+            &lifted,
+            &context,
+            rgb,
+            clip_k,
+            &Target::new(paths.ucs, paths.blend),
+        )
+        .expect_err("predict_only accepted an outer path the full evaluation rejects");
         assert!(
             matches!(error.kind, DomainViolationKind::Lightness { .. }),
             "predict_only dropped the typed outer-path violation: {error:?}"
@@ -2195,7 +2383,11 @@ pub(crate) mod tests {
             rgb,
             params.clip_k(),
             &[],
-            &target(),
+            &target(
+                LookInput::new(Xyz::from_array(transform.mul_vec(rgb)))
+                    .blend
+                    .w,
+            ),
             &mut jac,
         )
         .residual
@@ -2239,7 +2431,7 @@ pub(crate) mod tests {
             rgb,
             params.clip_k(),
             &[],
-            &target(),
+            &target(0.0),
             &mut jac,
         );
         let derivative = |index: usize| {
@@ -2277,7 +2469,7 @@ pub(crate) mod tests {
                     rgb,
                     plus.clip_k(),
                     &[],
-                    &target(),
+                    &target(0.0),
                     &mut scratch,
                 )
                 .residual;
@@ -2289,7 +2481,7 @@ pub(crate) mod tests {
                     rgb,
                     minus.clip_k(),
                     &[],
-                    &target(),
+                    &target(0.0),
                     &mut scratch,
                 )
                 .residual;
@@ -2364,7 +2556,7 @@ pub(crate) mod tests {
             rgb,
             params.clip_k(),
             &[],
-            &target(),
+            &target(0.0),
             &mut jac,
         );
         assert!(!jac.derivs.is_empty());
@@ -2404,7 +2596,7 @@ pub(crate) mod tests {
             params.theta[index] += 0.01 * (1 + k % 3) as f64;
         }
         let rgb = [0.34, 0.26, 0.13];
-        let target = Target::new(Ucs::new(52.0, 4.0, -3.0));
+        let target = Target::new(Ucs::new(52.0, 4.0, -3.0), 1.0);
         let columns = ColumnMap {
             second: true,
             ..ColumnMap::default()
@@ -2697,7 +2889,6 @@ pub(crate) mod tests {
                 params.theta[index] += 0.02 * (1 + k % 2) as f64;
             }
         }
-        let target = Target::new(Ucs::new(52.0, 4.0, -3.0));
         let columns = ColumnMap {
             second: true,
             ..ColumnMap::default()
@@ -2722,6 +2913,10 @@ pub(crate) mod tests {
         let mut worst = 0.0_f64;
         let mut checked = 0usize;
         for (label, rgb) in samples {
+            let target = Target::new(
+                Ucs::new(52.0, 4.0, -3.0),
+                LookInput::new(Xyz::from_array(rgb)).blend.w,
+            );
             let mut jac = Jac::default();
             let out = evaluate_sample(
                 &params.look(),
@@ -3028,7 +3223,11 @@ pub(crate) mod tests {
                 rgb,
                 params.clip_k(),
                 &[],
-                &target(),
+                &target(
+                    LookInput::new(Xyz::from_array(transform.mul_vec(rgb)))
+                        .blend
+                        .w,
+                ),
                 &mut jac,
             );
             let analytic: Vec<(usize, [f64; 3])> = jac
@@ -3092,7 +3291,7 @@ pub(crate) mod tests {
             rgb,
             params.clip_k(),
             &[],
-            &target(),
+            &target(0.0),
             &mut jac,
         );
         let margin_at = |at: &Params| {
@@ -3157,7 +3356,7 @@ pub(crate) mod tests {
             rgb,
             params.clip_k(),
             &[],
-            &target(),
+            &target(0.0),
             &mut second_jac,
         );
         let order = with_second.second.as_ref().expect("second order");
@@ -3217,7 +3416,7 @@ pub(crate) mod tests {
             rgb,
             params.clip_k(),
             &terms,
-            &target(),
+            &target(input.blend.w),
             &mut jac,
         );
         let derivative = |global: usize| {
@@ -3285,7 +3484,7 @@ pub(crate) mod tests {
             rgb,
             params.clip_k(),
             &terms,
-            &target(),
+            &target(input.blend.w),
             &mut jac,
         );
         let position = jac
@@ -3305,7 +3504,7 @@ pub(crate) mod tests {
                 rgb,
                 params.clip_k(),
                 &terms,
-                &target(),
+                &target(input.blend.w),
                 &mut scratch,
             )
             .residual
@@ -3353,7 +3552,7 @@ pub(crate) mod tests {
             rgb,
             params.clip_k(),
             &[],
-            &target(),
+            &target(0.0),
             &mut jac,
         );
         let derivative = |global: usize| {
@@ -3604,7 +3803,7 @@ pub(crate) mod tests {
             clip: Some(layout.clip),
             ..ColumnMap::default()
         };
-        let target = Target::new(Ucs::new(52.0, 4.0, -3.0));
+        let target = Target::new(Ucs::new(52.0, 4.0, -3.0), paths.blend);
         let tint_index = layout.tint_a.start + indices[slot_a];
         (layout, params, columns, rgb, target, tint_index)
     }

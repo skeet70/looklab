@@ -6,7 +6,7 @@
 
 use core::f64::consts::{LN_2, PI};
 
-use looklab_color::{Rgb, RgbSpace, Xyz};
+use looklab_color::{RgbSpace, Xyz};
 use looklab_model::basis::{
     CORE_TERMS, NEUTRAL_JOIN_C, S_COEFS, TINT_COEFS, TONE_COEFS, VOLUME_COEFS, tint_weights_second,
 };
@@ -310,13 +310,6 @@ impl PredictionCurvature {
         matrix(&mut self.f_xx, map);
         matrix(&mut self.f_xl, map);
         matrix(&mut self.f_ll, map);
-    }
-
-    /// Adds `second` to the output channels' `∂²p/∂k²`.
-    pub(crate) fn shift_clip(&mut self, second: [f64; 3]) {
-        for channel in 0..3 {
-            self.f_kk[channel] += second[channel];
-        }
     }
 }
 
@@ -747,7 +740,6 @@ fn unpack_neutral(packed: &[[f64; 2]; 6]) -> [[[f64; 2]; 3]; 3] {
 }
 
 struct PostMap {
-    value: [f64; 3],
     p: [[f64; 3]; 3],
     pp: [[[f64; 3]; 3]; 3],
     k: [f64; 3],
@@ -762,7 +754,7 @@ fn post_chain(
     jpre2: &[[[f64; 3]; 3]; 3],
     space: RgbSpace,
     k: f64,
-    output: impl Fn(Xyz) -> ([f64; 3], [[f64; 3]; 3], [[[f64; 3]; 3]; 3]),
+    output: impl Fn(Xyz) -> ([[f64; 3]; 3], [[[f64; 3]; 3]; 3]),
 ) -> PostMap {
     let from_xyz = space.from_xyz_matrix().0;
     let to_xyz = space.to_xyz_matrix().0;
@@ -838,7 +830,7 @@ fn post_chain(
                 + to_xyz[row][2] * dxk[2] * rgb_pre[axis][2];
         }
     }
-    let (value, jacobian, second) = output(Xyz::new(xyz_post[0], xyz_post[1], xyz_post[2]));
+    let (jacobian, second) = output(Xyz::new(xyz_post[0], xyz_post[1], xyz_post[2]));
     let mut p = [[0.0_f64; 3]; 3];
     let mut pp = [[[0.0_f64; 3]; 3]; 3];
     let mut k_value = [0.0_f64; 3];
@@ -878,7 +870,6 @@ fn post_chain(
         }
     }
     PostMap {
-        value,
         p,
         pp,
         k: k_value,
@@ -2173,11 +2164,8 @@ fn layer_build(
 struct MapDerivs {
     p: [[f64; 5]; 4],
     pp: [[[f64; 5]; 5]; 4],
-    w: [f64; 4],
-    pw: [[f64; 5]; 4],
     k: [f64; 4],
     pk: [[f64; 5]; 4],
-    wk: [f64; 4],
     kk: [f64; 4],
 }
 
@@ -2186,11 +2174,8 @@ impl MapDerivs {
         Self {
             p: [[0.0_f64; 5]; 4],
             pp: [[[0.0_f64; 5]; 5]; 4],
-            w: [0.0_f64; 4],
-            pw: [[0.0_f64; 5]; 4],
             k: [0.0_f64; 4],
             pk: [[0.0_f64; 5]; 4],
-            wk: [0.0_f64; 4],
             kk: [0.0_f64; 4],
         }
     }
@@ -2206,69 +2191,56 @@ fn build_post_maps(
     clip_k: f64,
     outer_identity: bool,
 ) -> Result<MapDerivs, CurvatureError> {
-    let w = paths.blend;
+    let w = target.outer_weight;
     let near = 1.0 - w;
-    let (xyz_pre_o, jpre_o) = clip::preclip_xyz_jacobian(paths.ucs);
-    let target_outer = [target.ucs.j, target.ucs.a, target.ucs.b];
-    let target_inner = [target.ucs.j, target.internal[0], target.internal[1]];
-
-    // The outer value is kept at zero weight: the blend's second derivative weights it.
-    let outer = if outer_identity {
-        // The unclipped composite F∘P is the identity; bypass the stage factors.
-        let preclip_rgb = space.xyz_to_rgb_linear(xyz_pre_o);
-        let preclip_channels = [preclip_rgb.r, preclip_rgb.g, preclip_rgb.b];
-        let clipped = preclip_channels.map(|value| clip::soft_clip(value, clip_k));
-        let xyz_post = space.rgb_linear_to_xyz(Rgb::new(clipped[0], clipped[1], clipped[2]));
-        PostMap {
-            value: solve::ucs_of_xyz(xyz_post).to_array(),
-            p: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            pp: [[[0.0_f64; 3]; 3]; 3],
-            k: [0.0; 3],
-            pk: [[0.0; 3]; 3],
-            kk: [0.0; 3],
-        }
+    let outer = if w == 0.0 {
+        None
     } else {
-        let outer_point =
-            composite::evaluate(paths.ucs, space, clip_k).map_err(|_| CurvatureError::Domain)?;
-        if w > 0.0 && matches!(outer_point.derivative, CompositeDerivative::Singular(_)) {
-            return Err(CurvatureError::Singular);
-        }
-        let chart = outer_point.chart;
-        let departure = outer_point.xyz_departure;
-        let jpre2_o = clip::preclip_xyz_second(paths.ucs);
-        post_chain(
-            xyz_pre_o,
-            &jpre_o,
-            &jpre2_o,
-            space,
-            clip_k,
-            |post| match chart {
-                CompositeChart::WhiteRelative => {
-                    let (ucs, jacobian) = look::ucs_xyz_jacobian_departure(departure);
-                    (
-                        ucs.to_array(),
-                        jacobian,
-                        unpack_second(&look::ucs_xyz_second_departure(departure)),
-                    )
-                }
-                CompositeChart::Absolute => {
-                    let (ucs, jacobian) = look::ucs_xyz_jacobian(post);
-                    (
-                        ucs.to_array(),
-                        jacobian,
-                        unpack_second(&look::ucs_xyz_second(post)),
-                    )
-                }
-            },
-        )
+        let (xyz_pre_o, jpre_o) = clip::preclip_xyz_jacobian(paths.ucs);
+        Some(if outer_identity {
+            PostMap {
+                p: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                pp: [[[0.0_f64; 3]; 3]; 3],
+                k: [0.0; 3],
+                pk: [[0.0; 3]; 3],
+                kk: [0.0; 3],
+            }
+        } else {
+            let outer_point = composite::evaluate(paths.ucs, space, clip_k)
+                .map_err(|_| CurvatureError::Domain)?;
+            if w > 0.0 && matches!(outer_point.derivative, CompositeDerivative::Singular(_)) {
+                return Err(CurvatureError::Singular);
+            }
+            let chart = outer_point.chart;
+            let departure = outer_point.xyz_departure;
+            let jpre2_o = clip::preclip_xyz_second(paths.ucs);
+            post_chain(
+                xyz_pre_o,
+                &jpre_o,
+                &jpre2_o,
+                space,
+                clip_k,
+                |post| match chart {
+                    CompositeChart::WhiteRelative => {
+                        let (_, jacobian) = look::ucs_xyz_jacobian_departure(departure);
+                        (
+                            jacobian,
+                            unpack_second(&look::ucs_xyz_second_departure(departure)),
+                        )
+                    }
+                    CompositeChart::Absolute => {
+                        let (_, jacobian) = look::ucs_xyz_jacobian(post);
+                        (jacobian, unpack_second(&look::ucs_xyz_second(post)))
+                    }
+                },
+            )
+        })
     };
-    let outer_derivs = (w > 0.0).then_some(&outer);
     let inner = (near > 0.0).then(|| {
         let (xyz_pre_i, jpre_i) = clip::preclip_internal_xyz_jacobian(paths.internal, paths.ucs.j);
         let jpre2_i = clip::preclip_internal_xyz_second(paths.internal, paths.ucs.j);
         post_chain(xyz_pre_i, &jpre_i, &jpre2_i, space, clip_k, |post| {
-            let (ucs, _) = look::ucs_xyz_jacobian(post);
-            let (neutral, neutral_jacobian) = look::neutral_chroma_jacobian(post);
+            let (_, neutral_jacobian) = look::neutral_chroma_jacobian(post);
             let packed_ucs = look::ucs_xyz_second(post);
             let packed_neutral = look::neutral_chroma_second(post);
             let pairs = [(0usize, 0usize), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
@@ -2285,39 +2257,38 @@ fn build_post_maps(
                 ];
                 second[b][a] = second[a][b];
             }
-            ([ucs.j, neutral.a, neutral.b], jacobian, second)
+            (jacobian, second)
         })
     });
 
     let mut maps = MapDerivs::zero();
     for channel in 0..3 {
-        maps.w[channel] += outer.value[channel] - target_outer[channel];
-        if let Some(map) = outer_derivs {
+        if let Some(map) = &outer {
             for slot in 0..3 {
                 maps.p[channel][slot] += w * map.p[slot][channel];
-                maps.pw[channel][slot] += map.p[slot][channel];
                 maps.pk[channel][slot] += w * map.pk[slot][channel];
                 for other in 0..3 {
                     maps.pp[channel][slot][other] += w * map.pp[slot][other][channel];
                 }
             }
             maps.k[channel] += w * map.k[channel];
-            maps.wk[channel] += map.k[channel];
             maps.kk[channel] += w * map.kk[channel];
         }
         if let Some(map) = &inner {
+            let near = if channel == 0 {
+                near
+            } else {
+                near * target.internal_scale
+            };
             for slot in 0..3 {
                 let at = INNER_SLOT[slot];
                 maps.p[channel][at] += near * map.p[slot][channel];
-                maps.pw[channel][at] -= map.p[slot][channel];
                 maps.pk[channel][at] += near * map.pk[slot][channel];
                 for other in 0..3 {
                     maps.pp[channel][at][INNER_SLOT[other]] += near * map.pp[slot][other][channel];
                 }
             }
-            maps.w[channel] -= map.value[channel] - target_inner[channel];
             maps.k[channel] += near * map.k[channel];
-            maps.wk[channel] -= map.k[channel];
             maps.kk[channel] += near * map.kk[channel];
         }
     }
@@ -2326,11 +2297,8 @@ fn build_post_maps(
         .iter()
         .flatten()
         .chain(maps.pp.iter().flatten().flatten())
-        .chain(maps.pw.iter().flatten())
         .chain(maps.pk.iter().flatten())
-        .chain(maps.w.iter())
         .chain(maps.k.iter())
-        .chain(maps.wk.iter())
         .chain(maps.kk.iter())
         .all(|value| value.is_finite());
     if !finite {
@@ -2467,10 +2435,14 @@ fn build_inner(
     } else {
         build_post_maps(&paths, target, image.space, clip_k, outer_identity)?
     };
-    let outer_chroma = paths.blend > 0.0;
-    let path = path_derivatives(look, &input, &values, outer_chroma, paths.blend < 1.0)?;
-    let w_x = xb.w_x;
-    let w_xx = xb.w_xx;
+    let outer_chroma = target.outer_weight > 0.0;
+    let path = path_derivatives(
+        look,
+        &input,
+        &values,
+        outer_chroma,
+        target.outer_weight < 1.0,
+    )?;
 
     let mut f_x = [[0.0_f64; 3]; 4];
     let mut f_l = [[0.0_f64; 9]; 4];
@@ -2489,9 +2461,6 @@ fn build_inner(
                 f_l[channel][j] += maps.p[channel][p] * path.p[p][j];
             }
         }
-        for i in 0..3 {
-            f_x[channel][i] += maps.w[channel] * w_x[i];
-        }
         for a in 0..5 {
             for b in 0..5 {
                 for i in 0..3 {
@@ -2507,17 +2476,6 @@ fn build_inner(
                     f_xx[channel][i][j] += maps.p[channel][p] * path.xx[p][i][j];
                 }
             }
-            for i in 0..3 {
-                for j in 0..3 {
-                    f_xx[channel][i][j] +=
-                        maps.pw[channel][p] * (path.x[p][i] * w_x[j] + path.x[p][j] * w_x[i]);
-                }
-            }
-        }
-        for i in 0..3 {
-            for j in 0..3 {
-                f_xx[channel][i][j] += maps.w[channel] * w_xx[i][j];
-            }
         }
         for a in 0..5 {
             for b in 0..5 {
@@ -2532,7 +2490,6 @@ fn build_inner(
             for i in 0..3 {
                 for j in 0..9 {
                     f_xl[channel][i][j] += maps.p[channel][p] * path.xl[p][i][j];
-                    f_xl[channel][i][j] += maps.pw[channel][p] * path.p[p][j] * w_x[i];
                 }
             }
         }
@@ -2560,9 +2517,6 @@ fn build_inner(
                 f_lk[channel][j] += maps.pk[channel][p] * path.p[p][j];
             }
         }
-        for i in 0..3 {
-            f_xk[channel][i] += maps.wk[channel] * w_x[i];
-        }
         f_kk[channel] = maps.kk[channel];
     }
 
@@ -2577,8 +2531,6 @@ fn build_inner(
     ax_l[1..6].copy_from_slice(&path.p);
     ax_ll[1..6].copy_from_slice(&path.pp);
     ax_xl[1..6].copy_from_slice(&path.xl);
-    ax_x[6] = w_x;
-    ax_xx[6] = w_xx;
     let gradient = penalty.gradient;
     let hessian = penalty.hessian;
     for a in 0..DOMAIN_AXES {
@@ -3007,7 +2959,7 @@ mod tests {
                 terms,
                 columns,
                 rgb,
-                target: Target::new(Ucs::new(52.0, 4.0, -3.0)),
+                target: Target::new(Ucs::new(52.0, 4.0, -3.0), weight),
             }
         }
 

@@ -20,7 +20,7 @@ use looklab_color::ucs::{Ucs, UcsSpace, ucs_to_jmh};
 use crate::look::{ChromaPaths, LayerValues};
 use crate::solve;
 
-pub const DOMAIN_AXES: usize = 7;
+pub const DOMAIN_AXES: usize = 6;
 
 /// Ordered coordinates of [`PenaltyDerivatives`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +31,6 @@ pub enum DomainAxis {
     UcsB,
     InternalA,
     InternalB,
-    Blend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -520,7 +519,6 @@ pub fn evaluate(
     let ucs_b = DomainAxis::UcsB as usize;
     let inner_a = DomainAxis::InternalA as usize;
     let inner_b = DomainAxis::InternalB as usize;
-    let blend_axis = DomainAxis::Blend as usize;
 
     gradient[tone] = tone_slope;
     gradient[light] = lightness_slope + near * inner.gradient[0] + blend * outer.gradient[0];
@@ -528,7 +526,6 @@ pub fn evaluate(
     gradient[ucs_b] = blend * outer.gradient[2];
     gradient[inner_a] = near * inner.gradient[1];
     gradient[inner_b] = near * inner.gradient[2];
-    gradient[blend_axis] = outer.value - inner.value;
 
     set_symmetric(&mut hessian, tone, tone, tone_curvature);
     set_symmetric(
@@ -547,16 +544,6 @@ pub fn evaluate(
     set_symmetric(&mut hessian, inner_a, inner_a, near * inner.hessian[1][1]);
     set_symmetric(&mut hessian, inner_a, inner_b, near * inner.hessian[1][2]);
     set_symmetric(&mut hessian, inner_b, inner_b, near * inner.hessian[2][2]);
-    set_symmetric(
-        &mut hessian,
-        blend_axis,
-        light,
-        outer.gradient[0] - inner.gradient[0],
-    );
-    set_symmetric(&mut hessian, blend_axis, ucs_a, outer.gradient[1]);
-    set_symmetric(&mut hessian, blend_axis, ucs_b, outer.gradient[2]);
-    set_symmetric(&mut hessian, blend_axis, inner_a, -inner.gradient[1]);
-    set_symmetric(&mut hessian, blend_axis, inner_b, -inner.gradient[2]);
 
     set_symmetric(&mut gn_hessian, tone, tone, tone_curvature);
     set_symmetric(

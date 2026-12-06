@@ -42,7 +42,6 @@ fn shifted(
         DomainAxis::UcsB => paths.ucs.b += delta,
         DomainAxis::InternalA => paths.internal[0] += delta,
         DomainAxis::InternalB => paths.internal[1] += delta,
-        DomainAxis::Blend => paths.blend += delta,
     }
     (values, paths)
 }
@@ -55,7 +54,6 @@ fn axis_at(index: usize) -> DomainAxis {
         DomainAxis::UcsB,
         DomainAxis::InternalA,
         DomainAxis::InternalB,
-        DomainAxis::Blend,
     ][index]
 }
 
@@ -122,7 +120,7 @@ fn mixed_direction_second_difference_matches_the_quadratic_form() {
     let values = layer_values();
     let paths = chroma_paths();
     let base = evaluate(&values, &paths).expect("base point is feasible");
-    let direction = [0.3, -0.2, 0.5, 0.1, -0.4, 0.25, 0.15];
+    let direction = [0.3, -0.2, 0.5, 0.1, -0.4, 0.25];
     let expected = (0..DOMAIN_AXES)
         .flat_map(|row| {
             (0..DOMAIN_AXES)
@@ -138,7 +136,6 @@ fn mixed_direction_second_difference_matches_the_quadratic_form() {
         paths.ucs.b += offset * direction[3];
         paths.internal[0] += offset * direction[4];
         paths.internal[1] += offset * direction[5];
-        paths.blend += offset * direction[6];
         evaluate(&values, &paths)
             .expect("direction stays feasible")
             .value
@@ -415,7 +412,7 @@ fn neutral_anchor_has_zero_output_chromatic_curvature_and_nonzero_lightness_curv
     };
     let penalty = evaluate(&values, &paths).expect("neutral point is feasible");
     assert!(penalty.minimum_margin > 0.0);
-    for axis in [DomainAxis::UcsA, DomainAxis::UcsB, DomainAxis::Blend] {
+    for axis in [DomainAxis::UcsA, DomainAxis::UcsB] {
         let index = axis as usize;
         assert_eq!(penalty.gradient[index], 0.0, "{axis:?} gradient");
         for other in 0..DOMAIN_AXES {
@@ -429,12 +426,10 @@ fn neutral_anchor_has_zero_output_chromatic_curvature_and_nonzero_lightness_curv
     let lightness = DomainAxis::Lightness as usize;
     let ucs_a = DomainAxis::UcsA as usize;
     let ucs_b = DomainAxis::UcsB as usize;
-    let blend = DomainAxis::Blend as usize;
     for axis in [DomainAxis::InternalA, DomainAxis::InternalB] {
         let index = axis as usize;
         assert_eq!(penalty.gradient[index], 0.0, "{axis:?} gradient");
         assert!(penalty.hessian[lightness][index].abs() < 1e-12);
-        assert_eq!(penalty.hessian[blend][index], 0.0);
         assert_eq!(penalty.hessian[ucs_a][index], 0.0);
         assert_eq!(penalty.hessian[ucs_b][index], 0.0);
     }
@@ -555,7 +550,7 @@ fn tone_and_lightness_guards_are_separate() {
 }
 
 #[test]
-fn blend_gradient_keeps_the_zero_weight_path_value() {
+fn zero_weight_paths_keep_hard_checks_and_no_soft_curvature() {
     let values = layer_values();
     let mut paths = chroma_paths();
     paths.blend = 0.0;
@@ -567,8 +562,6 @@ fn blend_gradient_keeps_the_zero_weight_path_value() {
         (at_zero.value - at_one.value).abs() / scale < 1.0,
         "blend endpoints should differ only by the path penalty"
     );
-    assert!(at_zero.gradient[DomainAxis::Blend as usize].is_finite());
-    assert!(at_one.gradient[DomainAxis::Blend as usize].is_finite());
     assert_eq!(
         at_zero.gradient[DomainAxis::UcsA as usize],
         0.0,
@@ -588,8 +581,12 @@ fn blend_gradient_keeps_the_zero_weight_path_value() {
         0.0
     );
     for axis in 0..DOMAIN_AXES {
-        assert_eq!(at_zero.gn_hessian[axis][DomainAxis::Blend as usize], 0.0);
-        assert_eq!(at_one.gn_hessian[axis][DomainAxis::Blend as usize], 0.0);
+        for inactive in [DomainAxis::UcsA, DomainAxis::UcsB] {
+            assert_eq!(at_zero.gn_hessian[axis][inactive as usize], 0.0);
+        }
+        for inactive in [DomainAxis::InternalA, DomainAxis::InternalB] {
+            assert_eq!(at_one.gn_hessian[axis][inactive as usize], 0.0);
+        }
     }
 }
 
@@ -607,10 +604,10 @@ fn gn_hessian_is_symmetric_and_positive_on_probe_directions() {
         }
     }
     for direction in [
-        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, -1.0, 0.5, 0.5, 0.0],
-        [0.1, 0.2, -0.3, 0.4, -0.5, 0.6, 0.7],
+        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, -1.0, 0.5, 0.5],
+        [0.1, 0.2, -0.3, 0.4, -0.5, 0.6],
     ] {
         let quadratic = (0..DOMAIN_AXES)
             .flat_map(|row| {

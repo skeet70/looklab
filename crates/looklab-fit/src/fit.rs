@@ -13377,8 +13377,8 @@ mod review_tests {
             robust_terms: vec![0.0, 0.0],
             robust: 0.0,
             axis_terms: vec![
-                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
             ],
             penalty: [[0.0; DOMAIN_AXES]; DOMAIN_AXES],
             penalty_gn,
@@ -17750,7 +17750,11 @@ mod analytic_oracle_tests {
         full: &AnalyticModel<'_, '_>,
         scratch: &mut FinalScratch,
     ) {
-        const WINDOWS: [[f64; 3]; 2] = [[1e-5, 5e-6, 2.5e-6], [1e-3, 5e-4, 2.5e-4]];
+        const WINDOWS: [[f64; 3]; 3] = [
+            [1e-5, 5e-6, 2.5e-6],
+            [1e-4, 5e-5, 2.5e-5],
+            [1e-3, 5e-4, 2.5e-4],
+        ];
         const MAX_REPORTED: usize = 8;
         let base = evaluated_gradient(
             problem,

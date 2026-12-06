@@ -20,6 +20,8 @@ use crate::student_t::StudentT;
 /// sample stays a point observation.
 pub(crate) const POINT_VARIANCE_FRACTION: f64 = 1e-3;
 
+const REFERENCE_CLIP: f64 = 0.005;
+
 /// Encoding bound a stored output channel sits at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
@@ -62,20 +64,13 @@ pub(crate) enum Observation {
 }
 
 impl Observation {
-    /// Builds the observation of `out` (linear `space` RGB) at target `target`.
-    ///
-    /// `reference_k` places the bound directions; `reference_sigma` decides when a
-    /// quantization interval is wide enough to differ from a point.
-    pub(crate) fn of(
-        out: [f32; 3],
-        space: RgbSpace,
-        reference_k: f64,
-        reference_sigma: f64,
-    ) -> Self {
+    /// Builds the observation of `out` (linear `space` RGB).
+    /// `reference_sigma` decides when a quantization interval differs from a point.
+    pub(crate) fn of(out: [f32; 3], space: RgbSpace, reference_sigma: f64) -> Self {
         let bounds = channel_bounds(out, space);
         let rgb = out.map(f64::from);
         if bounds.iter().any(Option::is_some) {
-            return Slab::censored(rgb, bounds, space, reference_k)
+            return Slab::censored(rgb, bounds, space)
                 .map_or(Self::Point, |slab| Self::Slab(Box::new(slab)));
         }
         Slab::interval(rgb, space, reference_sigma)
@@ -91,7 +86,7 @@ impl Observation {
 
     /// At least one channel is censored at an encoding bound.
     pub(crate) fn censored(&self) -> bool {
-        self.slab().is_some_and(|slab| slab.shift.is_some())
+        self.slab().is_some_and(|slab| slab.upper == f64::INFINITY)
     }
 }
 
@@ -105,43 +100,21 @@ pub(crate) struct Slab {
     /// Interval ends along `u`, relative to the target; infinite for a censored side.
     lower: f64,
     upper: f64,
-    /// The finite end of a censored slab, which moves with the clip `k`.
-    shift: Option<BoundShift>,
-}
-
-/// The bound point of a censored sample: the stored output with every bound channel at the
-/// post-clip image `c(b; k)` of its encoding bound `b`.
-#[derive(Clone, Debug)]
-#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) struct BoundShift {
-    rgb: [f64; 3],
-    bounds: [Option<ChannelBound>; 3],
-    space: RgbSpace,
-    target: [f64; 3],
-}
-
-/// Value and derivatives of a slab's lower end `A(k)`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Endpoint {
-    pub value: f64,
-    pub first: f64,
-    pub second: f64,
 }
 
 impl Slab {
-    fn censored(
-        rgb: [f64; 3],
-        bounds: [Option<ChannelBound>; 3],
-        space: RgbSpace,
-        reference_k: f64,
-    ) -> Option<Self> {
+    fn censored(rgb: [f64; 3], bounds: [Option<ChannelBound>; 3], space: RgbSpace) -> Option<Self> {
         let target = ucs_array(space.rgb_linear_to_xyz(Rgb::from_array(rgb)));
-        let shift = BoundShift {
-            rgb,
-            bounds,
-            space,
+        let mut point = rgb;
+        for (channel, bound) in bounds.iter().enumerate() {
+            if let Some(bound) = bound {
+                point[channel] = looklab_model::clip::soft_clip(bound.code(), REFERENCE_CLIP);
+            }
+        }
+        let bound_offset = sub(
+            ucs_array(space.rgb_linear_to_xyz(Rgb::from_array(point))),
             target,
-        };
+        );
         if let [Some(bound), Some(second), Some(third)] = bounds
             && bound == second
             && bound == third
@@ -156,12 +129,10 @@ impl Slab {
                 u: [sign, 0.0, 0.0],
                 observed: [[0.0; 3]; 2],
                 observed_dims: 0,
-                lower: 0.0,
+                lower: sign * bound_offset[0],
                 upper: f64::INFINITY,
-                shift: Some(shift),
             });
         }
-        let point = shift.bound_rgb(reference_k).0;
         let (_, jacobian) =
             looklab_model::look::ucs_xyz_jacobian(space.rgb_linear_to_xyz(Rgb::from_array(point)));
         let to_xyz = space.to_xyz_matrix();
@@ -191,26 +162,9 @@ impl Slab {
             u,
             observed,
             observed_dims,
-            lower: 0.0,
+            lower: along(u, bound_offset),
             upper: f64::INFINITY,
-            shift: Some(shift),
         })
-    }
-}
-
-impl BoundShift {
-    /// The bound point's linear RGB and `d/dk` of it.
-    fn bound_rgb(&self, k: f64) -> ([f64; 3], [f64; 3]) {
-        let mut rgb = self.rgb;
-        let mut slope = [0.0_f64; 3];
-        for (channel, bound) in self.bounds.iter().enumerate() {
-            if let Some(bound) = bound {
-                let clip = looklab_model::clip::soft_clip_derivatives(bound.code(), k);
-                rgb[channel] = clip.value;
-                slope[channel] = clip.first_k;
-            }
-        }
-        (rgb, slope)
     }
 }
 
@@ -268,43 +222,12 @@ impl Slab {
             observed_dims: 2,
             lower,
             upper,
-            shift: None,
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn direction(&self) -> [f64; 3] {
         self.u
-    }
-
-    /// `A(k)` of a censored slab: the bound point's offset from the target along `u`.
-    pub(crate) fn endpoint(&self, k: f64) -> Option<Endpoint> {
-        let shift = self.shift.as_ref()?;
-        let (rgb, slope) = shift.bound_rgb(k);
-        let xyz = shift.space.rgb_linear_to_xyz(Rgb::from_array(rgb));
-        let value = ucs_array(xyz);
-        let (_, jacobian) = looklab_model::look::ucs_xyz_jacobian(xyz);
-        let second = looklab_model::look::ucs_xyz_second(xyz);
-        let direction = shift.space.to_xyz_matrix().mul_vec(slope);
-        let first = Mat3(jacobian).mul_vec(direction);
-        let mut curvature = [0.0_f64; 3];
-        for (slot, (a, b)) in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
-            .into_iter()
-            .enumerate()
-        {
-            let weight = if a == b {
-                direction[a] * direction[b]
-            } else {
-                2.0 * direction[a] * direction[b]
-            };
-            for (channel, total) in curvature.iter_mut().enumerate() {
-                *total += weight * second[slot][channel];
-            }
-        }
-        Some(Endpoint {
-            value: along(self.u, sub(value, shift.target)),
-            first: along(self.u, first),
-            second: along(self.u, curvature),
-        })
     }
 
     fn scalars(&self, residual: [f64; 3]) -> (f64, f64, [f64; 3]) {
@@ -321,7 +244,7 @@ impl Slab {
         (along, squared, observed)
     }
 
-    /// The scalars the σ update needs, for `residual` already shifted by [`Self::endpoint`].
+    /// The scalars the σ update needs.
     pub(crate) fn sigma_sample(&self, weight: f64, residual: [f64; 3]) -> SlabSigma {
         let (along, squared, _) = self.scalars(residual);
         SlabSigma {
@@ -334,8 +257,7 @@ impl Slab {
         }
     }
 
-    /// Value, residual gradient and exact residual Hessian at `residual`, already shifted by
-    /// [`Self::endpoint`].
+    /// Value, residual gradient and exact residual Hessian.
     pub(crate) fn term(&self, residual: [f64; 3], sigma: f64, nu: f64) -> SlabTerm {
         let (along, squared, observed) = self.scalars(residual);
         let core = Core::new(
@@ -645,36 +567,15 @@ pub(crate) struct SlabRow {
 }
 
 /// Rewrites `out` and `jac` so the row machinery sees the slab term (see [`Whitened`]).
-///
-/// `clip_columns` are the global indices whose Jacobian entries are `∂r/∂k`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(
     slab: &Slab,
     weight: f64,
     sigma: f64,
     nu: f64,
-    clip_k: f64,
-    clip_columns: [Option<usize>; 2],
     out: &mut EvalOutput,
     jac: &mut Jac,
 ) -> Option<SlabRow> {
-    let u = slab.direction();
-    let mut residual = out.residual;
-    if let Some(endpoint) = slab.endpoint(clip_k) {
-        for axis in 0..3 {
-            residual[axis] -= endpoint.value * u[axis];
-        }
-        for (column, derivative) in jac.cols.iter().zip(jac.derivs.iter_mut()) {
-            if clip_columns.contains(&Some(*column as usize)) {
-                for axis in 0..3 {
-                    derivative[axis] -= endpoint.first * u[axis];
-                }
-            }
-        }
-        if let Some(curvature) = out.curvature.as_mut() {
-            curvature.shift_clip(u.map(|value| -endpoint.second * value));
-        }
-    }
+    let residual = out.residual;
     let term = slab.term(residual, sigma, nu);
     if !(term.value.is_finite()
         && term.gradient.iter().all(|value| value.is_finite())
@@ -721,16 +622,8 @@ pub(crate) fn value(
     residual: [f64; 3],
     sigma: f64,
     nu: f64,
-    clip_k: f64,
 ) -> Option<SlabValue> {
-    let mut shifted = residual;
-    if let Some(endpoint) = slab.endpoint(clip_k) {
-        let u = slab.direction();
-        for axis in 0..3 {
-            shifted[axis] -= endpoint.value * u[axis];
-        }
-    }
-    let term = slab.term(shifted, sigma, nu);
+    let term = slab.term(residual, sigma, nu);
     if !term.value.is_finite() {
         return None;
     }
@@ -738,7 +631,7 @@ pub(crate) fn value(
     Some(SlabValue {
         value: term.value,
         residual: whitened.residual,
-        sigma: slab.sigma_sample(weight, shifted),
+        sigma: slab.sigma_sample(weight, residual),
     })
 }
 
@@ -925,10 +818,9 @@ mod tests {
 
     const NU: f64 = 4.0;
     const SIGMA: f64 = 1.3;
-    const K: f64 = 0.03;
 
     fn slab(out: [f32; 3]) -> Slab {
-        match Observation::of(out, RgbSpace::Srgb, K, 1.06) {
+        match Observation::of(out, RgbSpace::Srgb, 1.06) {
             Observation::Slab(slab) => *slab,
             Observation::Point => panic!("{out:?} is a point observation"),
         }
@@ -972,8 +864,8 @@ mod tests {
                 [None, None, None]
             );
         }
-        assert!(Observation::of([0.0, 0.2, 0.3], RgbSpace::Srgb, K, 1.06).censored());
-        assert!(!Observation::of([0.0008, 0.3, 0.2], RgbSpace::Srgb, K, 1.06).censored());
+        assert!(Observation::of([0.0, 0.2, 0.3], RgbSpace::Srgb, 1.06).censored());
+        assert!(!Observation::of([0.0008, 0.3, 0.2], RgbSpace::Srgb, 1.06).censored());
     }
 
     #[test]
@@ -1026,7 +918,6 @@ mod tests {
             observed_dims: 2,
             lower: -1e-4,
             upper: 1e-4,
-            shift: None,
         };
         for residual in RESIDUALS {
             let squared: f64 = residual.iter().map(|value| value * value).sum();
@@ -1060,24 +951,17 @@ mod tests {
     }
 
     #[test]
-    fn the_bound_endpoint_matches_differences_in_k() {
-        let h = 1e-6;
-        for (name, slab) in slabs().into_iter().take(6) {
-            let endpoint = slab.endpoint(K).unwrap();
-            let up = slab.endpoint(K + h).unwrap();
-            let down = slab.endpoint(K - h).unwrap();
-            let first = (up.value - down.value) / (2.0 * h);
-            let second = (up.first - down.first) / (2.0 * h);
-            assert!(
-                relative(endpoint.first, first, 1e-3) < 1e-6,
-                "{name}: {} vs {first}",
-                endpoint.first
-            );
-            assert!(
-                relative(endpoint.second, second, 1.0) < 1e-5,
-                "{name}: {} vs {second}",
-                endpoint.second
-            );
+    fn the_bound_event_is_at_the_reference_clip() {
+        for bounds in [[0.0_f32; 3], [1.0_f32; 3]] {
+            let slab = slab(bounds);
+            let space = RgbSpace::Srgb;
+            let target = ucs_array(space.rgb_linear_to_xyz(Rgb::from_array(bounds.map(f64::from))));
+            let point = bounds
+                .map(|value| looklab_model::clip::soft_clip(f64::from(value), REFERENCE_CLIP));
+            let predicted = ucs_array(space.rgb_linear_to_xyz(Rgb::from_array(point)));
+            let residual = sub(predicted, target);
+            let cost = slab.term(residual, SIGMA, NU).value;
+            assert!((cost - libm::log(2.0)).abs() < 1e-12, "{bounds:?}: {cost}");
         }
     }
 

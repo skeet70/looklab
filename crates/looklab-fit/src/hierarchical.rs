@@ -348,8 +348,8 @@ fn resolved_firmware_references(
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Generation 9 pins each realization's reference firmware.
-    pub const CURRENT: Self = Self(9);
+    /// Fixed observation metric, fixed censoring thresholds and nominal exposure priors.
+    pub const CURRENT: Self = Self(10);
     /// Whether a fit can resume from a state of this generation.
     pub fn resumable(self) -> bool {
         self == Self::CURRENT
@@ -1503,8 +1503,6 @@ fn body_pass(
                     sample.weight,
                     libm::exp(sigma[contributor]),
                     options.fit.nu,
-                    state.clip,
-                    [columns.clip, columns.clip_extra],
                     &mut evaluated,
                     &mut jac,
                 );
@@ -5524,8 +5522,6 @@ fn estimate_firmware(
                     sample.weight,
                     libm::exp(sigma[contributor]),
                     options.nu,
-                    clips[index],
-                    [None, None],
                     &mut evaluated,
                     &mut jac,
                 )
