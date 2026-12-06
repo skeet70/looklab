@@ -150,6 +150,7 @@ A candidate target or realization is eligible for publication only if its requir
    vs. previous:  b_p = clamp( 2·sqrt(σ²_prev(p)   + σ²_cand(p)), 0.75, C = 2.0 )
    ```
    For independently gauged versions, `σ²_v(p) = σ²_conditional,v(p) + σ²_origin,v·‖∂Look_post,v(p)/∂s‖²`. The slope is evaluated in the version's own gauge at the comparison input. For versions with the same known `exposure_origin_set` identity, the shared reference cancels and only the conditional terms enter the bound; absent identities do not establish a shared reference. Older fitted releases that lack the exposure reference sd contribute zero for this extra term only; every new fitted release must record it. The separate reference term affects drift bounds, not the absolute ceilings or support thresholds. All σ in the support-change rule below are conditional.
+   Historical fitted pools with 2–6 clusters used two-sided 95% Student-t quantiles in the small-cluster covariance factor, giving a looser drift bound than the one-sided 95% quantiles specified in [02 §5](02-color-pipeline.md#5-uncertainty).
    Pass only if, for each comparison:
    - **no** probe present in both versions exceeds the post-clip ceiling C (absolute; no allowance, and it applies outside the gated union too);
    - ≤ 2% of gated probes exceed their b_p (these may only land between b_p and C);

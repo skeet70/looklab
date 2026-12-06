@@ -158,11 +158,11 @@ pub(crate) fn student_t_95(dof: f64) -> f64 {
     if (1..=5).contains(&degrees) {
         return [
             0.0,
-            12.706_204_6,
-            4.302_652_7,
-            3.182_446_0,
-            2.776_445_1,
-            2.570_581_9,
+            6.313_751_514_7,
+            2.919_985_580_4,
+            2.353_363_434_8,
+            2.131_846_786_3,
+            2.015_048_373_3,
         ][degrees as usize];
     }
     let z = 1.644_853_626_951_472_2;
@@ -1373,13 +1373,17 @@ mod review_tests {
     }
 
     #[test]
-    fn small_cluster_factor_is_largest_at_two() {
-        assert!(small_cluster_factor(2) > small_cluster_factor(3));
-        assert!(small_cluster_factor(3) > small_cluster_factor(40));
+    fn small_cluster_factor_uses_one_sided_95_percent() {
         assert_eq!(small_cluster_factor(1), 1.0);
-        let ratio = 12.706_204_6 / 1.644_853_626_951_472_2;
+        let ratio = 6.313_751_514_7 / 1.644_853_626_951_472_2;
         let expected = 2.0 * ratio * ratio;
         assert!((small_cluster_factor(2) - expected).abs() < 1e-9);
+        for clusters in 2..100 {
+            assert!(small_cluster_factor(clusters) > small_cluster_factor(clusters + 1));
+        }
+        assert!((student_t_95(6.0) - 1.943_180_280_5).abs() < 0.002);
+        assert!(student_t_95(5.0) - student_t_95(6.0) < 0.075);
+        assert!((small_cluster_factor(1_000_000) - 1.0).abs() < 1e-5);
     }
 
     #[cfg(feature = "synth")]
