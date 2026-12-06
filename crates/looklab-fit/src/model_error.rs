@@ -433,11 +433,11 @@ fn compare_images(left: &FitImage, right: &FitImage) -> core::cmp::Ordering {
         })
 }
 
-fn fold_images(
+fn fold_images<'a>(
     images: &[FitImage],
     indices: &[usize],
-    clips: Option<&[f64]>,
-) -> (Vec<FitImage>, Option<Vec<f64>>) {
+    rows: Option<&[crate::problem::RowModel<'a>]>,
+) -> (Vec<FitImage>, Option<Vec<crate::problem::RowModel<'a>>>) {
     let selected: Vec<_> = indices.iter().map(|&index| images[index].clone()).collect();
     let mut kept: Vec<usize> = Vec::new();
     for mut unit in image_units(&selected, |image| image.samples.header().rerender_group) {
@@ -448,8 +448,11 @@ fn fold_images(
             if group.is_some()
                 && kept.iter().any(|&other| {
                     let other_image = &selected[other];
-                    clips.is_none_or(|clips| clips[indices[index]] == clips[indices[other]])
-                        && other_image.samples.header().rerender_group == group
+                    rows.is_none_or(|rows| {
+                        let a = rows[indices[index]];
+                        let b = rows[indices[other]];
+                        a.clip_k == b.clip_k && a.group == b.group && a.firmware == b.firmware
+                    }) && other_image.samples.header().rerender_group == group
                         && equivalent_images(image, other_image)
                 })
             {
@@ -458,28 +461,12 @@ fn fold_images(
             kept.push(index);
         }
     }
-    let selected_clips =
-        clips.map(|clips| kept.iter().map(|&index| clips[indices[index]]).collect());
+    let selected_rows = rows.map(|rows| kept.iter().map(|&index| rows[indices[index]]).collect());
     let selected = kept
         .into_iter()
         .map(|index| selected[index].clone())
         .collect();
-    (selected, selected_clips)
-}
-
-fn clip_rows<'a>(images: &[FitImage], clips: &[f64]) -> Vec<crate::problem::RowModel<'a>> {
-    images
-        .iter()
-        .zip(clips)
-        .map(|(image, &clip_k)| crate::problem::RowModel {
-            group: 0,
-            model: None,
-            clip_k,
-            firmware: [0.0; 2],
-            eligible_transform: image.transform,
-            eligible_hint: image.exposure_hint,
-        })
-        .collect()
+    (selected, selected_rows)
 }
 
 #[derive(Clone, Copy)]
@@ -730,7 +717,7 @@ pub(crate) fn estimate_family_model_error(
     groups: &[BodyGroup],
     options: &FitOptions,
     clip_k: f64,
-    realization_clips: &[f64],
+    realization_rows: &[crate::problem::RowModel<'_>],
     heldout: Option<ConditionalHoldout<'_>>,
 ) -> Result<ModelErrorField> {
     estimate_model_error_impl(
@@ -739,7 +726,7 @@ pub(crate) fn estimate_family_model_error(
         None,
         options,
         clip_k,
-        Some(realization_clips),
+        Some(realization_rows),
         heldout,
     )
 }
@@ -750,7 +737,7 @@ fn estimate_model_error_impl(
     model: Option<&ControlResponseModel>,
     options: &FitOptions,
     clip_k: f64,
-    realization_clips: Option<&[f64]>,
+    realization_rows: Option<&[crate::problem::RowModel<'_>]>,
     conditional: Option<ConditionalHoldout<'_>>,
 ) -> Result<ModelErrorField> {
     if images.is_empty() {
@@ -787,7 +774,7 @@ fn estimate_model_error_impl(
         let kept_indices: Vec<_> = (0..images.len())
             .filter(|index| !held.contains(index))
             .collect();
-        let (kept, kept_clips) = fold_images(images, &kept_indices, realization_clips);
+        let (kept, kept_rows) = fold_images(images, &kept_indices, realization_rows);
         tracing::info!(
             folds = folds.len(),
             held_body = body_holdouts
@@ -811,25 +798,21 @@ fn estimate_model_error_impl(
             failed = true;
             continue;
         }
-        let result = if let Some(pin) = &conditional {
-            let clips = kept_clips
-                .as_deref()
-                .expect("family holdout realization clips");
-            let rows = clip_rows(&kept, clips);
+        let result = if let Some(rows) = kept_rows.as_deref() {
             let mut remaining = options.sweep_budget;
             crate::fit::run_look_only_rows(
                 &kept,
                 options,
                 None,
                 clip_k,
-                &rows,
+                rows,
                 None,
                 None,
                 None,
-                Some(pin.lambdas),
+                conditional.as_ref().map(|pin| pin.lambdas),
                 None,
                 true,
-                pin.sigma,
+                conditional.as_ref().map_or(&[], |pin| pin.sigma),
                 &mut remaining,
                 crate::fit::ProbeRequest::Defer(&mut None),
             )
@@ -873,14 +856,11 @@ fn estimate_model_error_impl(
             continue;
         }
         let learned = response.as_ref().map(|fit| &fit.model).or(model);
-        let (held_images, held_clips) = fold_images(images, held, realization_clips);
+        let (held_images, held_rows) = fold_images(images, held, realization_rows);
         if held_images.is_empty() {
             tracing::info!(outcome = "held-empty", "held-out fold finished");
             continue;
         }
-        let held_rows = held_clips
-            .as_ref()
-            .map(|clips| clip_rows(&held_images, clips));
         let problem = match &held_rows {
             Some(rows) => Problem::new_with_rows(&held_images, rows, options),
             None => Problem::new_with(&held_images, learned, options),
@@ -938,7 +918,9 @@ fn estimate_model_error_impl(
         }
         let nuisances = conditioned.images;
         let mut params = crate::fit::params_from_look(&problem, &look);
-        if let Some(model) = learned {
+        if let Some(rows) = &held_rows {
+            crate::fit::seed_row_responses(&problem, &mut params, rows);
+        } else if let Some(model) = learned {
             crate::fit::seed_response_params(&problem, &mut params, model);
             crate::fit::seed_mode_params(&problem, &mut params, model);
         }
@@ -971,7 +953,7 @@ fn estimate_model_error_impl(
                 &realized[index],
                 &context,
                 sample.rgb,
-                held_clips.as_ref().map_or(clip_k, |clips| clips[index]),
+                held_rows.as_ref().map_or(clip_k, |rows| rows[index].clip_k),
                 &sample.target,
             ) else {
                 if model_error_diag() {
@@ -1653,6 +1635,73 @@ mod review_tests {
             moment_trace(moment) > 1.0,
             "large body variance erased mean uncertainty"
         );
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn held_out_realization_predicts_with_response_and_firmware() {
+        use looklab_model::realization::{Affect, LayerKind};
+        let mut images = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 2,
+            samples_per_image: 24,
+            ..crate::synth::SynthConfig::default()
+        })
+        .images;
+        let schema = looklab_schema::validate_control_schema(include_str!(
+            "../../../data/bodies/fujifilm-x-t5.yaml"
+        ))
+        .expect("body schema");
+        let sim = looklab_schema::SimKey::new("classic_chrome").unwrap();
+        let mut model = ControlResponseModel::zeroed(&schema, 1, &sim, 1).unwrap();
+        let index = model
+            .controls
+            .iter()
+            .position(|control| !control.values.is_empty())
+            .unwrap();
+        model.controls = vec![model.controls.swap_remove(index)];
+        model.exposure.modes.clear();
+        model.exposure.steps.clear();
+        model.wb.controls.clear();
+        let control = &mut model.controls[0];
+        control.affects = vec![Affect::Tone];
+        control.values.truncate(1);
+        control.values[0].delta.add(LayerKind::Tone, 0, 0.15);
+        images[1]
+            .settings
+            .set(control.key.clone(), control.values[0].value.clone());
+        let rows = [
+            crate::problem::RowModel {
+                group: 0,
+                model: None,
+                clip_k: 0.03,
+                firmware: [0.0; 2],
+                eligible_transform: images[0].transform,
+                eligible_hint: images[0].exposure_hint,
+            },
+            crate::problem::RowModel {
+                group: 1,
+                model: Some(&model),
+                clip_k: 0.04,
+                firmware: [0.2, 0.1],
+                eligible_transform: images[1].transform,
+                eligible_hint: images[1].exposure_hint,
+            },
+        ];
+        let (held, held_rows) = fold_images(&images, &[1], Some(&rows));
+        let held_rows = held_rows.unwrap();
+        let problem = Problem::new_with_rows(&held, &held_rows, &FitOptions::default()).unwrap();
+        let look = Look::colorimetric_spline().unwrap();
+        let mut params = crate::fit::params_from_look(&problem, &look);
+        crate::fit::seed_row_responses(&problem, &mut params, &held_rows);
+        let realized = problem.realized_look(&params, 0).unwrap();
+        let (delta, _) = model.delta(&images[1].settings);
+        let firmware_only = crate::hierarchical::firmware_look(&params.look(), rows[1].firmware);
+        let expected = delta.apply(&firmware_only).unwrap();
+        let input = looklab_color::Xyz::from_array([0.2, 0.3, 0.4]);
+        let error = delta_e_ucs(realized.eval(input), expected.eval(input));
+        assert!(error < 1e-9, "held-out prediction differs by {error}");
+        assert!(delta_e_ucs(realized.eval(input), firmware_only.eval(input)) > 0.05);
+        assert!(delta_e_ucs(firmware_only.eval(input), params.look().eval(input)) > 0.05);
     }
 
     #[cfg(feature = "synth")]

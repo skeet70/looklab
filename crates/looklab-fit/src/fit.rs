@@ -2071,7 +2071,9 @@ fn condition_nuisances_inner(
     };
     let layout = problem.layout.clone();
     let mut params = params_from_look(&problem, look);
-    if let Some(model) = model {
+    if let Some(rows) = rows {
+        seed_row_responses(&problem, &mut params, rows);
+    } else if let Some(model) = model {
         seed_response_params(&problem, &mut params, model);
         seed_mode_params(&problem, &mut params, model);
     }

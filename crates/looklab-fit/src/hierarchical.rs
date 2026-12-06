@@ -5006,7 +5006,7 @@ fn apply_family_model_error(
             &pool.groups,
             options,
             clip_k,
-            &pool.clips,
+            &pool.rows,
             conditional,
         )
     };
