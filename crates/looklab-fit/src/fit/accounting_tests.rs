@@ -91,6 +91,43 @@ fn prior_bias_carries_the_domain_barrier() {
     }
 }
 
+#[test]
+fn joint_probe_curvature_is_positive_on_noisy_rows() {
+    let data = dataset(&SynthConfig {
+        images: 2,
+        samples_per_image: 64,
+        noise_ucs: 6.0,
+        ..SynthConfig::default()
+    });
+    let options = FitOptions::default();
+    let problem = Problem::new_with(&data.images, None, &options).expect("problem");
+    let params = params_from_look(&problem, &data.truth);
+    let mask = uncertainty_residual_mask(&problem, &params, FROZEN).expect("residual mask");
+    let mut blocks = [make_joint_uncertainty_block(
+        &problem.layout,
+        FROZEN,
+        Some(std::borrow::Cow::Owned(mask)),
+    )];
+    joint_uncertainty_pass(&problem, &params, FROZEN, &mut blocks).expect("joint pass");
+    let block = &blocks[0];
+    let h = &block.spd_hessian;
+    let n = block.len();
+    assert_eq!(h.len(), n * n);
+    for i in 0..n {
+        let diagonal = h[i * n + i];
+        assert!(diagonal.is_finite() && diagonal >= 0.0);
+        for j in 0..i {
+            let cross = h[i * n + j];
+            assert_eq!(cross, h[j * n + i], "asymmetry at ({i}, {j})");
+            let product = diagonal * h[j * n + j];
+            assert!(
+                cross * cross <= product * (1.0 + 1e-12),
+                "negative principal minor at ({i}, {j})"
+            );
+        }
+    }
+}
+
 #[cfg(feature = "long-tests")]
 #[test]
 fn joint_sandwich_matches_replicate_spread() {
@@ -210,6 +247,23 @@ fn joint_sandwich_matches_replicate_spread() {
                 estimate.post_sigma_de,
             ];
             measured.push((error, sigma));
+        }
+        if seed == 51 {
+            let (sum, count) = probes
+                .probes
+                .iter()
+                .zip(&measured)
+                .filter(|(probe, (_, sigma))| {
+                    !probe.id.as_str().starts_with("gray-") && sigma[0] < 1e14
+                })
+                .fold((0.0, 0), |(sum, count), (_, (_, sigma))| {
+                    (sum + sigma[0], count + 1)
+                });
+            let off_axis_mean = sum / count as f64;
+            assert!(
+                (off_axis_mean - 0.438).abs() < 0.02,
+                "seed 51 off-axis J′ sigma {off_axis_mean:.4}"
+            );
         }
         println!(
             "seed {seed}: {} probes, {} free coordinates",

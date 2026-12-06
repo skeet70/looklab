@@ -24,7 +24,7 @@ use crate::fit::{
     SolveFailure, look_penalty_entries, residual_prior_entries, response_penalty_entries,
 };
 use crate::layout::Layout;
-use crate::observation::SigmaSample;
+use crate::observation::{PositiveObserved, SigmaSample};
 use crate::predict::{ColumnMap, ImageCtx, Jac, ToneClamp, evaluate_sample};
 use crate::problem::Problem;
 use crate::row_cache::{DERIVATIVE_CACHE_BYTES, DerivativeBudget, RowCache};
@@ -241,6 +241,7 @@ struct NativeRow {
     weight: f64,
     /// `−2(ν+3)/q²` times the sample weight.
     robust: f64,
+    observed: PositiveObserved,
     /// Native sample weight before the Student-t contribution.
     sample_weight: f64,
     squared: f64,
@@ -259,6 +260,7 @@ fn retained_row(
     image: u32,
     weight: f64,
     robust: f64,
+    observed: PositiveObserved,
     penalty_gn: &PenaltyGn,
 ) -> JointRow {
     let gn_present = penalty_gn.iter().flatten().any(|value| *value != 0.0);
@@ -280,6 +282,7 @@ fn retained_row(
         image: Some(image),
         residual_columns: Vec::new(),
         weight,
+        observed,
         robust_terms: mapped.iter().map(|(_, _, term, _)| *term).collect(),
         robust,
         penalty,
@@ -295,14 +298,28 @@ impl NativeRow {
         penalty_gn: &PenaltyGn,
     ) -> (JointRow, Option<RowCurvature>) {
         (
-            retained_row(mapped, self.image, self.weight, self.robust, penalty_gn),
+            retained_row(
+                mapped,
+                self.image,
+                self.weight,
+                self.robust,
+                self.observed,
+                penalty_gn,
+            ),
             self.curvature,
         )
     }
 
     fn into_evaluated(self, mapped: &[Mapped], penalty_gn: &PenaltyGn) -> EvaluatedRow {
         EvaluatedRow {
-            row: retained_row(mapped, self.image, self.weight, self.robust, penalty_gn),
+            row: retained_row(
+                mapped,
+                self.image,
+                self.weight,
+                self.robust,
+                self.observed,
+                penalty_gn,
+            ),
             curvature: self.curvature,
         }
     }
@@ -624,6 +641,7 @@ impl ComponentDefinition {
                 let variance = libm::exp(2.0 * sigma[contributor]);
                 let weight = sample.weight;
                 let nu = self.options.fit.nu;
+                let mut observed = PositiveObserved::IDENTITY;
                 let slab = match sample.observation.slab() {
                     Some(slab) if evaluated.violation.is_none() => {
                         let row = crate::observation::apply(
@@ -633,11 +651,15 @@ impl ComponentDefinition {
                             nu,
                             &mut evaluated,
                             &mut jac,
+                            Some(&mut observed),
                         )?;
                         Some(row)
                     }
                     _ => None,
                 };
+                if slab.is_none() {
+                    observed = PositiveObserved::point(evaluated.residual, nu * variance);
+                }
                 let prediction_curvature = if curvature {
                     evaluated.curvature.take()
                 } else {
@@ -814,6 +836,7 @@ impl ComponentDefinition {
                         cluster: cluster_base + position,
                         weight: contribution,
                         robust,
+                        observed,
                         sample_weight: weight,
                         squared,
                         contributor,
@@ -1878,13 +1901,14 @@ impl ComponentProblem {
                         mapped.iter().filter(|entry| entry.0 as usize >= self.dim)
                     {
                         let rhs = &mut rhs[*column as usize - self.dim];
+                        let observed_pin = row.observed.action(*pin_jac);
                         let projected: [f64; DOMAIN_AXES] = core::array::from_fn(|axis| {
                             crate::solve::dot(&penalty[axis], pin_axes)
                         });
                         for &(column, fit_jac, _, fit_axes) in
                             mapped.iter().filter(|entry| (entry.0 as usize) < self.dim)
                         {
-                            rhs[column as usize] -= row.weight * dot3(fit_jac, *pin_jac)
+                            rhs[column as usize] -= row.weight * dot3(fit_jac, observed_pin)
                                 + crate::solve::dot(&fit_axes, &projected);
                         }
                     }
@@ -2530,7 +2554,12 @@ impl ComponentProblem {
                         &mut |mapped, penalty_gn, mut row| {
                             let retained = rows_wanted.then(|| {
                                 let joint_row = retained_row(
-                                    mapped, row.image, row.weight, row.robust, penalty_gn,
+                                    mapped,
+                                    row.image,
+                                    row.weight,
+                                    row.robust,
+                                    row.observed,
+                                    penalty_gn,
                                 );
                                 let contributions =
                                     groups.map(|layout| layout.contributions(&joint_row));

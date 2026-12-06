@@ -17,7 +17,7 @@ use looklab_model::solve::ucs_of_xyz;
 use looklab_samples::OutputSpace;
 
 use crate::layout::{BlockKind, Layout, Params};
-use crate::observation::SigmaSample;
+use crate::observation::{PositiveObserved, SigmaSample};
 use crate::predict::{ColumnMap, ImageCtx, Jac, Layer, ResponseTerm, ToneClamp, evaluate_sample};
 use crate::row_cache::{DERIVATIVE_CACHE_BYTES, DerivativeBudget};
 use crate::types::{
@@ -344,6 +344,7 @@ pub(crate) enum HessianBanks {
     Step,
     Gcv,
     Metric,
+    Uncertainty,
     Joint,
     All,
 }
@@ -354,13 +355,13 @@ pub(crate) struct BlockAcc {
     pub local: Vec<u32>,
     /// `Some(index)` for a block whose columns belong to image `index` alone.
     pub image: Option<usize>,
+    positive_observed: bool,
     pub hessian: Vec<f64>,
     /// Gauss-Newton data curvature `Σ α JᵀJ`, without the Student-t rank-1 or barrier terms.
     /// GCV fits its data-RSS model on this matrix; `hessian` is the step curvature.
     pub gn_hessian: Vec<f64>,
-    /// Gauss-Newton data and penalty curvature without the Student-t rank-1 term. The joint
-    /// group preconditioner eliminates the image and border blocks against this metric, so its
-    /// principal blocks must carry this curvature rather than [`Self::hessian`].
+    /// Positive data and barrier curvature. `Uncertainty` uses the positive part of the
+    /// observed residual Hessian; the optimizer's metric uses its positive step model.
     pub spd_hessian: Vec<f64>,
     /// Full-data gradient.
     pub gradient: Vec<f64>,
@@ -394,6 +395,7 @@ impl BlockAcc {
             params,
             local,
             image: None,
+            positive_observed: false,
             hessian: Vec::new(),
             gn_hessian: Vec::new(),
             spd_hessian: Vec::new(),
@@ -407,6 +409,7 @@ impl BlockAcc {
     }
 
     pub fn allocate_hessians(&mut self, banks: HessianBanks, spare: &mut Vec<Vec<f64>>) {
+        self.positive_observed = matches!(banks, HessianBanks::Uncertainty);
         let n = self.len();
         let mut bank = || {
             if n == 0 {
@@ -420,7 +423,7 @@ impl BlockAcc {
             buffer.fill(0.0);
             buffer
         };
-        if !matches!(banks, HessianBanks::None | HessianBanks::Metric) {
+        if !matches!(banks, HessianBanks::None | HessianBanks::Metric | HessianBanks::Uncertainty) {
             self.hessian = bank();
         }
         if matches!(banks, HessianBanks::Gcv | HessianBanks::All) {
@@ -428,7 +431,7 @@ impl BlockAcc {
         }
         if matches!(
             banks,
-            HessianBanks::Metric | HessianBanks::Joint | HessianBanks::All
+            HessianBanks::Metric | HessianBanks::Uncertainty | HessianBanks::Joint | HessianBanks::All
         ) {
             self.spd_hessian = bank();
         }
@@ -528,8 +531,7 @@ fn accumulate_block<const CANONICAL: bool>(
                     }
                 }
                 let spd = data + penalty_term;
-                // Keep the exact original accumulation order: `block.hessian` feeds the block
-                // steps, uncertainty and recorded bit-exact baselines.
+                // Keep the exact original accumulation order for the block steps.
                 let weighted = data + robust * left_term * right_term + penalty_term;
                 if CANONICAL {
                     let (row, column) = if left <= right {
@@ -609,6 +611,7 @@ fn residual_penalty_matrix(matrix: &[[f64; DOMAIN_AXES]; DOMAIN_AXES]) -> [[f64;
 pub(crate) struct HessianRow {
     pub columns: Vec<(u32, [f64; 3])>,
     pub weight: f64,
+    pub observed: PositiveObserved,
     /// `Jᵀr` per column, aligned with `columns`.
     pub robust_terms: Vec<f64>,
     /// Coefficient of `(Jᵀr)(Jᵀr)ᵀ`, including sample weight.
@@ -771,6 +774,7 @@ struct EvaluatedRow {
     weight: f64,
     /// `weight * alpha`, the data-term contribution.
     contribution: f64,
+    observed: PositiveObserved,
     /// Residual the data term uses; the whitened `ρ` of a slab observation.
     fitting: [f64; 3],
     /// `prediction - target`.
@@ -812,6 +816,7 @@ struct RowEvaluator<'a, 'b> {
     context: Option<ImageCtx>,
     columns: ColumnMap,
     scratch: RowScratch,
+    positive_bread: bool,
 }
 
 impl<'a, 'b> RowEvaluator<'a, 'b> {
@@ -850,6 +855,7 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             context: None,
             columns: ColumnMap::default(),
             scratch: RowScratch::default(),
+            positive_bread: false,
         }
     }
 
@@ -910,6 +916,8 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
         let sigma = self.likelihood[contributor].sigma;
         let mut slab_row = None;
         let mut slab_value = None;
+        let mut observed = PositiveObserved::IDENTITY;
+        let wants_observed = self.positive_bread || (config.retain_rows && is_hessian);
         let (prediction, fitting, penalty, violation, mut evaluated) = if config.needs_jacobian {
             let mut evaluated = evaluate_sample(
                 self.look.as_ref(),
@@ -932,10 +940,16 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
                     definition.nu,
                     &mut evaluated,
                     &mut self.scratch.jac,
+                    wants_observed.then_some(&mut observed),
                 );
                 if slab_row.is_none() {
                     evaluated.penalty = None;
                 }
+            } else if wants_observed && evaluated.violation.is_none() {
+                observed = PositiveObserved::point(
+                    evaluated.residual,
+                    self.likelihood[contributor].nu_variance,
+                );
             }
             (
                 evaluated.prediction,
@@ -1176,6 +1190,7 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
                 row = Some(HessianRow {
                     columns: retained,
                     weight: contribution,
+                    observed,
                     robust_terms,
                     robust,
                     axis_terms: retained_axes,
@@ -1235,6 +1250,7 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             has_jacobian,
             weight,
             contribution,
+            observed,
             fitting,
             residual,
             squared,
@@ -2110,6 +2126,7 @@ impl Problem {
                 want_objective: true,
             },
         );
+        evaluator.positive_bread = blocks.iter().any(|block| block.positive_observed);
         let mut block_buffers: Vec<HessianBuffer> =
             blocks.iter().map(|_| HessianBuffer::default()).collect();
 
@@ -2238,7 +2255,11 @@ impl Problem {
                         if is_hessian {
                             buffer.columns.push((
                                 local,
-                                *derivative,
+                                if block.positive_observed {
+                                    evaluated.observed.transform(*derivative)
+                                } else {
+                                    *derivative
+                                },
                                 evaluator.scratch.column_terms[column_index],
                                 axis,
                             ));

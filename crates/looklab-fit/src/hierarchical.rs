@@ -1506,6 +1506,7 @@ fn body_pass(
                     options.fit.nu,
                     &mut evaluated,
                     &mut jac,
+                    None,
                 );
                 if row.is_none() {
                     infeasible = true;
@@ -5527,6 +5528,7 @@ fn estimate_firmware(
                     options.nu,
                     &mut evaluated,
                     &mut jac,
+                    None,
                 )
                 .is_none()
                 {

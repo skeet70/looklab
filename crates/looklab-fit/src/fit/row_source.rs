@@ -146,6 +146,7 @@ impl Projection<'_> {
             image,
             residual_columns,
             weight: row.weight * data_scale,
+            observed: row.observed,
             robust_terms,
             robust: row.robust * data_scale,
             penalty,

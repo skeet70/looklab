@@ -815,7 +815,7 @@ pub(crate) fn probe_uncertainty(
     let layout = &problem.layout;
     let priors = prior_diagonal(options, problem);
     let n = block.len();
-    let mut h = core::mem::take(&mut block.hessian);
+    let mut h = core::mem::take(&mut block.spd_hessian);
     for value in &mut h {
         *value *= hessian_scale;
     }

@@ -453,6 +453,39 @@ impl Core {
     }
 }
 
+/// Transforms optimizer-whitened derivatives into the Gram factor of the positive observed Hessian.
+/// Point rows retain their external Student-t weight.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PositiveObserved(Mat3);
+
+impl PositiveObserved {
+    pub(crate) const IDENTITY: Self = Self(Mat3::IDENTITY);
+
+    pub(crate) fn point(residual: [f64; 3], nu_variance: f64) -> Self {
+        let squared = dot(residual, residual);
+        let q = nu_variance + squared;
+        let radial = 1.0 - 2.0 * squared / q;
+        let shift = if radial > 0.0 {
+            -2.0 / (q * (1.0 + libm::sqrt(radial)))
+        } else {
+            -1.0 / squared
+        };
+        Self(Mat3(core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                (if i == j { 1.0 } else { 0.0 }) + shift * residual[i] * residual[j]
+            })
+        })))
+    }
+
+    pub(crate) fn transform(self, derivative: [f64; 3]) -> [f64; 3] {
+        self.0.mul_vec(derivative)
+    }
+
+    pub(crate) fn action(self, derivative: [f64; 3]) -> [f64; 3] {
+        self.0.transpose().mul_vec(self.transform(derivative))
+    }
+}
+
 /// A slab term recast in the row machinery's `α I + c·r rᵀ` form.
 ///
 /// With a positive model `H⁺ = L Lᵀ` on the term's basis `B`, the row's residual becomes
@@ -471,7 +504,11 @@ impl Whitened {
     /// `H⁺ = H + γ g gᵀ` on the basis, with `γ ≥ 0` the larger of the Fisher floor
     /// `ĝᵀH⁺ĝ ≥ |g|²` and twice the least positive-semidefinite shift. Without a valid shift
     /// `H⁺` is `H` with absolute eigenvalues.
-    pub(crate) fn new(slab: &Slab, term: &SlabTerm) -> Option<Self> {
+    pub(crate) fn new(
+        slab: &Slab,
+        term: &SlabTerm,
+        observed: Option<&mut PositiveObserved>,
+    ) -> Option<Self> {
         let (basis, n) = slab.basis();
         let mut g = [0.0_f64; 3];
         let mut h = [[0.0_f64; 3]; 3];
@@ -528,6 +565,16 @@ impl Whitened {
             }
         }
         let lower = cholesky(positive, n)?;
+        if let Some(observed) = observed {
+            // T Lᵀ = sqrt(Λ₊) Vᵀ on the observed basis.
+            let mut transform = [[0.0; 3]; 3];
+            for (k, row) in transform.iter_mut().enumerate().take(n) {
+                let scale = libm::sqrt(values[k].max(0.0));
+                let rhs = vectors[k].map(|value| scale * value);
+                *row = forward_substitute(&lower, rhs, n);
+            }
+            *observed = PositiveObserved(Mat3(transform));
+        }
         let reduced = forward_substitute(&lower, g, n);
         let mut map = [[0.0_f64; 3]; 3];
         for row in 0..n {
@@ -574,6 +621,7 @@ pub(crate) fn apply(
     nu: f64,
     out: &mut EvalOutput,
     jac: &mut Jac,
+    observed: Option<&mut PositiveObserved>,
 ) -> Option<SlabRow> {
     let residual = out.residual;
     let term = slab.term(residual, sigma, nu);
@@ -583,7 +631,7 @@ pub(crate) fn apply(
     {
         return None;
     }
-    let whitened = Whitened::new(slab, &term)?;
+    let whitened = Whitened::new(slab, &term, observed)?;
     let map = Mat3(whitened.map);
     out.residual = whitened.residual;
     for derivative in jac.derivs.iter_mut() {
@@ -627,7 +675,7 @@ pub(crate) fn value(
     if !term.value.is_finite() {
         return None;
     }
-    let whitened = Whitened::new(slab, &term)?;
+    let whitened = Whitened::new(slab, &term, None)?;
     Some(SlabValue {
         value: term.value,
         residual: whitened.residual,
@@ -966,11 +1014,53 @@ mod tests {
     }
 
     #[test]
+    fn point_observed_curvature_only_clips_the_radial_eigenvalue() {
+        for (residual, expected) in [
+            ([0.0; 3], 1.0),
+            ([1.0, 0.0, 0.0], 0.6),
+            ([3.0, 0.0, 0.0], 0.0),
+        ] {
+            let observed = PositiveObserved::point(residual, 4.0);
+            let action = observed.action([1.0, 2.0, 3.0]);
+            assert!((action[0] - expected).abs() < 1e-12);
+            assert_eq!(&action[1..], &[2.0, 3.0]);
+        }
+    }
+
+    #[test]
+    fn slab_observed_curvature_preserves_positive_eigenvalues() {
+        for (name, slab) in slabs() {
+            for residual in RESIDUALS {
+                let term = slab.term(residual, SIGMA, NU);
+                let mut observed = PositiveObserved::IDENTITY;
+                let whitened = Whitened::new(&slab, &term, Some(&mut observed)).expect("whitened");
+                let (basis, n) = slab.basis();
+                let h = core::array::from_fn(|i| {
+                    core::array::from_fn(|j| dot(basis[i], mat_vec(&term.hessian, basis[j])))
+                });
+                let (values, vectors) = symmetric_eigen(h, n);
+                for k in 0..n {
+                    let raw = core::array::from_fn(|axis| {
+                        (0..n).map(|i| vectors[k][i] * basis[i][axis]).sum()
+                    });
+                    let projected = observed.transform(Mat3(whitened.map).mul_vec(raw));
+                    let actual = dot(projected, projected);
+                    let expected = values[k].max(0.0);
+                    assert!(
+                        (actual - expected).abs() <= 1e-8 * expected.max(1.0),
+                        "{name} {residual:?}: {actual} != {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn whitened_rows_reproduce_the_gradient_and_hessian() {
         for (name, slab) in slabs() {
             for residual in RESIDUALS {
                 let term = slab.term(residual, SIGMA, NU);
-                let whitened = Whitened::new(&slab, &term).expect("whitened");
+                let whitened = Whitened::new(&slab, &term, None).expect("whitened");
                 let map = whitened.map;
                 let rho = whitened.residual;
                 let mut gradient = [0.0_f64; 3];

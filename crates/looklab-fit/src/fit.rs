@@ -3422,7 +3422,7 @@ fn run_inner_impl(
                         || layout.r.contains(global)
                         || layout.lambda.contains(global)
                     {
-                        let data = block.hessian[local * block_len + local] * scale;
+                        let data = block.spd_hessian[local * block_len + local] * scale;
                         let prior = identity[local]
                             + lambdas.grl * uncertainty_penalty[local * block_len + local];
                         grl_precision_ratio.push(data / prior.max(1e-12));
@@ -7023,7 +7023,7 @@ fn make_joint_uncertainty_block(
                 .filter_map(|(global, &free)| free.then_some(global)),
         );
     }
-    BlockAcc::with_banks(BlockKind::Tone, params, layout.total, HessianBanks::Step)
+    BlockAcc::with_banks(BlockKind::Tone, params, layout.total, HessianBanks::Uncertainty)
 }
 
 fn joint_uncertainty_penalty(
@@ -8396,6 +8396,7 @@ pub(crate) struct JointRow {
     /// Residual-grid columns `(local residual index, derivative, Jᵀr, ∂axis/∂θ)`.
     pub(crate) residual_columns: Vec<(u32, [f64; 3], f64, [f64; DOMAIN_AXES])>,
     pub(crate) weight: f64,
+    pub(crate) observed: crate::observation::PositiveObserved,
     /// `Jᵀr` per column.
     pub(crate) robust_terms: Vec<f64>,
     /// `−2(ν+3)/q²` times the sample weight and the data scale.
@@ -9714,20 +9715,27 @@ impl<'a> JointModel<'a> {
     ) -> Result<uncertainty::ProjectedInverse> {
         let n = self.dim;
         let mut h = vec![0.0; n * n];
+        let mut observed = Vec::new();
         self.visit_rows(&mut |row| {
+            observed.clear();
+            observed.extend(
+                row.columns
+                    .iter()
+                    .map(|&(_, derivative)| row.observed.transform(derivative)),
+            );
             let penalty = row.penalty.as_ref();
             let gn = penalty.and_then(JointRowPenalty::gn);
-            for (a, &(column, left)) in row.columns.iter().enumerate() {
+            for (a, &(column, _)) in row.columns.iter().enumerate() {
                 let i = column as usize;
                 if held[i] {
                     continue;
                 }
-                for (b, &(column, right)) in row.columns.iter().enumerate() {
+                for (b, &(column, _)) in row.columns.iter().enumerate() {
                     let j = column as usize;
                     if held[j] {
                         continue;
                     }
-                    h[i * n + j] += row.weight * dot3(left, right)
+                    h[i * n + j] += row.weight * dot3(observed[a], observed[b])
                         + gn.map_or(0.0, |matrix| {
                             let payload = penalty.expect("penalty present");
                             penalty_pair_flat(matrix, payload.axis(a), payload.axis(b))
@@ -9773,6 +9781,7 @@ impl<'a> JointModel<'a> {
                     }
                 }
             }
+            let projected = row.observed.action(projected);
             let mut penalty_projected = [0.0; DOMAIN_AXES];
             if let Some(gn) = gn {
                 for a in 0..DOMAIN_AXES {
@@ -13520,6 +13529,7 @@ mod review_tests {
                 (globals[1] as u32, [3.0, 0.0, 0.0]),
             ],
             weight: 1.0,
+            observed: crate::observation::PositiveObserved::IDENTITY,
             robust_terms: vec![0.0, 0.0],
             robust: 0.0,
             axis_terms: vec![[0.0; DOMAIN_AXES]; 2],
@@ -13605,6 +13615,7 @@ mod review_tests {
                 (layout.tint_a.start as u32, [3.0, 0.0, 0.0]),
             ],
             weight: 1.0,
+            observed: crate::observation::PositiveObserved::IDENTITY,
             robust_terms: vec![0.0, 0.0],
             robust: 0.0,
             axis_terms: vec![
@@ -14015,6 +14026,7 @@ mod schur_tests {
             image: Some(0),
             residual_columns: Vec::new(),
             weight: 2.0,
+            observed: crate::observation::PositiveObserved::IDENTITY,
             robust_terms: vec![0.0; 3],
             robust: 0.0,
             penalty: JointRowPenalty::from_arrays(&axes, &exact, &positive),
@@ -14439,6 +14451,7 @@ mod schur_tests {
         pass.coupled_rows = vec![crate::problem::HessianRow {
             columns: vec![(layout.tone_c0 as u32, [2.0, 0.0, 0.0])],
             weight: 1.0,
+            observed: crate::observation::PositiveObserved::IDENTITY,
             robust_terms: vec![0.0],
             robust: 0.0,
             axis_terms: vec![[0.0; DOMAIN_AXES]; 1],
@@ -19701,6 +19714,7 @@ mod component_solve_tests {
             image,
             residual_columns: Vec::new(),
             weight,
+            observed: crate::observation::PositiveObserved::IDENTITY,
             robust_terms: (0..n).map(|index| 0.1 * (index as f64) - 0.05).collect(),
             robust,
             penalty: JointRowPenalty::from_arrays(&axes, &penalty, &penalty),
