@@ -3643,15 +3643,31 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
             .fetch_all(db)
             .await
             .expect("calibration work");
-    assert_eq!(
-        work,
-        vec![("fujifilm/x-t4".to_owned(), "seed".to_owned(), 1)]
-    );
+    assert!(work.is_empty());
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pending_work")
         .fetch_one(db)
         .await
         .expect("fit work");
     assert_eq!(pending, 0);
+    admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr100", "Daylight"),
+        None,
+        reason,
+    )
+    .await
+    .expect("reference change");
+    let work: Vec<(String, String, i64)> =
+        sqlx::query_as("SELECT body, lane, generation FROM model_calibration_pending")
+            .fetch_all(db)
+            .await
+            .expect("calibration work");
+    assert_eq!(
+        work,
+        vec![("fujifilm/x-t4".to_owned(), "seed".to_owned(), 1)]
+    );
 
     model_store::record_cohort_revision(
         &mut conn,

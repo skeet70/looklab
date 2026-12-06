@@ -1484,13 +1484,22 @@ async fn fit_pinned_family(
     let designation = if release_calibration.lane == looklab_schema::CalibrationLane::Experimental {
         None
     } else {
-        let designation = component_designation(db_pool, stored_calibration.modes.keys()).await?;
-        if designation.as_ref().map(|designation| designation.id)
-            != release_calibration.provenance.gauge_designation
+        let mut conn = db_pool.acquire().await?;
+        let designations = admin::gauge_designations(&mut conn).await?;
+        let designation = designations.iter().rev().find(|designation| {
+            stored_calibration
+                .modes
+                .contains_key(&designation.reference.body)
+        });
+        let pinned = designations.iter().find(|designation| {
+            Some(designation.id) == release_calibration.provenance.gauge_designation
+        });
+        if designation.map(|designation| &designation.reference)
+            != pinned.map(|designation| &designation.reference)
         {
             return Ok((Vec::new(), Vec::new()));
         }
-        designation
+        designation.cloned()
     };
     let observed_anchor = {
         let mut conn = db_pool.acquire().await?;
@@ -1743,7 +1752,38 @@ async fn fit_pinned_family(
             Vec::new(),
         ));
     }
-    let reanchor = reanchor_pending(designation.as_ref(), &plan.family, previous.as_ref());
+    let mut reanchor = reanchor_pending(designation.as_ref(), &plan.family, previous.as_ref());
+    if reanchor && let (Some(designation), Some(previous)) = (&designation, &previous) {
+        let anchor = if previous.record.anchor == previous.record.version {
+            None
+        } else {
+            Some(
+                load_target_snapshot(
+                    db_pool,
+                    config,
+                    &plan.family,
+                    TargetVersion::new(previous.record.anchor).ok_or_else(|| {
+                        WorkerError::Data("anchor target version is zero".to_owned())
+                    })?,
+                )
+                .await?,
+            )
+        };
+        let anchor = anchor.as_ref().unwrap_or(previous);
+        if let Some(used) = &anchor.record.gauge_designation
+            && let Some(reanchored) = &used.reanchor
+            && reanchored.reference == designation.reference
+        {
+            let mut conn = db_pool.acquire().await?;
+            let history = admin::gauge_designations(&mut conn).await?;
+            reanchor = history.iter().any(|entry| {
+                entry.id > used.designation
+                    && entry.id <= designation.id
+                    && stored_calibration.modes.contains_key(&entry.reference.body)
+                    && entry.reference != designation.reference
+            });
+        }
+    }
     let shift = if reanchor {
         scoped_work::family_gauge_shift(db_pool, config, plan, designation.as_ref()).await?
     } else {

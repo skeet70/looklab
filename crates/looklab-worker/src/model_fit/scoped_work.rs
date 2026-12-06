@@ -452,13 +452,18 @@ pub(super) async fn family_pin(
                 .bind(id.to_hex())
                 .fetch_one(&mut *conn)
                 .await?;
-                let current = component_designation_conn(
-                    conn,
-                    members.iter().map(|member| &member.realization.body),
-                )
-                .await?
-                .map(|designation| designation.id.get());
-                if current != pinned {
+                let designations = admin::gauge_designations(conn).await?;
+                let current = designations.iter().rev().find(|designation| {
+                    members
+                        .iter()
+                        .any(|member| member.realization.body == designation.reference.body)
+                });
+                let pinned = designations
+                    .iter()
+                    .find(|designation| Some(designation.id.get()) == pinned);
+                if current.map(|designation| &designation.reference)
+                    != pinned.map(|designation| &designation.reference)
+                {
                     return Ok(None);
                 }
             }
@@ -1260,7 +1265,7 @@ pub(crate) async fn calibrate(
         &observed.native_contributors,
         governed,
         schemas,
-        designation.as_ref().map(|designation| designation.id),
+        designation.as_ref().map(|designation| &designation.reference),
         &body_evidence,
     ))?;
     let fingerprint_hex = fingerprint.to_hex();
@@ -3303,6 +3308,47 @@ mod tests {
             .unwrap()
         );
         assert_eq!(family_pin(&mut conn, &plan).await.unwrap(), Some(new));
+        for families in [
+            vec!["classic-chrome"],
+            vec!["classic-chrome", "provia"],
+            vec!["provia"],
+        ] {
+            sqlx::query(
+                "INSERT INTO audit_log (type, payload, ts) VALUES ('gauge_designation', ?, 6)",
+            )
+            .bind(
+                serde_json::json!({
+                    "event": "gauge_designation",
+                    "actor": "cli",
+                    "body": peer,
+                    "exposure_mode": "dr100",
+                    "wb_mode": "Custom",
+                    "families": families,
+                    "reason": "Change family scope",
+                })
+                .to_string(),
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            assert_eq!(family_pin(&mut conn, &plan).await.unwrap(), Some(new));
+        }
+        sqlx::query("INSERT INTO audit_log (type, payload, ts) VALUES ('gauge_designation', ?, 7)")
+            .bind(
+                serde_json::json!({
+                    "event": "gauge_designation",
+                    "actor": "cli",
+                    "body": peer,
+                    "exposure_mode": "dr100",
+                    "wb_mode": "Daylight",
+                    "reason": "Change reference",
+                })
+                .to_string(),
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(family_pin(&mut conn, &plan).await.unwrap(), None);
     }
 
     #[tokio::test]
