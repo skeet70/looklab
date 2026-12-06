@@ -344,7 +344,8 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 / (SEEDS - 1) as f64,
         );
         let se = spread / libm::sqrt(SEEDS as f64);
-        let sigma = libm::sqrt(mean(|v| v.sigma_j * v.sigma_j));
+        let sigma = mean(|v| v.sigma_j);
+        let coverage = mean(|v| f64::from(v.error_j.abs() <= 2.0 * v.sigma_j));
         let correction = uncertainty::GrayPriorShift {
             tone_identity: mean(|v| v.prior_correction_j.tone_identity),
             tone_smoothness: mean(|v| v.prior_correction_j.tone_smoothness),
@@ -353,24 +354,20 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             total: mean(|v| v.prior_correction_j.total),
         };
         println!(
-            "gray-axis {} error {error} SE {se} spread {spread} sigma J' RMS {sigma} signed prior correction {correction:?}",
+            "gray-axis {} post-clip error {error} SE {se} spread {spread} mean sigma J' {sigma} coverage {coverage} signed prior correction {correction:?}",
             probe.as_str()
         );
         if required.contains(probe) {
             unbiased &= error.abs() <= 2.0 * se;
         }
     }
-    assert!(
-        max_bias <= 0.05,
-        "maximum canonical probe barrier shift {max_bias}"
-    );
-    assert!(unbiased, "gray-axis mean exceeds two standard errors");
     for gray in [true, false] {
         for metric in 0..2 {
             let mut count = 0;
             let mut unknown = 0;
             let mut spread_sum = 0.0;
             let mut sigma_sum = 0.0;
+            let mut ratio_sum = 0.0;
             let mut covered = 0;
             for (i, probe) in probes.probes.iter().enumerate() {
                 if probe.id.as_str().starts_with("gray-") != gray {
@@ -388,6 +385,7 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                     }
                 }
                 let mut variance = 0.0;
+                let mut probe_sigma_sq = 0.0;
                 for seed in &replicates {
                     let (error, sigma) = seed[i];
                     let mut squared = 0.0;
@@ -397,9 +395,11 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                         squared += error[a] * error[a];
                     }
                     covered += usize::from(libm::sqrt(squared) <= 2.0 * sigma[metric]);
-                    sigma_sum += sigma[metric] / SEEDS as f64;
+                    probe_sigma_sq += sigma[metric] * sigma[metric] / SEEDS as f64;
                 }
-                spread_sum += libm::sqrt(variance);
+                spread_sum += variance;
+                sigma_sum += probe_sigma_sq;
+                ratio_sum += libm::sqrt(variance / probe_sigma_sq);
                 count += 1;
             }
             let class = if gray { "gray" } else { "off-axis" };
@@ -409,12 +409,13 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 assert!(gray, "off-axis probe uncertainty is unassessed");
                 continue;
             }
-            let spread = spread_sum / count as f64;
+            let spread = libm::sqrt(spread_sum / count as f64);
             let sampling_error = spread / libm::sqrt(2.0 * (SEEDS - 1) as f64);
-            let sigma = sigma_sum / count as f64;
+            let sigma = libm::sqrt(sigma_sum / count as f64);
+            let mean_ratio = ratio_sum / count as f64;
             let coverage = covered as f64 / (count * SEEDS) as f64;
             println!(
-                "{class} {metric}: sigma {sigma:.4}, spread {spread:.4} +/- {sampling_error:.4}, coverage {coverage:.4}, probes {count}, unknown {unknown}"
+                "{class} {metric}: RMS sigma {sigma:.4}, RMS spread {spread:.4} +/- {sampling_error:.4}, arithmetic mean SD/sigma {mean_ratio:.4}, coverage {coverage:.4}, probes {count}, unknown {unknown}"
             );
             if !gray {
                 assert!(
@@ -428,6 +429,11 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             }
         }
     }
+    assert!(
+        max_bias <= 0.05,
+        "maximum canonical probe barrier shift {max_bias}"
+    );
+    assert!(unbiased, "gray-axis mean exceeds two standard errors");
 }
 
 fn duplicated(image: &FitImage) -> FitImage {

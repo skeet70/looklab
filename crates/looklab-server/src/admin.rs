@@ -2879,7 +2879,8 @@ pub async fn designate_gauge(
                     if families.is_none_or(|scope| scope.contains(&family))
                         && !previous_scope.contains(&family)
                     {
-                        let family = LookId::new(family.as_str()).map_err(|_| AdminError::Corrupt)?;
+                        let family =
+                            LookId::new(family.as_str()).map_err(|_| AdminError::Corrupt)?;
                         crate::model_store::note_evidence_arrival(
                             &mut conn,
                             &SubjectKey::for_family(&family),

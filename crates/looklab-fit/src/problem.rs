@@ -423,7 +423,10 @@ impl BlockAcc {
             buffer.fill(0.0);
             buffer
         };
-        if !matches!(banks, HessianBanks::None | HessianBanks::Metric | HessianBanks::Uncertainty) {
+        if !matches!(
+            banks,
+            HessianBanks::None | HessianBanks::Metric | HessianBanks::Uncertainty
+        ) {
             self.hessian = bank();
         }
         if matches!(banks, HessianBanks::Gcv | HessianBanks::All) {
@@ -431,7 +434,10 @@ impl BlockAcc {
         }
         if matches!(
             banks,
-            HessianBanks::Metric | HessianBanks::Uncertainty | HessianBanks::Joint | HessianBanks::All
+            HessianBanks::Metric
+                | HessianBanks::Uncertainty
+                | HessianBanks::Joint
+                | HessianBanks::All
         ) {
             self.spd_hessian = bank();
         }

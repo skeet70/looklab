@@ -977,13 +977,15 @@ fn family_update_propagates_joint_calibration_coordinates() {
         .zip(shifted)
         .filter(|((a, b), c)| a.pre_clip_reliable && b.pre_clip_reliable && c.pre_clip_reliable)
         .map(|((a, b), c)| {
-            let predicted = (b.sigma_de.powi(2) - a.sigma_de.powi(2)).max(0.0).sqrt();
+            let predicted = (b.sigma_de * b.sigma_de - a.sigma_de * a.sigma_de)
+                .max(0.0)
+                .sqrt();
             let measured = b
                 .ucs
                 .to_array()
                 .into_iter()
                 .zip(c.ucs.to_array())
-                .map(|(before, after)| (before - after).powi(2))
+                .map(|(before, after)| (before - after) * (before - after))
                 .sum::<f64>()
                 .sqrt();
             (predicted, measured)

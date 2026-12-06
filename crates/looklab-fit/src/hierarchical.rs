@@ -7814,7 +7814,9 @@ fn fit_native(
                 fit::ComponentStepOutcome::Endpoint(error) => return Err(error),
             }
         };
-        if (certified || !mode.strict()) && let Some(linear) = final_linear {
+        if (certified || !mode.strict())
+            && let Some(linear) = final_linear
+        {
             bind_joint_moments(&problem, &linear)?;
         }
         tracing::info!(
