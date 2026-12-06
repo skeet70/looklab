@@ -88,20 +88,6 @@ pub struct VersionProbes {
     pub probes: Vec<ProbeEstimate>,
 }
 
-impl VersionProbes {
-    pub fn uncertainty_method(&self) -> looklab_model::file::ProbeUncertaintyMethod {
-        self.probes
-            .first()
-            .map_or_else(Default::default, |probe| probe.uncertainty_method)
-    }
-
-    pub fn calibration_covariance(&self) -> looklab_model::file::CalibrationCovarianceState {
-        self.probes
-            .first()
-            .map_or_else(Default::default, |probe| probe.calibration_covariance)
-    }
-}
-
 /// An admitted root session's measured `J'a'b'` at one probe.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RootObservation {
@@ -140,13 +126,24 @@ impl GatedUnion {
     }
 
     pub fn for_transition(&self, candidate: &VersionProbes, previous: &VersionProbes) -> Self {
-        if candidate.uncertainty_method() == previous.uncertainty_method()
-            && candidate.calibration_covariance().is_complete()
-            && previous.calibration_covariance().is_complete()
-        {
-            self.clone()
-        } else {
-            Self::default()
+        let previous: BTreeMap<_, _> = previous
+            .probes
+            .iter()
+            .map(|probe| (&probe.id, probe))
+            .collect();
+        Self {
+            probes: candidate
+                .probes
+                .iter()
+                .filter_map(|probe| {
+                    let reference = previous.get(&probe.id)?;
+                    (self.contains(&probe.id)
+                        && probe.uncertainty_method == reference.uncertainty_method
+                        && probe.calibration_covariance.is_complete()
+                        && reference.calibration_covariance.is_complete())
+                    .then(|| probe.id.clone())
+                })
+                .collect(),
         }
     }
 }

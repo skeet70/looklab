@@ -166,6 +166,19 @@ fn different_methods_skip_sigma_bounds_but_not_the_ceiling() {
 }
 
 #[test]
+fn method_transition_drops_the_changed_probe_from_persisted_sticky_support() {
+    use looklab_model::file::ProbeUncertaintyMethod;
+    let mut input = baseline();
+    let historical = GatedUnion::at_anchor(&input.previous);
+    input.candidate.probes[50] = unsupported(&input.candidate.probes[50], Cause::Density);
+    input.candidate.probes[50].uncertainty_method = ProbeUncertaintyMethod::Joint;
+    let mut published = historical.for_transition(&input.candidate, &input.previous);
+    published.include(&input.candidate);
+    assert!(!published.contains(&ProbeId::new("p50")));
+    assert!(published.contains(&ProbeId::new("p49")));
+}
+
+#[test]
 fn incomplete_calibration_is_a_lower_bound_not_a_sigma_gate() {
     use looklab_model::file::{CalibrationCovarianceState, ProbeUncertaintyMethod};
     use looklab_trust::gates::SigmaBoundSkip;

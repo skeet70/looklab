@@ -1026,6 +1026,14 @@ fn confidence(
             ""
         }
     );
+    let reason = if target_uncertainty {
+        format!(
+            "{reason}; target probe uncertainty method: {}",
+            target.probe_uncertainty_method.label()
+        )
+    } else {
+        reason
+    };
     let reason = if target.calibration_covariance.is_complete() {
         reason
     } else {
