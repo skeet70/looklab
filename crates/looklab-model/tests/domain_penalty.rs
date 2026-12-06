@@ -153,7 +153,10 @@ fn mixed_direction_second_difference_matches_the_quadratic_form() {
 
 fn toe_anchor() -> f64 {
     looklab_model::solve::reference_model()
-        .ucs_j_and_dj_dy(looklab_model::solve::reference_white(), 0.03)
+        .ucs_j_and_dj_dy(
+            looklab_model::solve::reference_white(),
+            looklab_color::RgbSpace::Srgb.decode(0.5 / 255.0),
+        )
         .0
 }
 
@@ -183,7 +186,7 @@ fn toe_curvature(x: f64, anchor: f64) -> f64 {
 }
 
 fn wall(x: f64, limit: f64, anchor: f64) -> f64 {
-    -libm::log1p(-x / limit) + toe(x, anchor)
+    toe(limit - x, (limit - 100.0) * 0.5) + toe(x, anchor)
 }
 
 #[test]
@@ -205,7 +208,7 @@ fn toe_wall_value_matches_the_closed_form() {
             penalty.value
         );
     }
-    for lightness in [5.0, 10.0, 15.0, 20.0, 30.0, 50.0] {
+    for lightness in [anchor * 0.5, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0] {
         let paths = ChromaPaths {
             ucs: Ucs::new(lightness, 0.0, 0.0),
             internal: [0.0, 0.0],
@@ -227,7 +230,16 @@ fn toe_wall_derivatives_match_the_closed_form_at_neutral_chroma() {
     let values = layer_values();
     let anchor = toe_anchor();
     let limit = looklab_model::neutral_j_prime_max();
-    for lightness in [10.0, 15.0, 20.0, 50.0] {
+    for lightness in [
+        anchor * 0.5,
+        5.0,
+        10.0,
+        15.0,
+        20.0,
+        50.0,
+        0.8 * limit,
+        0.9 * limit,
+    ] {
         let paths = ChromaPaths {
             ucs: Ucs::new(lightness, 0.0, 0.0),
             internal: [0.0, 0.0],
@@ -239,14 +251,14 @@ fn toe_wall_derivatives_match_the_closed_form_at_neutral_chroma() {
             (DomainAxis::Lightness, lightness),
         ] {
             let index = axis as usize;
-            let slope = 1.0 / (limit - x) + toe_slope(x, anchor);
+            let slope = toe_slope(x, anchor) - toe_slope(limit - x, (limit - 100.0) * 0.5);
             let scale = slope.abs().max(penalty.gradient[index].abs()).max(1.0);
             assert!(
                 (penalty.gradient[index] - slope).abs() / scale < 1e-12,
                 "lightness {lightness} {axis:?} gradient {} vs {slope}",
                 penalty.gradient[index]
             );
-            let upper_curvature = 1.0 / ((limit - x) * (limit - x));
+            let upper_curvature = toe_curvature(limit - x, (limit - 100.0) * 0.5);
             let curvature = upper_curvature + toe_curvature(x, anchor);
             let scale = curvature.abs().max(1.0);
             assert!(
@@ -267,17 +279,14 @@ fn toe_wall_derivatives_match_the_closed_form_at_neutral_chroma() {
 fn toe_series_branch_matches_the_direct_closed_form() {
     let values = layer_values();
     let anchor = toe_anchor();
-    let limit = looklab_model::neutral_j_prime_max();
-    let upper_tone = -libm::log1p(-values.t / limit);
-    for lightness in [22.05, 22.1, 22.2] {
+    for lightness in [anchor * 0.991, anchor * 0.995, anchor * 0.998] {
         let paths = ChromaPaths {
             ucs: Ucs::new(lightness, 0.0, 0.0),
             internal: [0.0, 0.0],
             blend: 0.5,
         };
         let penalty = evaluate(&values, &paths).expect("neutral point is feasible");
-        let upper_lightness = -libm::log1p(-lightness / limit);
-        let observed = penalty.value - upper_tone - upper_lightness;
+        let observed = penalty.value;
         let ratio = lightness / anchor;
         let u = 1.0 - ratio;
         assert!(u < 1e-2, "fixture must hit the series branch: u {u:e}");
@@ -288,24 +297,19 @@ fn toe_series_branch_matches_the_direct_closed_form() {
             "lightness {lightness}: {observed:e} vs {direct:e}"
         );
         let index = DomainAxis::Lightness as usize;
-        let upper_slope = 1.0 / (limit - lightness);
         let direct_slope = (-1.0 / ratio + 2.0 - ratio) / anchor;
         let scale = direct_slope.abs().max(1e-300);
         assert!(
-            (penalty.gradient[index] - upper_slope - direct_slope).abs() / scale < 1e-8,
-            "lightness {lightness}: gradient {} vs {}",
-            penalty.gradient[index],
-            upper_slope + direct_slope
+            (penalty.gradient[index] - direct_slope).abs() / scale < 1e-8,
+            "lightness {lightness}: gradient {} vs {direct_slope}",
+            penalty.gradient[index]
         );
-        let upper_curvature = 1.0 / ((limit - lightness) * (limit - lightness));
         let direct_curvature = (1.0 / (ratio * ratio) - 1.0) / (anchor * anchor);
         let scale = direct_curvature.abs().max(1e-300);
         assert!(
-            (penalty.hessian[index][index] - upper_curvature - direct_curvature).abs() / scale
-                < 1e-8,
-            "lightness {lightness}: hessian {} vs {}",
-            penalty.hessian[index][index],
-            upper_curvature + direct_curvature
+            (penalty.hessian[index][index] - direct_curvature).abs() / scale < 1e-8,
+            "lightness {lightness}: hessian {} vs {direct_curvature}",
+            penalty.hessian[index][index]
         );
     }
 }
@@ -314,7 +318,6 @@ fn toe_series_branch_matches_the_direct_closed_form() {
 fn toe_lower_wall_blows_up_at_neutral_chroma() {
     let values = layer_values();
     let anchor = toe_anchor();
-    let limit = looklab_model::neutral_j_prime_max();
     let mut previous = f64::NEG_INFINITY;
     for lightness in [1e-2, 1e-4, 1e-6, 1e-9] {
         let paths = ChromaPaths {
@@ -330,15 +333,14 @@ fn toe_lower_wall_blows_up_at_neutral_chroma() {
             penalty.value
         );
         let index = DomainAxis::Lightness as usize;
-        let slope = 1.0 / (limit - lightness) + toe_slope(lightness, anchor);
+        let slope = toe_slope(lightness, anchor);
         let scale = slope.abs().max(1.0);
         assert!(
             (penalty.gradient[index] - slope).abs() / scale < 1e-9,
             "lightness {lightness:e}: gradient {} vs {slope}",
             penalty.gradient[index]
         );
-        let curvature =
-            1.0 / ((limit - lightness) * (limit - lightness)) + toe_curvature(lightness, anchor);
+        let curvature = toe_curvature(lightness, anchor);
         let scale = curvature.abs().max(1.0);
         assert!(
             (penalty.hessian[index][index] - curvature).abs() / scale < 1e-9,
@@ -365,7 +367,7 @@ fn toe_wall_blows_up_and_rejects_the_boundary() {
             "tone {tone:e}: value {} did not increase from {previous}",
             penalty.value
         );
-        let slope = 1.0 / (limit - tone) + toe_slope(tone, anchor);
+        let slope = toe_slope(tone, anchor);
         let scale = slope.abs().max(1.0);
         assert!(
             (penalty.gradient[DomainAxis::Tone as usize] - slope).abs() / scale < 1e-9,
@@ -403,7 +405,7 @@ fn toe_wall_blows_up_and_rejects_the_boundary() {
 }
 
 #[test]
-fn neutral_anchor_has_zero_output_chromatic_curvature_and_nonzero_lightness_curvature() {
+fn neutral_anchor_has_zero_lightness_penalty() {
     let values = layer_values();
     let paths = ChromaPaths {
         ucs: Ucs::new(50.0, 0.0, 0.0),
@@ -435,17 +437,50 @@ fn neutral_anchor_has_zero_output_chromatic_curvature_and_nonzero_lightness_curv
     }
     assert!(penalty.hessian[DomainAxis::InternalA as usize][DomainAxis::InternalA as usize] > 0.0);
     assert!(penalty.hessian[DomainAxis::InternalB as usize][DomainAxis::InternalB as usize] > 0.0);
-    let limit = looklab_model::neutral_j_prime_max();
-    let expected = 1.0 / ((limit - 50.0) * (limit - 50.0));
-    let scale = expected
-        .abs()
-        .max(penalty.hessian[lightness][lightness].abs());
-    assert!(
-        (penalty.hessian[lightness][lightness] - expected).abs() / scale < 1e-9,
-        "lightness curvature {} vs {expected}",
-        penalty.hessian[lightness][lightness]
+    assert_eq!(penalty.value, 0.0);
+    for axis in [DomainAxis::Tone, DomainAxis::Lightness] {
+        let index = axis as usize;
+        assert_eq!(penalty.gradient[index], 0.0);
+        assert_eq!(penalty.hessian[index][index], 0.0);
+    }
+    assert_eq!(
+        penalty.gn_hessian[DomainAxis::Tone as usize][DomainAxis::Tone as usize],
+        0.0
     );
-    assert!(penalty.hessian[DomainAxis::Tone as usize][DomainAxis::Tone as usize] > 0.0);
+}
+
+#[test]
+fn lightness_walls_are_c2_at_both_anchors() {
+    let limit = looklab_model::solve::reference_model().inverse_j_prime_limit();
+    let lower = toe_anchor();
+    let upper = (100.0 + limit) * 0.5;
+    let paths = ChromaPaths {
+        ucs: Ucs::new(50.0, 0.0, 0.0),
+        internal: [0.0, 0.0],
+        blend: 0.5,
+    };
+    let axis = DomainAxis::Tone as usize;
+    let mut values = layer_values();
+    for tone in [lower, 50.0, 100.0, upper] {
+        values.t = tone;
+        let penalty = evaluate(&values, &paths).expect("neutral point is feasible");
+        assert_eq!(penalty.value, 0.0);
+        assert_eq!(penalty.gradient[axis], 0.0);
+        assert_eq!(penalty.hessian[axis][axis], 0.0);
+        assert_eq!(penalty.gn_hessian[axis][axis], 0.0);
+    }
+    for (anchor, distance, direction) in [(lower, lower, -1.0), (upper, limit - upper, 1.0)] {
+        for fraction in [1e-4, 1e-6, 1e-8] {
+            values.t = anchor + direction * distance * fraction;
+            let penalty = evaluate(&values, &paths).expect("wall point is feasible");
+            let value = penalty.value;
+            let slope = direction * penalty.gradient[axis];
+            let curvature = penalty.hessian[axis][axis];
+            assert!(value > 0.0 && value < fraction * fraction * fraction);
+            assert!(slope > 0.0 && slope * distance < 2.0 * fraction * fraction);
+            assert!(curvature > 0.0 && curvature * distance * distance < 3.0 * fraction);
+        }
+    }
 }
 
 #[test]

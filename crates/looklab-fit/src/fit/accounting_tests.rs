@@ -100,6 +100,244 @@ fn prior_bias_carries_the_domain_barrier() {
     }
 }
 
+#[cfg(feature = "long-tests")]
+#[derive(Clone, Copy, serde::Serialize)]
+struct GrayReplicateReading {
+    error_j: f64,
+    sigma_j: f64,
+    prior_correction_j: uncertainty::GrayPriorShift,
+}
+
+#[cfg(feature = "long-tests")]
+#[derive(serde::Serialize)]
+struct GrayReplicateArtifact<'a> {
+    noise_seed: u64,
+    generation: FitStateGeneration,
+    theta: &'a [f64],
+    lambdas: StageLambdas,
+    output_space: looklab_color::RgbSpace,
+    max_barrier_de: f64,
+    gray: &'a std::collections::BTreeMap<looklab_model::probes::ProbeId, GrayReplicateReading>,
+}
+
+#[cfg(feature = "long-tests")]
+#[test]
+fn interior_barrier_does_not_bias_gray_axis() {
+    const SEEDS: usize = 8;
+    const EXPOSURES: [f64; 9] = [-6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0];
+    use looklab_model::probes::{ProbeGroup, ProbeId, v1};
+    use std::collections::BTreeMap;
+    let artifact_dir = std::env::var_os("LOOKLAB_GRAY_AXIS_ARTIFACT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            tempfile::Builder::new()
+                .prefix("looklab-gray-axis-")
+                .tempdir()
+                .expect("replicate artifact directory")
+                .keep()
+        });
+    std::fs::create_dir_all(&artifact_dir).expect("replicate artifact directory");
+    println!("gray-axis artifacts {}", artifact_dir.display());
+    let config = SynthConfig {
+        seed: 51,
+        images: 14,
+        samples_per_image: 120,
+        ..SynthConfig::default()
+    };
+    let options = FitOptions {
+        seed: 9,
+        hessian_samples: 8000,
+        sweep_budget: 8_000_000.0,
+        ..FitOptions::default()
+    };
+    let mut readings: BTreeMap<ProbeId, Vec<GrayReplicateReading>> = BTreeMap::new();
+    let mut max_bias = 0.0_f64;
+    for seed in 51..51 + SEEDS as u64 {
+        let data = crate::synth::dataset_with_noise_seed(&config, seed);
+        let (result, _) = run_inner(
+            &data.images,
+            &options,
+            None,
+            Vec::new(),
+            Some(&data.truth),
+            false,
+            None,
+            None,
+            FitMode::Main,
+            None,
+        )
+        .expect("fit");
+        assert!(
+            result.diagnostics.converged,
+            "seed {seed}: {:?}",
+            result.diagnostics.stationarity
+        );
+        let problem = Problem::new_with(&data.images, None, &options).expect("problem");
+        let mut params = initial_params(&problem, &options);
+        apply_look(&problem, &mut params, &result.look);
+        for (i, image) in result.images.iter().enumerate() {
+            params.theta[problem.layout.image(i)].copy_from_slice(&[
+                image.exposure,
+                image.wb_log_r,
+                image.wb_log_b,
+            ]);
+        }
+        for (i, (_, sigma)) in result.diagnostics.sigma_v.iter().enumerate() {
+            params.theta[problem.layout.sigma_of(i)] = libm::log(*sigma);
+        }
+        for (i, mode) in problem.modes.iter().enumerate() {
+            params.theta[problem.layout.mode_of(i)] = result
+                .realization
+                .exposure_offsets
+                .iter()
+                .find(|offset| offset.mode == *mode)
+                .expect("mode offset")
+                .offset;
+        }
+        params.theta[problem.layout.clip] = clip_coordinate(result.realization.clip_k);
+        let active = ActiveColumns {
+            response: false,
+            ..ActiveColumns::ALL
+        };
+        let mut blocks = vec![
+            make_look_block(&problem.layout, active),
+            make_block(&problem, BlockKind::Residual, active),
+        ];
+        let pass = problem.pass(
+            &params,
+            active,
+            &mut blocks,
+            false,
+            true,
+            false,
+            IntentFilter::All,
+        );
+        assert!(
+            !pass.infeasible,
+            "seed {seed}: fitted endpoint is infeasible"
+        );
+        let penalty = double(combined_look_penalty(
+            &problem,
+            &problem.layout,
+            &result.lambdas,
+            blocks[0].len(),
+            false,
+        ));
+        let density = density::build(&problem, &params, options.density_floor);
+        let (probe_uncertainty, bias) = uncertainty::measure_prior_bias(|| {
+            uncertainty::probe_uncertainty(
+                &problem,
+                &params,
+                &result.look,
+                &mut blocks[0],
+                &penalty,
+                pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64,
+                &result.lambdas,
+                &pass.per_image_gradient,
+                &density,
+                ResidualSamples::from_pass(&pass),
+                &options,
+                None,
+                None,
+                Some(result.output_space),
+            )
+            .expect("probe uncertainty")
+        });
+        let shift = libm::pow(
+            2.0,
+            data.images
+                .iter()
+                .zip(&data.nuisances)
+                .map(|(image, nuisance)| nuisance.exposure - image.exposure_hint)
+                .sum::<f64>()
+                / data.images.len() as f64,
+        );
+        let mut gray = BTreeMap::new();
+        let probes = v1();
+        assert_eq!(probe_uncertainty.probes.len(), probes.probes.len());
+        for (probe, estimate) in probes.probes.iter().zip(&probe_uncertainty.probes) {
+            if probe.group != ProbeGroup::GrayRamp {
+                continue;
+            }
+            let actual = crate::post_clip(
+                &data.truth,
+                probe.xyz.scale(shift),
+                result.output_space,
+                data.clip_k,
+            );
+            let reading = GrayReplicateReading {
+                error_j: estimate.post_ucs.j - actual.j,
+                sigma_j: libm::sqrt(estimate.post_covariance[0][0].max(0.0)),
+                prior_correction_j: bias.gray[&probe.id],
+            };
+            readings.entry(probe.id.clone()).or_default().push(reading);
+            gray.insert(probe.id.clone(), reading);
+        }
+        let path = artifact_dir.join(format!("seed-{seed}.json"));
+        #[allow(clippy::disallowed_methods)]
+        let file = std::fs::File::create(&path).expect("replicate artifact");
+        serde_json::to_writer(
+            file,
+            &GrayReplicateArtifact {
+                noise_seed: seed,
+                generation: FitStateGeneration::CURRENT,
+                theta: &params.theta,
+                lambdas: result.lambdas,
+                output_space: result.output_space,
+                max_barrier_de: bias.max_barrier_de,
+                gray: &gray,
+            },
+        )
+        .expect("serialize fitted replicate");
+        println!(
+            "seed {seed} barrier shift {} artifact {}",
+            bias.max_barrier_de,
+            path.display()
+        );
+        max_bias = max_bias.max(bias.max_barrier_de);
+    }
+    let required = EXPOSURES.map(|s| ProbeId::new(format!("gray-s{s:+.2}")));
+    assert!(required.iter().all(|id| readings.contains_key(id)));
+    let mut unbiased = true;
+    for (probe, values) in &readings {
+        assert_eq!(values.len(), SEEDS);
+        let mean =
+            |f: fn(&GrayReplicateReading) -> f64| values.iter().map(f).sum::<f64>() / SEEDS as f64;
+        let error = mean(|v| v.error_j);
+        let spread = libm::sqrt(
+            values
+                .iter()
+                .map(|v| {
+                    let deviation = v.error_j - error;
+                    deviation * deviation
+                })
+                .sum::<f64>()
+                / (SEEDS - 1) as f64,
+        );
+        let se = spread / libm::sqrt(SEEDS as f64);
+        let sigma = libm::sqrt(mean(|v| v.sigma_j * v.sigma_j));
+        let correction = uncertainty::GrayPriorShift {
+            tone_identity: mean(|v| v.prior_correction_j.tone_identity),
+            tone_smoothness: mean(|v| v.prior_correction_j.tone_smoothness),
+            other: mean(|v| v.prior_correction_j.other),
+            barrier: mean(|v| v.prior_correction_j.barrier),
+            total: mean(|v| v.prior_correction_j.total),
+        };
+        println!(
+            "gray-axis {} error {error} SE {se} spread {spread} sigma J' RMS {sigma} signed prior correction {correction:?}",
+            probe.as_str()
+        );
+        if required.contains(probe) {
+            unbiased &= error.abs() <= 2.0 * se;
+        }
+    }
+    assert!(
+        max_bias <= 0.05,
+        "maximum canonical probe barrier shift {max_bias}"
+    );
+    assert!(unbiased, "gray-axis mean exceeds two standard errors");
+}
+
 fn duplicated(image: &FitImage) -> FitImage {
     let samples = &image.samples;
     let mut header = samples.header().clone();

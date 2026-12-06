@@ -16818,7 +16818,11 @@ mod lifecycle_tests {
         );
         assert_eq!(state.generation, FitStateGeneration::CURRENT);
         assert!(current_resume(Some(&state)).is_some());
-        for obsolete in [FitStateGeneration::default(), FitStateGeneration(9)] {
+        for obsolete in [
+            FitStateGeneration::default(),
+            FitStateGeneration(9),
+            FitStateGeneration(12),
+        ] {
             state.generation = obsolete;
             assert!(current_resume(Some(&state)).is_none());
         }
@@ -17188,7 +17192,7 @@ mod lifecycle_tests {
                 .sum::<f64>(),
         );
         assert!(
-            diagonal_norm > 2.0 * radius.get(),
+            diagonal_norm > radius.get() * (1.0 + 1e-6),
             "diagonal norm {diagonal_norm:.6e} of a step inside radius {}",
             radius.get()
         );

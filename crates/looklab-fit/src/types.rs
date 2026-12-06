@@ -658,8 +658,8 @@ impl PlateauHistory {
 pub struct FitStateGeneration(pub u32);
 
 impl FitStateGeneration {
-    /// Fixed observation metric, reference-clip censoring thresholds and nominal exposure priors.
-    pub const CURRENT: Self = Self(12);
+    /// Interior-neutral lightness walls.
+    pub const CURRENT: Self = Self(13);
 }
 
 /// Everything needed to continue a fit that exhausted its budget.

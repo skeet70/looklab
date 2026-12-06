@@ -13,6 +13,76 @@ use crate::types::{
     Density, FitError, FitOptions, PreviousSupport, ProbeEstimate, ProbeUncertainty, Result,
 };
 
+#[cfg(all(test, feature = "long-tests"))]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct GrayPriorShift {
+    pub tone_identity: f64,
+    pub tone_smoothness: f64,
+    pub other: f64,
+    pub barrier: f64,
+    pub total: f64,
+}
+
+#[cfg(all(test, feature = "long-tests"))]
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct PriorBiasReport {
+    pub max_barrier_de: f64,
+    pub gray: std::collections::BTreeMap<looklab_model::probes::ProbeId, GrayPriorShift>,
+    probes: usize,
+}
+
+#[cfg(all(test, feature = "long-tests"))]
+thread_local! {
+    static PRIOR_BIAS_REPORT: core::cell::RefCell<Option<PriorBiasReport>> = const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "long-tests"))]
+pub(crate) fn measure_prior_bias<T>(fit: impl FnOnce() -> T) -> (T, PriorBiasReport) {
+    PRIOR_BIAS_REPORT.replace(Some(PriorBiasReport {
+        max_barrier_de: 0.0,
+        gray: std::collections::BTreeMap::new(),
+        probes: 0,
+    }));
+    let result = fit();
+    let report = PRIOR_BIAS_REPORT.replace(None).expect("prior bias");
+    assert_eq!(report.probes, looklab_model::probes::V1_PROBE_COUNT);
+    (result, report)
+}
+
+#[cfg(all(test, feature = "long-tests"))]
+fn record_prior_bias(
+    probe: &looklab_model::probes::Probe,
+    barrier: impl FnOnce() -> [f64; 3],
+    gray: impl FnOnce(f64) -> GrayPriorShift,
+) {
+    PRIOR_BIAS_REPORT.with_borrow_mut(|report| {
+        if let Some(report) = report {
+            let value = barrier();
+            let magnitude = libm::sqrt(value.iter().map(|x| x * x).sum());
+            assert!(magnitude.is_finite());
+            report.max_barrier_de = report.max_barrier_de.max(magnitude);
+            report.probes += 1;
+            if probe.group == looklab_model::probes::ProbeGroup::GrayRamp {
+                let shift = gray(value[0]);
+                assert!(
+                    [
+                        shift.tone_identity,
+                        shift.tone_smoothness,
+                        shift.other,
+                        shift.barrier,
+                        shift.total
+                    ]
+                    .into_iter()
+                    .all(f64::is_finite),
+                    "non-finite prior correction at {}",
+                    probe.id.as_str()
+                );
+                report.gray.insert(probe.id.clone(), shift);
+            }
+        }
+    });
+}
+
 /// Variance stored for a probe whose covariance is a finite fallback; support stays off.
 const UNKNOWN_VARIANCE: f64 = 1.0e30;
 
@@ -880,6 +950,58 @@ pub(crate) fn probe_uncertainty(
             }
             bias_post[c] = sum + dk[c] * k_bias;
         }
+        #[cfg(all(test, feature = "long-tests"))]
+        record_prior_bias(
+            probe,
+            || {
+                let contract = |z: &[f64]| {
+                    block
+                        .params
+                        .iter()
+                        .zip(&block.barrier_gradient)
+                        .map(|(&global, &gradient)| z[global] * gradient)
+                        .sum::<f64>()
+                        + residual_barrier
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, gradient)| z[residual_start + offset] * gradient)
+                            .sum::<f64>()
+                };
+                let pre = core::array::from_fn(|channel| contract(&z_columns[channel]));
+                let clip = z_clip.as_ref().map_or(0.0, |z| contract(z));
+                let post = chain.mul_vec(pre);
+                core::array::from_fn(|channel| post[channel] + dk[channel] * clip)
+            },
+            |barrier| {
+                let mut tone_identity = 0.0;
+                let mut tone_smoothness = 0.0;
+                for (local, &global) in block.params.iter().enumerate() {
+                    if global != layout.tone_c0 && !layout.tone_beta.contains(&global) {
+                        continue;
+                    }
+                    let z: f64 = (0..3)
+                        .map(|channel| chain.0[0][channel] * z_columns[channel][global])
+                        .sum::<f64>()
+                        + dk[0] * z_clip.as_ref().map_or(0.0, |z| z[global]);
+                    let (precision, mean) = crate::fit::look_identity_diagonal(layout, global);
+                    tone_identity += z * precision * (params.theta[global] - mean);
+                    tone_smoothness += z * block
+                        .params
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &g)| penalty[local * n + j] * params.theta[g])
+                        .sum::<f64>();
+                }
+                let total = bias_post[0];
+                GrayPriorShift {
+                    tone_identity,
+                    tone_smoothness,
+                    other: total - tone_identity - tone_smoothness - barrier,
+                    barrier,
+                    total,
+                }
+            },
+        );
         floor_post_covariance(&covariance, &mut post_covariance);
         if degraded {
             // A masked channel has no variance estimate; the unknown-variance convention

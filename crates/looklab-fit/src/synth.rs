@@ -321,8 +321,9 @@ fn render(
     scenes: &[Scene],
     truth: &Look,
     selector: &LookSelector<'_>,
+    noise_seed: u64,
 ) -> SyntheticDataset {
-    let mut rng = ChaCha12Rng::seed_from_u64(config.seed ^ 0x0bad_c0de_1234_5678);
+    let mut rng = ChaCha12Rng::seed_from_u64(noise_seed ^ 0x0bad_c0de_1234_5678);
     let mut images = Vec::with_capacity(config.images);
     let mut nuisances = Vec::with_capacity(config.images);
     let mut transforms = Vec::with_capacity(config.images);
@@ -390,9 +391,19 @@ fn render(
 }
 
 pub fn dataset(config: &SynthConfig) -> SyntheticDataset {
+    dataset_with_noise_seed(config, config.seed)
+}
+
+pub fn dataset_with_noise_seed(config: &SynthConfig, noise_seed: u64) -> SyntheticDataset {
     let scenes = build_scenes(config);
     let truth = truth_look(config.seed);
-    render(config, &scenes, &truth, &LookSelector::Single(&truth))
+    render(
+        config,
+        &scenes,
+        &truth,
+        &LookSelector::Single(&truth),
+        noise_seed,
+    )
 }
 
 pub fn dataset_with(
@@ -401,7 +412,7 @@ pub fn dataset_with(
     selector: &LookSelector<'_>,
 ) -> SyntheticDataset {
     let scenes = build_scenes(config);
-    render(config, &scenes, truth, selector)
+    render(config, &scenes, truth, selector, config.seed)
 }
 
 use looklab_model::realization::{ControlResponseModel, ControlValue, Delta, LayerKind, Settings};

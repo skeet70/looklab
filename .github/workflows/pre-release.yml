@@ -122,8 +122,15 @@ jobs:
             target/release/.fingerprint
       - name: Long fit recovery contracts, core
         run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --test controlled --test fit --test hierarchical --test sample_trust --test uncertainty_study -E '(binary(controlled) & not (test(capped_hessian_rows_converge_on_a_noisy_fit) | test(non_default_images_reduce_theta_uncertainty))) | binary(fit) | binary(hierarchical) | binary(sample_trust) | binary(uncertainty_study)' --no-fail-fast --ignore-default-filter
-      - name: Component and conditional objective agreement
-        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(a_member_recovers_the_roughness_penalized_component_at_its_own_pin)' --ignore-default-filter
+      - name: Component objective agreement and interior neutrality
+        env:
+          LOOKLAB_GRAY_AXIS_ARTIFACT_DIR: ${{ runner.temp }}/gray-axis-replicates
+        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(a_member_recovers_the_roughness_penalized_component_at_its_own_pin) | test(interior_barrier_does_not_bias_gray_axis)' --ignore-default-filter
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: gray-axis-replicates
+          path: ${{ runner.temp }}/gray-axis-replicates
       - uses: ./.github/actions/cache
         if: ${{ !cancelled() }}
         with:

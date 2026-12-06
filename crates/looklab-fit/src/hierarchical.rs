@@ -348,8 +348,8 @@ fn resolved_firmware_references(
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Fixed observation metric, fixed censoring thresholds and nominal exposure priors.
-    pub const CURRENT: Self = Self(10);
+    /// Interior-neutral lightness walls.
+    pub const CURRENT: Self = Self(11);
     /// Whether a fit can resume from a state of this generation.
     pub fn resumable(self) -> bool {
         self == Self::CURRENT
@@ -9366,6 +9366,7 @@ mod review_tests {
 
         assert!(!HierStateGeneration(6).resumable());
         assert!(!HierStateGeneration(5).resumable());
+        assert!(!HierStateGeneration(10).resumable());
         let (theta, final_state) = restore(HierStateGeneration(5));
         assert!((theta[layout.tone_beta.start] - 0.75).abs() < 1e-12);
         assert_eq!(theta[layout.tone_beta.start + 1], 0.0);
