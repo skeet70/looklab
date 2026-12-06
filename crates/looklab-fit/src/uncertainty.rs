@@ -19,6 +19,8 @@ pub(crate) struct GrayPriorShift {
     pub tone_smoothness: f64,
     pub other: f64,
     pub barrier: f64,
+    pub barrier_toe: f64,
+    pub barrier_upper: f64,
     pub total: f64,
 }
 
@@ -69,6 +71,8 @@ fn record_prior_bias(
                         shift.tone_smoothness,
                         shift.other,
                         shift.barrier,
+                        shift.barrier_toe,
+                        shift.barrier_upper,
                         shift.total
                     ]
                     .into_iter()
@@ -1303,6 +1307,20 @@ pub(crate) fn probe_uncertainty(
                 core::array::from_fn(|channel| post[channel] + dk[channel] * clip)
             },
             |barrier| {
+                let wall_shift = |gradient: &[f64]| {
+                    block
+                        .params
+                        .iter()
+                        .zip(gradient)
+                        .map(|(&global, &value)| {
+                            let z: f64 = (0..3)
+                                .map(|channel| chain.0[0][channel] * z_columns[channel][global])
+                                .sum::<f64>()
+                                + dk[0] * z_clip.as_ref().map_or(0.0, |z| z[global]);
+                            z * value
+                        })
+                        .sum()
+                };
                 let mut tone_identity = 0.0;
                 let mut tone_smoothness = 0.0;
                 for (local, &global) in block.params.iter().enumerate() {
@@ -1328,6 +1346,8 @@ pub(crate) fn probe_uncertainty(
                     tone_smoothness,
                     other: total - tone_identity - tone_smoothness - barrier,
                     barrier,
+                    barrier_toe: wall_shift(&block.toe_gradient),
+                    barrier_upper: wall_shift(&block.upper_gradient),
                     total,
                 }
             },

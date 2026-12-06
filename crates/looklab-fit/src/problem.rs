@@ -367,6 +367,10 @@ pub(crate) struct BlockAcc {
     pub gradient: Vec<f64>,
     /// Domain-barrier part of [`Self::gradient`].
     pub barrier_gradient: Vec<f64>,
+    #[cfg(all(test, feature = "long-tests"))]
+    pub toe_gradient: Vec<f64>,
+    #[cfg(all(test, feature = "long-tests"))]
+    pub upper_gradient: Vec<f64>,
     /// Gradient over the Hessian rows.
     pub hessian_gradient: Vec<f64>,
     /// Exact diagonal of the data Hessian over all active samples.
@@ -401,6 +405,10 @@ impl BlockAcc {
             spd_hessian: Vec::new(),
             gradient: vec![0.0; n],
             barrier_gradient: vec![0.0; n],
+            #[cfg(all(test, feature = "long-tests"))]
+            toe_gradient: vec![0.0; n],
+            #[cfg(all(test, feature = "long-tests"))]
+            upper_gradient: vec![0.0; n],
             hessian_gradient: vec![0.0; n],
             full_diagonal: vec![0.0; n],
         };
@@ -453,6 +461,11 @@ impl BlockAcc {
         self.spd_hessian.fill(0.0);
         self.gradient.fill(0.0);
         self.barrier_gradient.fill(0.0);
+        #[cfg(all(test, feature = "long-tests"))]
+        {
+            self.toe_gradient.fill(0.0);
+            self.upper_gradient.fill(0.0);
+        }
         self.hessian_gradient.fill(0.0);
         self.full_diagonal.fill(0.0);
     }
@@ -793,6 +806,8 @@ struct EvaluatedRow {
     penalty_value: f64,
     /// `weight * ∂B/∂axis`.
     penalty_gradient: [f64; DOMAIN_AXES],
+    #[cfg(all(test, feature = "long-tests"))]
+    lightness_wall_gradient: [f64; 2],
     /// `weight * P_gn`.
     penalty_gn: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
     feasible: bool,
@@ -1266,6 +1281,10 @@ impl<'a, 'b> RowEvaluator<'a, 'b> {
             log_scale,
             penalty_value,
             penalty_gradient,
+            #[cfg(all(test, feature = "long-tests"))]
+            lightness_wall_gradient: penalty.as_ref().map_or([0.0; 2], |p| {
+                p.lightness_wall_gradient.map(|value| weight * value)
+            }),
             penalty_gn,
             feasible,
             usable,
@@ -2256,6 +2275,14 @@ impl Problem {
                         block.gradient[local as usize] +=
                             contribution * evaluator.scratch.column_terms[column_index] + gradient;
                         block.barrier_gradient[local as usize] += gradient;
+                        #[cfg(all(test, feature = "long-tests"))]
+                        for (slope, derivative) in evaluated.lightness_wall_gradient.iter().zip(axis) {
+                            if *slope < 0.0 {
+                                block.toe_gradient[local as usize] += slope * derivative;
+                            } else {
+                                block.upper_gradient[local as usize] += slope * derivative;
+                            }
+                        }
                         block.full_diagonal[local as usize] +=
                             contribution * evaluator.scratch.column_norms[column_index] + diagonal;
                         if is_hessian {

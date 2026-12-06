@@ -88,6 +88,7 @@ impl std::error::Error for DomainViolation {}
 pub struct PenaltyDerivatives {
     pub value: f64,
     pub gradient: [f64; DOMAIN_AXES],
+    pub lightness_wall_gradient: [f64; 2],
     pub hessian: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
     /// Positive Gauss-Newton part of `hessian`: the `phi''` and `b''` curvature
     /// through first derivatives only. Symmetric positive semidefinite.
@@ -629,6 +630,7 @@ pub fn evaluate(
     Ok(PenaltyDerivatives {
         value,
         gradient,
+        lightness_wall_gradient: [tone_slope, lightness_slope],
         hessian,
         gn_hessian,
         minimum_margin: minimum,

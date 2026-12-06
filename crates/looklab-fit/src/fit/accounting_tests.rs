@@ -351,6 +351,8 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             tone_smoothness: mean(|v| v.prior_correction_j.tone_smoothness),
             other: mean(|v| v.prior_correction_j.other),
             barrier: mean(|v| v.prior_correction_j.barrier),
+            barrier_toe: mean(|v| v.prior_correction_j.barrier_toe),
+            barrier_upper: mean(|v| v.prior_correction_j.barrier_upper),
             total: mean(|v| v.prior_correction_j.total),
         };
         println!(
