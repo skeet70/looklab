@@ -50,9 +50,10 @@ pub use native_stage::{
     NativeStageDigest, NativeStageMemo, fit_hierarchical_from_native_stage, native_stage_digest,
 };
 pub use scoped::{
-    CalibrationPin, CaptureOriginSet, CheckpointProgress, FamilyNativeEndpoint, FamilyNativeFit,
+    CalibrationCoordinate, CalibrationJointCovariance, CalibrationPin, CaptureAxis,
+    CaptureOriginSet, CheckpointProgress, DeltaAxis, FamilyNativeEndpoint, FamilyNativeFit,
     NativeAttempt, NativeCalibration, RecipeFit, RecipeHold, RecipeModeOffset,
-    RecipeRealizationFit, fit_calibration_release, fit_experimental_body_calibration,
+    RecipeRealizationFit, WbAxis, fit_calibration_release, fit_experimental_body_calibration,
     fit_family_recipe, fit_family_update,
 };
 

@@ -197,6 +197,7 @@ fn pin_fixture_with_images(
             bodies,
             gauge,
             log_sigma: BTreeMap::from([(ContributorId(1), libm::log(0.13))]),
+            joint_covariance: None,
         },
         truth,
     )
@@ -811,6 +812,194 @@ fn cold_gcv_ignores_recipe_rows_and_propagates_calibration_covariance() {
 }
 
 #[test]
+fn family_update_propagates_joint_calibration_coordinates() {
+    use looklab_fit::{
+        CalibrationCoordinate, CalibrationJointCovariance, CaptureAxis, DeltaAxis, WbAxis,
+    };
+    use looklab_model::file::CalibrationCovarianceState;
+
+    let (mut input, mut pin, _) = pin_fixture();
+    let mut options = options();
+    options.fit.run_gcv = false;
+    options.fit.clip_prior = (CLIP, 0.003);
+    options.fit.max_samples_per_image = 16;
+    options.fit.hessian_samples = 32;
+    let captures = [CaptureId::Image([1; 16]), CaptureId::Image([2; 16])];
+    for (body, id) in input.bodies.iter_mut().zip(captures) {
+        body.realizations.truncate(1);
+        body.realizations[0].images[0].image.capture_id = Some(id);
+        for tag in &body.realizations[0].images {
+            pin.log_sigma.insert(tag.image.contributor, libm::log(0.13));
+        }
+        options.pinned_captures.push(CaptureNuisance {
+            id,
+            exposure: 0.0,
+            wb_log_r: 0.0,
+            wb_log_b: 0.0,
+            covariance: [[0.0; 3]; 3],
+        });
+    }
+    let delta_sd = 0.001;
+    for body in &mut pin.bodies {
+        body.transform = body
+            .transform
+            .with_delta(body.transform.delta(), Cov6::isotropic(delta_sd));
+    }
+    let baseline = certified(fit_family_update(&input, &options, &pin).unwrap());
+    assert!(baseline.fit.families[0].probes.probes.iter().all(
+        |probe| probe.calibration_covariance == CalibrationCovarianceState::PartialDelta
+            && !probe.supported
+    ));
+
+    let mut coordinates = Vec::new();
+    let mut direction = Vec::new();
+    for body in &pin.bodies {
+        for axis in [
+            DeltaAxis::D0,
+            DeltaAxis::D1,
+            DeltaAxis::D2,
+            DeltaAxis::D3,
+            DeltaAxis::D4,
+            DeltaAxis::D5,
+        ] {
+            coordinates.push(CalibrationCoordinate::Delta(body.id.clone(), axis));
+            direction.push(0.0);
+        }
+        if body.id.as_str() != pin.gauge.designated.as_str() {
+            coordinates.push(CalibrationCoordinate::ModeExposure(
+                body.id.clone(),
+                body.exposure[0].mode,
+            ));
+            direction.push(if body.id == pin.bodies[1].id {
+                0.015
+            } else {
+                0.0
+            });
+            for axis in [WbAxis::Red, WbAxis::Blue] {
+                coordinates.push(CalibrationCoordinate::ModeWhiteBalance(
+                    body.id.clone(),
+                    body.wb[0].0,
+                    axis,
+                ));
+                direction.push(if body.id == pin.bodies[2].id && axis == WbAxis::Red {
+                    0.004
+                } else {
+                    0.0
+                });
+            }
+        }
+    }
+    for (i, id) in captures.into_iter().enumerate() {
+        for axis in [
+            CaptureAxis::Exposure,
+            CaptureAxis::WhiteBalance(WbAxis::Red),
+            CaptureAxis::WhiteBalance(WbAxis::Blue),
+        ] {
+            coordinates.push(CalibrationCoordinate::Capture(id, axis));
+            direction.push(match axis {
+                CaptureAxis::Exposure => {
+                    if i == 0 {
+                        0.008
+                    } else {
+                        -0.008
+                    }
+                }
+                CaptureAxis::WhiteBalance(WbAxis::Blue) if i == 0 => 0.003,
+                _ => 0.0,
+            });
+        }
+    }
+    let mut lower = Vec::new();
+    for (row, coordinate) in coordinates.iter().enumerate() {
+        for (column, &change) in direction[..=row].iter().enumerate() {
+            let delta_variance =
+                if row == column && matches!(coordinate, CalibrationCoordinate::Delta(..)) {
+                    delta_sd * delta_sd
+                } else {
+                    0.0
+                };
+            lower.push(delta_variance + direction[row] * change);
+        }
+    }
+    pin.joint_covariance =
+        Some(CalibrationJointCovariance::new(coordinates.clone(), lower).unwrap());
+    let uncertain = certified(fit_family_update(&input, &options, &pin).unwrap());
+    let before = &baseline.fit.families[0].probes.probes;
+    let after = &uncertain.fit.families[0].probes.probes;
+    assert!(
+        after
+            .iter()
+            .all(|probe| probe.calibration_covariance == CalibrationCovarianceState::Complete)
+    );
+    assert!(
+        before
+            .iter()
+            .zip(after)
+            .any(|(a, b)| b.sigma_de > a.sigma_de + 1e-4)
+    );
+
+    for (coordinate, change) in coordinates.into_iter().zip(direction) {
+        match coordinate {
+            CalibrationCoordinate::ModeExposure(id, mode) => {
+                let body = pin.bodies.iter_mut().find(|body| body.id == id).unwrap();
+                body.exposure
+                    .iter_mut()
+                    .find(|entry| entry.mode == mode)
+                    .unwrap()
+                    .offset += change;
+            }
+            CalibrationCoordinate::ModeWhiteBalance(id, class, axis) => {
+                let body = pin.bodies.iter_mut().find(|body| body.id == id).unwrap();
+                body.wb.iter_mut().find(|entry| entry.0 == class).unwrap().1[axis as usize] +=
+                    change;
+            }
+            CalibrationCoordinate::Capture(id, axis) => {
+                let capture = options
+                    .pinned_captures
+                    .iter_mut()
+                    .find(|capture| capture.id == id)
+                    .unwrap();
+                match axis {
+                    CaptureAxis::Exposure => capture.exposure += change,
+                    CaptureAxis::WhiteBalance(WbAxis::Red) => capture.wb_log_r += change,
+                    CaptureAxis::WhiteBalance(WbAxis::Blue) => capture.wb_log_b += change,
+                }
+            }
+            CalibrationCoordinate::Delta(..) => {}
+        }
+    }
+    let shifted = certified(fit_family_update(&input, &options, &pin).unwrap());
+    let shifted = &shifted.fit.families[0].probes.probes;
+    let (predicted, measured) = before
+        .iter()
+        .zip(after)
+        .zip(shifted)
+        .filter(|((a, b), c)| a.pre_clip_reliable && b.pre_clip_reliable && c.pre_clip_reliable)
+        .map(|((a, b), c)| {
+            let predicted = (b.sigma_de.powi(2) - a.sigma_de.powi(2)).max(0.0).sqrt();
+            let measured = b
+                .ucs
+                .to_array()
+                .into_iter()
+                .zip(c.ucs.to_array())
+                .map(|(before, after)| (before - after).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            (predicted, measured)
+        })
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .expect("finite reliable probe");
+    assert!(
+        measured > 0.02,
+        "perturbation moved probes by only {measured}"
+    );
+    assert!(
+        (predicted - measured).abs() <= (0.1 * measured).max(0.02),
+        "joint calibration predicted {predicted}, refit moved {measured}"
+    );
+}
+
+#[test]
 fn experimental_calibration_separates_sensor_from_pinned_targets() {
     let dataset = multi_body(&MultiBodyConfig {
         seed: 0xea53_2451,
@@ -847,6 +1036,15 @@ fn experimental_calibration_separates_sensor_from_pinned_targets() {
         group: [5; 16],
     };
     seed.bodies[0].realizations[0].images[0].image.capture_id = Some(shared);
+    let capture_count = seed.bodies[0].realizations[0].images.len();
+    for (index, tag) in seed.bodies[0].realizations[0]
+        .images
+        .iter_mut()
+        .enumerate()
+        .skip(1)
+    {
+        tag.image.capture_id = Some(CaptureId::Image([index as u8; 16]));
+    }
     let mut sibling = seed.bodies[0].realizations[0].clone();
     sibling.id.native_sim = SimKey::new("sibling").unwrap();
     sibling.images.truncate(1);
@@ -878,8 +1076,41 @@ fn experimental_calibration_separates_sensor_from_pinned_targets() {
     else {
         panic!("singleton did not certify");
     };
-    assert_eq!(singleton.captures.len(), 1);
-    assert_eq!(singleton.captures[0].id, shared);
+    assert_eq!(singleton.captures.len(), capture_count);
+    assert!(
+        singleton
+            .captures
+            .iter()
+            .any(|capture| capture.id == shared)
+    );
+    let covariance = singleton
+        .pin
+        .joint_covariance
+        .as_ref()
+        .expect("joint marginal");
+    let exposure: Vec<_> = covariance
+        .coordinates()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, coordinate)| {
+            matches!(
+                coordinate,
+                looklab_fit::CalibrationCoordinate::Capture(_, looklab_fit::CaptureAxis::Exposure)
+            )
+            .then_some(index)
+        })
+        .collect();
+    assert_eq!(exposure.len(), capture_count);
+    for row in 0..covariance.coordinates().len() {
+        let origin = exposure
+            .iter()
+            .map(|&column| covariance.at(row, column))
+            .sum::<f64>();
+        assert!(
+            origin.abs() < 1e-7,
+            "reference direction remains in marginal: {origin}"
+        );
+    }
     assert_eq!(singleton.origin_sets.len(), 1);
     assert_eq!(
         singleton.origin_sets[0].families,
