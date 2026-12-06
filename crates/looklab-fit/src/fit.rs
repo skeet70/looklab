@@ -1567,6 +1567,7 @@ pub(crate) fn look_only_probes(
         problem,
         params,
         &look,
+        uncertainty::scalar_gauge_rows(problem, &uncertainty_blocks[0]),
         &mut uncertainty_blocks[0],
         &penalty,
         uncertainty_pass.active_samples.max(1) as f64 / uncertainty_pass.hessian_rows.max(1) as f64,
@@ -3432,6 +3433,7 @@ fn run_inner_impl(
                     &problem,
                     &params,
                     &look,
+                    uncertainty::scalar_gauge_rows(&problem, &uncertainty_blocks[0]),
                     &mut uncertainty_blocks[0],
                     &uncertainty_penalty,
                     uncertainty_pass.active_samples.max(1) as f64
@@ -7067,6 +7069,7 @@ pub(crate) fn probe_uncertainty_at_shared_endpoint(
     problem: &Problem,
     params: &Params,
     residual_free: &[bool],
+    gauge_rows: Vec<Vec<(usize, f64)>>,
     lambdas: &StageLambdas,
     options: &FitOptions,
 ) -> Result<ProbeUncertainty> {
@@ -7090,6 +7093,7 @@ pub(crate) fn probe_uncertainty_at_shared_endpoint(
         problem,
         params,
         &params.look(),
+        gauge_rows,
         &mut blocks[0],
         &penalty,
         1.0,

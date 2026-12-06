@@ -796,11 +796,18 @@ pub(crate) fn exposure_origin_sd(
     looklab_model::file::ExposureOriginSd::checked(sd / libm::sqrt(values.len().max(1) as f64))
 }
 
+pub(crate) fn scalar_gauge_rows(problem: &Problem, block: &BlockAcc) -> Vec<Vec<(usize, f64)>> {
+    crate::fit::exposure_rows(problem, true, |mode| {
+        block.local[problem.layout.mode_of(mode)] != u32::MAX
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn probe_uncertainty(
     problem: &Problem,
     params: &Params,
     look: &Look,
+    gauge_rows: Vec<Vec<(usize, f64)>>,
     block: &mut BlockAcc,
     penalty: &[f64],
     hessian_scale: f64,
@@ -868,19 +875,17 @@ pub(crate) fn probe_uncertainty(
             })
         })
         .collect();
-    let rows = crate::fit::exposure_rows(problem, true, |mode| {
-        block.local[layout.mode_of(mode)] != u32::MAX
-    })
-    .into_iter()
-    .map(|row| {
-        row.into_iter()
-            .filter_map(|(global, weight)| {
-                let local = block.local[global] as usize;
-                (local < n && !held[local]).then_some((local, weight))
-            })
-            .collect()
-    })
-    .collect();
+    let rows = gauge_rows
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .filter_map(|(global, weight)| {
+                    let local = block.local[global] as usize;
+                    (local < n && !held[local]).then_some((local, weight))
+                })
+                .collect()
+        })
+        .collect();
     let inverse = projected_inverse(h, &held, rows)?;
     let residual_start = layout.residual.start;
     let clip_local = block

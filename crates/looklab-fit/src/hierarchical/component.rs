@@ -3603,10 +3603,27 @@ mod tests {
             params.theta[problem.layout.sigma_of(i)] = sigma[slot];
         }
         params.theta[problem.layout.clip] = component.theta[block.clip];
+        // Drop the supplied rows when the shared capture-gauge builder adds the standalone WB means.
+        let slots: std::collections::BTreeMap<_, _> = block
+            .image
+            .iter()
+            .enumerate()
+            .flat_map(|(i, slots)| slots.iter().copied().zip(problem.layout.image(i)))
+            .collect();
+        let gauge_rows = component
+            .exposure_rows()
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|(slot, weight)| (slots[&slot], weight))
+                    .collect()
+            })
+            .collect();
         let scalar = fit::probe_uncertainty_at_shared_endpoint(
             problem,
             &params,
             &family.residual_free,
+            gauge_rows,
             &lambdas,
             &options.fit,
         )
