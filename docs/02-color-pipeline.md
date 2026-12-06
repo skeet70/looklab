@@ -262,7 +262,8 @@ At an outer output-neutral crossing with active clipping, including the deep-sat
 Known violations, to be removed:
 
 - `log G` cannot represent `G = 0`, which monochrome needs (reachability; Q26 defers monochrome).
-- The near-neutral residual blend weight `w` (§3.3 step 5) is evaluated on the input after fitted WB and exposure nuisances, and the internal-chart residual is not scaled to ΔE (fixed metric, units). A WB shift then lowers the loss with no change in prediction, which tints the fitted neutral axis by about 1 to 2 ΔE in shadows on the coverage fixture.
+- The near-neutral residual blend weight `w` (§3.3 step 5) is evaluated on the input after fitted WB and exposure nuisances, and the internal-chart residual is not scaled to ΔE (fixed metric, units). A WB shift then lowers the loss with no change in prediction, which tints the fitted neutral axis by about 1 to 2 ΔE in shadows on the coverage fixture. On the real pool (December 2026, common R/B shift, uncensored rows, outputs held at the fitted render) the whole move from prior centre to fitted state changes the data term by under 0.4 nats, against hundreds on the fixture; the metric alone would move a body WB offset by about 0.0014 in log gain.
+- The body WB offset `ω_c` is fitted with the capture nuisance's prior sd 0.02 (`FitOptions::wb_prior_sd`), not the 0.03 of §1.
 
 Recorded consequences of rules met approximately:
 
