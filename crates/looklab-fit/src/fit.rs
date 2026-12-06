@@ -7921,6 +7921,16 @@ pub(crate) fn certified_bound(
     warm: &mut Option<Vec<f64>>,
     origin: CertificateOrigin,
 ) -> StationarityReport {
+    certified_bound_with_work_limit(model, solve, warm, origin, JOINT_CG_LIMIT)
+}
+
+fn certified_bound_with_work_limit(
+    model: &JointModel<'_>,
+    solve: &JointSolve,
+    warm: &mut Option<Vec<f64>>,
+    origin: CertificateOrigin,
+    work_limit: usize,
+) -> StationarityReport {
     let report = |certificate: StationarityCertificate,
                   work: Option<CertificateWork>,
                   bounds: Option<StationarityBounds>| {
@@ -7982,7 +7992,12 @@ pub(crate) fn certified_bound(
             );
         }
     }
-    let solution = match solve.solve(model, CERTIFICATE_TOLERANCE, None, warm.as_deref()) {
+    let solution = if model.exposure_gauge.rows.is_empty() {
+        solve.solve(model, CERTIFICATE_TOLERANCE, None, warm.as_deref())
+    } else {
+        solve.solve_constrained(model, CERTIFICATE_TOLERANCE, warm.as_deref(), work_limit)
+    };
+    let mut solution = match solution {
         Ok(solution) => solution,
         Err(failure) => {
             if fit_diag() {
@@ -7997,7 +8012,7 @@ pub(crate) fn certified_bound(
             );
         }
     };
-    *warm = Some(solution.reduced.clone());
+    *warm = solution.warm.take();
     let work = CertificateWork {
         iterations: solution.iterations,
         relative_residual: Some(solution.relative_residual),
@@ -8008,7 +8023,10 @@ pub(crate) fn certified_bound(
     let mut first = 0.0_f64;
     let mut residual_correction = 0.0_f64;
     for index in 0..model.dim {
-        let residual = model.rhs[index] - solution.curvature[index];
+        let residual = solution.projected_residual.as_ref().map_or_else(
+            || model.rhs[index] - solution.curvature[index],
+            |residual| residual[index],
+        );
         // `diag(λP)` is not a Loewner lower bound of `λP`; only the prior floor is.
         // A response block contributes `2λ` because its stored penalty is `2P` with `P ⪰ I`.
         let floor = model.floor[index];
@@ -11015,12 +11033,182 @@ impl JointSolve {
         warm: Option<&[f64]>,
     ) -> Result<JointSolution, SolveFailure> {
         if !model.exposure_gauge.rows.is_empty() {
-            return self.solve_constrained(model, tolerance, radius);
+            if radius.is_none() && self.damping == 0.0 {
+                return self.solve_constrained(model, tolerance, warm, JOINT_CG_LIMIT);
+            }
+            return self.solve_constrained_trial(model, tolerance, radius);
         }
         self.solve_inner(model, tolerance, radius, warm)
     }
 
     fn solve_constrained(
+        &self,
+        model: &JointModel<'_>,
+        tolerance: f64,
+        warm: Option<&[f64]>,
+        work_limit: usize,
+    ) -> Result<JointSolution, SolveFailure> {
+        use crate::solve::dot;
+        let mut delta = vec![0.0; model.dim];
+        let mut curvature = vec![0.0; model.dim];
+        let mut residual: Vec<_> = model.rhs.iter().map(|value| -*value).collect();
+        let mut z = vec![0.0; model.dim];
+        let mut direction = vec![0.0; model.dim];
+        let mut product = vec![0.0; model.dim];
+        let mut coupled = CoupledScratch::new(model);
+        let apply = |direction: &[f64], out: &mut [f64]| {
+            model.apply_undamped(direction, out);
+            model.exposure_gauge.project(out);
+        };
+        let precondition = |residual: &[f64], out: &mut [f64], scratch: &mut CoupledScratch| {
+            self.precondition_coupled(model, residual, out, scratch)?;
+            let rho = dot(residual, out);
+            if rho.is_finite() && rho >= 0.0 {
+                Ok(rho)
+            } else {
+                Err(SolveFailure::Nonfinite)
+            }
+        };
+        let norm = dot(&model.rhs, &model.rhs);
+        let initial = precondition(&residual, &mut z, &mut coupled)?;
+        let mut rho = initial;
+        let mut iterations = 0;
+        let mut warmed = false;
+        let mut warm_error = norm;
+        let mut warm_decisive = false;
+        if let Some(warm) = warm.filter(|values| values.len() == model.dim) {
+            delta.copy_from_slice(warm);
+            model.exposure_gauge.project(&mut delta);
+            apply(&delta, &mut curvature);
+            iterations += 1;
+            for index in 0..model.dim {
+                residual[index] = curvature[index] - model.rhs[index];
+            }
+            model.exposure_gauge.project(&mut residual);
+            let error = dot(&residual, &residual);
+            if error < norm {
+                rho = precondition(&residual, &mut z, &mut coupled)?;
+                warmed = true;
+                warm_error = error;
+                if model
+                    .floor
+                    .iter()
+                    .all(|floor| floor.is_finite() && *floor > 0.0)
+                {
+                    let lower = (dot(&model.rhs, &delta) - 0.5 * dot(&delta, &curvature)).max(0.0);
+                    let correction: f64 = residual
+                        .iter()
+                        .zip(&model.floor)
+                        .map(|(value, floor)| value * value / floor)
+                        .sum();
+                    warm_decisive = lower > STATIONARY_DECREMENT_NATS
+                        || lower + 0.5 * correction <= STATIONARY_DECREMENT_NATS;
+                }
+            } else {
+                delta.fill(0.0);
+                curvature.fill(0.0);
+                for (value, rhs) in residual.iter_mut().zip(&model.rhs) {
+                    *value = -*rhs;
+                }
+                rho = precondition(&residual, &mut z, &mut coupled)?;
+            }
+        }
+        for (p, z) in direction.iter_mut().zip(&z) {
+            *p = -*z;
+        }
+        let mut converged = norm == 0.0;
+        while !converged && !warm_decisive && iterations < work_limit {
+            if rho <= 0.0 {
+                break;
+            }
+            apply(&direction, &mut product);
+            iterations += 1;
+            let denominator = dot(&direction, &product);
+            if !denominator.is_finite() || denominator <= 0.0 {
+                return Err(SolveFailure::NonpositiveCurvature);
+            }
+            let alpha = -dot(&residual, &direction) / denominator;
+            if !alpha.is_finite() || alpha <= 0.0 {
+                break;
+            }
+            for index in 0..model.dim {
+                delta[index] += alpha * direction[index];
+                residual[index] += alpha * product[index];
+            }
+            let next = precondition(&residual, &mut z, &mut coupled)?;
+            if next <= 0.0 || libm::sqrt(next / initial) <= tolerance {
+                if iterations >= work_limit {
+                    break;
+                }
+                apply(&delta, &mut curvature);
+                iterations += 1;
+                for index in 0..model.dim {
+                    residual[index] = -model.rhs[index] + curvature[index];
+                }
+                rho = precondition(&residual, &mut z, &mut coupled)?;
+                if libm::sqrt(rho / initial) <= tolerance {
+                    converged = true;
+                    break;
+                }
+                for (p, z) in direction.iter_mut().zip(&z) {
+                    *p = -*z;
+                }
+            } else {
+                let beta = next / rho;
+                for (p, z) in direction.iter_mut().zip(&z) {
+                    *p = -*z + beta * *p;
+                }
+                rho = next;
+            }
+        }
+        model.exposure_gauge.project(&mut delta);
+        apply(&delta, &mut curvature);
+        for index in 0..model.dim {
+            residual[index] = model.rhs[index] - curvature[index];
+        }
+        if !converged || warmed {
+            model.exposure_gauge.project(&mut residual);
+            iterations += 1;
+        }
+        let error = dot(&residual, &residual);
+        let relative_residual = libm::sqrt(error / norm.max(1e-300));
+        if !relative_residual.is_finite() {
+            return Err(SolveFailure::Nonfinite);
+        }
+        let warm_iterate = if converged && !warmed {
+            None
+        } else if error < warm_error {
+            Some(delta.clone())
+        } else if warmed {
+            warm.map(<[f64]>::to_vec)
+        } else {
+            // The minimum-residual step along the tangent gradient improves on zero.
+            direction.copy_from_slice(&model.rhs);
+            model.exposure_gauge.project(&mut direction);
+            apply(&direction, &mut product);
+            iterations += 1;
+            let alpha = dot(&model.rhs, &product) / dot(&product, &product);
+            for value in &mut direction {
+                *value *= alpha;
+            }
+            Some(direction)
+        };
+        #[cfg(test)]
+        let prediction = dot(&model.rhs, &delta) - 0.5 * dot(&delta, &curvature);
+        Ok(JointSolution {
+            warm: warm_iterate,
+            projected_residual: (!converged || warmed).then_some(residual),
+            delta,
+            curvature,
+            #[cfg(test)]
+            prediction,
+            iterations,
+            relative_residual,
+            failure: (!converged).then_some(SolveFailure::WorkLimit),
+        })
+    }
+
+    fn solve_constrained_trial(
         &self,
         model: &JointModel<'_>,
         tolerance: f64,
@@ -11079,7 +11267,8 @@ impl JointSolve {
             failure: (solution.termination != TrustRegionTermination::Stationary
                 && solution.termination != TrustRegionTermination::ZeroGradient)
                 .then_some(SolveFailure::WorkLimit),
-            reduced: Vec::new(),
+            warm: None,
+            projected_residual: None,
         })
     }
 
@@ -11367,7 +11556,8 @@ impl JointSolve {
             iterations,
             relative_residual,
             failure: stalled.then_some(SolveFailure::WorkLimit),
-            reduced: x,
+            warm: Some(x),
+            projected_residual: None,
         })
     }
 }
@@ -11579,8 +11769,10 @@ struct JointSolution {
     relative_residual: f64,
     /// Set when the iteration limit or the stall detector stopped the solve early.
     failure: Option<SolveFailure>,
-    /// Reduced `(outer, residual)` solution, for warm starts.
-    reduced: Vec<f64>,
+    /// Tangent coordinates when constrained, reduced `(outer, residual)` coordinates otherwise.
+    warm: Option<Vec<f64>>,
+    /// Explicit tangent residual retained on constrained exhaustion.
+    projected_residual: Option<Vec<f64>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16355,6 +16547,65 @@ mod lifecycle_tests {
             matrix: vec![1.0 - 1.0e8, 0.0, 0.0, 1.0 - 1.0e-4],
         }];
         model
+    }
+
+    #[test]
+    fn exhausted_constrained_certificate_keeps_decrement_interval() {
+        let f = fixture(1, 8, true, 0x51ae);
+        let mut model = anisotropic(&f);
+        for value in &mut model.rhs {
+            *value *= 0.1;
+        }
+        model.groups.push(JointGroup {
+            start: 2,
+            matrix: vec![0.0; 4],
+        });
+        model.exposure_gauge =
+            ExposureGauge::new(vec![vec![(2, 1.0), (3, 1.0)]], model.dim).expect("gauge");
+        model.exposure_feasible = true;
+        let solve = JointSolve::new(&model, 0.0).expect("factor");
+        let mut warm = None;
+        let report = certified_bound_with_work_limit(
+            &model,
+            &solve,
+            &mut warm,
+            CertificateOrigin::FinalStage,
+            1,
+        );
+        let bounds = report.bounds.expect("partial decrement interval");
+        let exact = 0.5 * (0.1 * 0.1 / 1e8 + 1e-4 * 1e-4 / 1e-4);
+        assert!(bounds.lower.get() <= exact && bounds.upper.get() >= exact * (1.0 - 1e-12));
+        assert!(report.certificate.is_certified_stationary());
+        assert!(warm.is_some());
+        let next = certified_bound_with_work_limit(
+            &model,
+            &solve,
+            &mut warm,
+            CertificateOrigin::FinalStage,
+            1,
+        );
+        assert!(next.certificate.is_certified_stationary());
+
+        for value in &mut model.rhs {
+            *value *= 10.0;
+        }
+        let mut warm = None;
+        let report = certified_bound_with_work_limit(
+            &model,
+            &solve,
+            &mut warm,
+            CertificateOrigin::FinalStage,
+            1,
+        );
+        let bounds = report.bounds.expect("partial decrement interval");
+        assert!(bounds.lower.get() < STATIONARY_DECREMENT_NATS);
+        assert!(bounds.upper.get() > STATIONARY_DECREMENT_NATS);
+        assert!(matches!(
+            report.certificate,
+            StationarityCertificate::Unresolved {
+                termination: CertificateTermination::WorkLimit
+            }
+        ));
     }
 
     #[test]
