@@ -1033,6 +1033,14 @@ impl CalibrationCovarianceState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostCovarianceState {
+    #[default]
+    Estimated,
+    PartlyClipped,
+}
+
 /// Exposure-reference standard deviation in EV.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ExposureOriginSd(f64);
@@ -1075,6 +1083,8 @@ pub struct UncertaintyRecord {
     pub probe_uncertainty_method: ProbeUncertaintyMethod,
     #[serde(default)]
     pub calibration_covariance: CalibrationCovarianceState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_covariance_states: Vec<PostCovarianceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_origin_sd: Option<ExposureOriginSd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1437,6 +1447,7 @@ impl Density {
 pub struct UncertaintyData {
     pub probe_cov: Option<ProbeCovariance>,
     pub probe_cov_post: Option<ProbeCovariance>,
+    pub post_covariance_states: Vec<PostCovarianceState>,
     pub probe_bias: Option<ProbeScalars>,
     pub probe_sigma: Option<ProbeScalars>,
     pub probe_sigma_post: Option<ProbeScalars>,
@@ -1472,6 +1483,9 @@ impl UncertaintyData {
             if let Some(scalars) = scalars {
                 counts.push((name, scalars.values.len()));
             }
+        }
+        if !self.post_covariance_states.is_empty() {
+            counts.push(("post_covariance_states", self.post_covariance_states.len()));
         }
         if let Some(density) = &self.density {
             counts.push(("kde", density.values.len()));
@@ -1520,6 +1534,14 @@ impl UncertaintyData {
         Ok(Self {
             probe_cov: covariance(&self.probe_cov)?,
             probe_cov_post: covariance(&self.probe_cov_post)?,
+            post_covariance_states: if self.post_covariance_states.is_empty() {
+                Vec::new()
+            } else {
+                indices
+                    .iter()
+                    .map(|index| self.post_covariance_states[*index])
+                    .collect()
+            },
             probe_bias: scalars(&self.probe_bias)?,
             probe_sigma: scalars(&self.probe_sigma)?,
             probe_sigma_post: scalars(&self.probe_sigma_post)?,
@@ -1530,6 +1552,11 @@ impl UncertaintyData {
     }
 
     fn validate(&self, probes: usize) -> Result<()> {
+        if !self.post_covariance_states.is_empty() && self.post_covariance_states.len() != probes {
+            return Err(ModelError::Invalid(
+                "post_covariance_states dimensions".to_string(),
+            ));
+        }
         for (name, covariance) in [
             ("probe_cov", &self.probe_cov),
             ("probe_cov_post", &self.probe_cov_post),
@@ -1751,6 +1778,7 @@ impl LookDocument {
 
     pub fn with_uncertainty(mut self, uncertainty: UncertaintyData) -> Result<Self> {
         uncertainty.validate(self.file.probe_set.probe_count())?;
+        self.file.uncertainty.post_covariance_states = uncertainty.post_covariance_states.clone();
         self.file.uncertainty.probe_cov_ref = uncertainty
             .probe_cov
             .as_ref()
@@ -1802,6 +1830,8 @@ impl LookDocument {
                 != self.uncertainty.probe_pre_reliable.is_some()
             || self.file.uncertainty.support_ref.is_some() != self.uncertainty.support.is_some()
             || self.file.uncertainty.density_ref.is_some() != self.uncertainty.density.is_some()
+            || self.file.uncertainty.post_covariance_states
+                != self.uncertainty.post_covariance_states
         {
             return Err(ModelError::Invalid("uncertainty refs".to_string()));
         }
@@ -2256,6 +2286,7 @@ fn uncertainty_from_arrays(
     let uncertainty = UncertaintyData {
         probe_cov,
         probe_cov_post,
+        post_covariance_states: file.uncertainty.post_covariance_states.clone(),
         probe_bias,
         probe_sigma,
         probe_sigma_post,

@@ -130,11 +130,15 @@ fn uncertainty_arrays_round_trip() {
     let reliable = ProbeScalars::new(vec![1.0; probes]).expect("reliable");
     let support = ProbeScalars::new(vec![1.0; probes]).expect("support");
     let density = Density::new(vec![1.5; probes]).expect("density");
+    use looklab_model::file::PostCovarianceState;
+    let mut states = vec![PostCovarianceState::Estimated; probes];
+    states[0] = PostCovarianceState::PartlyClipped;
     let document = LookDocument::from_look(identity("unc", "1.0.0").unwrap(), decorated())
         .expect("document")
         .with_uncertainty(UncertaintyData {
             probe_cov: Some(covariance.clone()),
             probe_cov_post: Some(post.clone()),
+            post_covariance_states: states.clone(),
             probe_bias: Some(bias.clone()),
             probe_sigma: Some(sigma.clone()),
             probe_sigma_post: Some(sigma_post.clone()),
@@ -147,6 +151,18 @@ fn uncertainty_arrays_round_trip() {
     let decoded = LookDocument::decode(&bytes).expect("decode");
     assert_eq!(decoded.uncertainty.probe_cov, Some(covariance));
     assert_eq!(decoded.uncertainty.probe_cov_post, Some(post));
+    assert_eq!(decoded.uncertainty.post_covariance_states, states);
+    assert_eq!(
+        decoded
+            .uncertainty
+            .restrict_to(&[2, 0])
+            .unwrap()
+            .post_covariance_states,
+        vec![
+            PostCovarianceState::Estimated,
+            PostCovarianceState::PartlyClipped
+        ]
+    );
     assert_eq!(decoded.uncertainty.probe_bias, Some(bias));
     assert_eq!(decoded.uncertainty.probe_sigma, Some(sigma));
     assert_eq!(decoded.uncertainty.probe_sigma_post, Some(sigma_post));
@@ -218,6 +234,7 @@ fn uncertainty_dimensions_are_checked() {
     let wrong_density = UncertaintyData {
         probe_cov: None,
         probe_cov_post: None,
+        post_covariance_states: Vec::new(),
         probe_bias: None,
         probe_sigma: None,
         probe_sigma_post: None,
@@ -235,6 +252,7 @@ fn uncertainty_dimensions_are_checked() {
             .unwrap(),
         ),
         probe_cov_post: None,
+        post_covariance_states: Vec::new(),
         probe_bias: None,
         probe_sigma: None,
         probe_sigma_post: None,

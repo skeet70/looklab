@@ -437,6 +437,7 @@ async fn rebase_one(
             id: probe.id.clone(),
             uncertainty_method: probe.uncertainty_method,
             calibration_covariance: probe.calibration_covariance,
+            post_covariance_state: probe.post_covariance_state,
             sigma: probe.sigma_pre_clip,
             sigma_post: probe.sigma_post_clip,
             bias_de: probe.bias_de,
@@ -727,6 +728,7 @@ async fn rebase_source_only(
                     id: probe.id.clone(),
                     uncertainty_method: probe.uncertainty_method,
                     calibration_covariance: probe.calibration_covariance,
+                    post_covariance_state: probe.post_covariance_state,
                     sigma: probe.sigma_pre_clip,
                     sigma_post: probe.sigma_post_clip,
                     bias_de: probe.bias_de,
@@ -1679,6 +1681,11 @@ pub(crate) fn document_probes(document: &LookDocument) -> VersionProbes {
                 id: probe.id,
                 uncertainty_method: document.file.uncertainty.probe_uncertainty_method,
                 calibration_covariance: document.file.uncertainty.calibration_covariance,
+                post_covariance_state: uncertainty
+                    .post_covariance_states
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default(),
                 pre_clip,
                 sigma_pre_clip: if render_feasible {
                     sigma

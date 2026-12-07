@@ -1975,6 +1975,16 @@ pub(crate) fn pre_clip_identified(pre: Ucs, space: RgbSpace, clip_k: f64) -> boo
         .all(|value| *value > 0.0 && *value < 1.0 && clip_derivative(*value, clip_k) >= 0.25)
 }
 
+pub(crate) fn partly_clipped(pre: Ucs, space: RgbSpace, clip_k: f64) -> bool {
+    matches!(
+        output_channels(pre, space)
+            .iter()
+            .filter(|value| clip_derivative(**value, clip_k) < 0.25)
+            .count(),
+        1 | 2
+    )
+}
+
 /// Finite `Φ` derivative from [`composite::evaluate`], or `None` at its singular
 /// point and outside its inverse domain.
 fn composite_clip_derivative(pre: Ucs, space: RgbSpace, clip_k: f64) -> Option<(Mat3, [f64; 3])> {

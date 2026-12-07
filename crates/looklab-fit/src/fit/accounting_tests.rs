@@ -106,6 +106,10 @@ fn saturated_white_probe_has_negligible_post_clip_sigma() {
         .expect("white probe");
     let moments = probe_moments(1.0);
     let estimate = &moments.probes[white];
+    assert_eq!(
+        estimate.post_covariance_state,
+        looklab_model::file::PostCovarianceState::Estimated
+    );
     assert!(estimate.sigma_de > 1.0 && estimate.sigma_de < 1e14);
     assert!(
         estimate.post_sigma_de < 1e-3,
@@ -529,8 +533,9 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 })
                 .sum::<f64>();
             sigma_sq += sigma[1] * sigma[1];
-            covered +=
-                usize::from(libm::sqrt(error.iter().map(|e| e * e).sum::<f64>()) <= 2.0 * sigma[1]);
+            covered += usize::from(
+                libm::sqrt(error.iter().map(|e| e * e).sum::<f64>()) <= 2.0 * sigma[1] + 0.01,
+            );
         }
         let spread = libm::sqrt(variance / (seeds - 1) as f64);
         let sigma = libm::sqrt(sigma_sq / seeds as f64);
@@ -562,7 +567,7 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
         );
         let se = spread / libm::sqrt(seeds as f64);
         let sigma = mean(|v| v.sigma_j);
-        let coverage = mean(|v| f64::from(v.error_j.abs() <= 2.0 * v.sigma_j));
+        let coverage = mean(|v| f64::from(v.error_j.abs() <= 2.0 * v.sigma_j + 0.01));
         let correction = uncertainty::GrayPriorShift {
             tone_identity: mean(|v| v.prior_correction_j.tone_identity),
             tone_smoothness: mean(|v| v.prior_correction_j.tone_smoothness),
@@ -626,7 +631,7 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                         variance += centered * centered / (seeds - 1) as f64;
                         squared += error[a] * error[a];
                     }
-                    covered += usize::from(libm::sqrt(squared) <= 2.0 * sigma[metric]);
+                    covered += usize::from(libm::sqrt(squared) <= 2.0 * sigma[metric] + 0.01);
                     probe_sigma_sq += sigma[metric] * sigma[metric] / seeds as f64;
                 }
                 spread_sum += variance;

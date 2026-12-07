@@ -89,6 +89,22 @@ fn record_prior_bias(
 /// Variance stored for a probe whose covariance is a finite fallback; support stays off.
 const UNKNOWN_VARIANCE: f64 = 1.0e30;
 
+pub(crate) const UNKNOWN_POST_COVARIANCE: [[f64; 3]; 3] = [
+    [UNKNOWN_VARIANCE, 0.0, 0.0],
+    [0.0, UNKNOWN_VARIANCE, 0.0],
+    [0.0, 0.0, UNKNOWN_VARIANCE],
+];
+
+pub(crate) fn mark_partly_clipped(probe: &mut ProbeEstimate) {
+    probe.post_covariance_state = looklab_model::file::PostCovarianceState::PartlyClipped;
+    probe.post_covariance = UNKNOWN_POST_COVARIANCE;
+    probe.post_sigma_de = (3.0 * UNKNOWN_VARIANCE).sqrt();
+    probe.supported_sigma = false;
+    probe.supported = false;
+    probe.support_withheld = true;
+    probe.pre_clip_reliable = false;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SupportFlags {
     pub sigma: bool,
@@ -640,6 +656,11 @@ pub(crate) fn publish_joint_probes(
             bias = moment.bias;
             withheld = true;
         }
+        let partly_clipped = crate::predict::partly_clipped(pre, space, clip_k);
+        if partly_clipped {
+            post_covariance = UNKNOWN_POST_COVARIANCE;
+            withheld = true;
+        }
         let sigma = |covariance: [[f64; 3]; 3]| {
             libm::sqrt((covariance[0][0] + covariance[1][1] + covariance[2][2]).max(0.0))
         };
@@ -686,6 +707,11 @@ pub(crate) fn publish_joint_probes(
         estimates.push(ProbeEstimate {
             uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::Joint,
             calibration_covariance: looklab_model::file::CalibrationCovarianceState::Complete,
+            post_covariance_state: if partly_clipped {
+                looklab_model::file::PostCovarianceState::PartlyClipped
+            } else {
+                Default::default()
+            },
             id_hint: index,
             ucs: pre,
             covariance,
@@ -1385,6 +1411,11 @@ pub(crate) fn probe_uncertainty(
                     .sqrt();
             clip_fallback = true;
         }
+        let partly_clipped = crate::predict::partly_clipped(pre, space, params.clip_k());
+        if partly_clipped {
+            post_covariance = UNKNOWN_POST_COVARIANCE;
+            post_sigma_de = (3.0 * UNKNOWN_VARIANCE).sqrt();
+        }
         let post_ucs = crate::predict::post_clip(look, probe.xyz, space, params.clip_k());
         let post_ucs = if post_ucs.to_array().iter().all(|value| value.is_finite()) {
             post_ucs
@@ -1450,7 +1481,7 @@ pub(crate) fn probe_uncertainty(
             previous_bias,
             options,
         );
-        let withheld = degraded || clip_fallback;
+        let withheld = degraded || clip_fallback || partly_clipped;
         if withheld {
             flags.sigma = false;
         }
@@ -1474,6 +1505,11 @@ pub(crate) fn probe_uncertainty(
         estimates.push(ProbeEstimate {
             uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::Joint,
             calibration_covariance: looklab_model::file::CalibrationCovarianceState::Complete,
+            post_covariance_state: if partly_clipped {
+                looklab_model::file::PostCovarianceState::PartlyClipped
+            } else {
+                Default::default()
+            },
             id_hint: estimates.len(),
             ucs: pre,
             covariance,
@@ -1874,7 +1910,14 @@ mod review_tests {
             assert!(probe.sigma_de.is_finite());
             assert!(probe.post_sigma_de.is_finite());
             assert!(probe.bias_de.is_finite());
-            if probe.support_withheld {
+            if probe.post_covariance_state
+                == looklab_model::file::PostCovarianceState::PartlyClipped
+            {
+                assert_eq!(probe.post_covariance, UNKNOWN_POST_COVARIANCE);
+                assert!(!probe.supported);
+                assert!(!probe.supported_sigma);
+                assert!(!probe.pre_clip_reliable);
+            } else if probe.support_withheld {
                 neutral += 1;
                 assert!(!probe.supported);
                 assert!(!probe.supported_sigma);

@@ -555,6 +555,7 @@ impl Sim {
                 id: probe.id.clone(),
                 uncertainty_method: estimate.uncertainty_method,
                 calibration_covariance: estimate.calibration_covariance,
+                post_covariance_state: estimate.post_covariance_state,
                 pre_clip: if feasible {
                     estimate.ucs.to_array()
                 } else {
@@ -845,6 +846,7 @@ impl Sim {
                     id: probe.id.clone(),
                     uncertainty_method: stored.uncertainty_method,
                     calibration_covariance: stored.calibration_covariance,
+                    post_covariance_state: stored.post_covariance_state,
                     pre_clip: version.look.eval(xyz).to_array(),
                     sigma_pre_clip: stored.sigma_pre_clip,
                     post_clip: post_clip(&version.look, xyz, version.space, version.clip_k)

@@ -1020,6 +1020,9 @@ fn add_calibration_covariance(
                 probe.post_covariance[i][j] += moment.post[i][j];
             }
         }
+        if probe.post_covariance_state == looklab_model::file::PostCovarianceState::PartlyClipped {
+            crate::uncertainty::mark_partly_clipped(probe);
+        }
         let sigma = |covariance: &[[f64; 3]; 3]| {
             (0..3)
                 .map(|i| covariance[i][i])

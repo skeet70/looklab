@@ -7554,6 +7554,12 @@ fn look_document(
     document = document.with_uncertainty(UncertaintyData {
         probe_cov: Some(ProbeCovariance::new(count, covariance)?),
         probe_cov_post: Some(ProbeCovariance::new(count, covariance_post)?),
+        post_covariance_states: family
+            .probes
+            .probes
+            .iter()
+            .map(|probe| probe.post_covariance_state)
+            .collect(),
         probe_bias: Some(ProbeScalars::new(bias)?),
         probe_sigma: Some(ProbeScalars::new(sigma)?),
         probe_sigma_post: Some(ProbeScalars::new(sigma_post)?),
@@ -7626,6 +7632,7 @@ fn stored_probes(look: &Look, probes: &ProbeUncertainty) -> Vec<StoredProbe> {
                 id: id.clone(),
                 uncertainty_method: probe.uncertainty_method,
                 calibration_covariance: probe.calibration_covariance,
+                post_covariance_state: probe.post_covariance_state,
                 sigma: if feasible { probe.sigma_de } else { f64::MAX },
                 sigma_post: if feasible {
                     probe.post_sigma_de
@@ -7671,6 +7678,7 @@ fn candidate_estimates(
                     id: id.clone(),
                     uncertainty_method: probe.uncertainty_method,
                     calibration_covariance: probe.calibration_covariance,
+                    post_covariance_state: probe.post_covariance_state,
                     pre_clip: if feasible {
                         probe.ucs.to_array()
                     } else {
@@ -7798,6 +7806,7 @@ fn stored_estimates(
             id: probe.id,
             uncertainty_method: stored.uncertainty_method,
             calibration_covariance: stored.calibration_covariance,
+            post_covariance_state: stored.post_covariance_state,
             pre_clip: if feasible {
                 look.eval(input).to_array()
             } else {
@@ -10295,6 +10304,7 @@ mod tests {
                     id_hint: index,
                     uncertainty_method: Default::default(),
                     calibration_covariance: Default::default(),
+                    post_covariance_state: Default::default(),
                     ucs: look.eval(probe.xyz),
                     covariance: [[0.0; 3]; 3],
                     prior_covariance: None,
@@ -10952,6 +10962,7 @@ epochs:
                 id: probe.id.clone(),
                 uncertainty_method: Default::default(),
                 calibration_covariance: Default::default(),
+                post_covariance_state: Default::default(),
                 sigma: 0.5,
                 sigma_post: 0.5,
                 bias_de: 0.0,
@@ -11828,6 +11839,7 @@ camera_to_xyz:
             over_ceiling: Vec::new(),
             over_bound: Vec::new(),
             sigma_bound_skips: Vec::new(),
+            single_version_sigma_bounds: Vec::new(),
             pre_clip_over_ceiling: Vec::new(),
             hue_over_ceiling: Vec::new(),
             p95_ratio: 0.42,
@@ -11840,6 +11852,7 @@ camera_to_xyz:
             drift_previous: drift(GateReference::Previous),
             drift_anchor: drift(GateReference::Anchor),
             coverage_changes: Vec::new(),
+            partly_clipped_coverage_changes: Vec::new(),
             supported_regressions: Vec::new(),
             violations: Vec::new(),
             passed: true,
@@ -13373,6 +13386,7 @@ camera_to_xyz:
             id: looklab_model::probes::v1().probes[0].id.clone(),
             uncertainty_method: Default::default(),
             calibration_covariance: Default::default(),
+            post_covariance_state: Default::default(),
             sigma: 0.5,
             sigma_post: 0.5,
             bias_de: 0.0,
@@ -13982,6 +13996,7 @@ epochs:
                 id: probe.id,
                 uncertainty_method: Default::default(),
                 calibration_covariance: Default::default(),
+                post_covariance_state: Default::default(),
                 sigma: 0.2,
                 sigma_post: 0.2,
                 bias_de: 0.0,

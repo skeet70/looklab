@@ -56,6 +56,8 @@ pub struct ProbeEstimate {
     pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     #[serde(default)]
     pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
+    #[serde(default)]
+    pub post_covariance_state: looklab_model::file::PostCovarianceState,
     /// Pre-clip `J'a'b'` the Look defines.
     pub pre_clip: [f64; 3],
     /// `σ_ΔE` of the pre-clip prediction.
@@ -79,7 +81,9 @@ pub struct ProbeEstimate {
 
 impl ProbeEstimate {
     pub fn supported(&self) -> bool {
-        self.calibration_covariance.is_complete() && self.support.supported()
+        self.calibration_covariance.is_complete()
+            && self.post_covariance_state == looklab_model::file::PostCovarianceState::Estimated
+            && self.support.supported()
     }
 }
 
@@ -209,6 +213,28 @@ pub enum SigmaBoundSkip {
         candidate: looklab_model::file::CalibrationCovarianceState,
         reference: looklab_model::file::CalibrationCovarianceState,
     },
+    PartlyClipped {
+        probe: ProbeId,
+        candidate: looklab_model::file::PostCovarianceState,
+        reference: looklab_model::file::PostCovarianceState,
+    },
+    LegacySingleVersionSigma {
+        probe: ProbeId,
+        method: looklab_model::file::ProbeUncertaintyMethod,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SingleVersionSigmaSource {
+    Candidate,
+    Reference,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SingleVersionSigmaBound {
+    pub probe: ProbeId,
+    pub source: SingleVersionSigmaSource,
 }
 
 /// Bounded-drift comparison of the candidate against one reference version.
@@ -225,6 +251,8 @@ pub struct DriftGateReport {
     pub over_bound: Vec<GatedProbe>,
     #[serde(default)]
     pub sigma_bound_skips: Vec<SigmaBoundSkip>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub single_version_sigma_bounds: Vec<SingleVersionSigmaBound>,
     pub pre_clip_over_ceiling: Vec<GatedProbe>,
     pub hue_over_ceiling: Vec<GatedProbe>,
     pub p95_ratio: f64,
@@ -326,6 +354,8 @@ pub struct GateReport {
     /// Probes that lost support without a σ violation.
     #[serde(default)]
     pub coverage_changes: Vec<ProbeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partly_clipped_coverage_changes: Vec<ProbeId>,
     pub supported_regressions: Vec<ProbeId>,
     pub violations: Vec<Violation>,
     pub passed: bool,
@@ -429,6 +459,7 @@ pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
         root_anchor,
         drift_previous,
         drift_anchor,
+        partly_clipped_coverage_changes: partly_clipped_changes(&coverage_changes, &candidate),
         coverage_changes,
         supported_regressions,
         violations,
@@ -517,6 +548,7 @@ pub fn gate_reanchor(params: &TrustParams, input: &GateInput) -> GateReport {
         root_anchor,
         drift_previous,
         drift_anchor,
+        partly_clipped_coverage_changes: partly_clipped_changes(&coverage_changes, &candidate),
         coverage_changes,
         supported_regressions,
         violations,
@@ -559,6 +591,10 @@ fn support_changes(
             }
             continue;
         };
+        if probe.post_covariance_state == looklab_model::file::PostCovarianceState::PartlyClipped {
+            coverage_changes.insert(id.clone());
+            continue;
+        }
         if !probe.support.sigma {
             let threshold = threshold_scale * sigma_reference;
             if probe.sigma_post_clip > params.support_sigma_exit
@@ -571,6 +607,20 @@ fn support_changes(
         coverage_changes.insert(id.clone());
     }
     (coverage_changes.into_iter().collect(), regressions)
+}
+
+fn partly_clipped_changes(
+    coverage_changes: &[ProbeId],
+    candidate: &BTreeMap<ProbeId, &ProbeEstimate>,
+) -> Vec<ProbeId> {
+    coverage_changes
+        .iter()
+        .filter(|id| {
+            candidate[*id].post_covariance_state
+                == looklab_model::file::PostCovarianceState::PartlyClipped
+        })
+        .cloned()
+        .collect()
 }
 
 fn regression_violations(regressions: Vec<SupportRegression>) -> impl Iterator<Item = Violation> {
@@ -703,6 +753,7 @@ fn drift_gate(
     let mut over_ceiling = Vec::new();
     let mut over_bound = Vec::new();
     let mut sigma_bound_skips = Vec::new();
+    let mut single_version_sigma_bounds = Vec::new();
     let mut pre_clip_over_ceiling = Vec::new();
     let mut hue_over_ceiling = Vec::new();
     let mut ratios = Vec::new();
@@ -717,7 +768,42 @@ fn drift_gate(
         let complete = candidate_probe.calibration_covariance.is_complete()
             && reference_probe.calibration_covariance.is_complete();
         let supported = candidate_probe.supported() || reference_probe.supported();
-        let bounded = same_method && complete && (supported || sticky.contains(probe_id));
+        let candidate_known = candidate_probe.post_covariance_state
+            != looklab_model::file::PostCovarianceState::PartlyClipped;
+        let reference_known = reference_probe.post_covariance_state
+            != looklab_model::file::PostCovarianceState::PartlyClipped;
+        let legacy_single = candidate_known != reference_known
+            && same_method
+            && candidate_probe.uncertainty_method
+                != looklab_model::file::ProbeUncertaintyMethod::Joint;
+        let bounded = same_method
+            && complete
+            && (candidate_known || reference_known)
+            && !legacy_single
+            && (supported || sticky.contains(probe_id));
+        if !candidate_known && !reference_known {
+            sigma_bound_skips.push(SigmaBoundSkip::PartlyClipped {
+                probe: probe_id.clone(),
+                candidate: candidate_probe.post_covariance_state,
+                reference: reference_probe.post_covariance_state,
+            });
+        }
+        if legacy_single && complete {
+            sigma_bound_skips.push(SigmaBoundSkip::LegacySingleVersionSigma {
+                probe: probe_id.clone(),
+                method: candidate_probe.uncertainty_method,
+            });
+        }
+        if bounded && candidate_known != reference_known {
+            single_version_sigma_bounds.push(SingleVersionSigmaBound {
+                probe: probe_id.clone(),
+                source: if candidate_known {
+                    SingleVersionSigmaSource::Candidate
+                } else {
+                    SingleVersionSigmaSource::Reference
+                },
+            });
+        }
         if !same_method {
             sigma_bound_skips.push(SigmaBoundSkip::DifferentUncertaintyMethods {
                 probe: probe_id.clone(),
@@ -746,18 +832,28 @@ fn drift_gate(
                 bound: ceiling,
             });
         } else if bounded {
-            let conditional_squared = candidate_probe.sigma_post_clip
-                * candidate_probe.sigma_post_clip
-                + reference_probe.sigma_post_clip * reference_probe.sigma_post_clip;
+            let conditional_squared = [
+                (candidate_probe, candidate_known),
+                (reference_probe, reference_known),
+            ]
+            .into_iter()
+            .filter(|(_, known)| *known)
+            .map(|(probe, _)| probe.sigma_post_clip * probe.sigma_post_clip)
+            .sum::<f64>();
             let shared_origin = candidate_probe.exposure_origin_set.is_some()
                 && candidate_probe.exposure_origin_set == reference_probe.exposure_origin_set;
             let sigma_squared = conditional_squared
                 + if shared_origin {
                     0.0
                 } else {
-                    candidate_probe.origin_sigma_post_clip * candidate_probe.origin_sigma_post_clip
-                        + reference_probe.origin_sigma_post_clip
-                            * reference_probe.origin_sigma_post_clip
+                    [
+                        (candidate_probe, candidate_known),
+                        (reference_probe, reference_known),
+                    ]
+                    .into_iter()
+                    .filter(|(_, known)| *known)
+                    .map(|(probe, _)| probe.origin_sigma_post_clip * probe.origin_sigma_post_clip)
+                    .sum::<f64>()
                 };
             let bound = (params.gate_bound_scale * sigma_squared.sqrt()).clamp(floor, ceiling);
             ratios.push(shift / bound);
@@ -814,6 +910,7 @@ fn drift_gate(
         over_ceiling,
         over_bound,
         sigma_bound_skips,
+        single_version_sigma_bounds,
         pre_clip_over_ceiling,
         hue_over_ceiling,
         p95_ratio,

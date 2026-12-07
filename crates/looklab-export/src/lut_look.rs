@@ -348,6 +348,7 @@ fn composed_uncertainty(
     let count = probe_set.probes.len();
     let mut covariance = Vec::with_capacity(count * 9);
     let mut sigma_post = Vec::with_capacity(count);
+    let mut post_covariance_states = Vec::with_capacity(count);
     let mut support = Vec::with_capacity(count);
     let mut density = Vec::with_capacity(count);
     for (index, probe) in probe_set.probes.iter().enumerate() {
@@ -357,22 +358,31 @@ fn composed_uncertainty(
             .copied()
             .filter(|value| value.is_finite() && *value >= 0.0);
         let density_supported = import_density.is_some_and(|value| value >= options.density_floor);
-        let total = match (base, base_target) {
-            (Some(base), Some(base_target)) => {
-                base_probe_covariance(base, index).and_then(|(values, post_clip)| {
-                    let encoded = if post_clip {
-                        encoded_jacobian(None, base_target.appearance(probe.xyz).ok()?)?
-                    } else {
-                        let layers = base.layers.as_ref()?;
-                        let appearance = checked_appearance(layers, probe.xyz).ok()?.appearance();
-                        encoded_jacobian(Some(layers), appearance)?
-                    };
-                    let encoded_covariance = sandwich(encoded, values)?;
-                    let center = base_target.encoded(probe.xyz).ok()?;
-                    sandwich(lut_jacobian(composition, center)?, encoded_covariance)
-                })
+        let state = base
+            .and_then(|base| base.uncertainty.post_covariance_states.get(index).copied())
+            .unwrap_or_default();
+        post_covariance_states.push(state);
+        let total = if state == looklab_model::file::PostCovarianceState::PartlyClipped {
+            None
+        } else {
+            match (base, base_target) {
+                (Some(base), Some(base_target)) => {
+                    base_probe_covariance(base, index).and_then(|(values, post_clip)| {
+                        let encoded = if post_clip {
+                            encoded_jacobian(None, base_target.appearance(probe.xyz).ok()?)?
+                        } else {
+                            let layers = base.layers.as_ref()?;
+                            let appearance =
+                                checked_appearance(layers, probe.xyz).ok()?.appearance();
+                            encoded_jacobian(Some(layers), appearance)?
+                        };
+                        let encoded_covariance = sandwich(encoded, values)?;
+                        let center = base_target.encoded(probe.xyz).ok()?;
+                        sandwich(lut_jacobian(composition, center)?, encoded_covariance)
+                    })
+                }
+                _ => render_feasible.then_some([[0.0_f64; 3]; 3]),
             }
-            _ => render_feasible.then_some([[0.0_f64; 3]; 3]),
         };
         let known = total.is_some();
         let total = total.unwrap_or_else(unknown_covariance);
@@ -406,8 +416,12 @@ fn composed_uncertainty(
             covariance.extend_from_slice(row);
         }
     }
+    if !post_covariance_states.contains(&looklab_model::file::PostCovarianceState::PartlyClipped) {
+        post_covariance_states.clear();
+    }
     Ok(UncertaintyData {
         probe_cov_post: Some(ProbeCovariance::new(count, covariance)?),
+        post_covariance_states,
         probe_sigma_post: Some(ProbeScalars::new(sigma_post)?),
         support: Some(ProbeScalars::new(support)?),
         density: Some(Density::new(density)?),
