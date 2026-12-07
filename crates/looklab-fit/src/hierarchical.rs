@@ -3702,10 +3702,7 @@ fn certify_bodies(
             &mut body_state,
             gauge,
             designated[body_index],
-            groups
-                .iter()
-                .find(|members| members.contains(&body_index))
-                .is_some_and(|members| members.len() > 1),
+            !fixed_body,
             options,
             include_recipe,
             fixed_body,
@@ -9281,6 +9278,60 @@ mod feasibility_trial_tests {
         assert_eq!(published(&fit, plain), [0.0; FIRMWARE_PARAMETERS]);
     }
 
+    fn displaced_single_body_certificate(pin_body: bool) -> StationarityReport {
+        let mut fixture = fixture_parts(0, 0);
+        let mut options = options();
+        options.fit.n_eff = 1e-9;
+        fixture.body_states[0].delta =
+            Delta6::new([0.08, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        fixture.realization_states[0].clip = options.fit.clip_prior.0;
+        for tag in &mut fixture.input.bodies[0].realizations[0].images {
+            tag.image.exposure_hint = 0.0;
+        }
+        if pin_body {
+            options.body_pin = BodyPin::Published(vec![BodyResume {
+                id: fixture.input.bodies[0].id.clone(),
+                state: fixture.body_states[0].to_warm(),
+            }]);
+        }
+        let looks = look_map(&fixture, Look::colorimetric_spline().unwrap());
+        certify_bodies(
+            &fixture.input,
+            &fixture.state_indices,
+            &fixture.body_states,
+            &fixture.realization_states,
+            &looks,
+            &fixture.firmware,
+            &fixture.groups,
+            &fixture.gauges,
+            &[true],
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            false,
+            &mut f64::MAX,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn a_free_single_body_certificate_includes_the_delta_prior() {
+        let report = displaced_single_body_certificate(false);
+        assert!(
+            matches!(
+                report.certificate,
+                StationarityCertificate::CertifiedNonstationary { lower } if lower.get() > 63.9
+            ),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_single_body_certificate_excludes_delta() {
+        let report = displaced_single_body_certificate(true);
+        assert!(report.certificate.is_certified_stationary(), "{report:?}");
+    }
+
     #[test]
     fn a_one_body_component_certifies_with_the_soft_delta_gauge() {
         let options = options();
@@ -9290,8 +9341,16 @@ mod feasibility_trial_tests {
         fixture.body_states[0].delta =
             Delta6::new([0.01, -0.02, 0.03, -0.04, 0.05, -0.06]).expect("delta");
         apply_component_gauge(&mut fixture.body_states, &[0], &fixture.input.bodies, false);
+        let initial_delta = fixture.body_states[0].delta.params();
         let mut remaining = f64::MAX;
         for _ in 0..32 {
+            let gauge_term = delta_gauge_term(
+                &fixture.input.bodies,
+                &[0],
+                0,
+                &fixture.body_states,
+                &fixture.gauges[0],
+            );
             let outcome = fit_body(
                 &fixture.input.bodies[0],
                 &fixture.state_indices[0],
@@ -9301,13 +9360,13 @@ mod feasibility_trial_tests {
                 &fixture.firmware,
                 &fixture.gauges[0],
                 true,
-                false,
+                true,
                 &fixture.sigma,
                 &fixture.contributors,
                 &options,
                 false,
                 &mut remaining,
-                None,
+                gauge_term.as_ref(),
                 &BTreeMap::new(),
             )
             .expect("body fit");
@@ -9340,70 +9399,7 @@ mod feasibility_trial_tests {
             "the gauge-constrained body certificate is not stationary: {:?}",
             report.certificate
         );
-        assert!(
-            fixture.body_states[0]
-                .delta
-                .params()
-                .iter()
-                .all(|value| value.abs() < 1e-12),
-            "the one-body Delta is not at the gauge"
-        );
-
-        let precision = fixture.input.bodies[0]
-            .transform
-            .covariance()
-            .precision()
-            .expect("delta precision");
-        let mut states = fixture.realization_states.clone();
-        let mut body_state = fixture.body_states[0].clone();
-        let objective = build_body_objective(
-            &fixture.input.bodies[0],
-            &fixture.state_indices[0],
-            &mut states,
-            &mut body_state,
-            &fixture.gauges[0],
-            true,
-            true,
-            &options,
-            false,
-            false,
-            &BTreeMap::new(),
-        )
-        .expect("unconstrained body objective");
-        let passes = body_pass_objective(
-            &objective,
-            &fixture.input.bodies[0],
-            &body_state,
-            |index| &states[index],
-            &looks,
-            &fixture.firmware,
-            &fixture.sigma,
-            &fixture.contributors,
-            &options,
-            &precision,
-            false,
-            None,
-        )
-        .expect("unconstrained body pass");
-        let layouts: Vec<BodyLayout> = objective
-            .blocks
-            .iter()
-            .map(|block| block.layout.clone())
-            .collect();
-        let (floors_shared, floors_local) = body_floors(&objective, &precision, &options, None);
-        assert!(
-            !passes.iter().any(|pass| pass.infeasible),
-            "the unconstrained pass must stay feasible"
-        );
-        let unconstrained = certify_body_pass(&passes, &layouts, &floors_shared, &floors_local);
-        assert!(
-            matches!(
-                unconstrained.certificate,
-                StationarityCertificate::CertifiedNonstationary { .. }
-            ),
-            "the unconstrained certificate at the gauge state must be nonstationary: {:?}",
-            unconstrained.certificate
-        );
+        assert_ne!(fixture.body_states[0].delta.params(), initial_delta);
     }
 
     #[test]
@@ -9411,6 +9407,10 @@ mod feasibility_trial_tests {
         let mut options = options();
         options.fit.clip_prior = (0.0, 0.0005);
         let mut fixture = fixture_parts(0, 0);
+        options.body_pin = BodyPin::Native(vec![BodyResume {
+            id: fixture.input.bodies[0].id.clone(),
+            state: fixture.body_states[0].to_warm(),
+        }]);
         let looks = look_map(
             &fixture,
             Look::colorimetric_spline().expect("colorimetric spline"),
