@@ -307,7 +307,10 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 &params.look(),
                 report.output_space,
             );
-            for (count, active) in former_floor_active.iter_mut().zip(report.former_floor_active) {
+            for (count, active) in former_floor_active
+                .iter_mut()
+                .zip(report.former_floor_active)
+            {
                 *count += usize::from(active);
             }
             for (id, reading) in report.gray {
@@ -366,7 +369,13 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             (result.lambdas, result.output_space)
         };
         let look = params.look();
-        count_shoulder_channels(&mut shoulder_channels, &probes, &params, &look, output_space);
+        count_shoulder_channels(
+            &mut shoulder_channels,
+            &probes,
+            &params,
+            &look,
+            output_space,
+        );
         let active = ActiveColumns {
             response: false,
             ..ActiveColumns::ALL
@@ -417,9 +426,14 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
         let mut measured = Vec::new();
         let mut seed_floor_active = Vec::new();
         assert_eq!(probe_uncertainty.probes.len(), probes.probes.len());
-        for (i, (probe, estimate)) in probes.probes.iter().zip(&probe_uncertainty.probes).enumerate() {
-            let active = estimate.sigma_de < 1e14
-                && estimate.post_sigma_de < 0.25 * estimate.sigma_de;
+        for (i, (probe, estimate)) in probes
+            .probes
+            .iter()
+            .zip(&probe_uncertainty.probes)
+            .enumerate()
+        {
+            let active =
+                estimate.sigma_de < 1e14 && estimate.post_sigma_de < 0.25 * estimate.sigma_de;
             former_floor_active[i] += usize::from(active);
             seed_floor_active.push(active);
             let actual = crate::post_clip(
@@ -480,7 +494,9 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
         }
         return;
     }
-    println!("knee probe | former-floor seeds | seeds with 0/1/2/3 channels c'<.25 | RMS spread ΔE | RMS sigma ΔE | 2sigma coverage");
+    println!(
+        "knee probe | former-floor seeds | seeds with 0/1/2/3 channels c'<.25 | RMS spread ΔE | RMS sigma ΔE | 2sigma coverage"
+    );
     let knee = core::array::from_fn::<_, 9, _>(|i| {
         ProbeId::new(format!("gray-s{:+.2}", 1.0 + i as f64 / 4.0))
     });
@@ -513,9 +529,8 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 })
                 .sum::<f64>();
             sigma_sq += sigma[1] * sigma[1];
-            covered += usize::from(
-                libm::sqrt(error.iter().map(|e| e * e).sum::<f64>()) <= 2.0 * sigma[1],
-            );
+            covered +=
+                usize::from(libm::sqrt(error.iter().map(|e| e * e).sum::<f64>()) <= 2.0 * sigma[1]);
         }
         let spread = libm::sqrt(variance / (seeds - 1) as f64);
         let sigma = libm::sqrt(sigma_sq / seeds as f64);

@@ -7,7 +7,8 @@ use looklab_model::realization::{ControlResponseModel, ControlValue, Settings};
 use looklab_schema::{ControlKey, SimKey};
 
 use super::super::{
-    BodyPin, FamilyMode, HeldOutEvidence, ProbeCovarianceAbsence, fit_hierarchical, fit_realizations,
+    BodyPin, FamilyMode, HeldOutEvidence, ProbeCovarianceAbsence, fit_hierarchical,
+    fit_realizations,
 };
 use super::*;
 use crate::synth::{MultiBodyConfig, multi_body};

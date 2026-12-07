@@ -7617,7 +7617,11 @@ fn fit_native(
                 "endpoint component certificate"
             );
             joint_converged &= report.certificate.is_certified_stationary();
-            bind_joint_moments(&problem, &linear, report.certificate.is_certified_stationary())?;
+            bind_joint_moments(
+                &problem,
+                &linear,
+                report.certificate.is_certified_stationary(),
+            )?;
             joint_reports.push(report);
             continue;
         }
@@ -8124,15 +8128,16 @@ fn prepare_hierarchical(
         if publications.contains_key(family_id) {
             continue;
         }
-        let absence = probe_covariance_absences.get(family_id).copied().or_else(|| {
-            if fixed_endpoint {
+        let absence = probe_covariance_absences
+            .get(family_id)
+            .copied()
+            .or(if fixed_endpoint {
                 Some(ProbeCovarianceAbsence::HistoricalCertification)
             } else if !joint_converged {
                 Some(ProbeCovarianceAbsence::UncertifiedEndpoint)
             } else {
                 None
-            }
-        });
+            });
         let mut probes = if absence.is_some() {
             ProbeUncertainty {
                 exposure_origin_sd: None,
