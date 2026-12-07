@@ -271,6 +271,7 @@ fn recipe_joint_covariance_replication(repetitions: u64) {
                 &contributors,
                 &options,
                 true,
+                BodyHandoff::Project,
                 &mut remaining,
                 None,
                 &lambdas,

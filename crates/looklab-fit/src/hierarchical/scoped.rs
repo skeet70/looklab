@@ -1181,6 +1181,7 @@ pub fn fit_family_recipe(
                     &contributors,
                     &options,
                     true,
+                    BodyHandoff::Project,
                     &mut remaining,
                     None,
                     &lambdas,

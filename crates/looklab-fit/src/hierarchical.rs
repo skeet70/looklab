@@ -3129,6 +3129,134 @@ fn body_exposure_feasible(objective: &BodyObjective, states: &[RealizationState]
         .all(|moment| moment.sum.abs() <= 1e-10 * moment.total_weight)
 }
 
+#[derive(Clone, Copy)]
+enum BodyHandoff {
+    Project,
+    Preserve,
+}
+
+struct RealizationHandoff {
+    clip: f64,
+    nuisances: Vec<[f64; 3]>,
+    response: BTreeMap<looklab_model::realization::ResponseParamId, f64>,
+}
+
+impl RealizationHandoff {
+    fn capture(state: &RealizationState) -> Self {
+        let response = state
+            .response
+            .as_ref()
+            .map(|model| {
+                model
+                    .parameter_ids()
+                    .into_iter()
+                    .map(|id| {
+                        let value = fit::model_value(model, &id);
+                        (id, value)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            clip: state.clip,
+            nuisances: state.nuisances.clone(),
+            response,
+        }
+    }
+}
+
+fn handoff_shift(before: f64, after: f64, coordinate: impl FnOnce() -> String) -> Result<f64> {
+    let shift = (after - before).abs();
+    if shift <= 128.0 * f64::EPSILON * before.abs().max(after.abs()).max(1.0) {
+        Ok(shift)
+    } else {
+        Err(FitError::Hierarchy(format!(
+            "family Look handoff changed {}: {before} to {after}",
+            coordinate()
+        )))
+    }
+}
+
+fn verify_family_handoff(
+    body: &BodyData,
+    before_body: &BodyState,
+    after_body: &BodyState,
+    mut before: Vec<RealizationHandoff>,
+    states: &[RealizationState],
+    objective: &BodyObjective,
+) -> Result<()> {
+    if before_body.delta != after_body.delta {
+        return Err(FitError::Hierarchy("family Look handoff changed body delta".into()));
+    }
+    let mut exposure_shift = 0.0_f64;
+    let mut wb_shift = 0.0_f64;
+    let mut clip_shift = 0.0_f64;
+    let mut response_shift = 0.0_f64;
+    let mut mode_shift = 0.0_f64;
+    for block in &objective.blocks {
+        let realization = &body.realizations[block.realization_index];
+        let old = &mut before[block.realization_index];
+        let state = &states[block.state_index];
+        if old.nuisances.len() != state.nuisances.len() {
+            return Err(FitError::Hierarchy("family Look handoff changed capture count".into()));
+        }
+        clip_shift = clip_shift.max(handoff_shift(old.clip, state.clip, || {
+            format!("{:?} clip", realization.id)
+        })?);
+        for (image, (old, new)) in old.nuisances.iter().zip(&state.nuisances).enumerate() {
+            for (channel, name) in ["exposure", "WB R", "WB B"].into_iter().enumerate() {
+                let shift = handoff_shift(old[channel], new[channel], || {
+                    format!("{:?} image {image} {name}", realization.id)
+                })?;
+                if channel == 0 {
+                    exposure_shift = exposure_shift.max(shift);
+                } else {
+                    wb_shift = wb_shift.max(shift);
+                }
+            }
+            let tag = &realization.images[image];
+            let mode = tag.image.exposure_mode;
+            mode_shift = mode_shift.max(handoff_shift(
+                before_body.xi(mode),
+                after_body.xi(mode),
+                || format!("exposure mode {mode:?}"),
+            )?);
+            let class = tag.wb_mode;
+            for (channel, (old, new)) in before_body
+                .omega(class)
+                .into_iter()
+                .zip(after_body.omega(class))
+                .enumerate()
+            {
+                mode_shift = mode_shift.max(handoff_shift(old, new, || {
+                    format!("WB mode {class:?} channel {channel}")
+                })?);
+            }
+        }
+        for (id, &new) in block.problem.parameter_ids.iter().zip(&state.coefficients) {
+            let old = old.response.remove(id).unwrap_or(0.0);
+            response_shift = response_shift.max(handoff_shift(old, new, || {
+                format!("{:?} response {id:?}", realization.id)
+            })?);
+        }
+        for (id, old) in &old.response {
+            response_shift = response_shift.max(handoff_shift(*old, 0.0, || {
+                format!("{:?} response {id:?}", realization.id)
+            })?);
+        }
+    }
+    tracing::info!(
+        body = body.id.as_str(),
+        exposure_shift,
+        wb_shift,
+        response_shift,
+        clip_shift,
+        mode_shift,
+        "family Look body handoff"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fit_body(
     body: &BodyData,
@@ -3144,6 +3272,7 @@ fn fit_body(
     contributors: &[ContributorId],
     options: &HierOptions,
     include_recipe: bool,
+    handoff: BodyHandoff,
     remaining: &mut f64,
     delta_gauge: Option<&DeltaGaugeTerm>,
     response_lambdas: &BTreeMap<FamilyTargetId, StageLambdas>,
@@ -3162,6 +3291,7 @@ fn fit_body(
         contributors,
         options,
         include_recipe,
+        handoff,
         remaining,
         delta_gauge,
         response_lambdas,
@@ -3184,12 +3314,22 @@ fn fit_body_with_modes(
     contributors: &[ContributorId],
     options: &HierOptions,
     include_recipe: bool,
+    handoff: BodyHandoff,
     remaining: &mut f64,
     delta_gauge: Option<&DeltaGaugeTerm>,
     response_lambdas: &BTreeMap<FamilyTargetId, StageLambdas>,
     calibrated_modes: Option<&BodyState>,
 ) -> Result<BodyOutcome> {
     let fixed_body = (options.body_pin.fixed() || include_recipe) && calibrated_modes.is_none();
+    let handoff = matches!(handoff, BodyHandoff::Preserve).then(|| {
+        (
+            body_state.clone(),
+            state_indices
+                .iter()
+                .map(|&index| RealizationHandoff::capture(&realization_states[index]))
+                .collect(),
+        )
+    });
     if include_recipe {
         for (index, realization) in body.realizations.iter().enumerate() {
             realization_states[state_indices[index]]
@@ -3264,6 +3404,16 @@ fn fit_body_with_modes(
             let channel = slot - block.layout.image[position][0];
             state.nuisances[image][channel] -= weight * moment.sum / moment.squared_weight;
         }
+    }
+    if let Some((before_body, before)) = handoff {
+        verify_family_handoff(
+            body,
+            &before_body,
+            body_state,
+            before,
+            realization_states,
+            &objective,
+        )?;
     }
     screen_pinned_body_rows(
         &mut objective,
@@ -3494,6 +3644,7 @@ fn fit_recipe_stage(
                     contributors,
                     options,
                     true,
+                    BodyHandoff::Project,
                     remaining,
                     None,
                     response_lambdas,
@@ -7573,6 +7724,11 @@ fn fit_native(
                         &contributors,
                         options,
                         false,
+                        if mode.fixed() {
+                            BodyHandoff::Preserve
+                        } else {
+                            BodyHandoff::Project
+                        },
                         &mut remaining,
                         delta_gauge.as_ref(),
                         &response_lambdas,
@@ -9118,6 +9274,7 @@ fn fit_realizations_native(
                     &contributors,
                     options,
                     false,
+                    BodyHandoff::Project,
                     &mut remaining,
                     delta_gauge.as_ref(),
                     &options.pinned_lambdas,
@@ -10182,25 +10339,28 @@ mod feasibility_trial_tests {
         };
         let before = predictions(&fixture);
         let looks = look_map(&fixture, result.look.clone());
-        let outcome = fit_body(
-            &fixture.input.bodies[0],
-            &fixture.state_indices[0],
-            &mut fixture.realization_states,
-            &mut fixture.body_states[0],
-            &looks,
-            &fixture.firmware,
-            &fixture.gauges[0],
-            true,
-            false,
-            &fixture.sigma,
-            &fixture.contributors,
-            &options,
-            false,
-            &mut 0.0,
-            None,
-            &BTreeMap::new(),
-        )
-        .expect("body handoff");
+        let run_handoff = |fixture: &mut Fixture| {
+            fit_body(
+                &fixture.input.bodies[0],
+                &fixture.state_indices[0],
+                &mut fixture.realization_states,
+                &mut fixture.body_states[0],
+                &looks,
+                &fixture.firmware,
+                &fixture.gauges[0],
+                true,
+                false,
+                &fixture.sigma,
+                &fixture.contributors,
+                &options,
+                false,
+                BodyHandoff::Preserve,
+                &mut 0.0,
+                None,
+                &BTreeMap::new(),
+            )
+        };
+        let outcome = run_handoff(&mut fixture).expect("body handoff");
         assert_eq!(outcome.status, BodyStatus::WorkLimit);
         let after = predictions(&fixture);
         assert!(!before.is_empty());
@@ -10210,6 +10370,11 @@ mod feasibility_trial_tests {
                 assert!((before - after).abs() < 1e-10, "{before} vs {after}");
             }
         }
+        fixture.realization_states[0].nuisances[0][0] += 0.01;
+        assert!(matches!(
+            run_handoff(&mut fixture),
+            Err(FitError::Hierarchy(_))
+        ));
     }
 
     #[test]
@@ -10255,6 +10420,7 @@ mod feasibility_trial_tests {
                 &fixture.contributors,
                 &options,
                 false,
+                BodyHandoff::Project,
                 &mut remaining,
                 None,
                 &BTreeMap::new(),
@@ -10380,6 +10546,7 @@ mod feasibility_trial_tests {
                 &fixture.contributors,
                 &options,
                 false,
+                BodyHandoff::Project,
                 &mut remaining,
                 None,
                 &BTreeMap::new(),
