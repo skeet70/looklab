@@ -106,10 +106,10 @@ fn model_error(images: &[FitImage], groups: &[BodyGroup], options: &FitOptions) 
 
 fn neutral_density() -> Density {
     Density {
-        s_bins: 1,
-        hue_bins: 1,
-        c_bins: 1,
-        counts: vec![1.0],
+        s_bins: 36,
+        hue_bins: 24,
+        c_bins: 12,
+        counts: vec![1.0; 36 * 24 * 12],
         total: 1.0,
         floor: 0.0,
     }
@@ -1195,6 +1195,17 @@ fn distinct_same_raw_renders_are_preserved() {
     );
 }
 
+/// Fixture peaks (2026-12-06, estimator df525949b3):
+///
+/// | Case | Peak |
+/// | --- | ---: |
+/// | Control ignored | 14.64 |
+/// | Control modelled | 5.51 |
+/// | Zero-response floor | 5.41 |
+/// | Default and strong labels reversed in one fold | 16.77 |
+///
+/// Swapping weak and strong in one triple gave 4.15; the fixture resolves control presence, not strength.
+/// Remeasure the floor after changes to the fixture or estimator.
 #[cfg(feature = "long-tests")]
 #[test]
 fn controlled_responses_do_not_become_model_error() {
@@ -1217,18 +1228,22 @@ fn controlled_responses_do_not_become_model_error() {
         weak.clone(),
         strong.clone(),
         Settings::new(),
-        weak.clone(),
         strong.clone(),
-        weak,
+        Settings::new(),
+        weak.clone(),
         strong,
+        Settings::new(),
+        weak,
     ];
     let groups = vec![
-        None,
         Some([1u8; 16]),
         Some([1u8; 16]),
+        Some([1u8; 16]),
         None,
         None,
-        None,
+        Some([2u8; 16]),
+        Some([2u8; 16]),
+        Some([2u8; 16]),
         None,
         None,
     ];
@@ -1236,7 +1251,7 @@ fn controlled_responses_do_not_become_model_error() {
         base: SynthConfig {
             seed: 1100,
             images: settings.len(),
-            samples_per_image: SAMPLES,
+            samples_per_image: 400,
             noise_ucs: 0.4,
             ..SynthConfig::default()
         },
@@ -1252,19 +1267,24 @@ fn controlled_responses_do_not_become_model_error() {
         synth::controlled_dataset_with(&config, localized_hue_model(&schema, 1, &sim, 0, 2.0));
     let template = ControlResponseModel::zeroed(&schema, 1, &sim, 1).expect("template");
     let uncontrolled = peak_variance(
-        &estimate_model_error(&data.images, &[], None, &options(39), data.clip_k)
+        &estimate_model_error(&data.images, &[], None, &light_options(39), data.clip_k)
             .expect("uncontrolled model error"),
     );
-    let controlled = peak_variance(
-        &estimate_model_error(
-            &data.images,
-            &[],
-            Some(&template),
-            &options(39),
-            data.clip_k,
-        )
-        .expect("controlled model error"),
+    let field = estimate_model_error(
+        &data.images,
+        &[],
+        Some(&template),
+        &light_options(39),
+        data.clip_k,
+    )
+    .expect("controlled model error");
+    assert!(
+        field.control_exclusions.is_empty(),
+        "balanced folds excluded control contrasts: {:?}",
+        field.control_exclusions
     );
+    let controlled = peak_variance(&field);
+    eprintln!("controlled {controlled}, uncontrolled {uncontrolled}");
     assert!(uncontrolled > 0.05, "fixture produced no discrepancy");
     assert!(
         controlled < 0.5 * uncontrolled,
@@ -1273,12 +1293,156 @@ fn controlled_responses_do_not_become_model_error() {
     let mut reordered = data.images.clone();
     reordered.swap(1, 2);
     let reordered = peak_variance(
-        &estimate_model_error(&reordered, &[], Some(&template), &options(39), data.clip_k)
-            .expect("reordered controlled model error"),
+        &estimate_model_error(
+            &reordered,
+            &[],
+            Some(&template),
+            &light_options(39),
+            data.clip_k,
+        )
+        .expect("reordered controlled model error"),
     );
+    eprintln!("reordered {reordered}");
     assert!(
         (reordered - controlled).abs() < 1e-4,
         "same-RAW settings changed with render order: {controlled} -> {reordered}"
+    );
+    let mut mislabeled = data.images.clone();
+    for (left, right) in [(0, 2), (3, 4)] {
+        mislabeled[left].settings = data.images[right].settings.clone();
+        mislabeled[right].settings = data.images[left].settings.clone();
+    }
+    let mislabeled_field = estimate_model_error(
+        &mislabeled,
+        &[],
+        Some(&template),
+        &light_options(39),
+        data.clip_k,
+    )
+    .expect("mislabeled model error");
+    assert!(mislabeled_field.control_exclusions.is_empty());
+    let mislabeled = peak_variance(&mislabeled_field);
+    eprintln!("mislabeled {mislabeled}");
+    assert!(
+        mislabeled >= 0.5 * uncontrolled,
+        "mislabeled controlled response reduced model error: {mislabeled}"
+    );
+}
+
+#[test]
+fn controlled_folds_without_reference_return_unassessed() {
+    use looklab_fit::model_error::FoldControlExclusionReason;
+
+    let schema = validate_control_schema(include_str!("../../../data/bodies/fujifilm-x-t5.yaml"))
+        .expect("schema");
+    let sim = SimKey::new("classic_chrome").expect("sim");
+    let key = ControlKey::new("color_chrome_fx_blue").expect("key");
+    let mut settings = Settings::new();
+    settings.set(
+        key.clone(),
+        ControlValue::Enum(EnumValue::new("weak").expect("value")),
+    );
+    let config = ControlSynthConfig {
+        base: SynthConfig {
+            seed: 1100,
+            images: 4,
+            samples_per_image: 40,
+            noise_ucs: 0.4,
+            ..SynthConfig::default()
+        },
+        schema: schema.clone(),
+        epoch: 1,
+        base_sim: sim.clone(),
+        settings: vec![settings; 4],
+        groups: vec![None; 4],
+        response_scale: 1.0,
+        truth_seed: 1101,
+    };
+    let data =
+        synth::controlled_dataset_with(&config, localized_hue_model(&schema, 1, &sim, 0, 2.0));
+    let template = ControlResponseModel::zeroed(&schema, 1, &sim, 1).expect("template");
+    let field = estimate_model_error(
+        &data.images,
+        &[],
+        Some(&template),
+        &light_options(39),
+        data.clip_k,
+    )
+    .expect("unassessed model error");
+    assert!(field.evidence.iter().all(|evidence| !evidence));
+    assert!(field.repeats.iter().all(|count| *count == 0));
+    assert_eq!(field.control_exclusions.len(), 2);
+    for (fold, exclusion) in field.control_exclusions.iter().enumerate() {
+        assert_eq!(exclusion.fold, fold);
+        assert_eq!(exclusion.control, key);
+        assert_eq!(
+            exclusion.reason,
+            FoldControlExclusionReason::NoReferenceCapture
+        );
+        assert_eq!(exclusion.excluded_captures, 2);
+    }
+    let mut sandwich = neutral_probes();
+    let covariance = [[0.1, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3]];
+    for probe in &mut sandwich.probes {
+        probe.covariance = covariance;
+        probe.supported_evidence = true;
+        probe.supported = true;
+    }
+    let published = looklab_fit::bootstrap::published_uncertainty(
+        &data.truth_look,
+        &data.images,
+        &[],
+        &sandwich,
+        &neutral_density(),
+        &light_options(39),
+        &looklab_fit::BootstrapOptions {
+            resamples: 0,
+            leave_one_body_out: false,
+            ..Default::default()
+        },
+        data.clip_k,
+        None,
+        Some(&template),
+    )
+    .expect("unassessed published uncertainty");
+    assert_eq!(published.model, field);
+    assert_eq!(published.probes.supported_fraction, 0.0);
+    for probe in &published.probes.probes {
+        assert_eq!(probe.covariance, covariance);
+        assert!(!probe.supported);
+        assert!(!probe.supported_evidence);
+    }
+    let mut images = data.images;
+    images[2].settings = Settings::new();
+    images[3].settings.set(
+        key.clone(),
+        ControlValue::Enum(EnumValue::new("strong").expect("value")),
+    );
+    let field = estimate_model_error(
+        &images,
+        &[],
+        Some(&template),
+        &light_options(39),
+        data.clip_k,
+    )
+    .expect("unassessed model error");
+    assert!(field.evidence.iter().all(|evidence| !evidence));
+    assert_eq!(field.control_exclusions.len(), 2);
+    assert_eq!(
+        field.control_exclusions[0].reason,
+        FoldControlExclusionReason::NoCaptureAtValue(ControlValue::Enum(
+            EnumValue::new("weak").expect("value")
+        ))
+    );
+    assert_eq!(
+        field.control_exclusions[1].reason,
+        FoldControlExclusionReason::NoReferenceCapture
+    );
+    assert!(
+        field
+            .control_exclusions
+            .iter()
+            .all(|entry| entry.excluded_captures == 2)
     );
 }
 
