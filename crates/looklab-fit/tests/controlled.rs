@@ -327,7 +327,11 @@ fn predicts_held_out_rerenders_at_unseen_settings() {
     let dataset = controlled_dataset(&config);
     let train = &dataset.images[..library.len()];
     let started = std::time::Instant::now();
-    let result = estimate_controlled(train, &dataset.schema, 1, &sim(), &options())
+    let fit_options = FitOptions {
+        max_sweeps: FitOptions::default().max_sweeps,
+        ..options()
+    };
+    let result = estimate_controlled(train, &dataset.schema, 1, &sim(), &fit_options)
         .expect("controlled estimate");
     let elapsed = started.elapsed();
     let exposure_mean = result
