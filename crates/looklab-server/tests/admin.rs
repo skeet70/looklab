@@ -3489,6 +3489,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         actor(&outsider),
         &reference("dr100", "Custom"),
         None,
+        None,
         reason,
     )
     .await
@@ -3499,6 +3500,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         &bodies,
         actor(&moderator),
         &reference("dr200", "Custom"),
+        None,
         None,
         reason,
     )
@@ -3513,6 +3515,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         &bodies,
         actor(&moderator),
         &reference("dr100", "Daylight"),
+        None,
         None,
         reason,
     )
@@ -3537,6 +3540,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         actor(&moderator),
         &reference("dr100", "Custom"),
         Some(&families),
+        None,
         reason,
     )
     .await
@@ -3565,6 +3569,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         .pop()
         .unwrap();
     assert_eq!(legacy.families, None);
+    assert_eq!(legacy.supersedes, None);
     assert_eq!(legacy.reference, reference("dr100", "Custom"));
 
     sqlx::query(
@@ -3584,6 +3589,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         actor(&moderator),
         &reference("dr100", "Daylight"),
         Some(&families),
+        None,
         reason,
     )
     .await
@@ -3595,6 +3601,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         actor(&moderator),
         &reference("dr100", "Custom"),
         Some(&families),
+        None,
         reason,
     )
     .await
@@ -3614,6 +3621,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         serde_json::json!(["astia", "classic-negative"])
     );
     assert_eq!(record.families.as_ref(), Some(&families));
+    assert_eq!(record.supersedes, None);
     assert_eq!(payload["reason"], reason);
     assert!(matches!(
         admin::record_gauge_reanchor_conn(
@@ -3627,6 +3635,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         .await,
         Err(AdminError::NotAuthorized)
     ));
+    let superseded_id = record.id;
     assert_eq!(
         admin::gauge_designations(&mut conn)
             .await
@@ -3649,11 +3658,40 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         .await
         .expect("fit work");
     assert_eq!(pending, 0);
+    let superseding = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr100", "Custom"),
+        Some(&families),
+        Some(superseded_id),
+        "Retain the same scope",
+    )
+    .await
+    .unwrap();
+    assert_eq!(superseding.supersedes, Some(superseded_id));
+    assert_eq!(
+        admin::gauge_designations(&mut conn).await.unwrap().last(),
+        Some(&superseding)
+    );
+    let error = admin::designate_gauge(
+        db,
+        &bodies,
+        actor(&moderator),
+        &reference("dr100", "Custom"),
+        Some(&families),
+        Some(superseded_id),
+        "Supersede stale approval",
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, AdminError::InvalidGaugeSupersession));
     admin::designate_gauge(
         db,
         &bodies,
         actor(&moderator),
         &reference("dr100", "Daylight"),
+        None,
         None,
         reason,
     )
@@ -3708,6 +3746,7 @@ async fn a_gauge_designation_is_validated_audited_and_queues_a_refit() {
         actor(&moderator),
         &reference("dr100", "Custom"),
         Some(&families),
+        None,
         reason,
     )
     .await

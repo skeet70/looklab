@@ -403,12 +403,31 @@ fn independent_exposure_references_expand_both_drift_bounds() {
 
 #[test]
 fn a_reanchor_release_may_move_every_unrooted_probe() {
+    use looklab_model::file::{PostCovarianceState, ProbeUncertaintyMethod};
+
     let unrooted: Vec<usize> = (10..100).collect();
-    let input = with_shift(baseline(), &unrooted, 3.5);
-    assert!(!gate_release(&gate_params(), &input).passed);
+    let mut input = with_shift(baseline(), &unrooted, 3.5);
+    input.candidate.probes[50].uncertainty_method = ProbeUncertaintyMethod::Joint;
+    input.candidate.probes[50].post_covariance_state = PostCovarianceState::PartlyClipped;
+    input.candidate.probes[50].support.sigma = false;
+    let ordinary = gate_release(&gate_params(), &input);
+    assert!(!ordinary.passed);
+    assert!(violations_contain(&ordinary, |violation| matches!(
+        violation,
+        Violation::OverCeiling {
+            reference: GateReference::Previous,
+            probe,
+            ..
+        } if probe == &ProbeId::new("p50")
+    )));
     let report = gate_reanchor(&gate_params(), &input);
     assert_eq!(report.kind, GateKind::ReAnchor);
     assert!(report.passed, "{:?}", report.violations);
+    assert!(report.violations.is_empty());
+    assert!(!report.drift_previous.pass);
+    assert!(!report.drift_previous.over_ceiling.is_empty());
+    assert!(!report.drift_previous.pre_clip_over_ceiling.is_empty());
+    assert!(report.drift_anchor.pass);
 }
 
 #[test]

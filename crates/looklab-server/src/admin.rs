@@ -124,6 +124,8 @@ pub enum AdminError {
     UnknownWbMode,
     #[error("a scoped gauge designation requires the component's existing reference")]
     ScopedGaugeReferenceChange,
+    #[error("a superseding designation must name the current scoped designation and retain its reference")]
+    InvalidGaugeSupersession,
     #[error("model store: {0}")]
     Model(#[from] crate::model_store::StoreError),
 }
@@ -2745,6 +2747,14 @@ impl GaugeDesignationId {
     }
 }
 
+impl std::str::FromStr for GaugeDesignationId {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
 impl core::fmt::Display for GaugeDesignationId {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{}", self.0)
@@ -2769,6 +2779,8 @@ pub struct GaugeDesignation {
     pub reference: GaugeReference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub families: Option<BTreeSet<LookSlug>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<GaugeDesignationId>,
     pub reason: String,
     pub designated_at: i64,
 }
@@ -2781,6 +2793,8 @@ struct GaugeDesignationPayload {
     wb_mode: WbModeKey,
     #[serde(default)]
     families: Option<BTreeSet<LookSlug>>,
+    #[serde(default)]
+    supersedes: Option<GaugeDesignationId>,
     reason: String,
 }
 
@@ -2816,6 +2830,7 @@ pub async fn designate_gauge(
     actor: Actor,
     reference: &GaugeReference,
     families: Option<&BTreeSet<LookSlug>>,
+    supersedes: Option<GaugeDesignationId>,
     reason: &str,
 ) -> Result<GaugeDesignation, AdminError> {
     let reason = normalize_reason(reason)?;
@@ -2845,6 +2860,16 @@ pub async fn designate_gauge(
         if families.is_some() && !same_reference {
             return Err(AdminError::ScopedGaugeReferenceChange);
         }
+        let previous_scope = match supersedes {
+            Some(id) => Some(
+                previous
+                    .as_ref()
+                    .filter(|designation| same_reference && designation.id == id)
+                    .and_then(|designation| designation.families.as_ref())
+                    .ok_or(AdminError::InvalidGaugeSupersession)?,
+            ),
+            None => None,
+        };
         let actor = actor_text(actor)?;
         let payload = json!({
             "event": AuditKind::GaugeDesignation.as_str(),
@@ -2853,6 +2878,7 @@ pub async fn designate_gauge(
             "exposure_mode": reference.exposure_mode,
             "wb_mode": reference.wb_mode,
             "families": families,
+            "supersedes": supersedes,
             "reason": reason,
         });
         audit::insert(&mut conn, AuditKind::GaugeDesignation, &payload).await?;
@@ -2861,34 +2887,29 @@ pub async fn designate_gauge(
                 .fetch_one(&mut *conn)
                 .await?;
         if same_reference {
-            if let Some(previous_scope) = previous
-                .as_ref()
-                .and_then(|designation| designation.families.as_ref())
-            {
-                let candidates: Vec<String> = sqlx::query_scalar(
-                    "SELECT DISTINCT m.family FROM model_calibration_current c
-                     JOIN model_calibration_members m USING (calibration_id)
-                     JOIN model_family_heads h ON h.family = m.family
-                     WHERE c.body = ? AND c.lane != 'experimental'",
-                )
-                .bind(reference.body.as_str())
-                .fetch_all(&mut *conn)
-                .await?;
-                for family in candidates {
-                    let family = LookSlug::new(&family).map_err(|_| AdminError::Corrupt)?;
-                    if families.is_none_or(|scope| scope.contains(&family))
-                        && !previous_scope.contains(&family)
-                    {
-                        let family =
-                            LookId::new(family.as_str()).map_err(|_| AdminError::Corrupt)?;
-                        crate::model_store::note_evidence_arrival(
-                            &mut conn,
-                            &SubjectKey::for_family(&family),
-                            designated_at,
-                        )
-                        .await
-                        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-                    }
+            let candidates: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT m.family FROM model_calibration_current c
+                 JOIN model_calibration_members m USING (calibration_id)
+                 JOIN model_family_heads h ON h.family = m.family
+                 WHERE c.body = ? AND c.lane != 'experimental'",
+            )
+            .bind(reference.body.as_str())
+            .fetch_all(&mut *conn)
+            .await?;
+            for family in candidates {
+                let family = LookSlug::new(&family).map_err(|_| AdminError::Corrupt)?;
+                if families.is_none_or(|scope| scope.contains(&family))
+                    && previous_scope.is_none_or(|scope| !scope.contains(&family))
+                {
+                    let family =
+                        LookId::new(family.as_str()).map_err(|_| AdminError::Corrupt)?;
+                    crate::model_store::note_evidence_arrival(
+                        &mut conn,
+                        &SubjectKey::for_family(&family),
+                        designated_at,
+                    )
+                    .await
+                    .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
                 }
             }
             crate::model_events::request_refit(&mut conn, designated_at).await?;
@@ -2906,6 +2927,7 @@ pub async fn designate_gauge(
             actor,
             reference: reference.clone(),
             families: families.cloned(),
+            supersedes,
             reason: reason.clone(),
             designated_at,
         })
@@ -3014,6 +3036,7 @@ pub async fn gauge_designations(
                 },
                 families: payload.families,
                 reason: payload.reason,
+                supersedes: payload.supersedes,
                 designated_at,
             })
         })
