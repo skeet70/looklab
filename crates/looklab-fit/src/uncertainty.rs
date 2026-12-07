@@ -248,14 +248,12 @@ pub(crate) fn response_cluster_factors(
     clusters: usize,
     correction: bool,
 ) -> (f64, looklab_model::file::BandFactor) {
-    if !correction || clusters < 2 {
+    if !correction {
         return (1.0, Default::default());
     }
-    let g = clusters as f64;
-    let band = student_t_95(g - 1.0) / 1.644_853_626_951_472_2;
     (
-        g / (g - 1.0),
-        looklab_model::file::BandFactor::new(band).unwrap(),
+        small_cluster_factor(clusters),
+        small_cluster_band_factor(clusters),
     )
 }
 
