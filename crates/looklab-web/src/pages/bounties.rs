@@ -53,6 +53,7 @@ impl Impact {
 struct WantedShots {
     bounties: Vec<Bounty>,
     requests: Vec<EvidenceRequestWire>,
+    settings_mapping_requests: Vec<data::SettingsMappingRequest>,
     index: Arc<SiteIndex>,
     bodies: Arc<Vec<looklab_publish::BodyPage>>,
 }
@@ -688,6 +689,7 @@ pub(super) fn WantedCards(
                 Ok::<_, String>(WantedShots {
                     bounties,
                     requests: wanted.evidence_requests,
+                    settings_mapping_requests: wanted.settings_mapping_requests,
                     index,
                     bodies: Arc::new(bodies),
                 })
@@ -706,7 +708,11 @@ pub(super) fn WantedCards(
         match state.get() {
             Load::Loading => ui::loading().into_any(),
             Load::Failed(error) => ui::failure(&error).into_any(),
-            Load::Ready(wanted) if wanted.bounties.is_empty() && wanted.requests.is_empty() => {
+            Load::Ready(wanted)
+                if wanted.bounties.is_empty()
+                    && wanted.requests.is_empty()
+                    && wanted.settings_mapping_requests.is_empty() =>
+            {
                 view! {
                     <ui::EmptyState
                         title="No wanted shots right now".to_owned()
@@ -725,10 +731,20 @@ pub(super) fn WantedCards(
                     bounties,
                     index,
                     bodies,
+                    settings_mapping_requests,
                     ..
                 } = wanted;
                 view! {
                     <div class="wanted-grid">
+                        {settings_mapping_requests.into_iter().take(limit).map(|request| view! {
+                            <section class="panel">
+                                <h2>{format!("Camera settings mapping for {} {}", request.make, request.model)}</h2>
+                                <p>{format!("Help us read this camera's settings from its JPEGs. Anyone can propose a settings schema for {}.", request.body)}</p>
+                                {show_actions.then(|| view! {
+                                    <a href=crate::base::site_url("/community/propose?kind=schema_change")>"Propose a settings schema"</a>
+                                })}
+                            </section>
+                        }).collect_view()}
                         {bounties.into_iter().take(limit).map(|bounty| view! {
                             <WantedCard bounty index=index.clone() show_action=show_actions/>
                         }).collect_view()}
@@ -824,6 +840,13 @@ fn EvidenceRequestCard(
     let observed = request.observed_groups;
     let report = request.report().copied();
     let kind = request.kind.as_str();
+    let title = if request.kind == looklab_schema::EvidenceRequestKind::MissingCalibrationSource
+        && matches!(request.origin, EvidenceRequestOrigin::PreCandidate)
+    {
+        format!("Separate camera calibration from {look}")
+    } else {
+        format!("Help measure {capability} for {look}")
+    };
     let subjects = need
         .parts
         .iter()
@@ -832,7 +855,7 @@ fn EvidenceRequestCard(
     view! {
         <article class="wanted-card">
             <p class="help-meta">"5 to 10 minutes · " {origin}</p>
-            <h2>{format!("Help measure {capability} for {look}")}</h2>
+            <h2>{title}</h2>
             <p>{context}</p>
             <p>{detail}</p>
             {observed.map(|groups| view! {
@@ -1008,6 +1031,7 @@ mod tests {
     fn missing_captures_names_the_request_for_the_look() {
         let wanted = crate::data::WantedFile {
             bounties: Vec::new(),
+            settings_mapping_requests: Vec::new(),
             evidence_requests: vec![request()],
         };
         let index = index(true);
@@ -1183,6 +1207,7 @@ mod tests {
                 bounty(Some("sony/a7"), "provia", BountyStatus::Open),
                 bounty(None, "provia", BountyStatus::Resolved),
             ],
+            settings_mapping_requests: Vec::new(),
             evidence_requests: vec![body_request("fujifilm/x-t5", "provia", Some(2)), family],
         };
         let stands = standings(&index, &[], Some(&wanted));
@@ -1218,6 +1243,7 @@ mod tests {
         );
         let wanted = WantedFile {
             bounties: Vec::new(),
+            settings_mapping_requests: Vec::new(),
             evidence_requests: Vec::new(),
         };
         let stands = standings(&index, &[], Some(&wanted));
@@ -1237,6 +1263,7 @@ mod tests {
         );
         let wanted = WantedFile {
             bounties: Vec::new(),
+            settings_mapping_requests: Vec::new(),
             evidence_requests: vec![body_request("fujifilm/x-t5", "provia", None)],
         };
         let stands = standings(&index, &[], Some(&wanted));
@@ -1293,6 +1320,7 @@ mod tests {
 
         let wanted = WantedFile {
             bounties: Vec::new(),
+            settings_mapping_requests: Vec::new(),
             evidence_requests: vec![body, family],
         };
         let stands = standings(&index, bodies, Some(&wanted));
@@ -1321,6 +1349,7 @@ mod tests {
         );
         let wanted = WantedFile {
             bounties: Vec::new(),
+            settings_mapping_requests: Vec::new(),
             evidence_requests: vec![
                 body_request("fujifilm/x-t5", "provia", Some(1)),
                 body_request("fujifilm/x-s10", "provia", Some(1)),
@@ -1358,6 +1387,7 @@ mod tests {
         );
         let wanted = WantedFile {
             bounties: Vec::new(),
+            settings_mapping_requests: Vec::new(),
             evidence_requests: vec![
                 body_request("fujifilm/x-t5", "provia", Some(1)),
                 body_request("fujifilm/x-s10", "provia", Some(1)),
@@ -1388,6 +1418,7 @@ mod tests {
         );
         let wanted = WantedFile {
             bounties: vec![bounty(None, "provia", BountyStatus::Open)],
+            settings_mapping_requests: Vec::new(),
             evidence_requests: Vec::new(),
         };
         let stands = standings(&index, &[], Some(&wanted));

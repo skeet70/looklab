@@ -8,7 +8,7 @@ use looklab_color::ucs::{UcsSpace, ucs_to_jmh};
 use looklab_color::{Illuminant, Rgb, Xyz};
 use looklab_model::file::{LookIdentity, LookKind, LookVersion, Slug, WbPolicy as LookWbPolicy};
 use looklab_model::probes;
-use looklab_model::{LookDocument, MatchRefusal};
+use looklab_model::{CompositionError, LookDocument, MatchRefusal, Target};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -76,6 +76,8 @@ pub enum CardError {
     Meta(&'static str),
     #[error("Look is not matchable: {0}")]
     NotMatchable(MatchRefusal),
+    #[error("Look target: {0}")]
+    Target(CompositionError),
 }
 
 /// Input space id 1: scene-linear Rec.2020 adapted to D65 (docs/04 §8.1).
@@ -473,10 +475,11 @@ pub fn write_card(
         return Err(CardError::Meta("wb_policy is not adaptive"));
     }
     let identity = document.file.look.clone();
-    let neutral = neutral_axis(document);
-    let fit = fit_records(document);
+    let target = document.target().map_err(CardError::Target)?;
+    let neutral = neutral_axis(&target);
+    let fit = fit_records(document, &target);
     let grid = match options.grid {
-        Some(side) => Some(build_grid(document, side)?),
+        Some(side) => Some(build_grid(&target, side)?),
         None => None,
     };
     write_card_sections(&CardSections {
@@ -1057,18 +1060,18 @@ fn parse_grid(bytes: &[u8]) -> Result<Grid, CardError> {
     Ok(Grid { side, values })
 }
 
-fn neutral_axis(document: &LookDocument) -> Vec<[f32; 3]> {
+fn neutral_axis(target: &Target<'_>) -> Vec<[f32; 3]> {
     let white = Illuminant::D65.xyz();
     let mut values = Vec::with_capacity(NEUTRAL_COUNT);
     for index in 0..NEUTRAL_COUNT {
         let s = -LOW_EV + (HIGH_EV + LOW_EV) * index as f64 / (NEUTRAL_COUNT - 1) as f64;
         let xyz = white.scale(PIVOT * libm::pow(2.0, s));
-        values.push(output_rgb(document, xyz));
+        values.push(output_rgb(target, xyz));
     }
     values
 }
 
-fn fit_records(document: &LookDocument) -> Vec<FitRecord> {
+fn fit_records(document: &LookDocument, target: &Target<'_>) -> Vec<FitRecord> {
     let probes = probes::v1();
     let support = document.uncertainty.support.as_ref();
     // A native-family target whose published mask supports no probe is the
@@ -1080,7 +1083,7 @@ fn fit_records(document: &LookDocument) -> Vec<FitRecord> {
     for (index, probe) in probes.probes.iter().enumerate() {
         let input = RgbSpace::Rec2020.xyz_to_rgb_linear(probe.xyz);
         let input = [input.r as f32, input.g as f32, input.b as f32];
-        let output = output_rgb(document, probe.xyz);
+        let output = output_rgb(target, probe.xyz);
         let supported = if experimental {
             let density = document
                 .uncertainty
@@ -1164,15 +1167,15 @@ fn sanitize_grid_value(value: f32) -> f32 {
     }
 }
 
-fn output_rgb(document: &LookDocument, xyz: Xyz) -> [f32; 3] {
-    let ucs = document.look.eval(xyz);
+fn output_rgb(target: &Target<'_>, xyz: Xyz) -> [f32; 3] {
+    let ucs = target.eval(xyz);
     let model = Cam16Model::new(&ViewingConditions::reference());
     let output = model.jmh_to_xyz(ucs_to_jmh(ucs, UcsSpace::Ucs));
     let rgb = RgbSpace::Rec2020.xyz_to_rgb_linear(output);
     [rgb.r as f32, rgb.g as f32, rgb.b as f32]
 }
 
-fn build_grid(document: &LookDocument, side: GridSide) -> Result<Grid, CardError> {
+fn build_grid(target: &Target<'_>, side: GridSide) -> Result<Grid, CardError> {
     let count = side.side() as usize;
     let scale = 1.0 / (count - 1) as f64;
     let mut values = Vec::with_capacity(side.nodes());
@@ -1184,7 +1187,7 @@ fn build_grid(document: &LookDocument, side: GridSide) -> Result<Grid, CardError
                     unshape(g as f64 * scale),
                     unshape(b as f64 * scale),
                 );
-                let output = output_rgb(document, RgbSpace::Rec2020.rgb_linear_to_xyz(linear));
+                let output = output_rgb(target, RgbSpace::Rec2020.rgb_linear_to_xyz(linear));
                 values.push(output.map(sanitize_grid_value));
             }
         }

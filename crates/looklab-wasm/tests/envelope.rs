@@ -6,14 +6,14 @@ use looklab_samples::{
 };
 use looklab_upload::{
     BatchManifest, BlobKind, BodyId, CommunitySnapshotVersion, ContributionKind, Intent, Limits,
-    ManifestMetadata, MonochromeAuthorization, POW_K, RenderClass, SimKey,
+    ManifestMetadata, MonochromeAuthorization, POW_K, RenderClass, SessionSignature, SimKey,
 };
 use looklab_wasm::prep::ModuleFunction;
 use looklab_wasm::{
-    AlignmentSummary, AssertionFields, ControlSetting, GroupSettings, IntentChoice,
-    PreparedImageView, build_manifest_request, build_send_manifest_request,
-    decode_build_manifest_reply, decode_build_send_manifest_reply, decode_encode_reply,
-    decode_parse_reply, encode_envelope_request, module_fn_id, parse_envelope_request,
+    AlignmentSummary, ControlSetting, GroupSettings, IntentChoice, PreparedImageView,
+    build_manifest_request, build_send_manifest_request, decode_build_manifest_reply,
+    decode_build_send_manifest_reply, decode_encode_reply, decode_parse_reply,
+    encode_envelope_request, module_fn_id, parse_envelope_request,
 };
 
 fn call(function: ModuleFunction, request: &[u8]) -> Vec<u8> {
@@ -151,17 +151,12 @@ fn envelope_construction_is_deterministic_and_round_trips() {
     );
 
     let blob = sample_blob();
-    let assertion = AssertionFields {
-        credential_id: vec![1],
-        authenticator_data: vec![0; 37],
-        client_data_json: b"{}".to_vec(),
-        signature: vec![2; 64],
-    };
+    let signature = SessionSignature::from_bytes([2; 64]);
     let request = encode_envelope_request(
         nonce,
         send.send_manifest_bytes.clone(),
         manifest.manifest_bytes.clone(),
-        assertion.clone(),
+        signature,
         [0; POW_K],
         None,
         vec![blob],
@@ -187,7 +182,7 @@ fn envelope_construction_is_deterministic_and_round_trips() {
     assert_eq!(parsed.manifest_bytes, manifest.manifest_bytes);
     assert_eq!(parsed.blobs.len(), 1);
     assert_eq!(parsed.blobs[0].kind, BlobKind::Samples);
-    assert_eq!(parsed.assertion, assertion);
+    assert_eq!(parsed.session_signature, signature);
 }
 
 #[test]

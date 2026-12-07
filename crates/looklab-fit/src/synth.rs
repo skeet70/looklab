@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use looklab_color::ucs::{UcsSpace, ucs_to_jmh};
 use looklab_color::{Mat3, Rgb, RgbSpace, Xyz};
 use looklab_model::basis::{
-    C_MAX, HUE_COEFS, RESIDUAL_COEFS, S_COEFS, S_KNOTS, TINT_COEFS, TINT_KNOTS, TONE_COEFS,
+    C_MAX, HUE_COEFS, S_COEFS, S_KNOTS, TINT_COEFS, TINT_KNOTS, TONE_COEFS,
 };
 use looklab_model::solve::reference_model;
 use looklab_model::{ClipSettings, ColorLayer, Look, Residual, Tint, Tone, soft_clip};
@@ -80,6 +80,7 @@ pub struct Nuisance {
 #[derive(Clone)]
 struct Scene {
     xyz: Vec<Xyz>,
+    /// Camera RGB with the sampled exposure and WB removed.
     rgb: Vec<[f64; 3]>,
     transform: Mat3,
     nuisance: Nuisance,
@@ -149,16 +150,13 @@ pub fn truth_look(seed: u64) -> Look {
     for s_index in 0..S_COEFS {
         let s = s_knot(s_index);
         color.g.plane[s_index] = -0.05 + 0.01 * s;
-        color.lambda.plane[s_index] = 0.4 * libm::sin(s * 0.4);
     }
 
     Look {
         tone,
         tint,
         color,
-        residual: Residual {
-            values: vec![0.0; RESIDUAL_COEFS],
-        },
+        residual: Residual::zeros(),
         clip: ClipSettings {
             function: looklab_model::ClipFunction::TanhSoftV1,
             k: 0.03,
@@ -430,6 +428,8 @@ pub struct ControlledDataset {
     pub settings: Vec<Settings>,
     pub groups: Vec<Option<[u8; 16]>>,
     pub clip_k: f64,
+    /// Log2 exposure applied to each image's camera RGB, including its mode's `ev`.
+    pub exposures: Vec<f64>,
 }
 
 /// Per-control coefficients as a smooth function of the value index.
@@ -443,6 +443,12 @@ pub fn random_control_model(
     let mut rng = ChaCha12Rng::seed_from_u64(seed ^ 0xc0_11_ec_7e_d0_0d);
     let mut model = ControlResponseModel::zeroed(schema, epoch, base_sim, 1)
         .expect("synthetic schemas are validated before generation");
+    let exposure_controls: std::collections::BTreeSet<_> = model
+        .exposure
+        .modes
+        .iter()
+        .map(|mode| mode.control.clone())
+        .collect();
     for control in &mut model.controls {
         let count = control.values.len().max(1);
         let layers = control.layers();
@@ -468,6 +474,17 @@ pub fn random_control_model(
                 };
                 for feature in 0..features {
                     let jitter = 0.2 * gaussian(&mut rng);
+                    let feature =
+                        if *layer == LayerKind::Tone && exposure_controls.contains(&control.key) {
+                            if feature == 0 {
+                                continue;
+                            }
+                            looklab_model::realization::TONE_ANCHORED.start + feature - 1
+                        } else if layer.fitted_features().contains(&feature) {
+                            feature
+                        } else {
+                            continue;
+                        };
                     delta.add(
                         *layer,
                         feature,
@@ -598,14 +615,26 @@ pub fn controlled_dataset_with(
     let truth_look = truth_look(config.truth_seed);
     let mut rng = ChaCha12Rng::seed_from_u64(config.truth_seed ^ 0x5a_11_ed_00_00_00_00_01);
     let mut images = Vec::with_capacity(n);
+    let mut exposures = Vec::with_capacity(n);
     for (index, scene) in scenes.iter().enumerate() {
         let settings = &config.settings[index];
-        let realization = looklab_model::realization::realize(&truth_look, &truth_model, settings)
-            .expect("generated model realizes every declared setting");
+        let realization = looklab_model::realization::realize(
+            &truth_look,
+            Some(&truth_model),
+            settings,
+            looklab_model::realization::ExposureInput::CapturedRaw,
+        )
+        .expect("generated model realizes every declared setting");
         let group = config.groups.get(index).copied().flatten();
         let mode = mode_id(&truth_model, settings);
-        let exposure_scale = libm::pow(2.0, realization.exposure_ev);
-        let gain = realization.wb_gain;
+        let exposure = scene.nuisance.exposure + realization.exposure_ev;
+        exposures.push(exposure);
+        let exposure_scale = libm::pow(2.0, exposure);
+        let gain = [
+            libm::exp(scene.nuisance.wb_log_r) * realization.wb_gain[0],
+            realization.wb_gain[1],
+            libm::exp(scene.nuisance.wb_log_b) * realization.wb_gain[2],
+        ];
         let mut in_rgb = Vec::with_capacity(scene.xyz.len());
         let mut out_rgb = Vec::with_capacity(scene.xyz.len());
         let mut density = Vec::with_capacity(scene.xyz.len());
@@ -658,6 +687,7 @@ pub fn controlled_dataset_with(
         settings: config.settings.clone(),
         groups: config.groups.clone(),
         clip_k: config.base.clip_k,
+        exposures,
     }
 }
 
@@ -749,7 +779,7 @@ impl MultiBodyDataset {
                     family: family.clone(),
                     version: TargetVersion::new(1).expect("one is a positive target version"),
                 },
-                mode: FamilyMode::Fit { initial: None },
+                mode: FamilyMode::Fit,
                 previous_support: None,
             })
             .collect();

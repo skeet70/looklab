@@ -271,7 +271,7 @@ async fn assessment_current(
     if pending_at.is_some_and(|pending_at| pending_at > created_at) {
         return Ok(false);
     }
-    model_store::report_applicable(conn, &id)
+    model_store::report_current(conn, &id)
         .await
         .map_err(WorkerError::ModelStore)
 }
@@ -456,6 +456,7 @@ async fn run_camera(
                 pool,
                 config,
                 version,
+                &revision,
                 membership.as_ref(),
                 reassess_selected,
             )
@@ -507,7 +508,21 @@ async fn run_camera(
                         .collect::<Vec<_>>(),
                 );
             }
+            if !loaded_evidence.holdout_snapshot.is_empty() {
+                let mut hash = Sha256::new();
+                hash.update(provenance.partition_policy.as_bytes());
+                serde_json::to_writer(&mut hash, &loaded_evidence.holdout_snapshot)?;
+                provenance.partition_policy = Sha256Hex::from_bytes(hash.finalize().into());
+            }
             dependency_refs.extend(revision.dependencies.iter().cloned());
+            dependency_refs.extend(
+                loaded_evidence
+                    .holdout_snapshot
+                    .iter()
+                    .map(|entry| entry.dependency.clone()),
+            );
+            let mut assessment_snapshot = dependencies.to_vec();
+            assessment_snapshot.extend_from_slice(&loaded_evidence.holdout_snapshot);
             dependency_refs.sort();
             dependency_refs.dedup();
             let failure_provenance = provenance.clone();
@@ -542,20 +557,33 @@ async fn run_camera(
                     let membership =
                         evidence_membership(&loaded_evidence, membership.as_ref(), &evaluated);
                     assessment.membership = membership;
+                    assessment
+                        .report
+                        .limitations
+                        .extend(calibration_limitations(pool, version, &revision).await?);
                     crate::assessment::refresh_report_identity(&mut assessment);
                     let failed = assessment.report.outcome == AssessmentOutcome::Fail;
-                    let result = persist_report(
+                    let rescore = if capability == QualificationCapability::NativePrediction
+                        && assessment.report.outcome == AssessmentOutcome::Pass
+                    {
+                        crate::consistency::realization_contributions(pool, config, realization)
+                            .await?
+                    } else {
+                        Vec::new()
+                    };
+                    persist_report(
                         pool,
                         subject,
                         candidate,
                         capability,
                         &assessment,
                         &revision.artifacts,
-                        dependencies,
+                        &assessment_snapshot,
                         pending,
                         ownership,
+                        &rescore,
                     )
-                    .await;
+                    .await?;
                     if failed {
                         reassess_selected_after_failure(
                             pool,
@@ -567,7 +595,42 @@ async fn run_camera(
                         )
                         .await?;
                     }
-                    result
+                    if capability == QualificationCapability::ControlsMatching
+                        && assessment.report.outcome == AssessmentOutcome::Pass
+                        && revision.selectable_candidate()
+                    {
+                        let selected = {
+                            let mut conn = pool.acquire().await?;
+                            model_store::current_projections(
+                                &mut conn,
+                                &subject.key(),
+                                ProjectionUse::QualifiedMatch,
+                            )
+                            .await?
+                            .iter()
+                            .any(|projection| {
+                                projection.applicability.is_current()
+                                    && projection.selected_report == Some(assessment.report_id)
+                                    && projection.selected_candidate.as_ref() == Some(candidate)
+                            })
+                        };
+                        if selected {
+                            let (snapshot, root) =
+                                crate::body::published_snapshot(pool, config).await?;
+                            crate::bundle::refresh_epoch(
+                                pool,
+                                config,
+                                ownership,
+                                snapshot,
+                                &root,
+                                &realization.body,
+                                realization.epoch.get(),
+                                revision.body_state_version,
+                            )
+                            .await?;
+                        }
+                    }
+                    Ok(())
                 }
                 Err(error) => {
                     persist_execution_failure(
@@ -580,7 +643,7 @@ async fn run_camera(
                         failure_dependencies,
                         membership.unwrap_or_default(),
                         error,
-                        dependencies,
+                        &assessment_snapshot,
                         pending,
                         ownership,
                     )
@@ -591,7 +654,8 @@ async fn run_camera(
         (ModelSubject::SharedFamily { family }, ModelVersionId::SharedFamily { target })
             if family == &target.family =>
         {
-            let encoding = cross_body_encoding(pool, config, target).await?;
+            let release = family_release(pool, config, target).await?;
+            let encoding = artifacts::output_encoding(release.output_space);
             let scope = ReportScope {
                 points: Vec::new(),
                 combination_basis: CombinationBasis::Enumerated,
@@ -610,6 +674,18 @@ async fn run_camera(
                 dependencies: dependency_refs,
             };
             let mut assessment = pooling::run(pool, config, binding, target, sources).await?;
+            if let Some(limitation) = release.provenance.cross_body_agreement_unassessed
+                && assessment
+                    .report
+                    .metrics
+                    .get(looklab_schema::MetricKey::CrossBodyMedianDisagreementDe)
+                    .is_none()
+            {
+                limitation.record_report(
+                    &mut assessment.report.limitations,
+                    &mut assessment.report.metrics,
+                );
+            }
             crate::assessment::refresh_report_identity(&mut assessment);
             let failed = assessment.report.outcome == AssessmentOutcome::Fail;
             let result = persist_report(
@@ -622,6 +698,7 @@ async fn run_camera(
                 dependencies,
                 pending,
                 ownership,
+                &[],
             )
             .await;
             if failed {
@@ -658,18 +735,56 @@ async fn load_revision(
         })
 }
 
-async fn cross_body_encoding(
+async fn calibration_limitations(
+    pool: &SqlitePool,
+    version: &BodyRealizationVersionId,
+    revision: &model_store::StoredRealizationRevision,
+) -> Result<Vec<looklab_schema::Limitation>> {
+    let mut conn = pool.acquire().await?;
+    let target_pin = model_store::family_calibration_pin(&mut conn, &version.target).await?;
+    let body_pin = model_store::body_state_calibration(
+        &mut conn,
+        &revision.subject.body,
+        revision.body_state_version,
+    )
+    .await?;
+    let mut lanes = BTreeSet::new();
+    let mut limitations = BTreeSet::new();
+    for id in [target_pin, body_pin.filter(|pin| Some(*pin) != target_pin)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(lane) = model_store::calibration_lane(&mut conn, id).await? {
+            lanes.insert(lane);
+        }
+        if let Some(evidence) =
+            model_store::calibration_body_evidence(&mut conn, id, &revision.subject.body).await?
+            && let Some(limitation) = evidence.limitation()
+        {
+            limitations.insert(limitation);
+        }
+    }
+    for lane in lanes {
+        if lane != looklab_schema::CalibrationLane::Qualified {
+            limitations.insert(limitation(format!(
+                "Calibration lane: {}. This report covers only the assessed realization and scope.",
+                lane.as_str()
+            )));
+        }
+    }
+    Ok(limitations.into_iter().collect())
+}
+
+async fn family_release(
     pool: &SqlitePool,
     config: &WorkerConfig,
     target: &looklab_schema::FamilyTargetId,
-) -> Result<looklab_schema::OutputEncoding> {
+) -> Result<crate::refit::ReleaseRecord> {
     let bytes =
         artifacts::read_target_artifact(config, pool, target, looklab_publish::RELEASE_ARTIFACT)
             .await
             .map_err(WorkerError::Data)?;
-    let release: crate::refit::ReleaseRecord =
-        serde_json::from_slice(&bytes).map_err(|error| WorkerError::Data(error.to_string()))?;
-    Ok(artifacts::output_encoding(release.output_space))
+    serde_json::from_slice(&bytes).map_err(|error| WorkerError::Data(error.to_string()))
 }
 
 async fn overlapping_projections(
@@ -811,6 +926,8 @@ async fn reassess_selected_after_failure(
     Ok(())
 }
 
+/// `rescore` names the contributions of a realization subject, which a changed native
+/// selection rescores under the selected version unless it changed only in verdicts.
 #[allow(clippy::too_many_arguments)]
 async fn persist_report(
     pool: &SqlitePool,
@@ -822,6 +939,7 @@ async fn persist_report(
     observed: &[DependencyGeneration],
     pending: PendingGeneration,
     ownership: &JobOwnership,
+    rescore: &[looklab_server::ContributionId],
 ) -> Result<()> {
     let dependencies = dependency_refs(assessment);
     let now = now_unix();
@@ -878,6 +996,18 @@ async fn persist_report(
                     now,
                 )
                 .await?;
+                if selected && capability == QualificationCapability::NativePrediction {
+                    crate::consistency::note_native_selection(
+                        &mut tx,
+                        &subject.key(),
+                        &assessment.report.scope.key(),
+                        candidate,
+                        &assessment.report_id,
+                        rescore,
+                        now,
+                    )
+                    .await?;
+                }
                 if capability == QualificationCapability::ControlsMatching {
                     let _ = select(
                         &mut tx,
@@ -920,7 +1050,6 @@ async fn persist_report(
                         .is_ok()
                 {
                     admitted = cohort.members.iter().map(cohort_member_body).collect();
-                    enqueue_refit_conn(&mut tx, &admitted, now).await?;
                 }
             } else if assessment.report.outcome == AssessmentOutcome::Fail {
                 invalidate_contradicted(&mut tx, subject, candidate, capability, assessment, now)
@@ -932,43 +1061,6 @@ async fn persist_report(
     tx.commit().await?;
     if !existing || selected || !admitted.is_empty() {
         let _ = crate::jobs::request_publish(pool, now).await?;
-    }
-    Ok(())
-}
-
-async fn enqueue_refit_conn(
-    conn: &mut sqlx::SqliteConnection,
-    bodies: &[looklab_schema::BodyId],
-    now: i64,
-) -> Result<()> {
-    let bodies = bodies
-        .iter()
-        .map(|body| {
-            looklab_upload::BodyId::new(body.as_str())
-                .map_err(|error| WorkerError::Data(error.to_string()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let payload = JobPayload::NightlyRefit { bodies };
-    let (kind, encoded) = payload.encode()?;
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM jobs WHERE kind = ? AND payload = ? AND status IN ('queued', 'running')",
-    )
-    .bind(kind.as_str())
-    .bind(&encoded)
-    .fetch_one(&mut *conn)
-    .await?;
-    if pending == 0 {
-        sqlx::query(
-            "INSERT INTO jobs (id, kind, payload, status, attempts, run_after, created_at)
-             VALUES (?, ?, ?, 'queued', 0, ?, ?)",
-        )
-        .bind(crate::jobs::JobId::new().as_str())
-        .bind(kind.as_str())
-        .bind(&encoded)
-        .bind(now)
-        .bind(now)
-        .execute(&mut *conn)
-        .await?;
     }
     Ok(())
 }
@@ -1075,6 +1167,13 @@ async fn invalidate_contradicted(
         let Some(report) = projection.selected_report else {
             continue;
         };
+        // A failure under reinterpreted inputs or other sources leaves the selection served
+        // until a refit replaces it.
+        if !model_store::report_current(conn, &report).await?
+            || !same_sources(conn, &report, &assessment.report.provenance).await?
+        {
+            continue;
+        }
         if !invalidated.insert(report) {
             continue;
         }
@@ -1087,6 +1186,20 @@ async fn invalidate_contradicted(
         .await?;
     }
     Ok(())
+}
+
+async fn same_sources(
+    conn: &mut sqlx::SqliteConnection,
+    selected: &ModelReportId,
+    failing: &looklab_schema::ReportProvenance,
+) -> Result<bool> {
+    let Some(stored) = model_store::report(conn, selected).await? else {
+        return Ok(false);
+    };
+    let provenance = &stored.report.provenance;
+    Ok(provenance.fitter == failing.fitter
+        && provenance.evaluator == failing.evaluator
+        && provenance.model == failing.model)
 }
 
 async fn cohort_admitted(
@@ -1193,6 +1306,16 @@ async fn persist_execution_failure(
             cohort: None,
         },
     );
+    if let ModelVersionId::BodyRealization {
+        realization: version,
+    } = candidate
+    {
+        let revision = load_revision(pool, version).await?;
+        assessment
+            .report
+            .limitations
+            .extend(calibration_limitations(pool, version, &revision).await?);
+    }
     crate::assessment::refresh_report_identity(&mut assessment);
     persist_report(
         pool,
@@ -1204,6 +1327,7 @@ async fn persist_execution_failure(
         observed,
         pending,
         ownership,
+        &[],
     )
     .await
 }
@@ -1558,7 +1682,24 @@ mod tests {
         seed: u64,
         scope: ReportScope,
     ) -> ProtocolAssessment {
-        let sources = source_identity::sources();
+        report_under(
+            family,
+            target,
+            outcome,
+            seed,
+            scope,
+            source_identity::sources(),
+        )
+    }
+
+    fn report_under(
+        family: &LookId,
+        target: &FamilyTargetId,
+        outcome: AssessmentOutcome,
+        seed: u64,
+        scope: ReportScope,
+        sources: &source_identity::NumericalSources,
+    ) -> ProtocolAssessment {
         let binding = AssessmentBinding {
             subject: ModelSubject::SharedFamily {
                 family: family.clone(),
@@ -1614,6 +1755,69 @@ mod tests {
             .expect("report dependencies");
     }
 
+    async fn seed_family(
+        pool: &SqlitePool,
+        family: &LookId,
+        target: &FamilyTargetId,
+        server_job: &JobId,
+    ) {
+        let storage: NumericalSources = source_identity::sources().storage();
+        let seed_body = BodyId::new("fujifilm/x-t5").expect("body");
+        let mut conn = pool.acquire().await.expect("connection");
+        let outcome = model_store::seed_family_target(
+            &mut conn,
+            &FamilySeed {
+                family,
+                sources: &storage,
+                expected_anchor: None,
+                target,
+                safety: CandidateSafety {
+                    numerical: SafetyCheck::Passed,
+                    release_gates: SafetyCheck::Passed,
+                },
+                source_limited: true,
+                seed_bodies: std::slice::from_ref(&seed_body),
+                dependencies: &[],
+                lease: JobLease {
+                    job: server_job,
+                    attempts: 1,
+                },
+                snapshot: &[],
+                observed_pending: PendingGeneration::new(0),
+            },
+            0,
+        )
+        .await
+        .expect("seed");
+        assert!(matches!(
+            outcome,
+            model_store::FamilySelectionOutcome::Selected
+        ));
+        model_store::record_target_eligibility(
+            &mut conn,
+            &TargetEligibility {
+                id: EligibilitySnapshotId::from_digest([0; 32]),
+                target: PublishedTargetId {
+                    look: family.clone(),
+                    version: target.version,
+                },
+                basis: TargetBasis::NativeFamily,
+                artifacts: Vec::new(),
+                base_pin: None,
+                support_uncertainty_source: None,
+                status: TargetEligibilityStatus::Eligible,
+                reasons: Vec::new(),
+                dependencies: Vec::new(),
+            },
+            0,
+        )
+        .await
+        .expect("eligibility");
+        model_store::insert_engine_prerequisite(&mut conn, &engine_prerequisite(), 0)
+            .await
+            .expect("engine prerequisite");
+    }
+
     async fn queued_reassessment(pool: &SqlitePool, target: &FamilyTargetId) -> bool {
         let payloads: Vec<String> = sqlx::query_scalar(
             "SELECT payload FROM jobs WHERE kind = 'model_assessment' AND status = 'queued'",
@@ -1651,63 +1855,8 @@ mod tests {
         };
         let server_job = ownership.server_id();
         running_job(&pool, &server_job).await;
-        let storage: NumericalSources = source_identity::sources().storage();
         let seed_body = BodyId::new("fujifilm/x-t5").expect("body");
-        {
-            let mut conn = pool.acquire().await.expect("connection");
-            let outcome = model_store::seed_family_target(
-                &mut conn,
-                &FamilySeed {
-                    family: &family,
-                    sources: &storage,
-                    expected_anchor: None,
-                    target: &target,
-                    safety: CandidateSafety {
-                        numerical: SafetyCheck::Passed,
-                        release_gates: SafetyCheck::Passed,
-                    },
-                    source_limited: true,
-                    seed_bodies: std::slice::from_ref(&seed_body),
-                    dependencies: &[],
-                    lease: JobLease {
-                        job: &server_job,
-                        attempts: 1,
-                    },
-                    snapshot: &[],
-                    observed_pending: PendingGeneration::new(0),
-                },
-                0,
-            )
-            .await
-            .expect("seed");
-            assert!(matches!(
-                outcome,
-                model_store::FamilySelectionOutcome::Selected
-            ));
-            model_store::record_target_eligibility(
-                &mut conn,
-                &TargetEligibility {
-                    id: EligibilitySnapshotId::from_digest([0; 32]),
-                    target: PublishedTargetId {
-                        look: family.clone(),
-                        version: target.version,
-                    },
-                    basis: TargetBasis::NativeFamily,
-                    artifacts: Vec::new(),
-                    base_pin: None,
-                    support_uncertainty_source: None,
-                    status: TargetEligibilityStatus::Eligible,
-                    reasons: Vec::new(),
-                    dependencies: Vec::new(),
-                },
-                0,
-            )
-            .await
-            .expect("eligibility");
-            model_store::insert_engine_prerequisite(&mut conn, &engine_prerequisite(), 0)
-                .await
-                .expect("engine prerequisite");
-        }
+        seed_family(&pool, &family, &target, &server_job).await;
 
         let subject = ModelSubject::SharedFamily {
             family: family.clone(),
@@ -1729,6 +1878,7 @@ mod tests {
             &[],
             PendingGeneration::new(2),
             &ownership,
+            &[],
         )
         .await
         .expect("passing report persists");
@@ -1767,6 +1917,7 @@ mod tests {
             &[],
             PendingGeneration::new(1),
             &ownership,
+            &[],
         )
         .await
         .expect("stale report persists");
@@ -1834,6 +1985,7 @@ mod tests {
             &[],
             PendingGeneration::new(3),
             &ownership,
+            &[],
         )
         .await
         .expect("replacement failure persists");
@@ -1881,6 +2033,7 @@ mod tests {
             &[],
             PendingGeneration::new(4),
             &ownership,
+            &[],
         )
         .await
         .expect("contrary report persists");
@@ -1903,5 +2056,99 @@ mod tests {
                 .expect("family head");
             assert!(!head.applicability.is_current());
         }
+    }
+
+    #[tokio::test]
+    async fn a_failure_under_new_sources_keeps_the_selected_report_served() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = open_database(&dir.path().join("looklab.sqlite3"))
+            .await
+            .expect("database");
+        model_store::sync_active_numerical_sources_fenced(
+            &pool,
+            &source_identity::sources().storage(),
+            0,
+        )
+        .await
+        .expect("sources");
+        let family = family();
+        family_version(&pool, family.as_str(), 1).await;
+        let target = target();
+        let ownership = JobOwnership {
+            id: crate::jobs::JobId::new(),
+            attempts: 1,
+        };
+        let server_job = ownership.server_id();
+        running_job(&pool, &server_job).await;
+        seed_family(&pool, &family, &target, &server_job).await;
+        let subject = ModelSubject::SharedFamily {
+            family: family.clone(),
+        };
+        let candidate = ModelVersionId::SharedFamily {
+            target: target.clone(),
+        };
+        let pass = report(&family, &target, AssessmentOutcome::Pass);
+        let pass_id = pass.report_id;
+        let scope_key = pass.report.scope.key();
+        register_report_dependencies(&pool, &pass).await;
+        persist_report(
+            &pool,
+            &subject,
+            &candidate,
+            QualificationCapability::CrossBodyAdmission,
+            &pass,
+            &[],
+            &[],
+            PendingGeneration::new(1),
+            &ownership,
+            &[],
+        )
+        .await
+        .expect("passing report persists");
+
+        let next = source_identity::NumericalSources {
+            fitter: SourceRef::new("looklab-fit@next").expect("fitter"),
+            evaluator: SourceRef::new("looklab-evaluator@next").expect("evaluator"),
+            model: SourceRef::new("looklab-model@next").expect("model"),
+        };
+        model_store::sync_active_numerical_sources_fenced(&pool, &next.storage(), 1)
+            .await
+            .expect("next sources");
+        let fail = report_under(&family, &target, AssessmentOutcome::Fail, 2, scope(), &next);
+        register_report_dependencies(&pool, &fail).await;
+        persist_report(
+            &pool,
+            &subject,
+            &candidate,
+            QualificationCapability::CrossBodyAdmission,
+            &fail,
+            &[],
+            &[],
+            PendingGeneration::new(2),
+            &ownership,
+            &[],
+        )
+        .await
+        .expect("failing report persists");
+
+        let mut conn = pool.acquire().await.expect("connection");
+        let projection = model_store::current_projection(
+            &mut conn,
+            &subject.key(),
+            ProjectionUse::QualifiedMatch,
+            QualificationCapability::CrossBodyAdmission,
+            &scope_key,
+        )
+        .await
+        .expect("projection")
+        .expect("current projection");
+        assert!(projection.applicability.is_current());
+        assert_eq!(projection.selected_report, Some(pass_id));
+        let head = model_store::family_head(&mut conn, &family)
+            .await
+            .expect("head")
+            .expect("family head");
+        assert!(head.applicability.is_current());
+        assert_eq!(head.report, Some(pass_id));
     }
 }

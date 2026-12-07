@@ -1222,6 +1222,37 @@ class LaneTests(GenerationFixture):
             (lane / "other-view" / source_generations.GENERATION_FILE).is_file()
         )
 
+    def test_unrelated_source_lock_does_not_fence_a_valid_sibling_capture(self) -> None:
+        unrelated = self.root / "source.lock"
+        write(unrelated, "")
+
+        generation = self.capture()
+        self.assertTrue(
+            (generation.root / source_generations.GENERATION_FILE).is_file()
+        )
+        self.assertEqual(unrelated.read_bytes(), b"")
+
+        release = self.root / "release-protected-view"
+        holder = self.start_lane_holder(generation.root.parent, release)
+        try:
+            nested = generation.root / "crates/looklab-color"
+            result = self.run_cli(
+                [
+                    "capture",
+                    "--origin",
+                    str(self.repo),
+                    "--destination",
+                    str(nested),
+                ],
+                timeout=20,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(nested.exists())
+            self.assertEqual((generation.root / "src/a.rs").read_text(), "original\n")
+        finally:
+            release.touch()
+        self.assertEqual(holder.wait(timeout=20), 0)
+
     def test_ancestor_capture_destination_cannot_overwrite_a_captured_view(self) -> None:
         view = self.capture().root
         lane = view.parent

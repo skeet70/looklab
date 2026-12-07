@@ -6,8 +6,10 @@ use looklab_model::file::{BodyProvenance, LookIdentity, LookKind, Provenance, Wb
 
 use crate::ArtifactHash;
 use crate::compare::{
-    Comparison, DeltaEDistribution, LookDiagnostics, RegionMap, ToneComparison, ToneCurve,
+    Comparison, DeltaEDistribution, LookDiagnostics, RegionMap, TintComparison, TintCurve,
+    ToneComparison, ToneCurve,
 };
+use crate::split::PriorDrivenSplit;
 use crate::svg::{self, escape};
 
 const CSS: &str = include_str!("report.css");
@@ -171,10 +173,22 @@ fn source_section(source: &ReportSource<'_>) -> String {
     out
 }
 
+fn split_note(split: PriorDrivenSplit) -> String {
+    format!("<p class=\"prior-driven\">{}</p>\n", escape(split.note()))
+}
+
 fn tone_section(curve: &ToneCurve) -> String {
     format!(
-        "<section>\n<h2>Tone</h2>\n{}\n</section>\n",
-        svg::tone_curve_svg(curve)
+        "<section>\n<h2>Tone: complete neutral response</h2>\n{}\n</section>\n",
+        svg::tone_curve_svg(curve),
+    )
+}
+
+fn tint_section(curve: &TintCurve) -> String {
+    format!(
+        "<section>\n<h2>Neutral tint: complete neutral response</h2>\n{}\n{}</section>\n",
+        svg::tint_curve_svg(curve),
+        split_note(PriorDrivenSplit::WbTint)
     )
 }
 
@@ -221,7 +235,7 @@ fn worst_table(dist: &DeltaEDistribution) -> String {
 
 fn distribution_section(dist: &DeltaEDistribution) -> String {
     format!(
-        "<section>\n<h2>{}</h2>\n{}\n<div class=\"columns\">\n<div>\n<h3>Statistics</h3>\n{}</div>\n<div>\n<h3>Worst probes</h3>\n{}</div>\n</div>\n<p class=\"muted\">ΔE in {}; σ is the combined prediction uncertainty in CAM16-UCS units and is not transformed by the metric.</p>\n</section>\n",
+        "<section>\n<h2>{}</h2>\n{}\n<div class=\"columns\">\n<div>\n<h3>Statistics</h3>\n{}</div>\n<div>\n<h3>Worst probes</h3>\n{}</div>\n</div>\n<p class=\"muted\">ΔE in {}; σ combines the available conditional prediction and exposure reference uncertainties in CAM16-UCS units and is not transformed by the metric.</p>\n</section>\n",
         escape(dist.metric.label()),
         svg::delta_e_histogram_svg(dist),
         stats_table(dist),
@@ -251,7 +265,9 @@ fn attribution_section(comparison: &Comparison) -> String {
             escape(&number(contribution.contribution, 2)),
         ));
     }
-    out.push_str("</tbody>\n</table>\n</section>\n");
+    out.push_str("</tbody>\n</table>\n");
+    out.push_str(&split_note(PriorDrivenSplit::WbTint));
+    out.push_str("</section>\n");
     out
 }
 
@@ -274,6 +290,11 @@ fn has_uncertainty(comparison: &Comparison) -> bool {
         .worst
         .iter()
         .any(|probe| probe.sigma > 0.0)
+        || comparison
+            .tone
+            .points
+            .iter()
+            .any(|point| point.sigma.iter().any(Option::is_some))
 }
 
 pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> String {
@@ -287,11 +308,12 @@ pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> St
         "<header><h1>{}</h1><p class=\"muted\">Look diagnostics, docs/02 §7.</p></header>\n",
         escape(&title)
     ));
-    body.push_str(&tone_section(&diagnostics.tone));
     body.push_str(&format!(
-        "<section>\n<h2>Neutral tint</h2>\n{}\n</section>\n",
-        svg::tint_curve_svg(&diagnostics.tint)
+        "<p>{}</p>\n",
+        crate::compare::exposure_reference_label(diagnostics.exposure_origin_sd)
     ));
+    body.push_str(&tone_section(&diagnostics.tone));
+    body.push_str(&tint_section(&diagnostics.tint));
     body.push_str(&grl_section(diagnostics.grl.as_ref()));
     body.push_str(&source_section(source));
     page(&title, &body)
@@ -299,8 +321,16 @@ pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> St
 
 fn tone_comparison_section(plot: &ToneComparison) -> String {
     format!(
-        "<section>\n<h2>Tone</h2>\n{}\n</section>\n",
-        svg::tone_comparison_svg(plot)
+        "<section>\n<h2>Tone: complete neutral response</h2>\n{}\n</section>\n",
+        svg::tone_comparison_svg(plot),
+    )
+}
+
+fn tint_comparison_section(plot: &TintComparison) -> String {
+    format!(
+        "<section>\n<h2>Neutral tint: complete neutral response</h2>\n{}\n{}</section>\n",
+        svg::tint_comparison_svg(plot),
+        split_note(PriorDrivenSplit::WbTint)
     )
 }
 
@@ -316,11 +346,21 @@ pub fn comparison_page(
         "<section class=\"summary\"><p>{}</p></section>\n",
         escape(&comparison.summary)
     ));
+    for (name, sd) in [&comparison.a, &comparison.b]
+        .into_iter()
+        .zip(comparison.exposure_origin_sd)
+    {
+        body.push_str(&format!(
+            "<p>{}: {}</p>\n",
+            escape(&name.to_string()),
+            crate::compare::exposure_reference_label(sd)
+        ));
+    }
+    if comparison.shared_exposure_origin {
+        body.push_str("<p>The shared exposure reference cancels in tone differences.</p>\n");
+    }
     body.push_str(&tone_comparison_section(&comparison.tone));
-    body.push_str(&format!(
-        "<section>\n<h2>Neutral tint</h2>\n{}\n</section>\n",
-        svg::tint_comparison_svg(&comparison.tint)
-    ));
+    body.push_str(&tint_comparison_section(&comparison.tint));
     body.push_str(&grl_section(comparison.grl.as_ref()));
     body.push_str(&distribution_section(&comparison.delta_e));
     body.push_str(&distribution_section(&comparison.ciede2000));

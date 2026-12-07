@@ -37,6 +37,9 @@ pub async fn run(
         db::mark_deferred_expiry_deleted(db_pool, &withdrawal.contribution).await?;
     }
     for expiry in db::deferred_expiries_due(db_pool, contribution, now).await? {
+        if !db::expire_deferred_contribution(db_pool, &expiry.contribution, now).await? {
+            continue;
+        }
         for image in db::images(db_pool, &expiry.contribution).await? {
             db::release_image_blob_once(
                 db_pool,
@@ -47,11 +50,39 @@ pub async fn run(
             )
             .await?;
         }
-        db::expire_deferred_contribution(db_pool, &expiry.contribution, now).await?;
         db::mark_deferred_expiry_deleted(db_pool, &expiry.contribution).await?;
         db::mark_withdrawal_deleted(db_pool, &expiry.contribution).await?;
     }
+    if contribution.is_none() {
+        resolve_unmapped_contributions(db_pool, config, now).await?;
+    }
     sweep_staged(db_pool, config, now).await
+}
+
+async fn resolve_unmapped_contributions(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    now: i64,
+) -> Result<()> {
+    let ready: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM unmapped_contributions u JOIN contributions c ON c.id = u.contribution_id
+             JOIN community_snapshot_activation a ON a.id = 1
+             WHERE a.version > u.checked_snapshot_version
+               AND c.status != 'withdrawn' AND c.deferred_until > ?
+               AND NOT EXISTS (SELECT 1 FROM contribution_rejections r WHERE r.contribution_id = c.id))",
+    ).bind(now).fetch_one(db_pool).await?;
+    if ready {
+        let (version, _) = crate::body::published_snapshot(db_pool, config).await?;
+        let bodies = looklab_server::body_schema::Bodies::load_target(
+            &config.data.join("bodies"),
+            &config.snapshot_dir,
+            version,
+        )
+        .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?;
+        looklab_server::resolve_unmapped_contributions(db_pool, &bodies).await?;
+    }
+    Ok(())
 }
 
 /// Expires unmoderated LUT proposals.

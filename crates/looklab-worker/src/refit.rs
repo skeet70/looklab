@@ -3,7 +3,7 @@
 use looklab_color::RgbSpace;
 use looklab_model::ProbeId;
 use looklab_publish::{GateCheck, GateSummary, ProvenanceSummary};
-use looklab_trust::{GateReport, GatedUnion, ProbeSupport};
+use looklab_trust::{GateKind, GateReport, GatedUnion, ProbeSupport};
 use looklab_upload::{BodyId, LookSlug};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -29,7 +29,7 @@ pub struct StoredProbe {
     /// The pre-clip value was identified in the fit that published this version.
     #[serde(default)]
     pub pre_clip_identified: bool,
-    /// The four support tests as the fit decided them.
+    /// The support causes as the fit decided them.
     #[serde(default)]
     pub support: ProbeSupport,
 }
@@ -43,6 +43,58 @@ pub enum GaugeConvention {
     LegacyAbsoluteHeader,
     /// `median(x_i)`.
     Relative,
+}
+
+/// Held-out model-error refit outcome behind a fit's probe support.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldOutRefit {
+    /// No held-out refit was recorded as unconverged, including records that predate this field.
+    #[default]
+    Unflagged,
+    /// K-fold model-error support holds the calibration pin fixed.
+    Conditional,
+    /// A held-out refit did not converge; every probe publishes without held-out evidence.
+    NotConverged,
+}
+
+impl HeldOutRefit {
+    pub fn of(evidence: looklab_fit::HeldOutEvidence) -> Self {
+        match evidence {
+            looklab_fit::HeldOutEvidence::RefitNotConverged => Self::NotConverged,
+            looklab_fit::HeldOutEvidence::AppliedConditional => Self::Conditional,
+            looklab_fit::HeldOutEvidence::Applied | looklab_fit::HeldOutEvidence::Unavailable => {
+                Self::Unflagged
+            }
+        }
+    }
+
+    pub fn is_unflagged(&self) -> bool {
+        *self == Self::Unflagged
+    }
+}
+
+/// The gauge designation a release was fitted under ([docs/02 §2.1]).
+///
+/// [docs/02 §2.1]: ../../../docs/02-color-pipeline.md
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GaugeDesignationUse {
+    pub designation: looklab_server::admin::GaugeDesignationId,
+    /// Present on a family's first release under `designation` that has a previous release:
+    /// that release re-anchors the family and passed the re-anchor gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reanchor: Option<GaugeReanchor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GaugeReanchor {
+    pub reference: looklab_server::admin::GaugeReference,
+    /// The previous release's reference, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_reference: Option<looklab_server::admin::GaugeReference>,
+    pub previous_version: u32,
+    /// `L'(XYZ) = L(2^Δξ · XYZ)` puts the previous Look in the new exposure gauge.
+    pub delta_xi: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,24 +112,52 @@ pub struct ReleaseRecord {
     #[serde(default = "default_output_space")]
     pub output_space: RgbSpace,
     pub probes: Vec<StoredProbe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_origin_sd: Option<looklab_model::file::ExposureOriginSd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_origin_set: Option<looklab_model::file::ExposureOriginSetId>,
     /// Probes supported in any version published since [`Self::anchor`].
     #[serde(default)]
     pub gated_since_anchor: GatedUnion,
-    /// The native stage reached its objective and step tolerances.
+    /// The fit reached its stationarity certificate; a diagnostic on a legacy fitted LUT record,
+    /// which carries [`Self::approximation_p95`]. False on a [`ReleaseTarget::LutComposition`] record.
     #[serde(default)]
     pub converged: bool,
     /// Absent for a first candidate, which has no previous or anchor to drift against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateReport>,
-    /// Supported-probe p95 ΔE of a LUT fit.
+    /// Supported-probe p95 ΔE of a legacy fitted LUT record, its acceptance gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approximation_p95: Option<f64>,
+    #[serde(default, skip_serializing_if = "ReleaseTarget::is_fitted")]
+    pub target: ReleaseTarget,
+    #[serde(default, skip_serializing_if = "HeldOutRefit::is_unflagged")]
+    pub held_out_refit: HeldOutRefit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauge_designation: Option<GaugeDesignationUse>,
     pub provenance: ProvenanceSummary,
     pub created_at: i64,
 }
 
 fn default_output_space() -> RgbSpace {
     RgbSpace::Srgb
+}
+
+/// What a release's look document evaluates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseTarget {
+    /// Fitted layers; every record written before LUT compositions.
+    #[default]
+    Fitted,
+    /// The imported LUT composition itself.
+    LutComposition,
+}
+
+impl ReleaseTarget {
+    fn is_fitted(&self) -> bool {
+        *self == Self::Fitted
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,20 +190,25 @@ pub async fn run_forced(
     crate::model_fit::run_forced(db_pool, config, ownership).await
 }
 
-pub fn gate_summary(
-    report: Option<&GateReport>,
-    converged: bool,
-    approximation_p95: Option<f64>,
-) -> GateSummary {
+pub fn gate_summary(release: &ReleaseRecord) -> GateSummary {
     let mut checks = Vec::with_capacity(6);
-    if let Some(report) = report {
+    if let Some(report) = release.gate.as_ref() {
+        let drift = [
+            ("drift_previous", report.drift_previous.pass),
+            ("drift_anchor", report.drift_anchor.pass),
+        ];
+        let gated_drift = match report.kind {
+            GateKind::Release => &drift[..],
+            GateKind::ReAnchor => &[],
+        };
         for (name, passed) in [
             ("root_previous", report.root_previous.pass),
             ("root_anchor", report.root_anchor.pass),
-            ("drift_previous", report.drift_previous.pass),
-            ("drift_anchor", report.drift_anchor.pass),
-            ("supported_regions", report.supported_regressions.is_empty()),
-        ] {
+        ]
+        .into_iter()
+        .chain(gated_drift.iter().copied())
+        .chain([("supported_regions", report.supported_regressions.is_empty())])
+        {
             checks.push(GateCheck {
                 name: name.to_owned(),
                 passed,
@@ -131,17 +216,27 @@ pub fn gate_summary(
             });
         }
     }
-    if let Some(p95) = approximation_p95 {
-        checks.push(GateCheck {
+    match (release.target, release.approximation_p95) {
+        (ReleaseTarget::LutComposition, _) => checks.push(GateCheck {
+            name: "composition".to_owned(),
+            passed: true,
+            detail: Some("the LUT composition is the target; nothing is approximated".to_owned()),
+        }),
+        (ReleaseTarget::Fitted, Some(p95)) => checks.push(GateCheck {
             name: "approximation".to_owned(),
             passed: p95.is_finite() && p95 <= 1.0,
-            detail: Some(format!("p95 {p95:.3} ΔE")),
-        });
+            detail: Some(if release.converged {
+                format!("p95 {p95:.3} ΔE")
+            } else {
+                format!("p95 {p95:.3} ΔE; the fit did not reach its stationarity certificate")
+            }),
+        }),
+        (ReleaseTarget::Fitted, None) => checks.push(GateCheck {
+            name: "converged".to_owned(),
+            passed: release.converged,
+            detail: (!release.converged)
+                .then(|| "the native stage exhausted its sweep budget".to_owned()),
+        }),
     }
-    checks.push(GateCheck {
-        name: "converged".to_owned(),
-        passed: converged,
-        detail: (!converged).then(|| "the native stage exhausted its sweep budget".to_owned()),
-    });
     GateSummary { checks }
 }

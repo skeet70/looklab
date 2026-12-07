@@ -9,9 +9,11 @@ use looklab_fit::synth::{
     ControlSynthConfig, SynthConfig, controlled_dataset, controlled_dataset_with,
     localized_hue_model, random_control_model, random_settings,
 };
-use looklab_fit::{ControlValue, FitImage, FitOptions, ImageIntent, Settings, fit_controlled};
+use looklab_fit::{
+    ControlValue, FitImage, FitOptions, ImageIntent, Settings, estimate_controlled, fit_controlled,
+};
 use looklab_model::output_encode_clip;
-use looklab_model::realization::realize;
+use looklab_model::realization::{ExposureInput, realize};
 use looklab_model::solve::ucs_of_xyz;
 use looklab_schema::{ControlKey, SimKey, validate_control_schema};
 use rand_chacha::rand_core::SeedableRng;
@@ -150,7 +152,8 @@ fn prediction_error(
     exposure: f64,
     wb: [f64; 2],
 ) -> Vec<f64> {
-    let realization = realize(look, model, settings).expect("realizes");
+    let realization =
+        realize(look, Some(model), settings, ExposureInput::CapturedRaw).expect("realizes");
     let space = match image.samples.header().output_space {
         looklab_samples::OutputSpace::Srgb => RgbSpace::Srgb,
         looklab_samples::OutputSpace::AdobeRgb => RgbSpace::AdobeRgb,
@@ -188,6 +191,17 @@ fn trace(probe: &looklab_fit::ProbeUncertainty) -> f64 {
         .iter()
         .map(|probe| probe.covariance[0][0] + probe.covariance[1][1] + probe.covariance[2][2])
         .sum()
+}
+
+fn assert_main_certified(fit: &looklab_fit::FitResult) {
+    assert!(
+        fit.diagnostics
+            .stationarity
+            .as_ref()
+            .is_some_and(|report| report.certificate.is_certified_stationary()),
+        "main fit did not certify: {:?}",
+        fit.diagnostics.stationarity,
+    );
 }
 
 #[cfg(feature = "full-scale")]
@@ -305,62 +319,137 @@ fn held_out_vs_sweeps() {
 #[cfg(feature = "long-tests")]
 #[test]
 fn predicts_held_out_rerenders_at_unseen_settings() {
-    let config = config();
+    let mut config = config();
+    config.base.hint_sd = 0.0;
+    config.base.wb_sd = 0.0;
     let held_out = group_settings();
     let library = library_settings();
     let dataset = controlled_dataset(&config);
     let train = &dataset.images[..library.len()];
     let started = std::time::Instant::now();
-    let result =
-        fit_controlled(train, &dataset.schema, 1, &sim(), &options()).expect("controlled fit");
+    let result = estimate_controlled(train, &dataset.schema, 1, &sim(), &options())
+        .expect("controlled estimate");
     let elapsed = started.elapsed();
-    let model = result
+    let exposure_mean = result
+        .images
+        .iter()
+        .zip(train)
+        .map(|(nuisance, image)| nuisance.exposure - image.exposure_hint)
+        .sum::<f64>()
+        / train.len() as f64;
+    assert!(
+        exposure_mean.abs() < 1e-9,
+        "native exposure mean {exposure_mean}"
+    );
+    let mut look = result.look;
+    look.clip.k = result.realization.clip_k;
+    let model = &result
         .control_response
         .as_ref()
         .expect("control model")
-        .model
-        .clone();
+        .model;
     let mut errors = Vec::new();
+    let mut truth_errors = Vec::new();
     for (index, settings) in held_out.iter().enumerate() {
         let image = &dataset.images[library.len() + index];
         errors.extend(prediction_error(
-            &result.look,
-            &model,
+            &look,
+            model,
             image,
             settings,
             image.exposure_hint,
             [0.0, 0.0],
         ));
+        let fitted = realize(&look, Some(model), settings, ExposureInput::CapturedRaw).unwrap();
+        let truth = realize(
+            &dataset.truth_look,
+            Some(&dataset.truth_model),
+            settings,
+            ExposureInput::CapturedRaw,
+        )
+        .unwrap();
+        for rgb in image.samples.in_rgb() {
+            let [fitted, truth] = [&fitted, &truth].map(|realization| {
+                let scale = libm::pow(2.0, image.exposure_hint + realization.exposure_ev);
+                let cam = core::array::from_fn(|channel| {
+                    f64::from(rgb[channel]) * realization.wb_gain[channel] * scale
+                });
+                let xyz = looklab_color::Xyz::from_array(image.transform.mul_vec(cam));
+                output_encode_clip(
+                    realization.look.eval(xyz),
+                    config.base.space,
+                    realization.look.clip.k,
+                )
+            });
+            truth_errors.push(looklab_color::ucs::delta_e_ucs(fitted, truth));
+        }
     }
     let mut train_errors = Vec::new();
     for (index, settings) in library.iter().enumerate() {
         let image = &dataset.images[index];
         train_errors.extend(prediction_error(
-            &result.look,
-            &model,
+            &look,
+            model,
             image,
             settings,
             image.exposure_hint,
             [0.0, 0.0],
         ));
     }
+    errors.sort_by(f64::total_cmp);
+    let held_median = errors[errors.len() / 2];
     println!(
-        "held-out rerenders: n {} median {:.3} p95 {:.3}; train median {:.3}; converged {}; lambdas {:?}; fit {:?}",
+        "held-out rerenders: n {} median {:.3} p95 {:.3} RMS {:.3}; train median {:.3}; converged {}; lambdas {:?}; fit {:?}",
         errors.len(),
-        median(errors.clone()),
-        {
-            let mut sorted = errors.clone();
-            sorted.sort_by(f64::total_cmp);
-            sorted[sorted.len() * 95 / 100]
-        },
+        held_median,
+        errors[errors.len() * 95 / 100],
+        (errors.iter().map(|error| error * error).sum::<f64>() / errors.len() as f64).sqrt(),
         median(train_errors),
         result.diagnostics.converged,
         result.lambdas,
         elapsed
     );
-    // GCV response smoothness with a floor of 1.0 (not 100) keeps held-out
-    // prediction at 1.15 ΔE on this fixture.
-    assert!(median(errors) <= 1.5);
+    truth_errors.sort_by(f64::total_cmp);
+    println!(
+        "held-out versus truth: n {} median {:.3} p95 {:.3} RMS {:.3}",
+        truth_errors.len(),
+        truth_errors[truth_errors.len() / 2],
+        truth_errors[truth_errors.len() * 95 / 100],
+        (truth_errors.iter().map(|error| error * error).sum::<f64>() / truth_errors.len() as f64)
+            .sqrt()
+    );
+    let mut probe_errors = Vec::new();
+    let mut weighted_error = 0.0;
+    let mut weight = 0.0;
+    for probe in looklab_model::probes::v1().probes {
+        let fitted = output_encode_clip(look.eval(probe.xyz), config.base.space, look.clip.k);
+        let truth = output_encode_clip(
+            dataset.truth_look.eval(probe.xyz),
+            config.base.space,
+            dataset.clip_k,
+        );
+        let error = looklab_color::ucs::delta_e_ucs(fitted, truth);
+        probe_errors.push(error);
+        weighted_error += probe.weight * error * error;
+        weight += probe.weight;
+    }
+    probe_errors.sort_by(f64::total_cmp);
+    println!(
+        "published probes: n {} median {:.3} p95 {:.3} weighted RMS {:.3}",
+        probe_errors.len(),
+        probe_errors[probe_errors.len() / 2],
+        probe_errors[probe_errors.len() * 95 / 100],
+        (weighted_error / weight).sqrt()
+    );
+    assert!(
+        result
+            .diagnostics
+            .stationarity
+            .is_some_and(|report| report.certificate.is_certified_stationary()),
+        "controlled estimate did not certify: {:?}",
+        result.diagnostics.stationarity
+    );
+    assert!(held_median <= 1.5);
 }
 
 #[cfg(feature = "long-tests")]
@@ -372,14 +461,19 @@ fn hue_localized_blue_response_is_predicted() {
     let truth = localized_hue_model(&config.schema, 1, &sim(), GRL_FEATURES - 2, 0.12);
     let dataset = controlled_dataset_with(&config, truth);
     let library = library_settings();
-    let result = fit_controlled(
+    let production = FitOptions {
+        max_sweeps: FitOptions::default().max_sweeps,
+        ..options()
+    };
+    let result = estimate_controlled(
         &dataset.images[..library.len()],
         &dataset.schema,
         1,
         &sim(),
-        &options(),
+        &production,
     )
     .expect("localized fit");
+    assert_main_certified(&result);
     let model = result
         .control_response
         .as_ref()
@@ -405,68 +499,79 @@ fn hue_localized_blue_response_is_predicted() {
 
 #[test]
 fn refit_recovers_responses_with_theta_fixed() {
-    let dataset = controlled_dataset(&config());
-    let library = library_settings();
+    use looklab_model::realization::{ControlResponseModel, LayerKind};
+
+    let settings = [0, 0, 2, 4, 2, 4, 4]
+        .into_iter()
+        .map(|value| {
+            let mut settings = Settings::new();
+            if value != 0 {
+                step("color", value, &mut settings);
+            }
+            settings
+        })
+        .collect();
+    let config = ControlSynthConfig {
+        base: SynthConfig {
+            seed: 0x2211,
+            samples_per_image: 120,
+            noise_ucs: 0.15,
+            exposure_sd: 0.0,
+            hint_sd: 0.0,
+            wb_sd: 0.0,
+            ..SynthConfig::default()
+        },
+        schema: schema(),
+        epoch: 1,
+        base_sim: sim(),
+        settings,
+        groups: Vec::new(),
+        response_scale: 0.22,
+        truth_seed: 0x3311,
+    };
+    let initial = ControlResponseModel::zeroed(&config.schema, config.epoch, &config.base_sim, 1)
+        .expect("zero model");
+    let mut truth = initial.clone();
+    let color = truth
+        .controls
+        .iter_mut()
+        .find(|control| control.key == key("color"))
+        .expect("color control");
+    for response in &mut color.values {
+        if let ControlValue::Step(value) = response.value {
+            response
+                .delta
+                .add(LayerKind::Chroma, 0, value as f64 * config.response_scale);
+        }
+    }
+    let dataset = controlled_dataset_with(&config, truth);
+    let (held, training) = dataset.images.split_last().expect("held image");
     let result = looklab_fit::refit_responses(
         &dataset.truth_look,
-        &dataset.images[..library.len()],
+        training,
         &dataset.schema,
-        1,
-        &sim(),
-        &dataset.truth_model,
+        config.epoch,
+        &config.base_sim,
+        &initial,
         &options(),
     )
     .expect("response refit");
-    let fitted = &result.model;
-    let fitted_delta = fitted
-        .controls
-        .iter()
-        .find(|control| control.key.as_str() == "color")
-        .and_then(|control| {
-            control
-                .values
-                .iter()
-                .find(|value| value.value == ControlValue::Step(2))
-        })
-        .expect("fitted color response");
-    let truth_delta = dataset
-        .truth_model
-        .controls
-        .iter()
-        .find(|control| control.key.as_str() == "color")
-        .and_then(|control| {
-            control
-                .values
-                .iter()
-                .find(|value| value.value == ControlValue::Step(2))
-        })
-        .expect("truth color response");
-    let fitted_layer = &fitted_delta.delta.layers[0];
-    let truth_layer = &truth_delta.delta.layers[0];
-    for (feature, truth) in &truth_layer.entries {
-        let fitted = fitted_layer
-            .entries
-            .iter()
-            .find(|(candidate, _)| candidate == feature)
-            .map(|(_, value)| *value)
-            .unwrap_or(0.0);
-        assert!((fitted - truth).abs() < 0.01, "feature {feature}");
-    }
-    let mut errors = Vec::new();
-    for (index, settings) in library.iter().enumerate() {
-        let image = &dataset.images[index];
-        errors.extend(prediction_error(
+    let error = |model| {
+        median(prediction_error(
             &dataset.truth_look,
-            fitted,
-            image,
-            settings,
-            image.exposure_hint,
+            model,
+            held,
+            &held.settings,
+            held.exposure_hint,
             [0.0, 0.0],
-        ));
-    }
-    let error_median = median(errors);
-    println!("refit training median {error_median:.3}");
-    assert!(error_median < 2.5);
+        ))
+    };
+    let fitted = error(&result.model);
+    let baseline = error(&initial);
+    assert!(
+        fitted < 1.0 && fitted < 0.5 * baseline,
+        "held-out median ΔE: fitted {fitted}, no response {baseline}"
+    );
 }
 
 #[cfg(feature = "long-tests")]
@@ -498,25 +603,190 @@ fn non_default_images_reduce_theta_uncertainty() {
 #[cfg(feature = "long-tests")]
 #[test]
 fn recipe_images_do_not_move_theta() {
-    let config = config();
-    let native_count = library_settings().len();
-    let native = controlled_dataset(&config);
+    use looklab_model::realization::{ControlResponseModel, LayerKind};
+    let mut config = config();
+    config.schema = validate_control_schema(
+        r#"
+body: fujifilm/x-t5
+epochs:
+  - id: 1
+    firmware: { from: "1.00", to: "1.99" }
+    native_sims:
+      - key: classic_chrome
+        look: classic-chrome
+        makernote: { tag: FilmMode, value: 0x0600 }
+    exposure_modes:
+      - key: dr100
+      - key: dr200
+    controls:
+      - key: dynamic_range
+        type: enum
+        values: [dr100, dr200]
+        default: dr100
+        look_affecting: true
+        affects: [tone, exposure]
+        constraints: { min_iso: { dr200: 320 } }
+        makernote: { tag: DevelopmentDynamicRange, values: { dr100: 100, dr200: 200 } }
+      - key: color
+        type: int
+        range: [0, 1]
+        step: 1
+        default: 0
+        look_affecting: true
+        affects: [chroma]
+        makernote: { tag: Saturation, values: { 0: 0, 1: 0xe0 } }
+    solve_plan:
+      - stage: tone
+        controls: [dynamic_range]
+      - stage: color
+        controls: [color]
+"#,
+    )
+    .expect("minimal recipe schema");
+    config.base.samples_per_image = 48;
+    config.base.noise_ucs = 0.4;
+    config.base.hint_sd = 0.0;
+    config.base.wb_sd = 0.0;
+    let mut dr = Settings::new();
+    name("dynamic_range", "dr200", &mut dr);
+    config.settings = vec![Settings::new(); 3];
+    config.settings.extend([dr.clone(), dr.clone()]);
+    let native_count = config.settings.len();
+    config.settings.push(dr.clone());
+    step("color", 1, &mut dr);
+    config.settings.push(dr);
+    config.groups = vec![None; native_count];
+    config.groups.extend([Some([7; 16]); 2]);
+    let mut truth = ControlResponseModel::zeroed(&config.schema, 1, &sim(), 1).unwrap();
+    truth.exposure.modes[1].ev = 0.35;
+    let color = truth
+        .controls
+        .iter_mut()
+        .find(|control| control.key == key("color"))
+        .unwrap();
+    let value = color
+        .values
+        .iter_mut()
+        .find(|value| value.value == ControlValue::Step(1))
+        .unwrap();
+    value.delta.add(LayerKind::Chroma, 0, 1.2);
+    let native = controlled_dataset_with(&config, truth);
     let recipe_count = config.settings.len() - native_count;
     let mut recipe_images: Vec<FitImage> = native.images[native_count..].to_vec();
     for image in &mut recipe_images {
         image.intent = ImageIntent::Recipe;
+        image.exposure_hint += 0.35;
     }
     let mut all = native.images[..native_count].to_vec();
     all.extend(recipe_images);
-    let without = fit_controlled(
+    let production = FitOptions {
+        max_sweeps: FitOptions::default().max_sweeps,
+        identity_scale: 4.0,
+        run_gcv: false,
+        initial_lambdas: looklab_fit::StageLambdas {
+            tone: 1.0,
+            tint: 1.0,
+            grl: 1.0,
+            response_tone: 1.0,
+            response_chroma: 1.0,
+            ..Default::default()
+        },
+        ..options()
+    };
+    let without = estimate_controlled(
         &native.images[..native_count],
         &native.schema,
         1,
         &sim(),
-        &options(),
+        &production,
     )
     .expect("native fit");
-    let with = fit_controlled(&all, &native.schema, 1, &sim(), &options()).expect("recipe fit");
+    let with =
+        estimate_controlled(&all, &native.schema, 1, &sim(), &production).expect("recipe fit");
+    assert_main_certified(&without);
+    assert_main_certified(&with);
+    assert!(without.diagnostics.recipe_stationarity.is_none());
+    let recipe = with
+        .diagnostics
+        .recipe_stationarity
+        .expect("separate recipe certificate");
+    assert_eq!(recipe.origin, looklab_fit::CertificateOrigin::RecipeStage);
+    assert!(
+        recipe.certificate.is_certified_stationary(),
+        "recipe certificate: {recipe:?}"
+    );
+    assert_eq!(without.look.clip.k.to_bits(), with.look.clip.k.to_bits());
+    let native_sum = |fit: &looklab_fit::FitResult| {
+        fit.images[..native_count]
+            .iter()
+            .map(|image| image.exposure)
+            .sum::<f64>()
+    };
+    assert!((native_sum(&with) - native_sum(&without)).abs() < 1e-10);
+    let recipe_mean = with.images[native_count..]
+        .iter()
+        .zip(&all[native_count..])
+        .map(|(fit, image)| fit.exposure - image.exposure_hint)
+        .sum::<f64>()
+        / recipe_count as f64;
+    assert!(
+        recipe_mean < -0.1,
+        "recipe exposure displacement {recipe_mean}"
+    );
+    assert_eq!(
+        without.realization.exposure_offsets.len(),
+        with.realization.exposure_offsets.len()
+    );
+    for (left, right) in without
+        .realization
+        .exposure_offsets
+        .iter()
+        .zip(&with.realization.exposure_offsets)
+    {
+        assert_eq!(left.mode, right.mode);
+        assert_eq!(left.offset.to_bits(), right.offset.to_bits());
+    }
+    let native_model = &without.control_response.as_ref().unwrap().model;
+    let recipe_model = &with.control_response.as_ref().unwrap().model;
+    assert!(
+        without
+            .realization
+            .exposure_offsets
+            .iter()
+            .any(|offset| offset.offset.abs() > 0.01)
+    );
+    for offset in &without.realization.exposure_offsets {
+        let index = offset.mode.0 as usize;
+        assert_eq!(
+            native_model.exposure.modes[index].ev.to_bits(),
+            recipe_model.exposure.modes[index].ev.to_bits(),
+            "recipe CRM changed calibrated mode {:?}",
+            offset.mode
+        );
+    }
+    let index = all.len() - 1;
+    let image = &all[index];
+    let nuisance = with.images[index];
+    let mut look = with.look.clone();
+    look.clip.k = with.realization.clip_k;
+    let error = |model| {
+        median(prediction_error(
+            &look,
+            model,
+            image,
+            &image.settings,
+            nuisance.exposure,
+            [nuisance.wb_log_r, nuisance.wb_log_b],
+        ))
+    };
+    let baseline = error(native_model);
+    let fitted = error(recipe_model);
+    assert!(
+        baseline > 1.0 && fitted < 0.8 * baseline,
+        "recipe response median ΔE {baseline} -> {fitted}"
+    );
+    println!("recipe response median ΔE {baseline:.6} -> {fitted:.6}");
+    println!("recipe certificate: {recipe:?}");
     println!("recipe images: {recipe_count}");
     assert!(
         without
@@ -547,6 +817,7 @@ fn rerender_groups_share_input_pixels_and_support_inflates() {
             key: key("color"),
             default: ControlValue::Step(0),
             observed: vec![ControlValue::Step(0), ControlValue::Step(2)],
+            evidence: Vec::new(),
         }],
     };
     assert_eq!(support.inflation(&observed), 1.0);
@@ -556,61 +827,113 @@ fn rerender_groups_share_input_pixels_and_support_inflates() {
 
 #[cfg(feature = "long-tests")]
 #[test]
-fn exposure_mode_prior_resolves_the_gauge() {
-    let dataset = controlled_dataset(&config());
-    let library = library_settings();
-    let train = &dataset.images[..library.len()];
+fn free_exposure_modes_own_the_mean_under_each_prior() {
+    let mut images = looklab_fit::synth::dataset(&SynthConfig {
+        images: 6,
+        samples_per_image: 48,
+        hint_sd: 0.0,
+        ..SynthConfig::default()
+    })
+    .images;
+    for (index, image) in images.iter_mut().enumerate() {
+        let mode = (index / 2) as u32;
+        image.exposure_mode = looklab_fit::ExposureModeId(mode);
+        image.exposure_hint -= 0.4 * f64::from(mode);
+    }
+    let train = &images;
     let tight = FitOptions {
         exposure_mode_prior_sd: 0.01,
-        max_sweeps: 16,
+        max_sweeps: 4,
+        run_gcv: false,
         ..options()
     };
     let loose = FitOptions {
         exposure_mode_prior_sd: 3.0,
-        max_sweeps: 16,
-        ..options()
+        ..tight
     };
-    let tight_fit =
-        fit_controlled(train, &dataset.schema, 1, &sim(), &tight).expect("tight mode fit");
-    let loose_fit =
-        fit_controlled(train, &dataset.schema, 1, &sim(), &loose).expect("loose mode fit");
-    let mode_offset = |fit: &looklab_fit::FitResult, mode: looklab_fit::ExposureModeId| {
+    let tight_fit = looklab_fit::fit(train, &tight).expect("tight mode fit");
+    let loose_fit = looklab_fit::fit(train, &loose).expect("loose mode fit");
+    for fit in [&tight_fit, &loose_fit] {
+        let mut by_mode = std::collections::BTreeMap::<_, (f64, usize)>::new();
+        for (image, nuisance) in train.iter().zip(&fit.images) {
+            let (sum, count) = by_mode.entry(image.exposure_mode).or_default();
+            *sum += nuisance.exposure - image.exposure_hint;
+            *count += 1;
+        }
+        assert!(
+            by_mode.len() >= 3,
+            "fixture must carry two free exposure modes"
+        );
+        for (mode, (sum, count)) in by_mode {
+            let mean = sum / count as f64;
+            assert!(mean.abs() < 1e-9, "mode {mode:?} mean offset {mean}");
+        }
+    }
+
+    let largest_mode = |fit: &looklab_fit::FitResult| {
         fit.realization
             .exposure_offsets
             .iter()
-            .find(|entry| entry.mode == mode)
-            .map_or(0.0, |entry| entry.offset)
+            .map(|entry| entry.offset.abs())
+            .fold(0.0, f64::max)
     };
-    let mut tight_largest = 0.0_f64;
-    let mut loose_largest = 0.0_f64;
-    let mut total_gap = 0.0_f64;
-    let mut non_default = 0usize;
-    for (index, image) in train.iter().enumerate() {
-        if image.exposure_mode == looklab_fit::ExposureModeId(0) {
-            continue;
-        }
-        non_default += 1;
-        let tight_mode = mode_offset(&tight_fit, image.exposure_mode);
-        let loose_mode = mode_offset(&loose_fit, image.exposure_mode);
-        tight_largest = tight_largest.max(tight_mode.abs());
-        loose_largest = loose_largest.max(loose_mode.abs());
-        let tight_total = tight_fit.images[index].exposure + tight_mode;
-        let loose_total = loose_fit.images[index].exposure + loose_mode;
-        total_gap = total_gap.max((tight_total - loose_total).abs());
-    }
-    assert!(
-        non_default >= 2,
-        "fixture must carry non-default exposure modes"
+    assert!(largest_mode(&loose_fit) > 0.001);
+    assert!(largest_mode(&tight_fit) < largest_mode(&loose_fit));
+    println!(
+        "largest free mode offset: tight {:.9} loose {:.9}",
+        largest_mode(&tight_fit),
+        largest_mode(&loose_fit)
     );
-    assert!(loose_largest > 0.001, "loose mode offsets {loose_largest}");
+}
+
+fn mark_rerender(image: &mut FitImage, group: [u8; 16]) {
+    let samples = &image.samples;
+    let mut header = samples.header().clone();
+    header.rerender_group = Some(looklab_samples::RerenderGroupId::new(group));
+    image.samples = looklab_samples::SampleSet::new(
+        header,
+        samples.in_rgb().to_vec(),
+        samples.out_rgb().to_vec(),
+        samples.density_w().to_vec(),
+        samples.flags().to_vec(),
+    )
+    .expect("same RAW samples")
+    .into();
+}
+
+#[test]
+fn rerenders_anchor_the_exposure_mean_once_per_raw() {
+    let mut images = looklab_fit::synth::dataset(&SynthConfig {
+        images: 2,
+        samples_per_image: 64,
+        hint_sd: 0.0,
+        ..SynthConfig::default()
+    })
+    .images;
+    images[0].exposure_hint += 0.4;
+    images[1].exposure_hint -= 0.4;
+    mark_rerender(&mut images[0], [1; 16]);
+    images.push(images[0].clone());
+    let fitted = looklab_fit::fit(
+        &images,
+        &FitOptions {
+            max_sweeps: 4,
+            run_gcv: false,
+            ..options()
+        },
+    )
+    .expect("fit");
+    let shifts: Vec<_> = fitted
+        .images
+        .iter()
+        .zip(&images)
+        .map(|(nuisance, image)| nuisance.exposure - image.exposure_hint)
+        .collect();
     assert!(
-        tight_largest < loose_largest,
-        "{tight_largest} vs {loose_largest}"
+        (0.5 * (shifts[0] + shifts[2]) + shifts[1]).abs() < 1e-9,
+        "{shifts:?}"
     );
-    assert!(
-        total_gap < 0.15,
-        "data-identified exposure totals differ by {total_gap}"
-    );
+    assert!(shifts.iter().sum::<f64>().abs() > 1e-3, "{shifts:?}");
 }
 
 #[cfg(feature = "long-tests")]
@@ -625,8 +948,13 @@ fn capped_hessian_rows_converge_on_a_noisy_fit() {
         ..options()
     };
     let result =
-        fit_controlled(train, &dataset.schema, 1, &sim(), &capped).expect("capped-row fit");
+        estimate_controlled(train, &dataset.schema, 1, &sim(), &capped).expect("capped-row fit");
+    assert_main_certified(&result);
     assert_eq!(result.diagnostics.hessian_samples, capped.hessian_samples);
+    assert_eq!(
+        result.diagnostics.operator_rows, result.diagnostics.objective_samples,
+        "final-stage curvature operator did not use the full active row set"
+    );
     assert!(
         result.diagnostics.converged,
         "capped noisy fit did not converge after {} evaluations",
@@ -653,44 +981,25 @@ fn capped_hessian_rows_converge_on_a_noisy_fit() {
         assert!(image.wb_log_r.is_finite());
         assert!(image.wb_log_b.is_finite());
     }
-    let model = result
+    let mut look = result.look;
+    look.clip.k = result.realization.clip_k;
+    let model = &result
         .control_response
         .as_ref()
         .expect("control model")
-        .model
-        .clone();
+        .model;
     let mut errors = Vec::new();
-    for (index, settings) in library.iter().enumerate() {
-        let image = &dataset.images[index];
+    for ((image, settings), nuisance) in train.iter().zip(&library).zip(&result.images) {
         errors.extend(prediction_error(
-            &result.look,
-            &model,
+            &look,
+            model,
             image,
             settings,
-            image.exposure_hint,
-            [0.0, 0.0],
+            nuisance.exposure,
+            [nuisance.wb_log_r, nuisance.wb_log_b],
         ));
     }
     assert!(median(errors) <= 2.5);
-}
-
-#[cfg(feature = "long-tests")]
-#[test]
-fn capped_hessian_rows_still_use_the_full_operator_row_set() {
-    let dataset = controlled_dataset(&config());
-    let library = library_settings();
-    let train = &dataset.images[..library.len()];
-    let capped = FitOptions {
-        hessian_samples: 997,
-        ..options()
-    };
-    let result =
-        fit_controlled(train, &dataset.schema, 1, &sim(), &capped).expect("capped-row fit");
-    assert_eq!(result.diagnostics.hessian_samples, capped.hessian_samples);
-    assert_eq!(
-        result.diagnostics.operator_rows, result.diagnostics.objective_samples,
-        "final-stage curvature operator did not use the full active row set"
-    );
 }
 
 #[test]
@@ -708,6 +1017,19 @@ fn an_exhausted_budget_never_reports_convergence() {
         !result.diagnostics.converged,
         "a fit that spent its whole budget certified stationarity after {} evaluations",
         result.diagnostics.evaluations
+    );
+    assert!(result.diagnostics.recipe_stationarity.is_none());
+    let mut with_recipe = train.to_vec();
+    let mut recipe = dataset.images[library.len()].clone();
+    recipe.intent = ImageIntent::Recipe;
+    with_recipe.push(recipe);
+    let with = estimate_controlled(&with_recipe, &dataset.schema, 1, &sim(), &exhausted)
+        .expect("budget-limited native fit with recipes");
+    assert_eq!(
+        with.diagnostics.recipe_stationarity.unwrap().certificate,
+        looklab_fit::StationarityCertificate::Unresolved {
+            termination: looklab_fit::CertificateTermination::NativeEndpointUncertified,
+        }
     );
 }
 
@@ -767,8 +1089,9 @@ fn random_settings_round_trip_through_realize() {
         let settings = random_settings(&model, &mut rng, 0.5);
         let realization = realize(
             &looklab_model::Look::colorimetric_spline().expect("spline"),
-            &model,
+            Some(&model),
             &settings,
+            ExposureInput::Scene(&model.exposure.steps),
         )
         .expect("realizes");
         assert!(realization.wb_gain.iter().all(|value| value.is_finite()));

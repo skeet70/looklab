@@ -13,8 +13,9 @@ use looklab_color::lab::{Lab, xyz_to_lab};
 use looklab_color::ucs::{Ucs, UcsSpace, delta_e_ucs, ucs_to_jmh};
 use looklab_color::{Illuminant, Xyz};
 use looklab_model::domain_penalty::check_published_paths;
+use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId};
 use looklab_model::probes::{Probe, ProbeGroup, ProbeId, ProbeSet};
-use looklab_model::{LayerValues, Look, LookInput};
+use looklab_model::{LayerValues, Look, LookInput, Target};
 use serde::Serialize;
 
 use crate::summary::HueRegion;
@@ -110,12 +111,13 @@ impl Covariance3 {
     }
 }
 
-/// Per-layer predictive variances at an input, in each layer's units squared.
+/// Predictive variances at an input, in each quantity's units squared: `j`,
+/// `a` and `b` for the complete `J'a'b'` prediction, the rest per layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct LayerCovariance {
-    pub t: f64,
-    pub n_a: f64,
-    pub n_b: f64,
+    pub j: f64,
+    pub a: f64,
+    pub b: f64,
     pub log_g: f64,
     /// Degrees squared.
     pub r: f64,
@@ -135,6 +137,14 @@ pub trait LookFunction {
 
     /// Predictive covariance at a probe, when the function carries one.
     fn covariance(&self, _probe: &Probe) -> Option<Covariance3> {
+        None
+    }
+
+    fn exposure_origin_sd(&self) -> Option<ExposureOriginSd> {
+        None
+    }
+
+    fn exposure_origin_set(&self) -> Option<ExposureOriginSetId> {
         None
     }
 
@@ -180,6 +190,29 @@ impl LookFunction for Look {
 
     fn look(&self) -> Option<&Look> {
         Some(self)
+    }
+}
+
+/// A composition has no layers; its support is where its LUT input is defined.
+impl LookFunction for Target<'_> {
+    fn predict(&self, xyz: Xyz) -> Ucs {
+        self.eval(xyz)
+    }
+
+    fn support(&self, probe: &Probe) -> Support {
+        match self.layers() {
+            Some(look) => LookFunction::support(look, probe),
+            None if self.appearance(probe.xyz).is_ok() => Support::Supported,
+            None => Support::Unsupported,
+        }
+    }
+
+    fn layer_values(&self, input: &LookInput) -> Option<LayerValues> {
+        self.layers().map(|look| look.layer_values(input))
+    }
+
+    fn look(&self) -> Option<&Look> {
+        self.layers()
     }
 }
 
@@ -258,6 +291,7 @@ pub fn hue_bin_index(hue_degrees: f64) -> usize {
     }
 }
 
+/// The function's complete neutral response at scene exposure `s`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct TonePoint {
     pub s: f64,
@@ -270,6 +304,7 @@ pub struct ToneCurve {
     pub points: Vec<TonePoint>,
 }
 
+/// The function's complete neutral response against its own `J'`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct TintPoint {
     pub j: f64,
@@ -284,7 +319,7 @@ pub struct TintCurve {
     pub points: Vec<TintPoint>,
 }
 
-/// Tone curve of both functions plus the difference.
+/// Complete neutral responses of both functions plus the difference.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToneComparison {
     pub points: Vec<ToneSample>,
@@ -296,11 +331,29 @@ pub struct ToneSample {
     pub a: f64,
     pub b: f64,
     pub delta: f64,
-    /// One-sigma layer uncertainty of `J'`; index 0 is the first function.
+    /// One-sigma uncertainty of `J'`; index 0 is the first function.
     pub sigma: [Option<f64>; 2],
 }
 
-/// Neutral tint curve of both functions plus the difference.
+impl ToneSample {
+    pub fn distinguishable_delta(&self) -> f64 {
+        let sigma = libm::hypot(self.sigma[0].unwrap_or(0.0), self.sigma[1].unwrap_or(0.0));
+        if self.delta.abs() > sigma {
+            self.delta
+        } else {
+            0.0
+        }
+    }
+}
+
+pub fn exposure_reference_label(sd: Option<ExposureOriginSd>) -> String {
+    sd.map_or_else(
+        || "Exposure reference uncertainty unknown".to_owned(),
+        |sd| format!("Exposure reference ± {:.2} EV", sd.get()),
+    )
+}
+
+/// Complete neutral tint of both functions plus the difference.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TintComparison {
     pub points: Vec<TintSample>,
@@ -370,6 +423,7 @@ pub struct GrlPlot {
 /// Single-function diagnostics: the layer curves a Look page shows.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LookDiagnostics {
+    pub exposure_origin_sd: Option<ExposureOriginSd>,
     pub tone: ToneCurve,
     pub tint: TintCurve,
     pub grl: Option<GrlPlot>,
@@ -457,6 +511,8 @@ pub struct DeltaEDistribution {
 pub struct Comparison {
     pub a: FunctionName,
     pub b: FunctionName,
+    pub exposure_origin_sd: [Option<ExposureOriginSd>; 2],
+    pub shared_exposure_origin: bool,
     pub summary: String,
     pub tone: ToneComparison,
     pub tint: TintComparison,
@@ -477,7 +533,11 @@ pub struct ComparisonInput<'a> {
 
 /// Compare two functions on the probe set (docs/02 §7).
 pub fn compare(input: &ComparisonInput<'_>) -> Comparison {
-    let tone = tone_comparison(input.a, input.b);
+    let shared = input
+        .a
+        .exposure_origin_set()
+        .is_some_and(|set| input.b.exposure_origin_set() == Some(set));
+    let tone = tone_comparison(input.a, input.b, input.probes, shared);
     let tint = tint_comparison(input.a, input.b);
     let grl = grl_plot(input.a, input.b, input.probes);
     let delta_e = distribution(
@@ -485,14 +545,16 @@ pub fn compare(input: &ComparisonInput<'_>) -> Comparison {
         input.a,
         input.b,
         input.probes,
+        shared,
     );
     let ciede2000 = distribution(
         DistributionMetric::Ciede2000,
         input.a,
         input.b,
         input.probes,
+        shared,
     );
-    let region_map = region_map(input.a, input.b, input.probes);
+    let region_map = region_map(input.a, input.b, input.probes, shared);
     let attribution = attribution(input.a, input.b, input.probes);
     let summary = crate::summary::summary_line(
         input.a_name,
@@ -507,6 +569,8 @@ pub fn compare(input: &ComparisonInput<'_>) -> Comparison {
         a: input.a_name.clone(),
         b: input.b_name.clone(),
         summary,
+        exposure_origin_sd: [input.a.exposure_origin_sd(), input.b.exposure_origin_sd()],
+        shared_exposure_origin: shared,
         tone,
         tint,
         grl,
@@ -520,10 +584,11 @@ pub fn compare(input: &ComparisonInput<'_>) -> Comparison {
 /// Layer curves for a single function, for the Look report page.
 pub fn look_diagnostics(function: &dyn LookFunction, probes: &ProbeSet) -> LookDiagnostics {
     LookDiagnostics {
+        exposure_origin_sd: function.exposure_origin_sd(),
         tone: ToneCurve {
             points: curve_s_values()
                 .into_iter()
-                .map(|s| tone_point(function, s))
+                .map(|s| tone_point(function, s, probes))
                 .collect(),
         },
         tint: TintCurve {
@@ -547,61 +612,105 @@ fn neutral_xyz(s: f64) -> Xyz {
     Illuminant::D65.xyz().scale(0.18 * libm::pow(2.0, s))
 }
 
-fn tone_point(function: &dyn LookFunction, s: f64) -> TonePoint {
+fn tone_point(function: &dyn LookFunction, s: f64, probes: &ProbeSet) -> TonePoint {
     let input = LookInput::new(neutral_xyz(s));
-    match function.layer_values(&input) {
-        Some(values) => TonePoint {
-            s,
-            j: values.t,
-            sigma: function
-                .layer_covariance(&input)
-                .map(|covariance| LayerCovariance::sigma(covariance.t)),
-        },
-        None => TonePoint {
-            s,
-            j: function.predict(input.xyz).j,
-            sigma: None,
-        },
+    TonePoint {
+        s,
+        j: function.predict(input.xyz).j,
+        sigma: function
+            .layer_covariance(&input)
+            .map(|covariance| LayerCovariance::sigma(covariance.j))
+            .or_else(|| {
+                let probe = probes
+                    .probes
+                    .iter()
+                    .filter(|probe| probe.group == ProbeGroup::GrayRamp)
+                    .min_by(|a, b| {
+                        libm::log(a.xyz.y / input.xyz.y)
+                            .abs()
+                            .total_cmp(&libm::log(b.xyz.y / input.xyz.y).abs())
+                    })?;
+                function.covariance(probe).map(|c| c.jj.max(0.0).sqrt())
+            }),
     }
 }
 
 fn tint_point(function: &dyn LookFunction, s: f64) -> TintPoint {
     let input = LookInput::new(neutral_xyz(s));
     let ucs = function.predict(input.xyz);
-    match function.layer_values(&input) {
-        Some(values) => {
-            let covariance = function.layer_covariance(&input);
-            TintPoint {
-                j: values.t,
-                a: values.n_a,
-                b: values.n_b,
-                sigma_a: covariance.map(|c| LayerCovariance::sigma(c.n_a)),
-                sigma_b: covariance.map(|c| LayerCovariance::sigma(c.n_b)),
-            }
-        }
-        None => TintPoint {
-            j: ucs.j,
-            a: ucs.a,
-            b: ucs.b,
-            sigma_a: None,
-            sigma_b: None,
-        },
+    let covariance = function.layer_covariance(&input);
+    TintPoint {
+        j: ucs.j,
+        a: ucs.a,
+        b: ucs.b,
+        sigma_a: covariance.map(|c| LayerCovariance::sigma(c.a)),
+        sigma_b: covariance.map(|c| LayerCovariance::sigma(c.b)),
     }
 }
 
-fn tone_comparison(a: &dyn LookFunction, b: &dyn LookFunction) -> ToneComparison {
+fn origin_variance(function: &dyn LookFunction, xyz: Xyz) -> Option<[f64; 3]> {
+    let origin = function.exposure_origin_sd()?;
+    let step = 0.001;
+    let lo = function.predict(xyz.scale(libm::exp2(-step)));
+    let hi = function.predict(xyz.scale(libm::exp2(step)));
+    let scale = origin.get() / (2.0 * step);
+    Some(
+        [
+            (hi.j - lo.j) * scale,
+            (hi.a - lo.a) * scale,
+            (hi.b - lo.b) * scale,
+        ]
+        .map(|v| v * v),
+    )
+}
+
+fn comparison_trace(function: &dyn LookFunction, probe: &Probe, shared: bool) -> f64 {
+    let conditional = function.covariance(probe).map_or(0.0, Covariance3::trace);
+    if shared {
+        conditional
+    } else {
+        conditional + origin_variance(function, probe.xyz).map_or(0.0, |v| v.iter().sum())
+    }
+}
+
+fn comparison_tone_sigma(
+    function: &dyn LookFunction,
+    point: &TonePoint,
+    shared: bool,
+) -> Option<f64> {
+    if shared {
+        return point.sigma;
+    }
+    match (point.sigma, origin_variance(function, neutral_xyz(point.s))) {
+        (None, None) => None,
+        (conditional, origin) => Some(libm::hypot(
+            conditional.unwrap_or(0.0),
+            origin.map_or(0.0, |v| v[0]).sqrt(),
+        )),
+    }
+}
+
+fn tone_comparison(
+    a: &dyn LookFunction,
+    b: &dyn LookFunction,
+    probes: &ProbeSet,
+    shared: bool,
+) -> ToneComparison {
     ToneComparison {
         points: curve_s_values()
             .into_iter()
             .map(|s| {
-                let first = tone_point(a, s);
-                let second = tone_point(b, s);
+                let first = tone_point(a, s, probes);
+                let second = tone_point(b, s, probes);
                 ToneSample {
                     s,
                     a: first.j,
                     b: second.j,
                     delta: second.j - first.j,
-                    sigma: [first.sigma, second.sigma],
+                    sigma: [
+                        comparison_tone_sigma(a, &first, shared),
+                        comparison_tone_sigma(b, &second, shared),
+                    ],
                 }
             })
             .collect(),
@@ -747,8 +856,8 @@ fn grl_curves(
             } else {
                 Vec::new()
             };
-            for bin in 0..HUE_BIN_COUNT {
-                let probe = grid.probes[row][bin].map(|index| &set.probes[index]);
+            for probe_index in &grid.probes[row][..HUE_BIN_COUNT] {
+                let probe = probe_index.map(|index| &set.probes[index]);
                 first.push(probe.and_then(|probe| grl_value(first_function, probe, component)));
                 if let Some(second_function) = second_function {
                     second
@@ -770,7 +879,12 @@ fn grl_curves(
     })
 }
 
-fn region_map(a: &dyn LookFunction, b: &dyn LookFunction, set: &ProbeSet) -> RegionMap {
+fn region_map(
+    a: &dyn LookFunction,
+    b: &dyn LookFunction,
+    set: &ProbeSet,
+    shared: bool,
+) -> RegionMap {
     let grid = hue_grid(set);
     let mut cells = vec![vec![RegionCell::empty(); grid.s_values.len()]; HUE_BIN_COUNT];
     for row in 0..grid.s_values.len() {
@@ -782,8 +896,8 @@ fn region_map(a: &dyn LookFunction, b: &dyn LookFunction, set: &ProbeSet) -> Reg
             {
                 continue;
             }
-            let trace_a = a.covariance(probe).map_or(0.0, Covariance3::trace);
-            let trace_b = b.covariance(probe).map_or(0.0, Covariance3::trace);
+            let trace_a = comparison_trace(a, probe, shared);
+            let trace_b = comparison_trace(b, probe, shared);
             cell[row] = RegionCell {
                 delta_e: Some(delta_e_ucs(a.predict(probe.xyz), b.predict(probe.xyz))),
                 sigma: (trace_a + trace_b).max(0.0).sqrt(),
@@ -809,6 +923,7 @@ fn distribution(
     a: &dyn LookFunction,
     b: &dyn LookFunction,
     set: &ProbeSet,
+    shared: bool,
 ) -> DeltaEDistribution {
     let mut values = Vec::new();
     let mut weights = Vec::new();
@@ -828,8 +943,8 @@ fn distribution(
                 delta_e_ciede2000(ucs_to_lab(first), ucs_to_lab(second))
             }
         };
-        let trace_a = a.covariance(probe).map_or(0.0, Covariance3::trace);
-        let trace_b = b.covariance(probe).map_or(0.0, Covariance3::trace);
+        let trace_a = comparison_trace(a, probe, shared);
+        let trace_b = comparison_trace(b, probe, shared);
         let weight = 1.0 / (1.0 + trace_a + trace_b);
         let sigma = (trace_a + trace_b).max(0.0).sqrt();
         values.push(delta);

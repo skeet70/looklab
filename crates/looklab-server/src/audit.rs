@@ -22,8 +22,12 @@ pub(crate) enum AuditKind {
     ProposalExpired,
     ProposalLegacyRejected,
     ReAnchor,
+    GaugeDesignation,
+    CalibrationRequested,
     Revert,
+    BodyAutoRegistered,
     CredentialIntakeBlocked,
+    CredentialEvidenceModerated,
     Split,
     ReleaseManifest,
     LookHidden,
@@ -50,8 +54,12 @@ impl AuditKind {
             Self::ProposalExpired => "proposal_expired",
             Self::ProposalLegacyRejected => "proposal_legacy_rejected",
             Self::ReAnchor => "re_anchor",
+            Self::GaugeDesignation => "gauge_designation",
+            Self::CalibrationRequested => "calibration_requested",
             Self::Revert => "revert",
+            Self::BodyAutoRegistered => "body_auto_registered",
             Self::CredentialIntakeBlocked => "credential_intake_blocked",
+            Self::CredentialEvidenceModerated => "credential_evidence_moderated",
             Self::Split => "split",
             Self::ReleaseManifest => "release_manifest",
             Self::LookHidden => "look_hidden",
@@ -75,12 +83,21 @@ pub(crate) async fn insert(
     kind: AuditKind,
     payload: &Value,
 ) -> Result<(), sqlx::Error> {
+    insert_at(conn, kind, payload, crate::db::now_unix()).await
+}
+
+pub(crate) async fn insert_at(
+    conn: &mut SqliteConnection,
+    kind: AuditKind,
+    payload: &Value,
+    now: i64,
+) -> Result<(), sqlx::Error> {
     let payload = serde_json::to_string(payload)
         .map_err(|_| sqlx::Error::Protocol("audit payload does not serialize".to_owned()))?;
     sqlx::query("INSERT INTO audit_log (type, payload, ts) VALUES (?, ?, ?)")
         .bind(kind.as_str())
         .bind(payload)
-        .bind(crate::db::now_unix())
+        .bind(now)
         .execute(&mut *conn)
         .await?;
     Ok(())

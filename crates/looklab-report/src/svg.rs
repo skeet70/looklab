@@ -468,18 +468,18 @@ pub fn tone_curve_svg(curve: &ToneCurve) -> String {
     let y_domain = domain_with_bands(points.iter().map(|p| p.1), std::iter::once(&band), true);
     let has_uncertainty = curve.points.iter().any(|p| p.sigma.is_some());
     let series = vec![LineSeries {
-        label: "J′".to_string(),
+        label: "Neutral J′".to_string(),
         style: STYLE_A,
         points: points.iter().map(|p| Some(*p)).collect(),
         band,
     }];
     chart_frame(
-        "Tone curve: J′ against s",
+        "Complete neutral response: J′ against s",
         "tone-single",
         720.0,
         260.0,
         &series,
-        (!has_uncertainty).then_some("layer uncertainty unavailable"),
+        (!has_uncertainty).then_some("uncertainty unavailable"),
         |out| {
             panel(
                 out,
@@ -505,7 +505,7 @@ pub fn tone_curve_svg(curve: &ToneCurve) -> String {
     )
 }
 
-/// Tone curves of both functions plus the difference.
+/// Complete neutral responses of both functions plus the difference.
 pub fn tone_comparison_svg(plot: &ToneComparison) -> String {
     let a: Vec<(f64, f64)> = plot.points.iter().map(|p| (p.s, p.a)).collect();
     let b: Vec<(f64, f64)> = plot.points.iter().map(|p| (p.s, p.b)).collect();
@@ -547,12 +547,12 @@ pub fn tone_comparison_svg(plot: &ToneComparison) -> String {
     ];
     let diff_series = vec![LineSeries::new("B − A", STYLE_B, differences)];
     chart_frame(
-        "Tone curves of both functions and their difference",
+        "Complete neutral responses of both functions and their difference",
         "tone",
         720.0,
         400.0,
         &series,
-        (!has_uncertainty).then_some("layer uncertainty unavailable"),
+        (!has_uncertainty).then_some("uncertainty unavailable"),
         |out| {
             panel(
                 out,
@@ -735,7 +735,7 @@ fn tint_panels(
         720.0,
         420.0,
         title,
-        "Neutral tint: a′ and b′ against J′",
+        "Complete neutral tint: a′ and b′ against neutral J′",
     );
     legend(
         &mut out,
@@ -747,7 +747,7 @@ fn tint_panels(
     );
     if !has_uncertainty {
         out.push_str(&format!(
-            "<text x=\"704.0\" y=\"18.0\" font-family=\"sans-serif\" font-size=\"11\" fill=\"{MUTED_COLOR}\" text-anchor=\"end\" dominant-baseline=\"middle\">layer uncertainty unavailable</text>\n",
+            "<text x=\"704.0\" y=\"18.0\" font-family=\"sans-serif\" font-size=\"11\" fill=\"{MUTED_COLOR}\" text-anchor=\"end\" dominant-baseline=\"middle\">uncertainty unavailable</text>\n",
         ));
     }
     panel(
@@ -796,7 +796,7 @@ fn tint_panels(
 
 pub fn tint_curve_svg(curve: &TintCurve) -> String {
     tint_panels(
-        "Neutral tint: a′ and b′ against J′",
+        "Complete neutral tint: a′ and b′ against neutral J′",
         "tint-single",
         Some(curve),
         None,
@@ -804,7 +804,12 @@ pub fn tint_curve_svg(curve: &TintCurve) -> String {
 }
 
 pub fn tint_comparison_svg(plot: &TintComparison) -> String {
-    tint_panels("Neutral tint of both functions", "tint", None, Some(plot))
+    tint_panels(
+        "Complete neutral tint of both functions",
+        "tint",
+        None,
+        Some(plot),
+    )
 }
 
 fn grl_series_points(values: &[Option<GrlValue>], bins: &[HueBin]) -> (Points, BandPixels) {

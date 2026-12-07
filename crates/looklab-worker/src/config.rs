@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use looklab_fit::FitThreads;
+
 use crate::jobs::Lane;
 
 #[derive(Debug, Clone)]
@@ -24,12 +26,17 @@ pub struct WorkerConfig {
     pub lease_seconds: i64,
     pub max_attempts: i64,
     pub nightly_interval: i64,
+    pub calibration_interval: i64,
     pub poll_seconds: u64,
     pub max_samples_per_image: usize,
     /// Consecutive non-converged batches before a Look opens a moderation item.
     pub max_consecutive_nonconverged: u32,
     /// Sample-evaluation budget; `None` uses the fitter's sweep limit.
     pub sweep_budget: Option<f64>,
+    /// Certify a saved native endpoint instead of optimizing a component.
+    pub native_endpoint: Option<PathBuf>,
+    /// Threads of one hierarchical fit.
+    pub fit_threads: FitThreads,
 }
 
 impl WorkerConfig {
@@ -47,10 +54,13 @@ impl WorkerConfig {
             lease_seconds: 3_600,
             max_attempts: 5,
             nightly_interval: 86_400,
+            calibration_interval: 604_800,
             poll_seconds: 5,
             max_samples_per_image: 10_000,
             max_consecutive_nonconverged: 3,
             sweep_budget: None,
+            native_endpoint: None,
+            fit_threads: FitThreads::available(),
         }
     }
 }

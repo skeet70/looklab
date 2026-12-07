@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use looklab_fit::{ContributorId, FitImage, ImageIntent, ImageWeights, StageImageWeights};
+use looklab_schema::BodyRealizationId;
+use looklab_trust::weight::shared::{
+    SharedCapture, SharedWeightImage, SharedWeightStage, weight_shared,
+};
 use looklab_trust::{
-    EffectiveContributorId, EvidenceGrid, ImageRef, LookWeightInput, Region, Standing, TrustParams,
-    WeightImage, coverage_gain, evidence, weight_body, weight_look,
+    EffectiveContributorId, EvidenceGrid, ImageRef, Region, Standing, TrustParams, WeightImage,
+    coverage_gain, evidence,
 };
 use looklab_upload::{BodyId, Intent};
 
@@ -14,10 +19,15 @@ use crate::error::Result;
 use crate::pool::{EvidenceRole, EvidenceStage, LookPool, PoolImage};
 pub use crate::roots::RootWeights;
 
-/// Image verdicts from one qualified subject/candidate/scope.
+/// The consistency verdicts one fit applies (docs/05 §8.2).
 #[derive(Debug, Clone, Default)]
 pub struct ConsistencyScores {
     verdicts: HashMap<ImageId, ImageOutcome>,
+    /// Realizations fitted against a qualified version: their native images enter only
+    /// with a verdict in `verdicts` from that version.
+    verdict_required: BTreeSet<BodyRealizationId>,
+    /// Only experimental fits load these.
+    diagnostic_quarantines: HashSet<ImageId>,
 }
 
 impl ConsistencyScores {
@@ -33,6 +43,14 @@ impl ConsistencyScores {
         self.verdicts.get(image).copied()
     }
 
+    pub fn require_verdicts(&mut self, realization: BodyRealizationId) {
+        self.verdict_required.insert(realization);
+    }
+
+    pub fn insert_diagnostic_quarantine(&mut self, image: ImageId) {
+        self.diagnostic_quarantines.insert(image);
+    }
+
     /// Legacy acceptance carries no scoped evidence.
     pub fn effective(&self, image: &ImageId, legacy: Option<ImageOutcome>) -> Option<ImageOutcome> {
         match (self.get(image), legacy) {
@@ -46,6 +64,16 @@ impl ConsistencyScores {
             (None, None | Some(ImageOutcome::Accepted)) => None,
         }
     }
+
+    /// Whether the fit leaves `image` out of weighting, roots and contributor noise.
+    pub fn excludes(&self, image: &PoolImage) -> bool {
+        let id = &image.image.id;
+        self.effective(id, image.outcome) == Some(ImageOutcome::Quarantined)
+            || self.diagnostic_quarantines.contains(id)
+            || (image.role == EvidenceRole::Native
+                && self.verdict_required.contains(&image.realization)
+                && self.get(id).is_none())
+    }
 }
 
 /// An image the consistency pass down-weighted keeps half its weight (docs/02 §4.4).
@@ -57,11 +85,12 @@ pub struct WeightedImage {
     pub body: BodyId,
     pub look_weight: f64,
     pub body_weight: f64,
-    /// Native-only body-stage weight, without recipe evidence.
-    pub native_body_weight: f64,
     pub per_region: BTreeMap<Region, f64>,
     pub duplicates: usize,
-    pub native_body_duplicates: usize,
+    pub published_duplicates: usize,
+    pub published_per_region: BTreeMap<Region, f64>,
+    pub native_pooled_cap: bool,
+    pub published_pooled_cap: bool,
     pub outcome: Option<ImageOutcome>,
 }
 
@@ -124,7 +153,7 @@ pub async fn inspect(
                 effective_look_weight: entry.effective_look_weight(),
                 body_weight: entry.body_weight,
                 per_region: entry.per_region.clone(),
-                sample_trust: region_shares(image, entry),
+                sample_trust: region_shares(image, entry.look_weight, &entry.per_region),
                 sample_regions: sample_regions(image),
             });
         }
@@ -183,7 +212,7 @@ impl WeightedFamily {
                     return None;
                 }
                 let entry = self.get(&image.image.id)?;
-                (entry.native_body_weight > 0.0).then_some((index, entry.native_body_weight))
+                (entry.look_weight > 0.0).then_some((index, entry.look_weight))
             })
             .collect()
     }
@@ -215,7 +244,7 @@ pub fn weigh_family(
                     "card renders cannot enter a weighting pool".to_owned(),
                 ));
             }
-            if scores.effective(&image.image.id, image.outcome) == Some(ImageOutcome::Quarantined) {
+            if scores.excludes(image) {
                 continue;
             }
             if image.is_eligible() && seen.insert(image.image.id) {
@@ -228,108 +257,45 @@ pub fn weigh_family(
         return Ok(WeightedFamily { images: Vec::new() });
     }
 
-    let evidence = evidence_values(&entries, params, EvidenceUnion::Pass)?;
-    let look_evidence = evidence_values(&entries, params, EvidenceUnion::Family)?;
-    let published_inputs: Vec<WeightImage> = entries
-        .iter()
-        .zip(&evidence)
-        .map(|((pool, image), evidence)| {
-            weight_image(pool, image, *evidence, EvidenceStage::Published)
-        })
-        .collect();
-    let native_inputs: Vec<Option<WeightImage>> = entries
-        .iter()
-        .zip(&evidence)
-        .map(|((pool, image), evidence)| {
-            (image.role == EvidenceRole::Native)
-                .then(|| weight_image(pool, image, *evidence, EvidenceStage::Native))
-        })
-        .collect();
-
-    let native: Vec<WeightImage> = entries
-        .iter()
-        .zip(&look_evidence)
-        .filter(|((_, image), _)| image.role == EvidenceRole::Native)
-        .map(|((pool, image), evidence)| {
-            weight_image(pool, image, *evidence, EvidenceStage::Native)
-        })
-        .collect();
-    let look = weight_look(
-        params,
-        &LookWeightInput {
-            images: native,
-            anchored_weight: root.anchored_weight.clone(),
-            rooted: root.rooted,
-        },
-    );
-    let look_weights: HashMap<ImageRef, (f64, BTreeMap<Region, f64>, usize)> = look
-        .images
-        .iter()
-        .map(|image| {
-            (
-                image.id.clone(),
-                (image.total, image.per_region.clone(), image.duplicates),
-            )
-        })
-        .collect();
-
-    let mut by_body: BTreeMap<&BodyId, Vec<usize>> = BTreeMap::new();
-    for (index, (pool, _)) in entries.iter().enumerate() {
-        by_body.entry(&pool.body).or_default().push(index);
-    }
-    let mut body_weights: HashMap<ImageRef, f64> = HashMap::new();
-    for positions in by_body.values() {
-        let images: Vec<WeightImage> = positions
-            .iter()
-            .map(|index| published_inputs[*index].clone())
-            .collect();
-        let body = weight_body(
-            params,
-            &looklab_trust::BodyWeightInput {
-                images,
-                anchored_weight: 0.0,
-                rooted: false,
-            },
-        );
-        for image in body.images {
-            body_weights.insert(image.id, image.final_weight);
-        }
-    }
-
-    let mut native_body_weights: HashMap<ImageRef, (f64, usize)> = HashMap::new();
-    for positions in by_body.values() {
-        let images: Vec<WeightImage> = positions
-            .iter()
-            .filter_map(|index| native_inputs[*index].clone())
-            .collect();
-        if images.is_empty() {
-            continue;
-        }
-        let body = weight_body(
-            params,
-            &looklab_trust::BodyWeightInput {
-                images,
-                anchored_weight: 0.0,
-                rooted: false,
-            },
-        );
-        for image in body.images {
-            native_body_weights.insert(image.id, (image.final_weight, image.duplicates));
-        }
-    }
-
+    let native = stage_weights(&entries, params, root, EvidenceStage::Native)?;
+    let published = stage_weights(&entries, params, root, EvidenceStage::Published)?;
     let mut images = Vec::with_capacity(entries.len());
-    for ((pool, image), input) in entries.iter().zip(published_inputs) {
-        let id = input.id;
-        let look_weight = look_weights.get(&id).map(|entry| entry.0).unwrap_or(0.0);
-        let (per_region, duplicates) = look_weights
-            .get(&id)
-            .map(|entry| (entry.1.clone(), entry.2))
-            .unwrap_or_default();
-        let body_weight = body_weights.get(&id).copied().unwrap_or(0.0);
-        let (native_body_weight, native_body_duplicates) =
-            native_body_weights.get(&id).copied().unwrap_or((0.0, 0));
-        if look_weight <= 0.0 && body_weight <= 0.0 && native_body_weight <= 0.0 {
+    let mut native: HashMap<_, _> = native
+        .into_iter()
+        .map(|row| (row.weight.id.clone(), row))
+        .collect();
+    let mut published: HashMap<_, _> = published
+        .into_iter()
+        .map(|row| (row.weight.id.clone(), row))
+        .collect();
+    for (pool, image) in entries {
+        let id = ImageRef::new(image.image.id.as_str());
+        let native = native.remove(&id);
+        let published = published.remove(&id);
+        let (look_weight, per_region, duplicates, native_pooled_cap) = native.map_or_else(
+            || (0.0, BTreeMap::new(), 0, false),
+            |row| {
+                (
+                    row.weight.total,
+                    row.weight.per_region,
+                    row.weight.duplicates,
+                    row.pooled_cap,
+                )
+            },
+        );
+        let (body_weight, published_per_region, published_duplicates, published_pooled_cap) =
+            published.map_or_else(
+                || (0.0, BTreeMap::new(), 0, false),
+                |row| {
+                    (
+                        row.weight.total,
+                        row.weight.per_region,
+                        row.weight.duplicates,
+                        row.pooled_cap,
+                    )
+                },
+            );
+        if look_weight <= 0.0 && body_weight <= 0.0 && !native_pooled_cap && !published_pooled_cap {
             continue;
         }
         images.push(WeightedImage {
@@ -337,10 +303,12 @@ pub fn weigh_family(
             body: pool.body.clone(),
             look_weight,
             body_weight,
-            native_body_weight,
             per_region,
             duplicates,
-            native_body_duplicates,
+            published_duplicates,
+            published_per_region,
+            native_pooled_cap,
+            published_pooled_cap,
             outcome: scores.effective(&image.image.id, image.outcome),
         });
     }
@@ -352,7 +320,7 @@ fn weight_image(
     pool: &LookPool,
     image: &PoolImage,
     evidence: f64,
-    stage: EvidenceStage,
+    contributor: EffectiveContributorId,
 ) -> WeightImage {
     let intent = match image.contribution.intent {
         ContributionIntent::Native => Intent::Native,
@@ -364,7 +332,7 @@ fn weight_image(
     WeightImage {
         id: ImageRef::new(image.image.id.as_str()),
         credential: image.credential.trust,
-        contributor: pool.observation.contributor(stage, image.credential.trust),
+        contributor,
         kind: image.contribution.kind,
         intent,
         evidence,
@@ -383,14 +351,84 @@ fn weight_image(
     }
 }
 
-/// The images one leave-one-out union spans.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EvidenceUnion {
-    /// Every image of the weighting pass: the body stage, whose parameters all of them move.
-    Pass,
-    /// The images of one family: the Look stage. A render of the same RAW in another
-    /// film simulation says nothing about this family's Look.
-    Family,
+fn stage_weights<'a>(
+    entries: &[(&'a LookPool, &'a PoolImage)],
+    params: &TrustParams,
+    root: &RootWeights,
+    stage: EvidenceStage,
+) -> Result<Vec<looklab_trust::weight::shared::SharedImageWeight>> {
+    let mut identities = BTreeMap::new();
+    let mut inputs = Vec::new();
+    let mut views = Vec::new();
+    for &(pool, image) in entries {
+        if stage == EvidenceStage::Native && image.role != EvidenceRole::Native {
+            continue;
+        }
+        let scope = identities.len();
+        let (scope, native, published) = identities.entry(&pool.realization).or_insert_with(|| {
+            (
+                scope,
+                crate::pool::subject_contributors(pool, EvidenceStage::Native),
+                (stage == EvidenceStage::Published)
+                    .then(|| crate::pool::subject_contributors(pool, stage)),
+            )
+        });
+        let credential = image.credential.trust;
+        let local = match image.role {
+            EvidenceRole::Native => &*native,
+            EvidenceRole::Recipe => published
+                .as_ref()
+                .expect("recipe rows enter only the published stage"),
+        };
+        let contributor = local
+            .get(&credential)
+            .copied()
+            .unwrap_or_else(|| credential.into());
+        views.push(EvidenceEntry {
+            scope: *scope,
+            native: image.role == EvidenceRole::Native,
+            contributor,
+            capture: &image.capture,
+            axes: &image.axes,
+            clip_fraction: image.clip_fraction,
+        });
+        inputs.push(SharedWeightImage {
+            image: weight_image(pool, image, 0.0, contributor),
+            subject: &pool.realization,
+            family: &pool.look,
+            shared_contributor: pool.observation.contributor(stage, credential),
+            capture: image
+                .samples
+                .header()
+                .rerender_group
+                .map(|group| SharedCapture(*group.as_bytes())),
+            shadow_evidence: 0.0,
+        });
+    }
+    for (row, value) in inputs.iter_mut().zip(scoped_evidence(&views, params)?) {
+        row.image.evidence = value;
+    }
+    if inputs.iter().any(|row| {
+        row.shared_contributor != row.image.credential.into()
+            || row.image.contributor != row.image.credential.into()
+    }) {
+        for (view, row) in views.iter_mut().zip(&inputs) {
+            view.contributor = row.image.credential.into();
+        }
+        for (row, value) in inputs.iter_mut().zip(scoped_evidence(&views, params)?) {
+            row.shadow_evidence = value;
+        }
+    }
+    let stage = match stage {
+        EvidenceStage::Native => SharedWeightStage::Native,
+        EvidenceStage::Published => SharedWeightStage::Published,
+    };
+    Ok(weight_shared(
+        params,
+        &inputs,
+        &root.anchored_by_family,
+        stage,
+    )?)
 }
 
 /// One image as the evidence computation sees it.
@@ -402,40 +440,6 @@ struct EvidenceEntry<'a> {
     capture: &'a looklab_trust::CaptureTuple,
     axes: &'a [(f64, f64, f64)],
     clip_fraction: f64,
-}
-
-/// Leave-one-out coverage over native images; a recipe image is scored against the
-/// native pool alone (docs/05 §5, §12).
-fn evidence_values(
-    entries: &[(&LookPool, &PoolImage)],
-    params: &TrustParams,
-    union: EvidenceUnion,
-) -> Result<Vec<f64>> {
-    let mut families = Vec::new();
-    let views: Vec<EvidenceEntry<'_>> = entries
-        .iter()
-        .map(|(pool, image)| {
-            let scope = match union {
-                EvidenceUnion::Pass => 0,
-                EvidenceUnion::Family => {
-                    let known = families.iter().position(|family| *family == &pool.look);
-                    known.unwrap_or_else(|| {
-                        families.push(&pool.look);
-                        families.len() - 1
-                    })
-                }
-            };
-            EvidenceEntry {
-                scope,
-                native: image.role == EvidenceRole::Native,
-                contributor: image.contributor,
-                capture: &image.capture,
-                axes: &image.axes,
-                clip_fraction: image.clip_fraction,
-            }
-        })
-        .collect();
-    scoped_evidence(&views, params)
 }
 
 fn scoped_evidence(entries: &[EvidenceEntry<'_>], params: &TrustParams) -> Result<Vec<f64>> {
@@ -527,10 +531,7 @@ pub fn family_contributor_index(
     let mut recipe: BTreeSet<EffectiveContributorId> = BTreeSet::new();
     for pool in pools {
         for image in &pool.images {
-            if !image.is_eligible()
-                || scores.effective(&image.image.id, image.outcome)
-                    == Some(ImageOutcome::Quarantined)
-            {
+            if !image.is_eligible() || scores.excludes(image) {
                 continue;
             }
             match image.role {
@@ -578,7 +579,8 @@ pub fn fit_images(
             let image = &pool.images[index];
             let entry = weighted.get(&image.image.id);
             let mut fit = base_image(pool, index, contributors);
-            let shares = entry.map(|entry| region_shares(image, entry));
+            let shares: Option<Arc<[f32]>> =
+                entry.map(|entry| region_shares(image, entry.look_weight, &entry.per_region));
             fit.trust_weight = weight;
             fit.sample_trust = shares.clone();
             fit.stage_weights.native_look = Some(ImageWeights {
@@ -602,25 +604,22 @@ pub fn stage_fit_image(
     let image = &pool.images[index];
     let mut fit = base_image(pool, index, contributors);
     if let Some(entry) = weighted.get(&image.image.id) {
-        let shares = (image.contribution.intent == ContributionIntent::Native
-            && entry.look_weight > 0.0
-            && !entry.per_region.is_empty())
-        .then(|| region_shares(image, entry));
+        let shares: Option<Arc<[f32]>> = (entry.look_weight > 0.0)
+            .then(|| region_shares(image, entry.look_weight, &entry.per_region));
+        let published_shares = (entry.body_weight > 0.0)
+            .then(|| region_shares(image, entry.body_weight, &entry.published_per_region));
+        let native = ImageWeights {
+            trust_weight: entry.look_weight,
+            sample_trust: shares,
+            duplicates: entry.duplicates,
+        };
         fit.stage_weights = StageImageWeights {
-            native_look: Some(ImageWeights {
-                trust_weight: entry.look_weight,
-                sample_trust: shares.clone(),
-                duplicates: entry.duplicates,
-            }),
-            native_body: Some(ImageWeights {
-                trust_weight: entry.native_body_weight,
-                sample_trust: shares.clone(),
-                duplicates: entry.native_body_duplicates,
-            }),
+            native_look: Some(native.clone()),
+            native_body: Some(native),
             published_body: Some(ImageWeights {
                 trust_weight: entry.body_weight,
-                sample_trust: shares,
-                duplicates: entry.duplicates,
+                sample_trust: published_shares,
+                duplicates: entry.published_duplicates,
             }),
         };
         fit.trust_weight = entry.body_weight;
@@ -647,6 +646,7 @@ fn base_image(
     // `exposure_hint` is the relative prior mean `x_meta` (docs/02 §2); the
     // header's absolute EV at ISO 100 is not one.
     let mut fit = FitImage::new(image.samples.clone(), image.transform);
+    fit.capture_id = Some(image.capture_id());
     fit.exposure_mode = image.exposure_mode;
     fit.contributor = ContributorId(
         contributors
@@ -664,7 +664,7 @@ fn sample_regions(image: &PoolImage) -> Vec<Option<Region>> {
         .samples
         .in_rgb()
         .iter()
-        .zip(&image.admitted)
+        .zip(image.admitted.iter())
         .map(|(rgb, admitted)| {
             if !admitted {
                 return None;
@@ -684,8 +684,11 @@ fn sample_regions(image: &PoolImage) -> Vec<Option<Region>> {
 
 /// Per-sample multipliers of `trust_weight`; regional totals follow `per_region` and
 /// the mean over admitted samples is 1.
-fn region_shares(image: &PoolImage, entry: &WeightedImage) -> Vec<f32> {
-    let total = entry.look_weight;
+fn region_shares<T: FromIterator<f32>>(
+    image: &PoolImage,
+    total: f64,
+    per_region: &BTreeMap<Region, f64>,
+) -> T {
     let admitted = image.admitted.iter().filter(|admitted| **admitted).count();
     let mut counts: HashMap<Region, usize> = HashMap::new();
     let regions = sample_regions(image);
@@ -702,7 +705,7 @@ fn region_shares(image: &PoolImage, entry: &WeightedImage) -> Vec<f32> {
             if total <= 0.0 || count == 0 {
                 return 0.0;
             }
-            let per_region = entry.per_region.get(&region).copied().unwrap_or(0.0);
+            let per_region = per_region.get(&region).copied().unwrap_or(0.0);
             (per_region * admitted as f64 / (total * count as f64)) as f32
         })
         .collect()

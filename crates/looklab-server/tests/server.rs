@@ -32,10 +32,10 @@ use looklab_upload::{
     CommunitySnapshotVersion, ContributionKind, ControlEntry, ControlKey, ControlSettings,
     EnvelopeParts, FirmwareVersionString, Intent, Limits, ManifestHash, ManifestImage,
     ManifestMetadata, ManualConfirmationRequest, ManualModeration, ManualWithdrawalRequest,
-    MonochromeAuthorization, Nonce, PowParams, PowSolutions, RawSerial, RenderClass,
-    SEND_MANIFEST_VERSION, SendManifest, SerialHmacKey, SettingSource, SimKey, StepIndex,
-    WebAuthnAssertion, canonical_send_manifest_bytes, encode_envelope, manifest_hash,
-    parse_render_tag, send_manifest_hash, solve,
+    MonochromeAuthorization, Nonce, PowParams, PowSolutions, RawSerial, RenderClass, RequestDomain,
+    SEND_MANIFEST_VERSION, SendManifest, SerialHmacKey, SessionSignature, SettingSource, SimKey,
+    StepIndex, WebAuthnAssertion, bind, canonical_send_manifest_bytes, encode_envelope,
+    manifest_hash, parse_render_tag, request_digest, send_manifest_hash, solve,
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use serde_json::{Value, json};
@@ -102,6 +102,8 @@ struct TestServer {
     blob_dir: PathBuf,
     soft: SoftPasskey,
     credential_id: Vec<u8>,
+    session_key: SigningKey,
+    token: String,
 }
 
 impl TestServer {
@@ -127,6 +129,16 @@ impl TestServer {
     }
 
     async fn start_in(dir: TempDir, bodies_dir: PathBuf, build: impl FnOnce(&Path)) -> Self {
+        let manuals_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/manuals");
+        Self::start_with_manuals(dir, bodies_dir, manuals_dir, build).await
+    }
+
+    async fn start_with_manuals(
+        dir: TempDir,
+        bodies_dir: PathBuf,
+        manuals_dir: PathBuf,
+        build: impl FnOnce(&Path),
+    ) -> Self {
         let _ = logs();
         let secret = dir.path().join("server-secret");
         std::fs::write(&secret, [9u8; 32]).expect("write secret");
@@ -140,12 +152,14 @@ impl TestServer {
             origin: ORIGIN.to_owned(),
             server_secret_path: secret,
             bodies_dir: bodies_dir.clone(),
-            manuals_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/manuals"),
+            manuals_dir,
             snapshot_dir: community,
             nonce_ttl: Duration::from_secs(300),
             registration_ttl: Duration::from_secs(300),
             body_timeout: Duration::from_secs(30),
             blob_retention_days: 30,
+            session_idle: 30 * 86_400,
+            session_absolute: 365 * 86_400,
             cors_origins: Vec::new(),
             site: Default::default(),
             pow: PowConfig {
@@ -186,7 +200,7 @@ impl TestServer {
             .expect("test db");
         let mut soft = SoftPasskey::new(true);
         let credential_id = register(&app, &mut soft).await;
-        Self {
+        let mut server = Self {
             dir,
             app,
             state,
@@ -194,7 +208,191 @@ impl TestServer {
             blob_dir,
             soft,
             credential_id,
-        }
+            session_key: session_key(1),
+            token: String::new(),
+        };
+        let token = server.sign_in_current().await;
+        server.token = token;
+        server
+    }
+
+    /// Signs in the test's own passkey with the current session key.
+    async fn sign_in_current(&mut self) -> String {
+        let key = self.session_key.clone();
+        let (status, body) = self.sign_in_body(&key).await;
+        assert_eq!(status, StatusCode::OK, "sign-in: {body}");
+        body["status_token"].as_str().expect("token").to_owned()
+    }
+
+    /// Builds and posts a sign-in request certifying `key`.
+    async fn sign_in_body(&mut self, key: &SigningKey) -> (StatusCode, Value) {
+        let nonce = self.nonce().await;
+        let public_key = key.verifying_key().to_sec1_point(false);
+        let digest = request_digest(RequestDomain::Session, &[]);
+        let challenge = Challenge::for_sign_in(
+            &nonce,
+            &digest,
+            public_key.as_bytes().try_into().expect("65"),
+        );
+        let assertion = self.assertion(&challenge).await;
+        let pow = solve(&challenge, 1, &pow_params(), 0).expect("sign-in proof-of-work");
+        let body = json!({
+            "nonce": b64(nonce.as_bytes()),
+            "credential_id": b64(&assertion.credential_id),
+            "authenticator_data": b64(&assertion.authenticator_data),
+            "client_data_json": b64(&assertion.client_data_json),
+            "signature": b64(&assertion.signature),
+            "public_key": b64(public_key.as_bytes()),
+            "pow": pow.as_array().to_vec(),
+        });
+        post_json(&self.app, "/api/session", &body).await
+    }
+
+    /// Signs in the same credential with another key, returning its token.
+    async fn sign_in_with(&mut self, key: &SigningKey) -> String {
+        let (status, body) = self.sign_in_body(key).await;
+        assert_eq!(status, StatusCode::OK, "sign-in: {body}");
+        body["status_token"].as_str().expect("token").to_owned()
+    }
+
+    fn session_signature(&self, challenge: &Challenge) -> SessionSignature {
+        let signature: Signature = self.session_key.sign(challenge.as_bytes());
+        SessionSignature::from_bytes(signature.to_bytes().into())
+    }
+
+    async fn insert_session(
+        &self,
+        credential: &str,
+        token: &looklab_server::StatusToken,
+        key: &SigningKey,
+        expires_at: i64,
+        revoked_at: Option<i64>,
+    ) {
+        let public_key = key.verifying_key().to_sec1_point(false);
+        sqlx::query(
+            "INSERT INTO sessions
+             (token_hash, credential_id, issued_at, expires_at, last_used_at,
+              session_public_key, revoked_at)
+             VALUES (?, ?, 0, ?, NULL, ?, ?)",
+        )
+        .bind(token.hash().as_bytes().as_slice())
+        .bind(credential)
+        .bind(expires_at)
+        .bind(public_key.as_bytes().to_vec())
+        .bind(revoked_at)
+        .execute(&self.db)
+        .await
+        .expect("session row");
+    }
+
+    /// Signs a bodyless request with the current session key.
+    async fn signed_empty(
+        &self,
+        method: &str,
+        path: &str,
+        domain: RequestDomain,
+    ) -> (StatusCode, Value) {
+        self.signed_empty_at(method, path, domain, now_seconds())
+            .await
+    }
+
+    /// Signs a bodyless request at `time`, for the skew checks.
+    async fn signed_empty_at(
+        &self,
+        method: &str,
+        path: &str,
+        domain: RequestDomain,
+        time: i64,
+    ) -> (StatusCode, Value) {
+        self.signed_empty_header_time(method, path, path, domain, &time.to_string())
+            .await
+    }
+
+    /// Signs `signed_path` but sends to `uri`, so a test can show what an
+    /// absolute deployment URL in the signature would do.
+    async fn signed_empty_header_time(
+        &self,
+        method: &str,
+        uri: &str,
+        signed_path: &str,
+        domain: RequestDomain,
+        time: &str,
+    ) -> (StatusCode, Value) {
+        let digest = request_digest(
+            domain,
+            &bind(&[method.as_bytes(), signed_path.as_bytes(), time.as_bytes()]),
+        );
+        let signature: Signature = self.session_key.sign(digest.as_bytes());
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(
+                "x-looklab-signature",
+                SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
+            )
+            .header("x-looklab-time", time)
+            .body(Body::empty())
+            .expect("request");
+        let (status, _, body) = send(&self.app, request).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    async fn signed_get(&self, path: &str, domain: RequestDomain) -> (StatusCode, Value) {
+        self.signed_empty("GET", path, domain).await
+    }
+
+    /// The signed-in browser's own contribution feed.
+    async fn feed(&self) -> Value {
+        let (status, body) = self
+            .signed_get("/api/session/status", RequestDomain::ContributionFeed)
+            .await;
+        assert_eq!(status, StatusCode::OK, "feed: {body}");
+        body
+    }
+
+    /// Restores a session with an explicit token and key.
+    async fn restore_for(&self, token: &str, key: &SigningKey) -> (StatusCode, Value) {
+        let time = now_seconds().to_string();
+        let digest = request_digest(
+            RequestDomain::SessionRead,
+            &bind(&[b"GET", b"/api/session", time.as_bytes()]),
+        );
+        let signature: Signature = key.sign(digest.as_bytes());
+        let request = Request::builder()
+            .uri("/api/session")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                "x-looklab-signature",
+                SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
+            )
+            .header("x-looklab-time", &time)
+            .body(Body::empty())
+            .expect("request");
+        let (status, _, body) = send(&self.app, request).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    /// The same feed for another session token and key.
+    async fn feed_for(&self, token: &str, key: &SigningKey) -> (StatusCode, Value) {
+        let time = now_seconds().to_string();
+        let digest = request_digest(
+            RequestDomain::ContributionFeed,
+            &bind(&[b"GET", b"/api/session/status", time.as_bytes()]),
+        );
+        let signature: Signature = key.sign(digest.as_bytes());
+        let request = Request::builder()
+            .uri("/api/session/status")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(
+                "x-looklab-signature",
+                SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
+            )
+            .header("x-looklab-time", &time)
+            .body(Body::empty())
+            .expect("request");
+        let (status, _, body) = send(&self.app, request).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
     async fn nonce(&self) -> Nonce {
@@ -253,26 +451,7 @@ impl TestServer {
     }
 
     async fn persist_credential(&self) -> String {
-        let (passkey, display_handle) = self
-            .state
-            .pending_credential(&self.credential_id)
-            .expect("pending credential");
-        let id = looklab_server::CredentialId::new();
-        let passkey = serde_json::to_string(&passkey).expect("passkey json");
-        sqlx::query(
-            "INSERT INTO credentials
-             (id, credential_id, webauthn_credential, display_handle, tier, roles, reputation,
-              created_at, status)
-             VALUES (?, ?, ?, ?, 'new', '[]', 0.5, 0, 'active')",
-        )
-        .bind(id.as_str())
-        .bind(&self.credential_id)
-        .bind(passkey)
-        .bind(display_handle)
-        .execute(&self.db)
-        .await
-        .expect("credential");
-        id.as_str().to_owned()
+        self.credential_uuid().await
     }
 
     async fn add_credential(&self) -> String {
@@ -303,13 +482,10 @@ impl TestServer {
         let nonce = self.nonce().await;
         let digest = action_digest(domain, payload);
         let challenge = Challenge::new(&nonce, &digest);
-        let assertion = self.assertion(&challenge).await;
+        let signature = self.session_signature(&challenge);
         json!({
             "nonce": b64(nonce.as_bytes()),
-            "credential_id": b64(&assertion.credential_id),
-            "authenticator_data": b64(&assertion.authenticator_data),
-            "client_data_json": b64(&assertion.client_data_json),
-            "signature": b64(&assertion.signature),
+            "session_signature": signature.to_base64url(),
         })
     }
 
@@ -332,11 +508,27 @@ impl TestServer {
         for (key, value) in signed.as_object().expect("signed object") {
             body[key.as_str()] = value.clone();
         }
-        post_json(&self.app, path, &body).await
+        post_json_with_token(&self.app, path, &self.token, &body).await
+    }
+
+    /// Posts a JSON action signed over `bind(parts)` with the current session.
+    async fn post_bound(
+        &mut self,
+        path: &str,
+        domain: RequestDomain,
+        parts: &[&[u8]],
+        mut body: Value,
+    ) -> (StatusCode, Value) {
+        let nonce = self.nonce().await;
+        let digest = request_digest(domain, &bind(parts));
+        let signature = self.session_signature(&Challenge::new(&nonce, &digest));
+        body["nonce"] = json!(b64(nonce.as_bytes()));
+        body["session_signature"] = json!(signature.to_base64url());
+        post_json_with_token(&self.app, path, &self.token, &body).await
     }
 
     async fn upload_bytes(&self, bytes: Vec<u8>) -> (StatusCode, Value) {
-        upload_request(&self.app, bytes).await
+        self.upload_with(bytes, Some(&self.token)).await
     }
 
     async fn upload_valid(&mut self, serial: Option<&RawSerial>) -> (StatusCode, Value) {
@@ -353,7 +545,7 @@ impl TestServer {
         let nonce = self.nonce().await;
         let pow_challenge = Challenge::new(&nonce, &manifest_hash(manifest));
         let challenge = send_challenge(&nonce, manifest);
-        let assertion = self.assertion(&challenge).await;
+        let signature = self.session_signature(&challenge);
         let pow = solve(
             &pow_challenge,
             u32::try_from(manifest.images.len()).expect("image count"),
@@ -361,8 +553,23 @@ impl TestServer {
             0,
         )
         .expect("proof-of-work");
-        let bytes = envelope(nonce, manifest, blobs, serial, &assertion, &pow);
+        let bytes = envelope(nonce, manifest, blobs, serial, &signature, &pow);
         self.upload_bytes(bytes).await
+    }
+
+    async fn upload_with(&self, bytes: Vec<u8>, token: Option<&str>) -> (StatusCode, Value) {
+        let length = bytes.len();
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/upload")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, length);
+        if let Some(token) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = builder.body(Body::from(bytes)).expect("request");
+        let (status, _, body) = send(&self.app, request).await;
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
     async fn get(&self, path: &str) -> (StatusCode, HeaderMap, Bytes) {
@@ -407,6 +614,8 @@ async fn nonce_advertises_the_configured_parent_rp_id() {
         registration_ttl: Duration::from_secs(300),
         body_timeout: Duration::from_secs(30),
         blob_retention_days: 30,
+        session_idle: 30 * 86_400,
+        session_absolute: 365 * 86_400,
         cors_origins: Vec::new(),
         site: Default::default(),
         pow: PowConfig {
@@ -437,7 +646,7 @@ async fn nonce_advertises_the_configured_parent_rp_id() {
 }
 
 async fn tcp_nonce(addr: SocketAddr) -> (u16, Vec<u8>) {
-    tcp_request(addr, "POST", "/api/nonce", None, &[]).await
+    tcp_request(addr, "POST", "/api/nonce", None, &[], &[]).await
 }
 
 async fn tcp_request(
@@ -445,6 +654,7 @@ async fn tcp_request(
     method: &str,
     path: &str,
     content_type: Option<&str>,
+    headers: &[(&str, &str)],
     body: &[u8],
 ) -> (u16, Vec<u8>) {
     let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
@@ -455,6 +665,9 @@ async fn tcp_request(
     );
     if let Some(content_type) = content_type {
         request.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
     }
     request.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = request.into_bytes();
@@ -498,19 +711,6 @@ async fn send(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, B
     (status, headers, body)
 }
 
-async fn upload_request(app: &Router, bytes: Vec<u8>) -> (StatusCode, Value) {
-    let length = bytes.len();
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/upload")
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, length)
-        .body(Body::from(bytes))
-        .expect("request");
-    let (status, _, body) = send(app, request).await;
-    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
-}
-
 async fn post_json(app: &Router, path: &str, value: &Value) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("POST")
@@ -523,29 +723,47 @@ async fn post_json(app: &Router, path: &str, value: &Value) -> (StatusCode, Valu
 }
 
 async fn post_confirmation(
-    app: &Router,
+    server: &TestServer,
     request: &ManualConfirmationRequest,
 ) -> (StatusCode, Value) {
-    post_canonical(app, "/api/manual-confirmations", request.canonical_bytes()).await
+    post_canonical(
+        server,
+        "/api/manual-confirmations",
+        request.canonical_bytes(),
+    )
+    .await
 }
 
-async fn post_withdrawal(app: &Router, request: &ManualWithdrawalRequest) -> (StatusCode, Value) {
+async fn post_withdrawal(
+    server: &TestServer,
+    request: &ManualWithdrawalRequest,
+) -> (StatusCode, Value) {
     post_canonical(
-        app,
+        server,
         "/api/manual-confirmations/withdraw",
         request.canonical_bytes(),
     )
     .await
 }
 
-async fn post_canonical(app: &Router, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
+async fn post_canonical(server: &TestServer, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
+    post_canonical_for(server, &server.token, path, body).await
+}
+
+async fn post_canonical_for(
+    server: &TestServer,
+    token: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("POST")
         .uri(path)
         .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::from(body))
         .expect("request");
-    let (status, _, body) = send(app, request).await;
+    let (status, _, body) = send(&server.app, request).await;
     (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
@@ -632,7 +850,7 @@ fn metadata() -> ManifestMetadata {
         software: Some("X-T5 Ver.2.10".to_owned()),
         render_tag: None,
         render_tag_malformed: false,
-        look: None,
+        look: Some(looklab_upload::LookSettings::default()),
     }
 }
 
@@ -962,7 +1180,7 @@ fn envelope(
     manifest: &BatchManifest,
     blobs: &[Vec<u8>],
     serial: Option<&RawSerial>,
-    assertion: &WebAuthnAssertion,
+    session_signature: &SessionSignature,
     pow: &PowSolutions,
 ) -> Vec<u8> {
     let send = SendManifest::canonical(vec![manifest_hash(manifest)]).expect("send manifest");
@@ -970,7 +1188,7 @@ fn envelope(
         nonce,
         send_manifest: &send,
         manifest,
-        assertion,
+        session_signature,
         pow,
         serial,
         blobs,
@@ -982,7 +1200,7 @@ fn send_envelope(
     send: &SendManifest,
     manifest: &BatchManifest,
     blobs: &[Vec<u8>],
-    assertion: &WebAuthnAssertion,
+    session_signature: &SessionSignature,
 ) -> Vec<u8> {
     let pow = solve(
         &Challenge::new(&nonce, &manifest_hash(manifest)),
@@ -995,72 +1213,21 @@ fn send_envelope(
         nonce,
         send_manifest: send,
         manifest,
-        assertion,
+        session_signature,
         pow: &pow,
         serial: None,
         blobs,
     })
 }
 
-fn assertion_from(
-    soft: &mut SoftPasskey,
-    credential_id: &[u8],
-    challenge: &Challenge,
-) -> WebAuthnAssertion {
-    let options = request_options(challenge.as_bytes(), credential_id, true).public_key;
-    let client_data_json = format!(
-        r#"{{"type":"webauthn.get","challenge":"{}","origin":"{ORIGIN}"}}"#,
-        URL_SAFE_NO_PAD.encode(challenge.as_bytes())
-    );
-    let hash = Sha256::digest(client_data_json.as_bytes()).to_vec();
-    let credential = soft
-        .perform_auth(hash, options, 60_000)
-        .expect("software authenticator");
-    WebAuthnAssertion {
-        credential_id: credential.raw_id,
-        authenticator_data: credential.response.authenticator_data,
-        client_data_json: client_data_json.into_bytes(),
-        signature: credential.response.signature,
-    }
-}
-
 fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-#[derive(Clone, Copy)]
-enum RequestDomain {
-    Session,
-    SessionRevoke,
-    Withdraw,
-}
-
-impl RequestDomain {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Session => "session",
-            Self::SessionRevoke => "session-revoke",
-            Self::Withdraw => "withdraw",
-        }
-    }
-}
-
-fn request_digest(domain: RequestDomain, payload: &str) -> ManifestHash {
-    let mut hasher = Sha256::new();
-    hasher.update(b"looklab-request-v1:");
-    hasher.update(domain.as_str().as_bytes());
-    hasher.update(b":");
-    hasher.update(payload.as_bytes());
-    ManifestHash::from_bytes(hasher.finalize().into())
-}
-
-fn bind_fields(parts: &[&[u8]]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for part in parts {
-        out.extend_from_slice(&(part.len() as u64).to_be_bytes());
-        out.extend_from_slice(part);
-    }
-    out
+/// A distinct, valid P-256 signing key for a test.
+fn session_key(seed: u8) -> SigningKey {
+    let byte = (seed % 200) + 1;
+    SigningKey::from_slice(&[byte; 32]).expect("valid P-256 scalar")
 }
 
 fn action_digest(domain: &str, payload: &[u8]) -> ManifestHash {
@@ -1089,12 +1256,10 @@ async fn happy_path_and_status_feed() {
     let mut server = TestServer::start().await;
     let (status, body) = server.upload_valid(None).await;
     assert_eq!(status, StatusCode::CREATED, "upload: {body}");
-    let token = body["status_token"].as_str().expect("status token");
+    assert!(body.get("status_token").is_none(), "upload: {body}");
     let contribution_id = body["contribution_id"].as_str().expect("contribution id");
 
-    let (status, _, body) = server.get(&format!("/status/{token}")).await;
-    assert_eq!(status, StatusCode::OK);
-    let feed: Value = serde_json::from_slice(&body).expect("status json");
+    let feed = server.feed().await;
     assert_eq!(feed["activities"].as_array().expect("activities").len(), 1);
     assert_eq!(feed["activities"][0]["source"], "send");
     let contribution = &feed["activities"][0]["contributions"][0];
@@ -1103,18 +1268,6 @@ async fn happy_path_and_status_feed() {
     assert!(contribution["deferred_until"].is_null());
     assert_eq!(contribution["images"].as_array().expect("images").len(), 2);
     assert_eq!(contribution["images"][0]["status"], "pending");
-
-    let (status, headers, body) = server.get(&format!("/status/{token}.rss")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(
-        headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("application/rss+xml"))
-    );
-    let rss = String::from_utf8(body.to_vec()).expect("rss text");
-    assert!(rss.contains("<title>Contribution from "), "rss: {rss}");
-    assert!(rss.contains("2 photos"), "rss: {rss}");
 
     let credentials: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
         .fetch_one(&server.db)
@@ -1142,74 +1295,1042 @@ async fn happy_path_and_status_feed() {
     assert!(credential.counter > 0, "assertion counter was not stored");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn invalid_signature_is_rejected() {
+async fn first_body_upload(
+    server: &mut TestServer,
+    body: &BodyId,
+    model: &str,
+) -> (BatchManifest, Vec<Vec<u8>>, Value) {
+    assert!(server.state.bodies.read().await.get(body).is_none());
+    let request = Request::builder()
+        .uri(format!("/api/body-draft/{body}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, schema) = send(&server.app, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&schema)
+    );
+    let schema: String = serde_json::from_slice(&schema).unwrap();
+    assert_eq!(
+        looklab_schema::validate_control_schema(&schema)
+            .unwrap()
+            .body,
+        *body
+    );
+    assert!(server.state.bodies.read().await.get(body).is_none());
+
+    let (mut manifest, blobs) = manifest(valid_settings());
+    manifest.body = body.clone();
+    manifest.firmware_version = FirmwareVersionString::new("1.31").unwrap();
+    for image in &mut manifest.images {
+        image.meta.model = Some(model.to_owned());
+        image.meta.firmware = Some("1.31".to_owned());
+        image.meta.software = Some(format!("{model} Ver.1.31"));
+        image.meta.look = Some(looklab_upload::LookSettings {
+            film_mode: Some(looklab_upload::Tagged {
+                raw: 0x600,
+                value: Some(looklab_upload::FilmMode::ClassicChrome),
+            }),
+            ..Default::default()
+        });
+    }
+    let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    (manifest, blobs, receipt)
+}
+
+#[tokio::test]
+async fn first_upload_registers_a_camera_and_marks_its_receipt() {
     let mut server = TestServer::start().await;
+    let body = BodyId::new("fujifilm/x100vi").unwrap();
+    let (manifest, blobs, receipt) = first_body_upload(&mut server, &body, "X100VI").await;
+    assert!(server.state.bodies.read().await.get(&body).is_some());
+    let registration_version: i64 = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.snapshot_version')
+         FROM audit_log WHERE type = 'body_auto_registered' AND json_extract(payload, '$.body') = ?",
+    )
+    .bind(body.as_str())
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    let (status, signed_version, schema_version): (String, i64, i64) =
+        sqlx::query_as(
+            "SELECT status, community_snapshot_version, schema_snapshot_version FROM contributions WHERE id = ?",
+        )
+            .bind(receipt["contribution_id"].as_str().unwrap())
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(signed_version, 0);
+    assert_eq!(schema_version, registration_version);
+    let feed = server.feed().await;
+    let contribution = &feed["activities"][0]["contributions"][0];
+    assert_eq!(contribution["id"], receipt["contribution_id"]);
+    assert_eq!(contribution["new_camera"], true);
+    assert!(contribution["waiting"].is_null());
+    assert_eq!(contribution["uses"], json!([]));
+    let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let feed = server.feed().await;
+    let receipts = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|activity| &activity["contributions"][0]);
+    assert_eq!(
+        receipts
+            .filter(|contribution| contribution["new_camera"] == true)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn first_upload_waits_for_a_named_missing_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let manual = include_str!("../../../data/manuals/fujifilm-x100vi.yaml")
+        .replace("id: fujifilm/x100vi", "id: fujifilm/no-prior")
+        .replace("model: X100VI", "model: No Prior");
+    let manuals = dir.path().join("manuals.yaml");
+    std::fs::write(&manuals, manual).unwrap();
+    let mut server =
+        TestServer::start_with_manuals(dir, data.join("bodies"), manuals, |_| {}).await;
+    let body = BodyId::new("fujifilm/no-prior").unwrap();
+    first_body_upload(&mut server, &body, "No Prior").await;
+    assert!(server.state.bodies.read().await.get(&body).is_some());
+    let feed = server.feed().await;
+    let contribution = &feed["activities"][0]["contributions"][0];
+    assert_eq!(contribution["status"], "pending");
+    assert_eq!(contribution["waiting"]["reason"], "input_transform");
+    assert!(
+        contribution["waiting"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("pinned rawler camera database")
+    );
+    assert_eq!(contribution["uses"], json!([]));
+}
+
+#[tokio::test]
+async fn first_upload_remains_received_but_unused_after_registration_rejection() {
+    let mut server = TestServer::start().await;
+    let body = BodyId::new("fujifilm/x100vi").unwrap();
+    let (manifest, blobs, _) = first_body_upload(&mut server, &body, "X100VI").await;
+    let proposal: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.proposal') FROM audit_log WHERE type = 'body_auto_registered'",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    let moderator = server.moderator_token().await;
+    let (status, decision) = server
+        .decide_with(&moderator, &proposal, "reject", "incorrect camera mapping")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert!(server.state.bodies.read().await.get(&body).is_none());
+    let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let feed = server.feed().await;
+    assert_eq!(feed["activities"].as_array().unwrap().len(), 2);
+    for activity in feed["activities"].as_array().unwrap() {
+        let contribution = &activity["contributions"][0];
+        assert_eq!(activity["source"], "send");
+        assert_eq!(contribution["body_rejected"], true);
+        assert_eq!(contribution["status"], "quarantined");
+        assert_eq!(contribution["uses"], json!([]));
+        assert!(contribution["waiting"].is_null());
+        for image in contribution["images"].as_array().unwrap() {
+            assert_eq!(image["status"], "quarantined");
+            assert_eq!(image["uses"], json!([]));
+        }
+    }
+}
+
+fn unmapped_manifest(model: &str) -> (BatchManifest, Vec<Vec<u8>>) {
+    let (mut manifest, blobs) = manifest(ControlSettings::new(Vec::new()).unwrap());
+    manifest.body = looklab_schema::body_id_from_name("Fujifilm", model).unwrap();
+    manifest.sim_key = SimKey::new(looklab_upload::SimSelection::UNRESOLVED_WIRE).unwrap();
+    manifest.firmware_version = FirmwareVersionString::new("1.31").unwrap();
+    for image in &mut manifest.images {
+        image.meta.make = Some("Fujifilm".to_owned());
+        image.meta.model = Some(model.to_owned());
+        image.meta.firmware = Some("1.31".to_owned());
+        image.meta.software = Some(format!("{model} Ver.1.31"));
+        image.meta.look = Some(looklab_upload::LookSettings {
+            film_mode: Some(looklab_upload::Tagged {
+                raw: 0x600,
+                value: Some(looklab_upload::FilmMode::ClassicChrome),
+            }),
+            ..Default::default()
+        });
+    }
+    (manifest, blobs)
+}
+
+#[tokio::test]
+async fn a_gap_mapping_resolves_waiting_uploads_and_rejecting_it_repairs_them() {
+    let mut server = TestServer::start().await;
+    let (mut manifest, blobs) = unmapped_manifest("Mapping Fixture");
+    manifest.images[1].meta.software =
+        Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    let serial = RawSerial::new(SERIAL.as_bytes()).unwrap();
+    let (status, receipt) = server
+        .upload_manifest(&manifest, &blobs, Some(&serial))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let id = receipt["contribution_id"].as_str().unwrap();
+    let feed = server.feed().await;
+    let waiting = &feed["activities"][0]["contributions"][0];
+    assert_eq!(waiting["status"], "pending");
+    assert_eq!(waiting["waiting"]["reason"], "settings_mapping");
+    assert_eq!(waiting["uses"], json!([]));
+    for image in waiting["images"].as_array().unwrap() {
+        assert_eq!(image["status"], "pending");
+        assert_eq!(image["uses"], json!([]));
+        assert!(image["reason"].is_null());
+    }
+    let (score_jobs, scopes, linked): (i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM jobs WHERE kind = 'consistency_score'),
+                (SELECT COUNT(*) FROM model_photo_fit_scopes),
+                serial_hmac IS NOT NULL FROM contributions WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!((score_jobs, scopes, linked), (0, 0, false));
+    let requests = |value: &Value| value["settings_mapping_requests"].as_array().unwrap().len();
+    let request = || {
+        Request::builder()
+            .uri("/bounties.json?body=fujifilm%2Fmapping-fixture")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, payload) = send(&server.app, request()).await;
+    let wanted: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(status, StatusCode::OK, "{wanted}");
+    assert_eq!(requests(&wanted), 1);
+    assert_eq!(
+        wanted["settings_mapping_requests"][0]["model"],
+        "Mapping Fixture"
+    );
+
+    manifest.images[0]
+        .meta
+        .look
+        .as_mut()
+        .unwrap()
+        .film_mode
+        .as_mut()
+        .unwrap()
+        .raw = 0xffff;
+    manifest.images[1].meta.software = None;
+    manifest.images[1].meta.look = None;
+    let (status, rejected) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{rejected}");
+    let mapping = "\
+body: fujifilm/mapping-fixture
+epoch: 1
+sim_key: classic-chrome
+look: classic-chrome
+firmware_from: \"1.00\"
+makernote: { tag: FilmMode, value: 1536 }
+";
+    let (status, proposed) = server.submit_proposal("mapping", mapping, &[], true).await;
+    assert_eq!(status, StatusCode::CREATED, "{proposed}");
+    let proposal = proposed["view"]["id"].as_str().unwrap();
+    assert_eq!(proposed["view"]["experimental"], true);
+    assert_eq!(proposed["view"]["status"], "pending");
+    let (status, _, label) = server
+        .get("/api/body-proposals/fujifilm/mapping-fixture")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&label).unwrap(),
+        json!([proposal])
+    );
+    let (actor, decision): (String, String) = sqlx::query_as(
+        "SELECT json_extract(payload, '$.actor'), json_extract(payload, '$.decision')
+         FROM audit_log WHERE type = 'moderation_decision' AND json_extract(payload, '$.proposal') = ?",
+    )
+    .bind(proposal)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(actor, server.credential_uuid().await);
+    assert_eq!(decision, "approve");
+    let feed = server.feed().await;
+    let contributions = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|activity| activity["contributions"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    let accepted = contributions
+        .iter()
+        .find(|contribution| contribution["id"] == id)
+        .unwrap();
+    assert_eq!(accepted["status"], "pending");
+    assert_eq!(accepted["sim_key"], "classic-chrome");
+    assert!(accepted["deferred_until"].is_null());
+    let images = accepted["images"].as_array().unwrap();
+    assert!(images.iter().any(|image| image["status"] == "pending"));
+    assert!(images.iter().any(|image| {
+        image["status"] == "quarantined"
+            && image["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Adobe Lightroom")
+    }));
+    let quarantined = contributions
+        .iter()
+        .find(|contribution| contribution["id"] == rejected["contribution_id"])
+        .unwrap();
+    assert_eq!(quarantined["status"], "quarantined");
+    assert!(quarantined["waiting"].is_null());
+    let reasons = quarantined["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|image| image["reason"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("Invalid camera settings"))
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("no camera settings"))
+    );
+    let (status, _, payload) = send(&server.app, request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(requests(&serde_json::from_slice(&payload).unwrap()), 0);
+
+    sqlx::query("DELETE FROM jobs WHERE kind = 'nightly_refit'")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let moderator = server.moderator_token().await;
+    let (status, decision) = server
+        .decide_with(
+            &moderator,
+            proposal,
+            "reject",
+            "The maker-note mapping is incorrect",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    let (status, _, body) = server.get(&format!("/api/proposals/{proposal}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let reviewed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reviewed["status"], "rejected");
+    assert_eq!(reviewed["experimental"], false);
+    let (status, _, label) = server
+        .get("/api/body-proposals/fujifilm/mapping-fixture")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&label).unwrap(), json!([]));
+    let feed = server.feed().await;
+    let restored = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|activity| activity["contributions"].as_array().unwrap())
+        .find(|contribution| contribution["id"] == id)
+        .unwrap();
+    assert_eq!(restored["waiting"]["reason"], "settings_mapping");
+    assert!(restored["sim_key"].is_null());
+    let refit: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'nightly_refit' AND status = 'queued')",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert!(refit);
+
+    let (status, reapplied) = server.submit_proposal("mapping", mapping, &[], true).await;
+    assert_eq!(status, StatusCode::CREATED, "{reapplied}");
+    assert_eq!(reapplied["view"]["experimental"], true);
+    let feed = server.feed().await;
+    let resolved_again = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|activity| activity["contributions"].as_array().unwrap())
+        .find(|contribution| contribution["id"] == id)
+        .unwrap();
+    assert_eq!(resolved_again["sim_key"], "classic-chrome");
+
+    let proposal = reapplied["view"]["id"].as_str().unwrap();
+    let corrected = mapping
+        .replace("sim_key: classic-chrome", "sim_key: chrome-corrected")
+        .replace("1.00", "1.15");
+    let reason = "Correct the simulation key and earliest firmware";
+    let (status, decision) = server.post_bound(
+        "/api/mod/decision",
+        RequestDomain::ModDecision,
+        &[proposal.as_bytes(), b"approve", reason.as_bytes(), corrected.as_bytes()],
+        json!({"proposal_id": proposal, "decision": "approve", "reason": reason, "correction": corrected}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    let feed = server.feed().await;
+    let corrected_receipt = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|activity| activity["contributions"].as_array().unwrap())
+        .find(|contribution| contribution["id"] == id)
+        .unwrap();
+    assert_eq!(corrected_receipt["sim_key"], "chrome-corrected");
+    let (_, _, body) = server.get(&format!("/api/proposals/{proposal}")).await;
+    let reviewed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reviewed["status"], "approved");
+    assert_eq!(reviewed["experimental"], false);
+}
+
+fn experimental_mapping(body: &str, look: &str) -> String {
+    format!(
+        "body: {body}\nepoch: 1\nsim_key: classic-chrome\nlook: {look}\nfirmware_from: '1.00'\nmakernote: {{ tag: FilmMode, value: 1536 }}\n"
+    )
+}
+
+#[tokio::test]
+async fn ineligible_mappings_wait_for_moderation() {
+    let mut server = TestServer::start().await;
+    for model in [
+        "Lane Fixture",
+        "Current Lane Fixture",
+        "Seed Fixture",
+        "Label Fixture",
+        "Correction Fixture",
+        "Race Fixture",
+    ] {
+        let (manifest, blobs) = unmapped_manifest(model);
+        let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+        assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    }
+    sqlx::query(
+        "INSERT INTO model_calibration_pending (body, lane, generation)
+         VALUES ('fujifilm/lane-fixture', 'experimental', 1)",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let mut tx = server.db.begin().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO model_body_states
+             (body, version, stage, input_transform_sha256, body_params_sha256, gauge_sha256, created_at)
+         VALUES ('fujifilm/current-lane-fixture', 1, 'published', 'input', 'body', 'gauge', 1);
+         INSERT INTO model_calibration_body_states (calibration_id, body, input_transform_version, body_state_version)
+         VALUES (printf('%064x', 1), 'fujifilm/current-lane-fixture', 1, 1);
+         INSERT INTO model_calibration_versions
+             (id, lane, component_digest, input_digest, payload_sha256, fitter, evaluator, model,
+              effective_options, stationarity_nats, evidence_membership, created_at)
+         VALUES (printf('%064x', 1), 'experimental', 'component', 'input', 'payload',
+                 'fit', 'eval', 'model', '{}', 0, '[]', 1);
+         INSERT INTO model_calibration_current (body, lane, calibration_id)
+         VALUES ('fujifilm/current-lane-fixture', 'experimental', printf('%064x', 1));",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO model_cohort_revisions (family, revision, role, digest, basis, recorded_at)
+         VALUES ('seed-look', 1, 'seed', 'seed', 'seed_evidence', 1);
+         INSERT INTO model_family_cohort (family, cohort_revision, member_key, body)
+         VALUES ('seed-look', 1, 'first-member', 'fujifilm/seed-fixture');",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let installed = experimental_mapping("fujifilm/correction-fixture", "classic-chrome");
+    let (status, body) = server
+        .submit_proposal("mapping", &installed, &[], true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["view"]["experimental"], true);
+    sqlx::raw_sql(
+        "CREATE TRIGGER admit_during_mapping_publication AFTER INSERT ON experimental_proposals
+         WHEN NEW.body = 'fujifilm/race-fixture'
+         BEGIN
+           INSERT INTO model_cohort_revisions (family, revision, role, digest, basis, recorded_at)
+           VALUES ('race-look', 1, 'admitted', 'race', 'cross_body_admission', 1);
+           INSERT INTO model_family_cohort (family, cohort_revision, member_key, body)
+           VALUES ('race-look', 1, 'new-member', NEW.body);
+         END;",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let version = server.state.bodies.read().await.current_version();
+    for (name, look) in [
+        ("lane-fixture", "classic-chrome"),
+        ("current-lane-fixture", "classic-chrome"),
+        ("seed-fixture", "classic-chrome"),
+        ("label-fixture", "'https://example.org'"),
+        ("correction-fixture", "replacement-look"),
+        ("race-fixture", "classic-chrome"),
+    ] {
+        let mapping = experimental_mapping(&format!("fujifilm/{name}"), look);
+        let (status, body) = server.submit_proposal("mapping", &mapping, &[], true).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
+        assert_eq!(body["view"]["status"], "pending", "{name}");
+        assert_eq!(body["view"]["experimental"], false, "{name}");
+    }
+    assert_eq!(server.state.bodies.read().await.current_version(), version);
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM model_family_cohort WHERE body = 'fujifilm/race-fixture')",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert!(admitted);
+}
+
+#[tokio::test]
+async fn public_submissions_cannot_impersonate_worker_or_moderator_proposals() {
+    let mut server = TestServer::start().await;
+    let gate = "look: classic-chrome\nversion: 1\njustification: Check the release gate.\n";
+    for (kind, payload) in [
+        (
+            "epoch_split",
+            "body: fujifilm/x-t5\nfrom_epoch: 1\nnew_epoch: 2\nsplit_at: '2.00'\n",
+        ),
+        (
+            "look_split",
+            "look: classic-chrome\nnew_look: other-look\nname: Other Look\n",
+        ),
+        ("gate_override", gate),
+    ] {
+        let (status, body) = server.submit_proposal(kind, payload, &[], true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{kind}: {body}");
+    }
+    server.moderator_token().await;
+    let (status, body) = server
+        .submit_proposal("gate_override", gate, &[], true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["view"]["status"], "pending");
+    assert_eq!(body["view"]["experimental"], false);
+}
+
+#[tokio::test]
+async fn unmapped_upload_can_be_renewed_or_withdrawn_while_waiting() {
+    let mut server = TestServer::start().await;
+    let (manifest, blobs) = unmapped_manifest("Retention Fixture");
+    let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let id = receipt["contribution_id"].as_str().unwrap();
+    sqlx::query("UPDATE contributions SET deferred_until = unixepoch() + 60 WHERE id = ?")
+        .bind(id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE deferred_expiries SET due_at = unixepoch() + 60 WHERE contribution_id = ?")
+        .bind(id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let body = json!({ "contribution_ids": [id] });
+    let (status, deadline) = server
+        .post_signed(
+            "/api/contributions/renew",
+            "renew-settings-retention",
+            id.as_bytes(),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deadline}");
+    let feed = server.feed().await;
+    assert_eq!(
+        feed["activities"][0]["contributions"][0]["deferred_until"],
+        deadline
+    );
+    let (status, withdrawn) = server
+        .post_signed("/api/withdraw", "withdraw", id.as_bytes(), body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{withdrawn}");
+    let feed = server.feed().await;
+    let withdrawn = &feed["activities"][0]["contributions"][0];
+    assert_eq!(withdrawn["status"], "withdrawn");
+    assert!(withdrawn["waiting"].is_null());
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM contribution_images WHERE contribution_id = ? AND json_type(meta, '$.look') IS NOT NULL",
+    ).bind(id).fetch_one(&server.db).await.unwrap();
+    assert_eq!(retained, 0);
+}
+
+#[tokio::test]
+async fn unmapped_upload_refuses_a_make_without_a_makernote_reader() {
+    let mut server = TestServer::start().await;
+    let (mut manifest, blobs) = unmapped_manifest("Unknown Make");
+    manifest.body = BodyId::new("unknown/unknown-make").unwrap();
+    for image in &mut manifest.images {
+        image.meta.make = Some("Unknown".to_owned());
+    }
+    let (status, response) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(response["error"], "BODY_UNKNOWN");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_without_a_session_is_rejected() {
+    let server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());
     let nonce = server.nonce().await;
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
     let challenge = send_challenge(&nonce, &manifest);
-    let mut assertion = server.assertion(&challenge).await;
-    assertion.signature[0] ^= 0xff;
+    let signature = server.session_signature(&challenge);
     let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
-    let bytes = envelope(nonce, &manifest, &blobs, None, &assertion, &pow);
-    let (status, body) = server.upload_bytes(bytes).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
+
+    let (status, body) = server.upload_with(bytes.clone(), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let unknown = looklab_server::StatusToken::generate().expect("token");
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(unknown.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let credential = server.credential_uuid().await;
+    let expired = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&credential, &expired, &session_key(3), 1, None)
+        .await;
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(expired.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SESSION_EXPIRED");
+
+    let revoked = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&credential, &revoked, &session_key(4), i64::MAX, Some(1))
+        .await;
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(revoked.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let other_credential = server.add_credential().await;
+    let other_token = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(
+            &other_credential,
+            &other_token,
+            &session_key(5),
+            i64::MAX,
+            None,
+        )
+        .await;
+    let (status, body) = server.upload_with(bytes, Some(other_token.as_str())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "SIGNATURE_INVALID");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn status_token_is_issued_only_once() {
+async fn editor_exports_are_quarantined_at_intake_and_the_reason_reaches_the_feed() {
     let mut server = TestServer::start().await;
-    let (status, body) = server.upload_valid(None).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let token = body["status_token"].as_str().expect("token").to_owned();
+    let (mut manifest, blobs) = manifest(valid_settings());
+    manifest.images[0].meta.software =
+        Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    let (status, body) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "upload: {body}");
+    let contribution = body["contribution_id"].as_str().expect("contribution id");
 
-    let (status, body) = server.upload_valid(None).await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert!(body["status_token"].is_null(), "second token: {body}");
+    let contribution_status: String =
+        sqlx::query_scalar("SELECT status FROM contributions WHERE id = ?")
+            .bind(contribution)
+            .fetch_one(&server.db)
+            .await
+            .expect("contribution status");
+    assert_eq!(contribution_status, "pending");
 
-    let (status, _, body) = server.get(&format!("/status/{token}")).await;
-    assert_eq!(status, StatusCode::OK);
-    let feed: Value = serde_json::from_slice(&body).expect("status json");
-    assert_eq!(feed["activities"].as_array().expect("activities").len(), 2);
+    let rows: Vec<(Vec<u8>, String, Option<String>)> = sqlx::query_as(
+        "SELECT samples_hash, status, status_reason FROM contribution_images
+         WHERE contribution_id = ?",
+    )
+    .bind(contribution)
+    .fetch_all(&server.db)
+    .await
+    .expect("images");
+    let editor_reason = "Exported from Adobe Lightroom. Edited exports measure your edit, not the camera's look. Use the original from the memory card.";
+    let editor = rows
+        .iter()
+        .find(|(hash, _, _)| hash.as_slice() == manifest.images[0].blob_sha256.as_slice())
+        .expect("editor image");
+    assert_eq!(editor.1, "quarantined");
+    assert_eq!(editor.2.as_deref(), Some(editor_reason));
+    let camera = rows
+        .iter()
+        .find(|(hash, _, _)| hash.as_slice() == manifest.images[1].blob_sha256.as_slice())
+        .expect("camera image");
+    assert_eq!(camera.1, "pending");
+    assert!(camera.2.is_none());
+
+    let feed = server.feed().await;
+    let images = feed["activities"][0]["contributions"][0]["images"]
+        .as_array()
+        .expect("feed images");
+    assert!(
+        images
+            .iter()
+            .any(|image| { image["status"] == "quarantined" && image["reason"] == editor_reason })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn missing_user_verification_is_rejected() {
+async fn an_all_editor_batch_is_quarantined_without_queueing_work() {
     let mut server = TestServer::start().await;
+    let (mut manifest, blobs) = manifest(valid_settings());
+    for image in &mut manifest.images {
+        image.meta.software = Some("Capture One 22".to_owned());
+    }
+    let (status, body) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "upload: {body}");
+    let contribution = body["contribution_id"].as_str().expect("contribution id");
+
+    let contribution_status: String =
+        sqlx::query_scalar("SELECT status FROM contributions WHERE id = ?")
+            .bind(contribution)
+            .fetch_one(&server.db)
+            .await
+            .expect("contribution status");
+    assert_eq!(contribution_status, "quarantined");
+    let image_statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM contribution_images WHERE contribution_id = ?")
+            .bind(contribution)
+            .fetch_all(&server.db)
+            .await
+            .expect("image statuses");
+    assert_eq!(image_statuses, vec!["quarantined"; 2]);
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE kind = 'consistency_score'")
+            .fetch_one(&server.db)
+            .await
+            .expect("jobs");
+    assert_eq!(jobs, 0);
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_pending_work")
+        .fetch_one(&server.db)
+        .await
+        .expect("pending work");
+    assert_eq!(pending, 0);
+
+    let feed = server.feed().await;
+    let contribution_feed = &feed["activities"][0]["contributions"][0];
+    assert_eq!(contribution_feed["status"], "quarantined");
+    assert!(
+        contribution_feed["images"]
+            .as_array()
+            .expect("images")
+            .iter()
+            .all(|image| image["status"] == "quarantined"
+                && image["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("Exported from Capture One.")))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_quarantines_stored_excluded_images() {
+    let server = TestServer::start().await;
+    let credential = server.add_credential().await;
+    let contribution = looklab_server::ContributionId::new();
+    sqlx::query(
+        "INSERT INTO contributions
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent, body_id,
+          firmware_version, sim_key, settings, normalized_settings, status, created_at)
+         VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5', '2.10',
+                 'classic_chrome', '[]', '[]', 'pending', 0)",
+    )
+    .bind(contribution.as_str())
+    .bind(&credential)
+    .execute(&server.db)
+    .await
+    .expect("contribution");
+
+    let mut resaved = metadata();
+    resaved.make = Some("Fujifilm".to_owned());
+    resaved.software = Some("Digital Camera X-T5 Ver2.10".to_owned());
+    resaved.look = None;
+    let mut other_make = metadata();
+    other_make.make = Some("Hasselblad".to_owned());
+    other_make.software = Some("Hasselblad X2D 100C".to_owned());
+    other_make.look = None;
+    let camera = metadata();
+    let mut editor = metadata();
+    editor.make = Some("Fujifilm".to_owned());
+    editor.software = Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    editor.look = None;
+
+    let images = [
+        ("00000000-0000-4000-8000-000000000001", resaved, "pending"),
+        (
+            "00000000-0000-4000-8000-000000000002",
+            other_make,
+            "pending",
+        ),
+        ("00000000-0000-4000-8000-000000000003", camera, "accepted"),
+        ("00000000-0000-4000-8000-000000000004", editor, "pending"),
+    ];
+    for (index, (id, metadata, status)) in images.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO contribution_images
+             (id, contribution_id, samples_hash, n_samples, meta, status)
+             VALUES (?, ?, ?, 10, ?, ?)",
+        )
+        .bind(*id)
+        .bind(contribution.as_str())
+        .bind([index as u8; 32].as_slice())
+        .bind(serde_json::to_string(metadata).expect("metadata"))
+        .bind(*status)
+        .execute(&server.db)
+        .await
+        .expect("image");
+    }
+
+    looklab_server::quarantine_excluded_images(&server.db)
+        .await
+        .expect("intake repair");
+    looklab_server::quarantine_excluded_images(&server.db)
+        .await
+        .expect("idempotent intake repair");
+
+    let reason = |id: &str| {
+        let db = server.db.clone();
+        let id = id.to_owned();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT status, status_reason FROM contribution_images WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .expect("image status")
+        }
+    };
+    let (status, why) = reason(images[0].0).await;
+    assert_eq!(status, "quarantined");
+    assert_eq!(
+        why.as_deref(),
+        Some("This JPEG has no camera settings. Use the original from the memory card.")
+    );
+    let (status, why) = reason(images[1].0).await;
+    assert_eq!(status, "pending");
+    assert!(why.is_none());
+    let (status, why) = reason(images[2].0).await;
+    assert_eq!(status, "accepted");
+    assert!(why.is_none());
+    let (status, why) = reason(images[3].0).await;
+    assert_eq!(status, "quarantined");
+    assert!(
+        why.as_deref()
+            .is_some_and(|reason| reason.starts_with("Exported from Adobe Lightroom."))
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM contributions WHERE id = ?")
+        .bind(contribution.as_str())
+        .fetch_one(&server.db)
+        .await
+        .expect("contribution status");
+    assert_eq!(status, "pending");
+    let revoked: Vec<(String, String)> =
+        sqlx::query_as("SELECT kind, target FROM model_revoked_dependencies ORDER BY target")
+            .fetch_all(&server.db)
+            .await
+            .expect("revoked evidence");
+    assert_eq!(
+        revoked,
+        vec![
+            ("image".to_owned(), images[0].0.to_owned()),
+            ("image".to_owned(), images[3].0.to_owned()),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_repair_invalidates_claims_that_used_an_excluded_row() {
+    let server = TestServer::start().await;
+    let credential = server.add_credential().await;
+    let contribution = looklab_server::ContributionId::new();
+    sqlx::query(
+        "INSERT INTO contributions
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent, body_id,
+          firmware_version, sim_key, settings, normalized_settings, status, created_at)
+         VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5', '2.10',
+                 'classic_chrome', '[]', '[]', 'accepted', 0)",
+    )
+    .bind(contribution.as_str())
+    .bind(&credential)
+    .execute(&server.db)
+    .await
+    .expect("contribution");
+    let mut editor = metadata();
+    editor.software = Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    editor.look = None;
+    let image = "00000000-0000-4000-8000-000000000010";
+    sqlx::query(
+        "INSERT INTO contribution_images
+         (id, contribution_id, samples_hash, n_samples, meta, status)
+         VALUES (?, ?, ?, 10, ?, 'accepted')",
+    )
+    .bind(image)
+    .bind(contribution.as_str())
+    .bind([10_u8; 32].as_slice())
+    .bind(serde_json::to_string(&editor).expect("metadata"))
+    .execute(&server.db)
+    .await
+    .expect("image");
+    sqlx::query(
+        "INSERT INTO model_dependencies
+         (owner_kind, owner_id, kind, target, required, generation)
+         VALUES ('report', 'report-1', 'contribution', ?, 1, 0)",
+    )
+    .bind(contribution.as_str())
+    .execute(&server.db)
+    .await
+    .expect("dependency");
+
+    looklab_server::quarantine_excluded_images(&server.db)
+        .await
+        .expect("intake repair");
+    let (image_status, contribution_status): (String, String) = sqlx::query_as(
+        "SELECT i.status, c.status FROM contribution_images i
+         JOIN contributions c ON c.id = i.contribution_id WHERE i.id = ?",
+    )
+    .bind(image)
+    .fetch_one(&server.db)
+    .await
+    .expect("statuses");
+    assert_eq!(image_status, "quarantined");
+    assert_eq!(contribution_status, "quarantined");
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_invalidation_events
+         WHERE kind = 'contribution' AND target = ? AND reason = 'exclusion'",
+    )
+    .bind(contribution.as_str())
+    .fetch_one(&server.db)
+    .await
+    .expect("invalidation events");
+    assert_eq!(events, 1);
+
+    looklab_server::quarantine_excluded_images(&server.db)
+        .await
+        .expect("idempotent intake repair");
+    let events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_invalidation_events
+         WHERE kind = 'contribution' AND target = ? AND reason = 'exclusion'",
+    )
+    .bind(contribution.as_str())
+    .fetch_one(&server.db)
+    .await
+    .expect("invalidation events");
+    assert_eq!(events, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_signature_is_rejected() {
+    let server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());
     let nonce = server.nonce().await;
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
     let challenge = send_challenge(&nonce, &manifest);
-    let assertion = server.assertion_with_verification(&challenge, false).await;
+    let signature = server.session_signature(&challenge);
     let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
-    let bytes = envelope(nonce, &manifest, &blobs, None, &assertion, &pow);
-    let (status, body) = server.upload_bytes(bytes).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
+
+    let (status, body) = server.upload_with(bytes.clone(), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let unknown = looklab_server::StatusToken::generate().expect("token");
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(unknown.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let credential = server.credential_uuid().await;
+    let expired = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&credential, &expired, &session_key(3), 1, None)
+        .await;
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(expired.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SESSION_EXPIRED");
+
+    let revoked = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&credential, &revoked, &session_key(4), i64::MAX, Some(1))
+        .await;
+    let (status, body) = server
+        .upload_with(bytes.clone(), Some(revoked.as_str()))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let other_credential = server.add_credential().await;
+    let other_token = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(
+            &other_credential,
+            &other_token,
+            &session_key(5),
+            i64::MAX,
+            None,
+        )
+        .await;
+    let (status, body) = server.upload_with(bytes, Some(other_token.as_str())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "SIGNATURE_INVALID");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn replayed_nonce_is_rejected() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());
     let nonce = server.nonce().await;
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
     let challenge = send_challenge(&nonce, &manifest);
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
-    let bytes = envelope(nonce, &manifest, &blobs, None, &assertion, &pow);
+    let bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
     let (status, _) = server.upload_bytes(bytes.clone()).await;
     assert_eq!(status, StatusCode::CREATED);
+    let credential = server.credential_uuid().await;
+    sqlx::query("UPDATE sessions SET last_used_at = NULL WHERE credential_id = ?")
+        .bind(&credential)
+        .execute(&server.db)
+        .await
+        .expect("clear last use");
     let (status, body) = server.upload_bytes(bytes).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "SEND_REPLAYED");
+    let touched: Option<i64> =
+        sqlx::query_scalar("SELECT last_used_at FROM sessions WHERE credential_id = ?")
+            .bind(&credential)
+            .fetch_one(&server.db)
+            .await
+            .expect("session row");
+    assert_eq!(touched, None, "a replayed send must not touch the session");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_parallel_batch_replay_creates_one_contribution() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (first, first_blobs) = manifest(valid_settings());
     let (mut second, _) = manifest(valid_settings());
     second.sim_key = SimKey::new("provia").expect("sim key");
@@ -1217,8 +2338,8 @@ async fn a_parallel_batch_replay_creates_one_contribution() {
     let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
         .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let body = send_envelope(nonce, &send, &first, &first_blobs, &assertion);
+    let signature = server.session_signature(&challenge);
+    let body = send_envelope(nonce, &send, &first, &first_blobs, &signature);
 
     let (left, right) = tokio::join!(server.upload_bytes(body.clone()), server.upload_bytes(body));
     let statuses = [left.0, right.0];
@@ -1263,7 +2384,7 @@ async fn a_parallel_batch_replay_creates_one_contribution() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_persisted_credential_parallel_duplicate_batch_creates_one_contribution() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     server.persist_credential().await;
     let (first, first_blobs) = manifest(valid_settings());
     let (mut second, _) = manifest(valid_settings());
@@ -1272,8 +2393,8 @@ async fn a_persisted_credential_parallel_duplicate_batch_creates_one_contributio
     let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
         .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let body = send_envelope(nonce, &send, &first, &first_blobs, &assertion);
+    let signature = server.session_signature(&challenge);
+    let body = send_envelope(nonce, &send, &first, &first_blobs, &signature);
 
     let (left, right) = tokio::join!(server.upload_bytes(body.clone()), server.upload_bytes(body));
     let statuses = [left.0, right.0];
@@ -1318,7 +2439,7 @@ async fn a_persisted_credential_parallel_duplicate_batch_creates_one_contributio
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expired_send_rejects_a_continuation() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (first, first_blobs) = manifest(valid_settings());
     let (mut second, second_blobs) = manifest(valid_settings());
     second.sim_key = SimKey::new("provia").expect("sim key");
@@ -1326,8 +2447,8 @@ async fn an_expired_send_rejects_a_continuation() {
     let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
         .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let first_body = send_envelope(nonce, &send, &first, &first_blobs, &assertion);
+    let signature = server.session_signature(&challenge);
+    let first_body = send_envelope(nonce, &send, &first, &first_blobs, &signature);
     assert_eq!(server.upload_bytes(first_body).await.0, StatusCode::CREATED);
     sqlx::query("UPDATE send_manifests SET expires_at = 0 WHERE nonce = ?")
         .bind(hex(nonce.as_bytes()))
@@ -1335,7 +2456,7 @@ async fn an_expired_send_rejects_a_continuation() {
         .await
         .expect("expire send");
 
-    let second_body = send_envelope(nonce, &send, &second, &second_blobs, &assertion);
+    let second_body = send_envelope(nonce, &send, &second, &second_blobs, &signature);
     let (status, body) = server.upload_bytes(second_body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "SEND_EXPIRED");
@@ -1343,7 +2464,7 @@ async fn an_expired_send_rejects_a_continuation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_batches_under_a_fresh_nonce_are_a_new_send() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (first, first_blobs) = manifest(valid_settings());
     let (mut second, second_blobs) = manifest(valid_settings());
     second.sim_key = SimKey::new("provia").expect("sim key");
@@ -1352,7 +2473,7 @@ async fn the_same_batches_under_a_fresh_nonce_are_a_new_send() {
         let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
             .expect("send manifest");
         let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-        let assertion = server.assertion(&challenge).await;
+        let signature = server.session_signature(&challenge);
         assert_eq!(
             server
                 .upload_bytes(send_envelope(
@@ -1360,7 +2481,7 @@ async fn the_same_batches_under_a_fresh_nonce_are_a_new_send() {
                     &send,
                     &first,
                     &first_blobs,
-                    &assertion
+                    &signature
                 ))
                 .await
                 .0,
@@ -1373,7 +2494,7 @@ async fn the_same_batches_under_a_fresh_nonce_are_a_new_send() {
                     &send,
                     &second,
                     &second_blobs,
-                    &assertion
+                    &signature
                 ))
                 .await
                 .0,
@@ -1388,8 +2509,8 @@ async fn the_same_batches_under_a_fresh_nonce_are_a_new_send() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_credential_cannot_continue_a_bound_send() {
-    let mut server = TestServer::start().await;
+async fn a_second_credentials_session_cannot_continue_a_bound_send() {
+    let server = TestServer::start().await;
     let (first, first_blobs) = manifest(valid_settings());
     let (mut second, second_blobs) = manifest(valid_settings());
     second.sim_key = SimKey::new("provia").expect("sim key");
@@ -1397,7 +2518,7 @@ async fn a_second_credential_cannot_continue_a_bound_send() {
     let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
         .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     assert_eq!(
         server
             .upload_bytes(send_envelope(
@@ -1405,24 +2526,26 @@ async fn a_second_credential_cannot_continue_a_bound_send() {
                 &send,
                 &first,
                 &first_blobs,
-                &assertion
+                &signature
             ))
             .await
             .0,
         StatusCode::CREATED
     );
 
-    let mut other = SoftPasskey::new(true);
-    let other_id = register(&server.app, &mut other).await;
-    let other_assertion = assertion_from(&mut other, &other_id, &challenge);
+    let other_key = session_key(6);
+    let other_credential = server.add_credential().await;
+    let other_token = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&other_credential, &other_token, &other_key, i64::MAX, None)
+        .await;
+    let other_signature: Signature = other_key.sign(challenge.as_bytes());
+    let other_signature = SessionSignature::from_bytes(other_signature.to_bytes().into());
     let (status, body) = server
-        .upload_bytes(send_envelope(
-            nonce,
-            &send,
-            &second,
-            &second_blobs,
-            &other_assertion,
-        ))
+        .upload_with(
+            send_envelope(nonce, &send, &second, &second_blobs, &other_signature),
+            Some(other_token.as_str()),
+        )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "SEND_CREDENTIAL_MISMATCH");
@@ -1430,14 +2553,14 @@ async fn a_second_credential_cannot_continue_a_bound_send() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_pow_is_rejected() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());
     let nonce = server.nonce().await;
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
     let challenge = send_challenge(&nonce, &manifest);
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let pow = bad_pow(&pow_challenge, 2);
-    let bytes = envelope(nonce, &manifest, &blobs, None, &assertion, &pow);
+    let bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
     let (status, body) = server.upload_bytes(bytes).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "POW_INVALID");
@@ -1445,14 +2568,14 @@ async fn bad_pow_is_rejected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn non_canonical_envelope_is_rejected() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());
     let nonce = server.nonce().await;
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
     let challenge = send_challenge(&nonce, &manifest);
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
-    let mut bytes = envelope(nonce, &manifest, &blobs, None, &assertion, &pow);
+    let mut bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
     bytes.push(0);
     let (status, body) = server.upload_bytes(bytes).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -1461,14 +2584,14 @@ async fn non_canonical_envelope_is_rejected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_invalid_settings_are_rejected() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (manifest, blobs) = manifest(settings_at(&[("highlight_tone", 0)]));
     let nonce = server.nonce().await;
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
     let challenge = send_challenge(&nonce, &manifest);
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
-    let bytes = envelope(nonce, &manifest, &blobs, None, &assertion, &pow);
+    let bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
     let (status, body) = server.upload_bytes(bytes).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "SCHEMA_INVALID");
@@ -1886,7 +3009,6 @@ async fn a_deferred_monochrome_card_keeps_card_intent_and_stock_metadata() {
     }
     let (status, body) = server.upload_manifest(&manifest, &blobs, None).await;
     assert_eq!(status, StatusCode::CREATED, "upload: {body}");
-    let token = body["status_token"].as_str().expect("token");
 
     let row: (String, String, Option<String>) =
         sqlx::query_as("SELECT intent, render_class, monochrome_authorization FROM contributions")
@@ -1908,19 +3030,11 @@ async fn a_deferred_monochrome_card_keeps_card_intent_and_stock_metadata() {
         assert_eq!(family.as_deref(), Some("acros"));
     }
 
-    let (status, _, body) = server.get(&format!("/status/{token}")).await;
-    assert_eq!(status, StatusCode::OK);
-    let feed: Value = serde_json::from_slice(&body).expect("status json");
+    let feed = server.feed().await;
     let contribution = &feed["activities"][0]["contributions"][0];
     assert_eq!(contribution["render_class"], "monochrome");
     assert!(contribution["deferred_until"].as_i64().is_some());
     assert_eq!(contribution["status"], "pending");
-    let (_, _, rss) = server.get(&format!("/status/{token}.rss")).await;
-    let rss = String::from_utf8(rss.to_vec()).expect("rss");
-    assert!(
-        rss.contains("received, awaiting monochrome analysis"),
-        "{rss}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1960,30 +3074,21 @@ async fn withdrawal_marks_contribution_and_schedules_deletion() {
     let mut server = TestServer::start().await;
     let (status, body) = server.upload_valid(None).await;
     assert_eq!(status, StatusCode::CREATED, "upload: {body}");
-    let token = body["status_token"].as_str().expect("token").to_owned();
     let contribution_id = body["contribution_id"]
         .as_str()
         .expect("contribution")
         .to_owned();
 
-    let nonce = server.nonce().await;
-    let digest = request_digest(RequestDomain::Withdraw, &contribution_id);
-    let challenge = Challenge::new(&nonce, &digest);
-    let assertion = server.assertion(&challenge).await;
-    let payload = json!({
-        "nonce": b64(nonce.as_bytes()),
-        "credential_id": b64(&assertion.credential_id),
-        "authenticator_data": b64(&assertion.authenticator_data),
-        "client_data_json": b64(&assertion.client_data_json),
-        "signature": b64(&assertion.signature),
-        "contribution_ids": [contribution_id],
-    });
-    let (status, body) = post_json(&server.app, "/api/withdraw", &payload).await;
+    let mut payload = server
+        .signed_fields("withdraw", contribution_id.as_bytes())
+        .await;
+    payload["contribution_ids"] = json!([contribution_id]);
+    let (status, body) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &payload).await;
     assert_eq!(status, StatusCode::OK, "withdraw: {body}");
     let delete_after = body["delete_after"].as_i64().expect("delete_after");
 
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     assert_eq!(
         feed["activities"][0]["contributions"][0]["status"],
         "withdrawn"
@@ -2001,6 +3106,80 @@ async fn withdrawal_marks_contribution_and_schedules_deletion() {
         .await
         .expect("withdrawals");
     assert_eq!(withdrawals, 1);
+    let pending: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT s.kind, s.family, p.generation FROM model_pending_work p
+         JOIN model_subjects s ON s.key = p.subject_key",
+    )
+    .fetch_all(&server.db)
+    .await
+    .expect("pending family update");
+    assert_eq!(
+        pending,
+        vec![("shared_family".to_owned(), "classic-chrome".to_owned(), 2)]
+    );
+    let calibration: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_calibration_pending")
+        .fetch_one(&server.db)
+        .await
+        .expect("calibration work");
+    assert_eq!(calibration, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_evidence_exclusion_requires_moderation_and_is_reversible() {
+    let mut server = TestServer::start().await;
+    let credential = server.credential_uuid().await;
+    let endpoint = "/api/mod/credential/evidence";
+    let review = format!("{endpoint}/{credential}");
+    let reason = "investigate measurements";
+    let request = |action| json!({"credential": &credential, "action": action, "reason": reason});
+
+    let (status, _) = server
+        .signed_get(&review, RequestDomain::ModCredentialReview)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = server
+        .post_bound(
+            endpoint,
+            RequestDomain::ModCredentialEvidence,
+            &[credential.as_bytes(), b"exclude", reason.as_bytes()],
+            request("exclude"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    server.moderator_token().await;
+    let (status, before) = server
+        .signed_get(&review, RequestDomain::ModCredentialReview)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert!(before["selected"]["excluded_at"].is_null());
+
+    let (status, receipt) = server
+        .post_bound(
+            endpoint,
+            RequestDomain::ModCredentialEvidence,
+            &[credential.as_bytes(), b"exclude", reason.as_bytes()],
+            request("exclude"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert!(receipt["excluded_at"].is_i64());
+    let (status, denied) = server.upload_valid(None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied["error"], "CREDENTIAL_BLOCKED");
+
+    let (status, receipt) = server
+        .post_bound(
+            endpoint,
+            RequestDomain::ModCredentialEvidence,
+            &[credential.as_bytes(), b"restore", reason.as_bytes()],
+            request("restore"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert!(receipt["excluded_at"].is_null());
+    let (status, uploaded) = server.upload_valid(None).await;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2008,13 +3187,12 @@ async fn a_blocked_profile_cannot_use_any_intake_route_but_can_withdraw() {
     let mut server = TestServer::start().await;
     let (status, body) = server.upload_valid(None).await;
     assert_eq!(status, StatusCode::CREATED, "upload: {body}");
-    let token = body["status_token"].as_str().expect("token").to_owned();
     let contribution_id = body["contribution_id"]
         .as_str()
         .expect("contribution")
         .to_owned();
     let credential = server.credential_uuid().await;
-    let moderator = server.moderator_token().await;
+    server.moderator_token().await;
     let body_yaml = include_str!("../../../data/bodies/fujifilm-x-t5.body.yaml");
     let (status, body) = server.submit_proposal("body", body_yaml, &[], true).await;
     assert_eq!(status, StatusCode::CREATED, "pre-block proposal: {body}");
@@ -2025,13 +3203,14 @@ async fn a_blocked_profile_cannot_use_any_intake_route_but_can_withdraw() {
             .fetch_one(&server.db)
             .await
             .expect("credential before");
-    let (status, blocked) = post_json_with_token(
-        &server.app,
-        "/api/mod/credential/block",
-        &moderator,
-        &json!({"credential": credential.clone(), "reason": "abusive submissions"}),
-    )
-    .await;
+    let (status, blocked) = server
+        .post_bound(
+            "/api/mod/credential/block",
+            RequestDomain::ModBlock,
+            &[credential.as_bytes(), b"abusive submissions"],
+            json!({"credential": credential.clone(), "reason": "abusive submissions"}),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "block: {blocked}");
     let after: (String, String, f64) =
         sqlx::query_as("SELECT tier, roles, reputation FROM credentials WHERE id = ?")
@@ -2056,13 +3235,14 @@ async fn a_blocked_profile_cannot_use_any_intake_route_but_can_withdraw() {
     let payload: Value = serde_json::from_str(&payload).expect("block audit json");
     assert_eq!(payload["subject"].as_str(), Some(credential.as_str()));
     assert_eq!(payload["reason"].as_str(), Some("abusive submissions"));
-    let (status, repeated) = post_json_with_token(
-        &server.app,
-        "/api/mod/credential/block",
-        &moderator,
-        &json!({"credential": credential.clone(), "reason": "again"}),
-    )
-    .await;
+    let (status, repeated) = server
+        .post_bound(
+            "/api/mod/credential/block",
+            RequestDomain::ModBlock,
+            &[credential.as_bytes(), b"again"],
+            json!({"credential": credential.clone(), "reason": "again"}),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "repeat block: {repeated}");
     assert_eq!(repeated["blocked_at"], blocked["blocked_at"]);
     let audits: i64 = sqlx::query_scalar(
@@ -2146,29 +3326,21 @@ async fn a_blocked_profile_cannot_use_any_intake_route_but_can_withdraw() {
         .expect("credential status");
     assert_eq!(active, "active");
 
-    let nonce = server.nonce().await;
-    let digest = request_digest(RequestDomain::Withdraw, &contribution_id);
-    let challenge = Challenge::new(&nonce, &digest);
-    let assertion = server.assertion(&challenge).await;
-    let payload = json!({
-        "nonce": b64(nonce.as_bytes()),
-        "credential_id": b64(&assertion.credential_id),
-        "authenticator_data": b64(&assertion.authenticator_data),
-        "client_data_json": b64(&assertion.client_data_json),
-        "signature": b64(&assertion.signature),
-        "contribution_ids": [contribution_id],
-    });
-    let (status, body) = post_json(&server.app, "/api/withdraw", &payload).await;
+    let mut payload = server
+        .signed_fields("withdraw", contribution_id.as_bytes())
+        .await;
+    payload["contribution_ids"] = json!([contribution_id]);
+    let (status, body) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &payload).await;
     assert_eq!(status, StatusCode::OK, "withdraw: {body}");
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     assert_eq!(
         feed["activities"][0]["contributions"][0]["status"],
         "withdrawn"
     );
 }
 
-async fn upload_two_batch_send(server: &mut TestServer) -> (String, Vec<String>) {
+async fn upload_two_batch_send(server: &mut TestServer) -> Vec<String> {
     let (first, first_blobs) = manifest(valid_settings());
     let (mut second, second_blobs) = manifest(valid_settings());
     second.sim_key = SimKey::new("provia").expect("sim key");
@@ -2176,28 +3348,24 @@ async fn upload_two_batch_send(server: &mut TestServer) -> (String, Vec<String>)
     let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
         .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let (status, first_body) = server
         .upload_bytes(send_envelope(
             nonce,
             &send,
             &first,
             &first_blobs,
-            &assertion,
+            &signature,
         ))
         .await;
     assert_eq!(status, StatusCode::CREATED, "first batch: {first_body}");
-    let token = first_body["status_token"]
-        .as_str()
-        .expect("token")
-        .to_owned();
     let (status, second_body) = server
         .upload_bytes(send_envelope(
             nonce,
             &send,
             &second,
             &second_blobs,
-            &assertion,
+            &signature,
         ))
         .await;
     assert_eq!(status, StatusCode::CREATED, "second batch: {second_body}");
@@ -2211,30 +3379,22 @@ async fn upload_two_batch_send(server: &mut TestServer) -> (String, Vec<String>)
             .expect("second contribution")
             .to_owned(),
     ];
-    (token, ids)
+    ids
 }
 
 async fn withdraw_payload(server: &mut TestServer, ids: &[String], signed: &[String]) -> Value {
     let mut canonical = signed.to_vec();
     canonical.sort();
     canonical.dedup();
-    let nonce = server.nonce().await;
-    let digest = request_digest(RequestDomain::Withdraw, &canonical.join("\n"));
-    let challenge = Challenge::new(&nonce, &digest);
-    let assertion = server.assertion(&challenge).await;
-    json!({
-        "nonce": b64(nonce.as_bytes()),
-        "credential_id": b64(&assertion.credential_id),
-        "authenticator_data": b64(&assertion.authenticator_data),
-        "client_data_json": b64(&assertion.client_data_json),
-        "signature": b64(&assertion.signature),
-        "contribution_ids": ids,
-    })
+    let mut body = server
+        .signed_fields("withdraw", canonical.join("\n").as_bytes())
+        .await;
+    body["contribution_ids"] = json!(ids);
+    body
 }
 
-async fn assert_nothing_withdrawn(server: &TestServer, token: &str, expected: usize) {
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+async fn assert_nothing_withdrawn(server: &TestServer, expected: usize) {
+    let feed = server.feed().await;
     let contributions = feed["activities"]
         .as_array()
         .expect("activities")
@@ -2261,10 +3421,9 @@ async fn assert_nothing_withdrawn(server: &TestServer, token: &str, expected: us
 #[tokio::test(flavor = "multi_thread")]
 async fn a_multi_batch_send_reads_as_one_submission() {
     let mut server = TestServer::start().await;
-    let (token, ids) = upload_two_batch_send(&mut server).await;
+    let ids = upload_two_batch_send(&mut server).await;
 
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     let activities = feed["activities"].as_array().expect("activities");
     assert_eq!(activities.len(), 1);
     assert_eq!(activities[0]["source"], "send");
@@ -2281,8 +3440,7 @@ async fn a_multi_batch_send_reads_as_one_submission() {
         .execute(&server.db)
         .await
         .expect("second camera");
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     let activities = feed["activities"].as_array().expect("activities");
     assert_eq!(activities.len(), 1, "one send stays one submission");
     let bodies = activities[0]["contributions"]
@@ -2300,7 +3458,6 @@ async fn legacy_records_group_by_day_and_camera() {
     let mut server = TestServer::start().await;
     let (status, first) = server.upload_valid(None).await;
     assert_eq!(status, StatusCode::CREATED);
-    let token = first["status_token"].as_str().expect("token").to_owned();
     let first_id = first["contribution_id"].as_str().expect("contribution");
     let (status, second) = server.upload_valid(None).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -2315,8 +3472,7 @@ async fn legacy_records_group_by_day_and_camera() {
     .await
     .expect("legacy records");
 
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     let activities = feed["activities"].as_array().expect("activities");
     assert_eq!(activities.len(), 1);
     assert_eq!(activities[0]["source"], "activity");
@@ -2333,8 +3489,7 @@ async fn legacy_records_group_by_day_and_camera() {
         .execute(&server.db)
         .await
         .expect("second camera");
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     assert_eq!(
         feed["activities"].as_array().expect("activities").len(),
         2,
@@ -2345,32 +3500,34 @@ async fn legacy_records_group_by_day_and_camera() {
 #[tokio::test(flavor = "multi_thread")]
 async fn group_withdrawal_binds_the_selection_and_checks_every_item() {
     let mut server = TestServer::start().await;
-    let (token, ids) = upload_two_batch_send(&mut server).await;
+    let ids = upload_two_batch_send(&mut server).await;
     let mut sorted = ids.clone();
     sorted.sort();
 
     let payload = withdraw_payload(&mut server, &ids, std::slice::from_ref(&sorted[0])).await;
-    let (status, body) = post_json(&server.app, "/api/withdraw", &payload).await;
+    let (status, body) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &payload).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "SIGNATURE_INVALID");
-    assert_nothing_withdrawn(&server, &token, 2).await;
+    assert_nothing_withdrawn(&server, 2).await;
 
     let missing = "ffffffff-ffff-4fff-bfff-ffffffffffff".to_owned();
     let requested = vec![sorted[0].clone(), missing];
     let payload = withdraw_payload(&mut server, &requested, &requested).await;
-    let (status, body) = post_json(&server.app, "/api/withdraw", &payload).await;
+    let (status, body) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &payload).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"], "CONTRIBUTION_UNKNOWN");
-    assert_nothing_withdrawn(&server, &token, 2).await;
+    assert_nothing_withdrawn(&server, 2).await;
 
     let mut unsorted = ids.clone();
     unsorted.reverse();
     let payload = withdraw_payload(&mut server, &unsorted, &sorted).await;
-    let (status, body) = post_json(&server.app, "/api/withdraw", &payload).await;
+    let (status, body) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &payload).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     let contributions = feed["activities"]
         .as_array()
         .expect("activities")
@@ -2399,7 +3556,6 @@ async fn group_withdrawal_treats_expired_deferred_members_as_terminal() {
     let mut server = TestServer::start().await;
     let (status, colour) = server.upload_valid(None).await;
     assert_eq!(status, StatusCode::CREATED, "{colour}");
-    let token = colour["status_token"].as_str().expect("token").to_owned();
     let colour_id = colour["contribution_id"]
         .as_str()
         .expect("colour contribution")
@@ -2429,8 +3585,7 @@ async fn group_withdrawal_treats_expired_deferred_members_as_terminal() {
     .await
     .expect("expired send");
 
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     let activities = feed["activities"].as_array().expect("activities");
     assert_eq!(activities.len(), 1);
     assert_eq!(
@@ -2443,11 +3598,11 @@ async fn group_withdrawal_treats_expired_deferred_members_as_terminal() {
 
     let ids = vec![colour_id.clone(), expired_id.clone()];
     let payload = withdraw_payload(&mut server, &ids, &ids).await;
-    let (status, body) = post_json(&server.app, "/api/withdraw", &payload).await;
+    let (status, body) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &payload).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let feed: Value = serde_json::from_slice(&server.get(&format!("/status/{token}")).await.2)
-        .expect("status json");
+    let feed = server.feed().await;
     let contributions = feed["activities"]
         .as_array()
         .expect("activities")
@@ -2473,111 +3628,6 @@ async fn group_withdrawal_treats_expired_deferred_members_as_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rss_activity_guid_survives_a_new_batch() {
-    let mut server = TestServer::start().await;
-    let (first, first_blobs) = manifest(valid_settings());
-    let (mut second, second_blobs) = manifest(valid_settings());
-    second.sim_key = SimKey::new("provia").expect("sim key");
-    let nonce = server.nonce().await;
-    let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
-        .expect("send manifest");
-    let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let (status, first_body) = server
-        .upload_bytes(send_envelope(
-            nonce,
-            &send,
-            &first,
-            &first_blobs,
-            &assertion,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{first_body}");
-    let token = first_body["status_token"]
-        .as_str()
-        .expect("token")
-        .to_owned();
-    let first_rss = String::from_utf8(server.get(&format!("/status/{token}.rss")).await.2.to_vec())
-        .expect("rss");
-    let first_guid = rss_guid(&first_rss);
-
-    let (status, second_body) = server
-        .upload_bytes(send_envelope(
-            nonce,
-            &send,
-            &second,
-            &second_blobs,
-            &assertion,
-        ))
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{second_body}");
-    let second_rss =
-        String::from_utf8(server.get(&format!("/status/{token}.rss")).await.2.to_vec())
-            .expect("rss");
-    let second_guid = rss_guid(&second_rss);
-
-    assert_eq!(first_guid, second_guid);
-    assert_eq!(second_rss.matches("<item>").count(), 1);
-}
-
-fn rss_guid(xml: &str) -> String {
-    const START: &str = "<guid isPermaLink=\"false\">";
-    let start = xml.find(START).expect("guid start") + START.len();
-    let end = xml[start..].find("</guid>").expect("guid end") + start;
-    xml[start..end].to_owned()
-}
-
-async fn signed_session_request(server: &mut TestServer, domain: RequestDomain) -> Value {
-    let nonce = server.nonce().await;
-    let challenge = Challenge::new(&nonce, &request_digest(domain, ""));
-    let assertion = server.assertion(&challenge).await;
-    json!({
-        "nonce": b64(nonce.as_bytes()),
-        "credential_id": b64(&assertion.credential_id),
-        "authenticator_data": b64(&assertion.authenticator_data),
-        "client_data_json": b64(&assertion.client_data_json),
-        "signature": b64(&assertion.signature),
-    })
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn sessions_coexist_and_revoke_every_token() {
-    let mut server = TestServer::start().await;
-    let (status, body) = server.upload_valid(None).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let mut tokens = vec![body["status_token"].as_str().expect("token").to_owned()];
-    for _ in 0..2 {
-        let payload = signed_session_request(&mut server, RequestDomain::Session).await;
-        let (status, body) = post_json(&server.app, "/api/session", &payload).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["roles"], json!([]));
-        assert_eq!(body["tier"], "new");
-        let token = body["status_token"].as_str().expect("token").to_owned();
-        assert!(!tokens.contains(&token));
-        tokens.push(token);
-    }
-    for token in &tokens {
-        assert_eq!(
-            server.get(&format!("/status/{token}")).await.0,
-            StatusCode::OK
-        );
-    }
-    let payload = signed_session_request(&mut server, RequestDomain::SessionRevoke).await;
-    assert_eq!(
-        post_json(&server.app, "/api/session/revoke", &payload)
-            .await
-            .0,
-        StatusCode::NO_CONTENT
-    );
-    for token in &tokens {
-        assert_eq!(
-            server.get(&format!("/status/{token}")).await.0,
-            StatusCode::NOT_FOUND
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn session_returns_only_the_signing_credentials_roles_and_handle() {
     let mut server = TestServer::start().await;
     let other = looklab_server::CredentialId::try_from(server.add_credential().await)
@@ -2592,18 +3642,8 @@ async fn session_returns_only_the_signing_credentials_roles_and_handle() {
     )
     .await
     .expect("other grant");
-    let mut payload = signed_session_request(&mut server, RequestDomain::Session).await;
-    let nonce = URL_SAFE_NO_PAD
-        .decode(payload["nonce"].as_str().expect("nonce"))
-        .expect("nonce bytes");
-    let nonce = Nonce::from_slice(&nonce).expect("nonce size");
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, ""));
-    payload["pow"] = json!(
-        solve(&challenge, 1, &pow_params(), 0)
-            .expect("pow")
-            .as_array()
-    );
-    let (status, body) = post_json(&server.app, "/api/session", &payload).await;
+    let key = server.session_key.clone();
+    let (status, body) = server.sign_in_body(&key).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["roles"], json!([]));
     assert_eq!(body["tier"], "new");
@@ -2636,8 +3676,7 @@ async fn session_returns_only_the_signing_credentials_roles_and_handle() {
         .execute(&server.db)
         .await
         .expect("handle");
-    let payload = signed_session_request(&mut server, RequestDomain::Session).await;
-    let (status, body) = post_json(&server.app, "/api/session", &payload).await;
+    let (status, body) = server.sign_in_body(&key).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["roles"], json!(["moderator", "admin"]));
     assert_eq!(body["tier"], "seeder");
@@ -2645,41 +3684,192 @@ async fn session_returns_only_the_signing_credentials_roles_and_handle() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sign_out_everywhere_closes_moderator_sessions() {
-    let mut server = TestServer::start().await;
-    server.persist_credential().await;
-    server
-        .set_credential_tier_roles(&server.credential_id, "new", "[\"moderator\"]")
+async fn a_stale_bodyless_signature_is_rejected() {
+    let server = TestServer::start().await;
+    let (status, body) = server
+        .signed_empty_at(
+            "GET",
+            "/api/session",
+            RequestDomain::SessionRead,
+            now_seconds() - 121,
+        )
         .await;
-    let signed = server.signed_fields("mod-session", &[]).await;
-    let (status, session) = post_json(&server.app, "/api/mod/session", &signed).await;
-    assert_eq!(status, StatusCode::OK, "{session}");
-    let token = session["session_token"].as_str().expect("moderator token");
-    let queue_request = || {
-        Request::builder()
-            .uri("/api/mod/queue")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty())
-            .expect("queue request")
-    };
-    assert_eq!(send(&server.app, queue_request()).await.0, StatusCode::OK);
-    let signed = signed_session_request(&mut server, RequestDomain::SessionRevoke).await;
-    assert_eq!(
-        post_json(&server.app, "/api/session/revoke", &signed)
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "CLOCK_SKEW");
+    let (status, body) = server
+        .signed_empty_at(
+            "GET",
+            "/api/session",
+            RequestDomain::SessionRead,
+            now_seconds() + 121,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "CLOCK_SKEW");
+    let (status, body) = server
+        .signed_empty_at(
+            "GET",
+            "/api/session",
+            RequestDomain::SessionRead,
+            now_seconds() - 60,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_noncanonical_signed_time_is_rejected() {
+    let server = TestServer::start().await;
+    let time = now_seconds().to_string();
+    for spelling in [
+        format!("+{time}"),
+        format!("0{time}"),
+        format!("-{time}"),
+        format!(" {time}"),
+    ] {
+        let (status, body) = server
+            .signed_empty_header_time(
+                "GET",
+                "/api/session",
+                "/api/session",
+                RequestDomain::SessionRead,
+                &spelling,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{spelling}: {body}");
+        assert_eq!(body["error"], "SIGNATURE_INVALID", "{spelling}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn split_origin_signatures_cover_the_api_path() {
+    let server = TestServer::start().await;
+    let absolute = format!("{ORIGIN}/api/session");
+    let (status, body) = server
+        .signed_empty_header_time(
+            "GET",
+            "/api/session",
+            &absolute,
+            RequestDomain::SessionRead,
+            &now_seconds().to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SIGNATURE_INVALID");
+
+    let (status, body) = server
+        .signed_empty("GET", "/api/session", RequestDomain::SessionRead)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status_token"].as_str(), Some(server.token.as_str()));
+
+    let (status, body) = server
+        .signed_empty(
+            "GET",
+            "/api/session/status",
+            RequestDomain::ContributionFeed,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = server
+        .signed_empty("DELETE", "/api/session", RequestDomain::SessionRevokeOne)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bodyless_request_does_not_extend_the_idle_expiry() {
+    let server = TestServer::start().await;
+    let credential = server.credential_uuid().await;
+    let token = looklab_server::StatusToken::generate().expect("token");
+    let key = session_key(41);
+    let expires_at = now_seconds() + 3_600;
+    server
+        .insert_session(&credential, &token, &key, expires_at, None)
+        .await;
+    let (status, body) = server
+        .signed_empty_at(
+            "GET",
+            "/api/session",
+            RequestDomain::SessionRead,
+            now_seconds(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row: (i64, Option<i64>) =
+        sqlx::query_as("SELECT expires_at, last_used_at FROM sessions WHERE token_hash = ?")
+            .bind(token.hash().as_bytes().as_slice())
+            .fetch_one(&server.db)
             .await
-            .0,
-        StatusCode::NO_CONTENT
+            .expect("session row");
+    assert_eq!(
+        row.0, expires_at,
+        "a bodyless request leaves the expiry alone"
     );
-    let (status, _, body) = send(&server.app, queue_request()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let error: Value = serde_json::from_slice(&body).expect("error response");
-    assert_eq!(error["error"], "TOKEN_UNKNOWN");
+    assert_eq!(row.1, None, "a bodyless request does not record a use");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_one_session_leaves_the_others() {
+    let mut server = TestServer::start().await;
+    let first_token = server.token.clone();
+    let first_key = server.session_key.clone();
+    let second_key = session_key(11);
+    let second_token = server.sign_in_with(&second_key).await;
+
+    assert_eq!(
+        server.restore_for(&first_token, &first_key).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        server.restore_for(&second_token, &second_key).await.0,
+        StatusCode::OK
+    );
+
+    let (status, body) = server
+        .signed_empty("DELETE", "/api/session", RequestDomain::SessionRevokeOne)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let (status, body) = server.restore_for(&first_token, &first_key).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+    let (status, body) = server.restore_for(&second_token, &second_key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_out_everywhere_revokes_every_session() {
+    let mut server = TestServer::start().await;
+    let first_token = server.token.clone();
+    let first_key = server.session_key.clone();
+    let second_key = session_key(12);
+    let second_token = server.sign_in_with(&second_key).await;
+    assert_eq!(
+        server.feed_for(&first_token, &first_key).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        server.feed_for(&second_token, &second_key).await.0,
+        StatusCode::OK
+    );
+
+    let (status, body) = server
+        .signed_empty("POST", "/api/session/revoke", RequestDomain::SessionRevoke)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    for (token, key) in [(&first_token, &first_key), (&second_token, &second_key)] {
+        let (status, body) = server.feed_for(token, key).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "TOKEN_UNKNOWN");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn session_capability_restores_current_own_profile_without_rotating_tokens() {
-    let mut server = TestServer::start().await;
-    server.persist_credential().await;
+    let server = TestServer::start().await;
     let other = looklab_server::CredentialId::try_from(server.add_credential().await)
         .expect("other credential");
     looklab_server::admin::grant_credential(
@@ -2692,98 +3882,361 @@ async fn session_capability_restores_current_own_profile_without_rotating_tokens
     )
     .await
     .expect("other grant");
-    let signed = signed_session_request(&mut server, RequestDomain::Session).await;
-    let (status, session) = post_json(&server.app, "/api/session", &signed).await;
-    assert_eq!(status, StatusCode::OK, "{session}");
-    let token = session["status_token"].as_str().expect("status token");
-    let restore = || {
-        Request::builder()
-            .uri("/api/session")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty())
-            .expect("restore request")
-    };
-    let (status, _, body) = send(&server.app, restore()).await;
-    assert_eq!(status, StatusCode::OK);
-    let restored: Value = serde_json::from_slice(&body).expect("restored session");
-    assert_eq!(restored, session);
+    let token = server.token.clone();
+    let key = server.session_key.clone();
+    let (status, restored) = server.restore_for(&token, &key).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["status_token"], token);
+    assert_eq!(restored["roles"], json!([]));
+    assert_eq!(restored["tier"], "new");
+    assert_eq!(restored["display_handle"], "tester");
+
     server
         .set_credential_tier_roles(&server.credential_id, "endorsed", "[\"moderator\"]")
         .await;
-    let (status, _, body) = send(&server.app, restore()).await;
-    assert_eq!(status, StatusCode::OK);
-    let restored: Value = serde_json::from_slice(&body).expect("refreshed session");
+    let (status, restored) = server.restore_for(&token, &key).await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
     assert_eq!(restored["status_token"], token);
     assert_eq!(restored["roles"], json!(["moderator"]));
     assert_eq!(restored["tier"], "endorsed");
     assert_eq!(restored["display_handle"], "tester");
     assert_eq!(server.get("/api/session").await.0, StatusCode::NOT_FOUND);
-    let signed = signed_session_request(&mut server, RequestDomain::SessionRevoke).await;
-    assert_eq!(
-        post_json(&server.app, "/api/session/revoke", &signed)
-            .await
-            .0,
-        StatusCode::NO_CONTENT
+
+    let (status, body) = server
+        .signed_empty("POST", "/api/session/revoke", RequestDomain::SessionRevoke)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, body) = server.restore_for(&token, &key).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_token_cannot_be_used_as_a_pow_challenge() {
+    let server = TestServer::start().await;
+    let passkey = SyncedPasskey::new(b"pow-challenge");
+    passkey.register(&server.app, "Pow Challenge", 0x5d).await;
+    let key = session_key(13);
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
+        .fetch_one(&server.db)
+        .await
+        .expect("credentials");
+
+    let nonce = server.nonce().await;
+    let public_key = key.verifying_key().to_sec1_point(false);
+    let challenge = Challenge::for_sign_in(
+        &nonce,
+        &request_digest(RequestDomain::Session, &[]),
+        public_key.as_bytes().try_into().expect("65"),
     );
-    let (status, _, body) = send(&server.app, restore()).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let error: Value = serde_json::from_slice(&body).expect("error response");
-    assert_eq!(error["error"], "TOKEN_UNKNOWN");
+    let mut body = passkey.assertion(&challenge, 0x1d);
+    body["nonce"] = json!(b64(nonce.as_bytes()));
+    body["public_key"] = json!(b64(public_key.as_bytes()));
+    let wrong = Challenge::new(&nonce, &request_digest(RequestDomain::SessionRevoke, &[]));
+    body["pow"] = json!(
+        solve(&wrong, 1, &pow_params(), 0)
+            .expect("wrong challenge pow")
+            .as_array()
+    );
+    let (status, error) = post_json(&server.app, "/api/session", &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(error["error"], "POW_INVALID");
+    let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
+        .fetch_one(&server.db)
+        .await
+        .expect("credentials");
+    assert_eq!(after, before, "a failed sign-in persists no credential");
+
+    let nonce = server.nonce().await;
+    let (challenge, public_key) = sign_in_challenge(&nonce, &key);
+    let mut body = passkey.assertion(&challenge, 0x1d);
+    body["nonce"] = json!(b64(nonce.as_bytes()));
+    body["public_key"] = json!(b64(&public_key));
+    body["pow"] = json!(
+        solve(&challenge, 1, &pow_params(), 0)
+            .expect("sign-in pow")
+            .as_array()
+    );
+    let (status, body) = post_json(&server.app, "/api/session", &body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn non_session_signed_requests_reject_pow() {
-    let mut server = TestServer::start().await;
-    server.persist_credential().await;
-    for (domain, path) in [
-        ("session-revoke", "/api/session/revoke"),
-        ("mod-session", "/api/mod/session"),
-    ] {
-        let mut signed = server.signed_fields(domain, &[]).await;
-        signed["pow"] = json!(vec![0; 16]);
-        let (status, error) = post_json(&server.app, path, &signed).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-        assert_eq!(error["error"], "MALFORMED_ENVELOPE");
-    }
-}
+async fn a_revoke_request_carries_no_body() {
+    let server = TestServer::start().await;
+    let body = json!({"nonce": "ignored", "session_signature": "ignored"}).to_string();
 
-#[tokio::test(flavor = "multi_thread")]
-async fn session_domains_cannot_authorize_each_other() {
-    let mut server = TestServer::start().await;
-    assert_eq!(server.upload_valid(None).await.0, StatusCode::CREATED);
-    for (domain, endpoint) in [
-        (RequestDomain::Session, "/api/session/revoke"),
-        (RequestDomain::SessionRevoke, "/api/session"),
-    ] {
-        let payload = signed_session_request(&mut server, domain).await;
-        let (status, body) = post_json(&server.app, endpoint, &payload).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        assert_eq!(body["error"], "SIGNATURE_INVALID");
-    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/session/revoke")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
+        .body(Body::from(body.clone()))
+        .expect("request");
+    let (status, _, response) = send(&server.app, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{response:?}");
+
+    let time = now_seconds().to_string();
+    let digest = request_digest(
+        RequestDomain::SessionRevoke,
+        &bind(&[b"POST", b"/api/session/revoke", time.as_bytes()]),
+    );
+    let signature: Signature = server.session_key.sign(digest.as_bytes());
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/session/revoke")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
+        .header(
+            "x-looklab-signature",
+            SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
+        )
+        .header("x-looklab-time", &time)
+        .body(Body::from(body))
+        .expect("request");
+    let (status, _, response) = send(&server.app, request).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{response:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pending_profile_session_requires_valid_pow_and_persists_nothing_on_failure() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
+    let passkey = SyncedPasskey::new(b"pending-pow");
+    passkey.register(&server.app, "Pending Pow", 0x5d).await;
+    let key = session_key(14);
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
+        .fetch_one(&server.db)
+        .await
+        .expect("credentials");
     for include_invalid_pow in [false, true] {
-        let mut payload = signed_session_request(&mut server, RequestDomain::Session).await;
+        let nonce = server.nonce().await;
+        let public_key = key.verifying_key().to_sec1_point(false);
+        let challenge = Challenge::for_sign_in(
+            &nonce,
+            &request_digest(RequestDomain::Session, &[]),
+            public_key.as_bytes().try_into().expect("65"),
+        );
+        let mut body = passkey.assertion(&challenge, 0x1d);
+        body["nonce"] = json!(b64(nonce.as_bytes()));
+        body["public_key"] = json!(b64(public_key.as_bytes()));
         if include_invalid_pow {
-            let nonce = URL_SAFE_NO_PAD
-                .decode(payload["nonce"].as_str().expect("nonce"))
-                .expect("nonce bytes");
-            let nonce = Nonce::from_slice(&nonce).expect("nonce size");
-            let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, ""));
-            payload["pow"] = json!(bad_pow(&challenge, 1).as_array());
+            body["pow"] = json!(bad_pow(&challenge, 1).as_array());
         }
-        let (status, body) = post_json(&server.app, "/api/session", &payload).await;
+        let (status, body) = post_json(&server.app, "/api/session", &body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "POW_INVALID");
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
             .fetch_one(&server.db)
             .await
             .expect("credential count");
-        assert_eq!(rows, 0);
+        assert_eq!(rows, before);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_token_is_rejected_with_session_expired() {
+    let server = TestServer::start().await;
+    let credential = server.credential_uuid().await;
+    let key = session_key(15);
+    let expired = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&credential, &expired, &key, 1, None)
+        .await;
+
+    let (status, body) = server.restore_for(expired.as_str(), &key).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SESSION_EXPIRED");
+
+    let (status, body) = server.restore_for(&server.token, &server.session_key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_removal_applies_to_an_existing_session() {
+    let mut server = TestServer::start().await;
+    let token = server.moderator_token().await;
+    let proposal = looklab_server::ProposalId::new();
+    let (status, body) = server
+        .decide(&token, proposal.as_str(), "validated locally")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    sqlx::query("UPDATE credentials SET roles = '[]' WHERE credential_id = ?")
+        .bind(&server.credential_id)
+        .execute(&server.db)
+        .await
+        .expect("role removal");
+    let (status, body) = server
+        .decide(&token, proposal.as_str(), "validated locally")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "FORBIDDEN");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_without_a_session_key_cannot_act() {
+    let server = TestServer::start().await;
+    let credential = server.credential_uuid().await;
+    let token = looklab_server::StatusToken::generate().expect("token");
+    sqlx::query(
+        "INSERT INTO sessions
+         (token_hash, credential_id, issued_at, expires_at, last_used_at, session_public_key)
+         VALUES (?, ?, 0, ?, NULL, NULL)",
+    )
+    .bind(token.hash().as_bytes().as_slice())
+    .bind(&credential)
+    .bind(i64::MAX)
+    .execute(&server.db)
+    .await
+    .expect("keyless session");
+    let key = session_key(16);
+
+    let (status, body) = server.restore_for(token.as_str(), &key).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+    let (status, body) = server.feed_for(token.as_str(), &key).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let (manifest, blobs) = manifest(valid_settings());
+    let nonce = server.nonce().await;
+    let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
+    let challenge = send_challenge(&nonce, &manifest);
+    let signature: Signature = key.sign(challenge.as_bytes());
+    let signature = SessionSignature::from_bytes(signature.to_bytes().into());
+    let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
+    let bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
+    let (status, body) = server.upload_with(bytes, Some(token.as_str())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let (status, body) =
+        post_json_with_token(&server.app, "/api/withdraw", token.as_str(), &json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "TOKEN_UNKNOWN");
+
+    let valid = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&credential, &valid, &key, i64::MAX, None)
+        .await;
+    let (status, body) = server.feed_for(valid.as_str(), &key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_from_another_sessions_key_is_rejected() {
+    let mut server = TestServer::start().await;
+    let other_key = session_key(17);
+    let other_token = server.sign_in_with(&other_key).await;
+
+    let (status, body) = server.feed_for(&server.token, &other_key).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "SIGNATURE_INVALID");
+    assert_eq!(
+        server.feed_for(&other_token, &other_key).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        server.feed_for(&server.token, &server.session_key).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_concurrent_first_batches_establish_one_send() {
+    let server = TestServer::start().await;
+    let (first, first_blobs) = manifest(valid_settings());
+    let (mut second, second_blobs) = manifest(valid_settings());
+    second.sim_key = SimKey::new("provia").expect("sim key");
+    let nonce = server.nonce().await;
+    let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
+        .expect("send manifest");
+    let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
+    let signature = server.session_signature(&challenge);
+    let left = send_envelope(nonce, &send, &first, &first_blobs, &signature);
+    let right = send_envelope(nonce, &send, &second, &second_blobs, &signature);
+    let (left, right) = tokio::join!(server.upload_bytes(left), server.upload_bytes(right));
+    assert_eq!(left.0, StatusCode::CREATED, "{left:?}");
+    assert_eq!(right.0, StatusCode::CREATED, "{right:?}");
+
+    let sends: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM send_manifests")
+        .fetch_one(&server.db)
+        .await
+        .expect("sends");
+    assert_eq!(sends, 1, "one nonce establishes exactly one send");
+    for manifest in [&first, &second] {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM contributions WHERE batch_manifest_hash = ?")
+                .bind(manifest_hash(manifest).as_bytes().as_slice())
+                .fetch_one(&server.db)
+                .await
+                .expect("contributions");
+        assert_eq!(count, 1, "one contribution per batch");
+    }
+}
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn endpoint_authorization_rejects_missing_sessions_and_signatures() {
+    let server = TestServer::start().await;
+    let decision = serde_json::to_vec(&json!({
+        "nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "session_signature": SessionSignature::from_bytes([0u8; 64]).to_base64url(),
+        "proposal_id": looklab_server::ProposalId::new().as_str(),
+        "decision": "approve",
+        "reason": "validated locally",
+    }))
+    .expect("decision json");
+    for (method, path, content_type, body) in [
+        (
+            "POST",
+            "/api/mod/decision",
+            Some("application/json"),
+            decision.as_slice(),
+        ),
+        ("GET", "/api/mod/queue", None, &[][..]),
+    ] {
+        let mut builder = Request::builder().method(method).uri(path);
+        if let Some(content_type) = content_type {
+            builder = builder
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::CONTENT_LENGTH, body.len());
+        }
+        let request = builder.body(Body::from(body.to_vec())).expect("request");
+        let (status, _, response) = send(&server.app, request).await;
+        let error: Value = serde_json::from_slice(&response).unwrap_or(Value::Null);
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{method} {path} without a session: {error}"
+        );
+        assert_eq!(error["error"], "TOKEN_UNKNOWN", "{method} {path}");
+    }
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/mod/decision")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, decision.len())
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
+        .body(Body::from(decision))
+        .expect("request");
+    let (status, _, response) = send(&server.app, request).await;
+    let error: Value = serde_json::from_slice(&response).unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{error}");
+    assert_eq!(error["error"], "SIGNATURE_INVALID");
+
+    let (status, body) = server
+        .signed_get("/api/mod/queue", RequestDomain::ModQueue)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "FORBIDDEN");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2816,6 +4269,7 @@ async fn upload_requires_content_length() {
         .method("POST")
         .uri("/api/upload")
         .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
         .body(Body::empty())
         .expect("request");
     let (status, _, body) = send(&server.app, request).await;
@@ -2828,7 +4282,7 @@ const SENTINEL: &str = "203.0.113.77";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_sensitive_reaches_disk_logs_or_responses() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let addr = server.listen().await;
     let serial = RawSerial::new(SERIAL.as_bytes()).expect("serial");
     let mut responses: Vec<Vec<u8>> = Vec::new();
@@ -2841,27 +4295,46 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
     let (manifest, blobs) = manifest(valid_settings());
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
     let challenge = send_challenge(&nonce, &manifest);
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
-    let bytes = envelope(nonce, &manifest, &blobs, Some(&serial), &assertion, &pow);
+    let bytes = envelope(nonce, &manifest, &blobs, Some(&serial), &signature, &pow);
+    let authorization = format!("Bearer {}", server.token);
     let (status, body) = tcp_request(
         addr,
         "POST",
         "/api/upload",
         Some("application/octet-stream"),
+        &[("Authorization", authorization.as_str())],
         &bytes,
     )
     .await;
     assert_eq!(status, 201, "upload: {body:?}");
     responses.push(body.clone());
     let value: Value = serde_json::from_slice(&body).expect("upload json");
-    let token = value["status_token"].as_str().expect("token").to_owned();
+    assert!(value.get("status_token").is_none(), "{value}");
 
-    let (status, body) = tcp_request(addr, "GET", &format!("/status/{token}"), None, &[]).await;
-    assert_eq!(status, 200);
-    responses.push(body);
-    let (status, body) = tcp_request(addr, "GET", &format!("/status/{token}.rss"), None, &[]).await;
-    assert_eq!(status, 200);
+    let feed_time = now_seconds().to_string();
+    let feed_digest = request_digest(
+        RequestDomain::ContributionFeed,
+        &bind(&[b"GET", b"/api/session/status", feed_time.as_bytes()]),
+    );
+    let feed_signature: Signature = server.session_key.sign(feed_digest.as_bytes());
+    let feed_signature =
+        SessionSignature::from_bytes(feed_signature.to_bytes().into()).to_base64url();
+    let (status, body) = tcp_request(
+        addr,
+        "GET",
+        "/api/session/status",
+        None,
+        &[
+            ("Authorization", authorization.as_str()),
+            ("X-Looklab-Signature", feed_signature.as_str()),
+            ("X-Looklab-Time", feed_time.as_str()),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{body:?}");
     responses.push(body);
 
     let (status, body) = tcp_nonce(addr).await;
@@ -2869,16 +4342,15 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
     responses.push(body.clone());
     let nonce = nonce_from_json(&body);
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
-    let challenge = send_challenge(&nonce, &manifest);
-    let mut assertion = server.assertion(&challenge).await;
-    assertion.signature[0] ^= 0xff;
+    let signature = SessionSignature::from_bytes([0u8; 64]);
     let pow = solve(&pow_challenge, 2, &pow_params(), 0).expect("pow");
     let (status, body) = tcp_request(
         addr,
         "POST",
         "/api/upload",
         Some("application/octet-stream"),
-        &envelope(nonce, &manifest, &blobs, None, &assertion, &pow),
+        &[("Authorization", authorization.as_str())],
+        &envelope(nonce, &manifest, &blobs, None, &signature, &pow),
     )
     .await;
     assert_eq!(status, 401);
@@ -2890,14 +4362,15 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
     let nonce = nonce_from_json(&body);
     let pow_challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
     let challenge = send_challenge(&nonce, &manifest);
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let pow = bad_pow(&pow_challenge, 2);
     let (status, body) = tcp_request(
         addr,
         "POST",
         "/api/upload",
         Some("application/octet-stream"),
-        &envelope(nonce, &manifest, &blobs, None, &assertion, &pow),
+        &[("Authorization", authorization.as_str())],
+        &envelope(nonce, &manifest, &blobs, None, &signature, &pow),
     )
     .await;
     assert_eq!(status, 400);
@@ -2945,6 +4418,7 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
     let serial_needles = encoded_needles(SERIAL.as_bytes());
     let hmac_needles = encoded_needles(&hmac_bytes);
     let sentinel_needles = vec![SENTINEL.as_bytes().to_vec(), b"127.0.0.1".to_vec()];
+    let token_needles = encoded_needles(server.token.as_bytes());
 
     let log_bytes = log_bytes();
     assert!(!log_bytes.is_empty(), "no log output was captured");
@@ -2952,6 +4426,7 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
     assert_absent("logs", &log_bytes, &hmac_needles);
     assert_absent("logs", &log_bytes, &key_needles);
     assert_absent("logs", &log_bytes, &sentinel_needles);
+    assert_absent("logs", &log_bytes, &token_needles);
     for address in [
         "::1",
         "2001:db8::1",
@@ -2971,6 +4446,7 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
         assert_absent("responses", response, &hmac_needles);
         assert_absent("responses", response, &key_needles);
         assert_absent("responses", response, &sentinel_needles);
+        assert_absent("responses", response, &token_needles);
     }
 
     let db_files = database_files(server.dir.path());
@@ -2980,6 +4456,7 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
         assert_absent("database", &bytes, &serial_needles);
         assert_absent("database", &bytes, &key_file_needles);
         assert_absent("database", &bytes, &sentinel_needles);
+        assert_absent("database", &bytes, &token_needles);
     }
     for run in text_runs(&database_bytes(&db_files)) {
         assert!(!contains_ipv4(&run), "IPv4 address in database: {run}");
@@ -2993,6 +4470,7 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
         assert_absent("blobs", &bytes, &hmac_needles);
         assert_absent("blobs", &bytes, &key_needles);
         assert_absent("blobs", &bytes, &sentinel_needles);
+        assert_absent("blobs", &bytes, &token_needles);
         for run in text_runs(&bytes) {
             assert!(!contains_ipv4(&run), "IPv4 address in blob: {run}");
             assert!(!contains_ipv6(&run), "IPv6 address in blob: {run}");
@@ -3006,6 +4484,7 @@ async fn nothing_sensitive_reaches_disk_logs_or_responses() {
         assert_absent(&format!("{table}.{column}"), &value, &key_needles);
         assert_absent(&format!("{table}.{column}"), &value, &serial_needles);
         assert_absent(&format!("{table}.{column}"), &value, &sentinel_needles);
+        assert_absent(&format!("{table}.{column}"), &value, &token_needles);
     }
 }
 
@@ -3232,7 +4711,7 @@ async fn grants_endorsements_and_root_admissions_are_logged_and_published() {
         .set_credential_tier_roles(&server.credential_id, "seeder", "[\"admin\"]")
         .await;
 
-    let digest = bind_fields(&[second.as_bytes(), b"seeder", b"", b"bootstrap"]);
+    let digest = bind(&[second.as_bytes(), b"seeder", b"", b"bootstrap"]);
     let (status, grant) = server
         .post_signed(
             "/api/admin/grant",
@@ -3285,7 +4764,7 @@ async fn grants_endorsements_and_root_admissions_are_logged_and_published() {
     ] {
         let deferred_evidence = vec![reference];
         let deferred_bytes = serde_json::to_vec(&deferred_evidence).expect("deferred evidence");
-        let digest = bind_fields(&[
+        let digest = bind(&[
             endorsed.as_bytes(),
             &deferred_scope_bytes,
             b"reviewed chart",
@@ -3316,7 +4795,7 @@ async fn grants_endorsements_and_root_admissions_are_logged_and_published() {
     let evidence = vec!["chart-session-1"];
     let scope_bytes = serde_json::to_vec(&scope).expect("scope");
     let evidence_bytes = serde_json::to_vec(&evidence).expect("evidence");
-    let digest = bind_fields(&[
+    let digest = bind(&[
         endorsed.as_bytes(),
         &scope_bytes,
         b"reviewed chart",
@@ -3348,7 +4827,7 @@ async fn grants_endorsements_and_root_admissions_are_logged_and_published() {
 
     let root_scope = json!({ "rules": [{ "body": "fujifilm/x-t5", "look": "classic-chrome" }] });
     let root_scope_bytes = serde_json::to_vec(&root_scope).expect("scope");
-    let digest = bind_fields(&[
+    let digest = bind(&[
         contribution_id.as_bytes(),
         &root_scope_bytes,
         b"anchored session",
@@ -3395,7 +4874,7 @@ async fn grants_endorsements_and_root_admissions_are_logged_and_published() {
     assert_eq!(served["artifacts"][0]["name"], "look.json");
     assert_eq!(served["artifacts"][0]["sha256"], "ab".repeat(32));
 
-    let digest = bind_fields(&[root_id.as_bytes(), b"root withdrawn"]);
+    let digest = bind(&[root_id.as_bytes(), b"root withdrawn"]);
     let (status, revocation) = server
         .post_signed(
             "/api/seeder/revoke-root",
@@ -3433,7 +4912,7 @@ async fn grants_endorsements_and_root_admissions_are_logged_and_published() {
         1
     );
 
-    let digest = bind_fields(&[endorsed.as_bytes(), b"evidence withdrawn"]);
+    let digest = bind(&[endorsed.as_bytes(), b"evidence withdrawn"]);
     let (status, revoked) = server
         .post_signed(
             "/api/seeder/revoke-endorsement",
@@ -3445,7 +4924,7 @@ async fn grants_endorsements_and_root_admissions_are_logged_and_published() {
     assert_eq!(status, StatusCode::OK, "revoke endorsement: {revoked}");
     assert_eq!(revoked["revoked"], 1);
 
-    let digest = bind_fields(&[second.as_bytes(), b"seeder", b"role withdrawn"]);
+    let digest = bind(&[second.as_bytes(), b"seeder", b"role withdrawn"]);
     let (status, revoked) = server
         .post_signed(
             "/api/admin/revoke-grant",
@@ -3532,7 +5011,7 @@ async fn moderator_session_serves_the_queue_and_records_decisions() {
         let id = looklab_server::ContributionId::new();
         sqlx::query(
             "INSERT INTO contributions
-             (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent,
+             (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent,
               body_id, firmware_version, sim_key, settings, status, created_at)
              VALUES (?, ?, x'00', x'00', 'pow', 'chart',
                      x'0101010101010101010101010101010101010101010101010101010101010101',
@@ -3545,21 +5024,8 @@ async fn moderator_session_serves_the_queue_and_records_decisions() {
         .expect("contribution");
     }
 
-    let signed = server.signed_fields("mod-session", &[]).await;
-    let (status, session) = post_json(&server.app, "/api/mod/session", &signed).await;
-    assert_eq!(status, StatusCode::OK, "session: {session}");
-    let token = session["session_token"].as_str().expect("token").to_owned();
-    assert_eq!(session["expires_in_seconds"], 900);
-
-    let request = Request::builder()
-        .method("GET")
-        .uri("/api/mod/queue")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::empty())
-        .expect("request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK, "queue: {body:?}");
-    let queue: Value = serde_json::from_slice(&body).expect("queue json");
+    let token = server.moderator_token().await;
+    let queue = moderation_queue(&server, &token).await;
     assert_eq!(queue["proposals"].as_array().expect("proposals").len(), 1);
     assert_eq!(queue["proposals"][0]["kind"], "body");
     assert_eq!(queue["failed_gates"].as_array().expect("gates").len(), 1);
@@ -3580,20 +5046,10 @@ async fn moderator_session_serves_the_queue_and_records_decisions() {
         "second credential is nominated"
     );
 
-    let decision = json!({
-        "proposal_id": proposal.as_str(),
-        "decision": "approve",
-        "reason": "validated locally",
-    });
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/mod/decision")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::from(serde_json::to_vec(&decision).expect("decision")))
-        .expect("request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK, "decision: {body:?}");
+    let (status, body) = server
+        .decide(&token, proposal.as_str(), "validated locally")
+        .await;
+    assert_eq!(status, StatusCode::OK, "decision: {body}");
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM moderation_decisions")
             .fetch_one(&server.db)
@@ -3617,15 +5073,7 @@ async fn moderator_session_serves_the_queue_and_records_decisions() {
         "moderation_decision"
     );
 
-    let request = Request::builder()
-        .method("GET")
-        .uri("/api/mod/queue")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::empty())
-        .expect("request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK);
-    let queue: Value = serde_json::from_slice(&body).expect("queue json");
+    let queue = moderation_queue(&server, &token).await;
     assert!(queue["proposals"].as_array().expect("proposals").is_empty());
 }
 
@@ -3774,7 +5222,7 @@ async fn admin_and_public_endpoints_publish_no_secrets() {
         .await;
 
     let mut responses: Vec<Vec<u8>> = Vec::new();
-    let digest = bind_fields(&[second.as_bytes(), b"seeder", b"", b"bootstrap"]);
+    let digest = bind(&[second.as_bytes(), b"seeder", b"", b"bootstrap"]);
     let (status, grant) = server
         .post_signed(
             "/api/admin/grant",
@@ -3788,7 +5236,7 @@ async fn admin_and_public_endpoints_publish_no_secrets() {
 
     let scope = json!({ "rules": [{ "body": "fujifilm/x-t5", "look": Value::Null }] });
     let scope_bytes = serde_json::to_vec(&scope).expect("scope");
-    let digest = bind_fields(&[endorsed.as_bytes(), &scope_bytes, b"reviewed", b"[]"]);
+    let digest = bind(&[endorsed.as_bytes(), &scope_bytes, b"reviewed", b"[]"]);
     let (status, endorsement) = server
         .post_signed(
             "/api/seeder/endorse",
@@ -3807,7 +5255,7 @@ async fn admin_and_public_endpoints_publish_no_secrets() {
 
     let root_scope = json!({ "rules": [{ "body": "fujifilm/x-t5", "look": "classic-chrome" }] });
     let root_scope_bytes = serde_json::to_vec(&root_scope).expect("scope");
-    let digest = bind_fields(&[contribution_id.as_bytes(), &root_scope_bytes, b"anchored"]);
+    let digest = bind(&[contribution_id.as_bytes(), &root_scope_bytes, b"anchored"]);
     let (status, root) = server
         .post_signed(
             "/api/seeder/admit-root",
@@ -3851,20 +5299,12 @@ async fn admin_and_public_endpoints_publish_no_secrets() {
     .await
     .expect("proposal");
 
-    let signed = server.signed_fields("mod-session", &[]).await;
-    let (status, session) = post_json(&server.app, "/api/mod/session", &signed).await;
-    assert_eq!(status, StatusCode::OK, "session: {session}");
-    responses.push(serde_json::to_vec(&session).expect("session json"));
-    let token = session["session_token"].as_str().expect("token").to_owned();
-    let request = Request::builder()
-        .method("GET")
-        .uri("/api/mod/queue")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::empty())
-        .expect("request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK, "queue: {body:?}");
-    responses.push(body.to_vec());
+    server.moderator_token().await;
+    let (status, queue) = server
+        .signed_get("/api/mod/queue", RequestDomain::ModQueue)
+        .await;
+    assert_eq!(status, StatusCode::OK, "queue: {queue}");
+    responses.push(serde_json::to_vec(&queue).expect("queue json"));
 
     for path in [
         "/lists/grants.json",
@@ -3950,7 +5390,7 @@ impl TestServer {
         let nonce = self.nonce().await;
         let digest = action_digest("proposal", &bytes);
         let challenge = Challenge::new(&nonce, &digest);
-        let assertion = self.assertion(&challenge).await;
+        let signature = self.session_signature(&challenge);
         let pow = if pow_ok {
             solve(&challenge, 1, &pow_params(), 0).expect("proof-of-work")
         } else {
@@ -3962,10 +5402,7 @@ impl TestServer {
             "fixtures": serde_json::to_value(fixtures).expect("fixtures json"),
             "pow": pow.as_array().to_vec(),
             "nonce": b64(nonce.as_bytes()),
-            "credential_id": b64(&assertion.credential_id),
-            "authenticator_data": b64(&assertion.authenticator_data),
-            "client_data_json": b64(&assertion.client_data_json),
-            "signature": b64(&assertion.signature),
+            "session_signature": signature.to_base64url(),
         })
     }
 
@@ -3980,7 +5417,7 @@ impl TestServer {
         let body = self
             .signed_proposal_body(kind, payload, fixtures, pow_ok)
             .await;
-        post_json(&self.app, "/api/proposals", &body).await
+        post_json_with_token(&self.app, "/api/proposals", &self.token, &body).await
     }
 
     async fn submit_lut(&mut self, kind: &str, payload: &str, bytes: &[u8]) -> (StatusCode, Value) {
@@ -3994,7 +5431,7 @@ impl TestServer {
         let nonce = self.nonce().await;
         let digest = action_digest("proposal", &signed_bytes);
         let challenge = Challenge::new(&nonce, &digest);
-        let assertion = self.assertion(&challenge).await;
+        let signature = self.session_signature(&challenge);
         let pow = solve(&challenge, 1, &pow_params(), 0).expect("proof-of-work");
         let header = json!({
             "kind": kind,
@@ -4002,10 +5439,7 @@ impl TestServer {
             "fixtures": serde_json::to_value(fixtures).expect("fixtures json"),
             "pow": pow.as_array().to_vec(),
             "nonce": b64(nonce.as_bytes()),
-            "credential_id": b64(&assertion.credential_id),
-            "authenticator_data": b64(&assertion.authenticator_data),
-            "client_data_json": b64(&assertion.client_data_json),
-            "signature": b64(&assertion.signature),
+            "session_signature": signature.to_base64url(),
         });
         let header = serde_json::to_vec(&header).expect("header");
         let body = frame_lut_proposal(&header, bytes).expect("frame");
@@ -4013,6 +5447,7 @@ impl TestServer {
             .method("POST")
             .uri("/api/proposals/lut")
             .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .body(Body::from(body))
             .expect("request");
         let (status, _, body) = send(&self.app, request).await;
@@ -4030,7 +5465,7 @@ impl TestServer {
         let nonce = self.nonce().await;
         let digest = action_digest("fixture-upload", &signing);
         let challenge = Challenge::new(&nonce, &digest);
-        let assertion = self.assertion(&challenge).await;
+        let signature = self.session_signature(&challenge);
         let pow = solve(&challenge, 1, &pow_params(), 0).expect("proof-of-work");
         #[derive(serde::Serialize)]
         struct Header<'a> {
@@ -4039,10 +5474,7 @@ impl TestServer {
             size: u64,
             pow: Vec<u64>,
             nonce: String,
-            credential_id: String,
-            authenticator_data: String,
-            client_data_json: String,
-            signature: String,
+            session_signature: String,
         }
         let header = serde_json::to_vec(&Header {
             file,
@@ -4050,10 +5482,7 @@ impl TestServer {
             size: upload.size,
             pow: pow.as_array().to_vec(),
             nonce: b64(nonce.as_bytes()),
-            credential_id: b64(&assertion.credential_id),
-            authenticator_data: b64(&assertion.authenticator_data),
-            client_data_json: b64(&assertion.client_data_json),
-            signature: b64(&assertion.signature),
+            session_signature: signature.to_base64url(),
         })
         .expect("header");
         let body = frame_fixture_upload(&header, bytes).expect("frame");
@@ -4061,6 +5490,7 @@ impl TestServer {
             .method("POST")
             .uri("/api/fixtures/donate")
             .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .body(Body::from(body))
             .expect("request");
         let (status, _, body) = send(&self.app, request).await;
@@ -4068,60 +5498,65 @@ impl TestServer {
     }
 
     async fn moderator_token(&mut self) -> String {
-        self.set_credential_tier_roles(&self.credential_id, "new", "[\"moderator\"]")
-            .await;
-        let signed = self.signed_fields("mod-session", &[]).await;
-        let (status, session) = post_json(&self.app, "/api/mod/session", &signed).await;
-        assert_eq!(status, StatusCode::OK, "session: {session}");
-        session["session_token"]
-            .as_str()
-            .expect("session token")
-            .to_owned()
+        sqlx::query("UPDATE credentials SET roles = '[\"moderator\"]' WHERE credential_id = ?")
+            .bind(&self.credential_id)
+            .execute(&self.db)
+            .await
+            .expect("moderator role");
+        self.token = self.sign_in_current().await;
+        self.token.clone()
     }
 
-    async fn decide(&self, token: &str, proposal: &str, reason: &str) -> (StatusCode, Value) {
+    async fn decide(&mut self, token: &str, proposal: &str, reason: &str) -> (StatusCode, Value) {
         self.decide_with(token, proposal, "approve", reason).await
     }
 
     async fn decide_with(
-        &self,
-        token: &str,
+        &mut self,
+        _token: &str,
         proposal: &str,
         decision: &str,
         reason: &str,
     ) -> (StatusCode, Value) {
-        let decision = json!({
+        let body = json!({
             "proposal_id": proposal,
             "decision": decision,
             "reason": reason,
         });
-        let request = Request::builder()
-            .method("POST")
-            .uri("/api/mod/decision")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::from(
-                serde_json::to_vec(&decision).expect("decision json"),
-            ))
-            .expect("request");
-        let (status, _, body) = send(&self.app, request).await;
-        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        (status, value)
+        self.post_bound(
+            "/api/mod/decision",
+            RequestDomain::ModDecision,
+            &[proposal.as_bytes(), decision.as_bytes(), reason.as_bytes()],
+            body,
+        )
+        .await
     }
 
-    async fn revert_look(&self, token: &str, payload: Value) -> (StatusCode, Value) {
-        let request = Request::builder()
-            .method("POST")
-            .uri("/api/mod/look/revert")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::from(
-                serde_json::to_vec(&payload).expect("revert json"),
-            ))
-            .expect("request");
-        let (status, _, body) = send(&self.app, request).await;
-        let value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        (status, value)
+    async fn revert_look(&mut self, _token: &str, payload: Value) -> (StatusCode, Value) {
+        let look = payload["look"].as_str().expect("look").to_owned();
+        let version = payload["target_version"]
+            .as_u64()
+            .expect("target version")
+            .to_string();
+        let reason = payload["reason"].as_str().expect("reason").to_owned();
+        let rejected: Vec<String> = payload["rejected_contributions"]
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut parts: Vec<&[u8]> = vec![b"revert", look.as_bytes(), version.as_bytes()];
+        parts.extend(rejected.iter().map(|id| id.as_bytes()));
+        parts.push(reason.as_bytes());
+        self.post_bound(
+            "/api/mod/look/revert",
+            RequestDomain::ModLook,
+            &parts,
+            payload,
+        )
+        .await
     }
 
     async fn confirm_proposal(
@@ -4137,17 +5572,14 @@ impl TestServer {
         let nonce = self.nonce().await;
         let digest = action_digest("proposal-confirmation", &bytes);
         let challenge = Challenge::new(&nonce, &digest);
-        let assertion = self.assertion(&challenge).await;
+        let signature = self.session_signature(&challenge);
         let body = json!({
             "proposal_id": proposal,
             "tags": serde_json::to_value(&tags).expect("tags json"),
             "nonce": b64(nonce.as_bytes()),
-            "credential_id": b64(&assertion.credential_id),
-            "authenticator_data": b64(&assertion.authenticator_data),
-            "client_data_json": b64(&assertion.client_data_json),
-            "signature": b64(&assertion.signature),
+            "session_signature": signature.to_base64url(),
         });
-        post_json(&self.app, "/api/proposals/confirm", &body).await
+        post_json_with_token(&self.app, "/api/proposals/confirm", &self.token, &body).await
     }
 
     async fn read_thread(&mut self, proposal: &str) -> (StatusCode, Value) {
@@ -4158,16 +5590,13 @@ impl TestServer {
         let nonce = self.nonce().await;
         let digest = action_digest("proposal-thread", &bytes);
         let challenge = Challenge::new(&nonce, &digest);
-        let assertion = self.assertion(&challenge).await;
+        let signature = self.session_signature(&challenge);
         let body = json!({
             "proposal_id": proposal,
             "nonce": b64(nonce.as_bytes()),
-            "credential_id": b64(&assertion.credential_id),
-            "authenticator_data": b64(&assertion.authenticator_data),
-            "client_data_json": b64(&assertion.client_data_json),
-            "signature": b64(&assertion.signature),
+            "session_signature": signature.to_base64url(),
         });
-        post_json(&self.app, "/api/proposals/thread", &body).await
+        post_json_with_token(&self.app, "/api/proposals/thread", &self.token, &body).await
     }
 
     async fn post_proposer_message(
@@ -4183,17 +5612,14 @@ impl TestServer {
         let nonce = self.nonce().await;
         let digest = action_digest("proposal-thread", &bytes);
         let challenge = Challenge::new(&nonce, &digest);
-        let assertion = self.assertion(&challenge).await;
+        let signature = self.session_signature(&challenge);
         let body = json!({
             "proposal_id": proposal,
             "body": message,
             "nonce": b64(nonce.as_bytes()),
-            "credential_id": b64(&assertion.credential_id),
-            "authenticator_data": b64(&assertion.authenticator_data),
-            "client_data_json": b64(&assertion.client_data_json),
-            "signature": b64(&assertion.signature),
+            "session_signature": signature.to_base64url(),
         });
-        post_json(&self.app, "/api/proposals/message", &body).await
+        post_json_with_token(&self.app, "/api/proposals/message", &self.token, &body).await
     }
 }
 
@@ -4234,33 +5660,27 @@ async fn proposal_decision_writes_a_validated_snapshot() {
     server
         .set_credential_tier_roles(&server.credential_id, "new", "[\"moderator\"]")
         .await;
-    let signed = server.signed_fields("mod-session", &[]).await;
-    let (status, session) = post_json(&server.app, "/api/mod/session", &signed).await;
-    assert_eq!(status, StatusCode::OK, "session: {session}");
-    let token = session["session_token"].as_str().expect("token").to_owned();
+    server.moderator_token().await;
 
-    let request = Request::builder()
-        .method("GET")
-        .uri(format!("/api/mod/proposal/{proposal}"))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::empty())
-        .expect("request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK, "mod view: {body:?}");
-    let record: Value = serde_json::from_slice(&body).expect("mod view json");
+    let (status, record) = server
+        .signed_get(
+            &format!("/api/mod/proposal/{proposal}"),
+            RequestDomain::ModProposal,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "mod view: {record}");
     assert_eq!(record["thread"].as_array().expect("thread").len(), 1);
     assert_eq!(record["thread"][0]["author"], "proposer");
 
-    let message = json!({ "proposal_id": proposal, "body": "please add the fixture" });
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/mod/proposal-message")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::from(serde_json::to_vec(&message).expect("message")))
-        .expect("request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK, "mod message: {body:?}");
+    let (status, body) = server
+        .post_bound(
+            "/api/mod/proposal-message",
+            RequestDomain::ModMessage,
+            &[proposal.as_bytes(), b"please add the fixture"],
+            json!({ "proposal_id": proposal, "body": "please add the fixture" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "mod message: {body}");
 
     let (status, thread) = server.read_thread(&proposal).await;
     assert_eq!(status, StatusCode::OK, "thread: {thread}");
@@ -4268,21 +5688,11 @@ async fn proposal_decision_writes_a_validated_snapshot() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1]["author"], "moderator");
 
-    let decision = json!({
-        "proposal_id": proposal,
-        "decision": "approve",
-        "reason": "validated locally",
-    });
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/mod/decision")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::from(serde_json::to_vec(&decision).expect("decision")))
-        .expect("request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK, "decision: {body:?}");
-    let decided: Value = serde_json::from_slice(&body).expect("decision json");
+    let token = server.token.clone();
+    let (status, decided) = server
+        .decide_with(&token, &proposal, "approve", "validated locally")
+        .await;
+    assert_eq!(status, StatusCode::OK, "decision: {decided}");
     assert_eq!(decided["snapshot"]["version"], 1);
     let hash = decided["snapshot"]["content_hash"]
         .as_str()
@@ -4421,28 +5831,14 @@ makernote: { tag: FilmMode, value: 1792 }
     server
         .set_credential_tier_roles(&server.credential_id, "new", "[\"moderator\"]")
         .await;
-    let signed = server.signed_fields("mod-session", &[]).await;
-    let (status, session) = post_json(&server.app, "/api/mod/session", &signed).await;
-    assert_eq!(status, StatusCode::OK, "session: {session}");
-    let token = session["session_token"].as_str().expect("token").to_owned();
-    let decision = json!({
-        "proposal_id": proposal,
-        "decision": "approve",
-        "reason": "fixture matches the label",
-    });
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/mod/decision")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::from(serde_json::to_vec(&decision).expect("decision")))
-        .expect("request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK, "decision: {body:?}");
-    let decided: Value = serde_json::from_slice(&body).expect("decision json");
-    assert_eq!(decided["snapshot"]["version"], 1);
+    let token = server.moderator_token().await;
+    let (status, decided) = server
+        .decide(&token, &proposal, "fixture matches the label")
+        .await;
+    assert_eq!(status, StatusCode::OK, "decision: {decided}");
+    assert_eq!(decided["snapshot"]["version"], 2);
 
-    let snapshot = server.dir.path().join("community/v1");
+    let snapshot = server.dir.path().join("community/v2");
     let failures = looklab_schema::validate_snapshot_dir(&snapshot).expect("snapshot walk");
     assert!(failures.is_empty(), "{failures:?}");
     let schema = looklab_schema::validate_control_schema(
@@ -4479,11 +5875,29 @@ async fn a_signed_proposal_body_cannot_be_replayed() {
     let body = server
         .signed_proposal_body(ProposalKind::InterfaceProfile, profile, &[], true)
         .await;
-    let (status, response) = post_json(&server.app, "/api/proposals", &body).await;
+    let (status, response) =
+        post_json_with_token(&server.app, "/api/proposals", &server.token, &body).await;
     assert_eq!(status, StatusCode::CREATED, "first: {response}");
-    let (status, response) = post_json(&server.app, "/api/proposals", &body).await;
+    let credential = server.credential_uuid().await;
+    sqlx::query("UPDATE sessions SET last_used_at = NULL WHERE credential_id = ?")
+        .bind(&credential)
+        .execute(&server.db)
+        .await
+        .expect("clear last use");
+    let (status, response) =
+        post_json_with_token(&server.app, "/api/proposals", &server.token, &body).await;
     assert_eq!(status, StatusCode::CONFLICT, "replay: {response}");
     assert_eq!(response["error"], "NONCE_REPLAYED");
+    let touched: Option<i64> =
+        sqlx::query_scalar("SELECT last_used_at FROM sessions WHERE credential_id = ?")
+            .bind(&credential)
+            .fetch_one(&server.db)
+            .await
+            .expect("session row");
+    assert_eq!(
+        touched, None,
+        "a replayed proposal must not touch the session"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4728,6 +6142,7 @@ mapping_status: provisional
         .submit_proposal("schema_change", schema, &[], true)
         .await;
     assert_eq!(status, StatusCode::CREATED, "schema submit: {body}");
+    assert_eq!(body["view"]["experimental"], true);
     let schema_proposal = body["view"]["id"].as_str().expect("proposal id").to_owned();
     let (status, body) = server
         .decide(
@@ -4737,7 +6152,7 @@ mapping_status: provisional
         )
         .await;
     assert_eq!(status, StatusCode::OK, "schema decision: {body}");
-    assert_eq!(body["snapshot"]["version"], 2);
+    assert_eq!(body["snapshot"]["version"], 3);
     let body_id = BodyId::new("fujifilm/x-m1").expect("body id");
     assert!(
         server
@@ -4832,6 +6247,7 @@ epochs:
         .submit_proposal("schema_change", schema, &[], true)
         .await;
     assert_eq!(status, StatusCode::CREATED, "schema submit: {body}");
+    assert_eq!(body["view"]["experimental"], true);
     let schema_proposal = body["view"]["id"].as_str().expect("proposal id").to_owned();
     let (status, body) = server
         .decide(
@@ -4841,7 +6257,7 @@ epochs:
         )
         .await;
     assert_eq!(status, StatusCode::OK, "schema decision: {body}");
-    assert_eq!(body["snapshot"]["version"], 2);
+    assert_eq!(body["snapshot"]["version"], 3);
 
     let body_id = BodyId::new("fujifilm/x-m2").expect("body id");
     let v2 = server.dir.path().join("community/v2");
@@ -5191,9 +6607,8 @@ mapping_status: provisional
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_continuation_keeps_the_newer_assertion_state() {
+async fn a_sign_in_keeps_the_newer_assertion_state() {
     let mut server = TestServer::start().await;
-    server.persist_credential().await;
 
     let (first, first_blobs) = manifest(valid_settings());
     let (mut second, second_blobs) = manifest(valid_settings());
@@ -5202,7 +6617,7 @@ async fn a_continuation_keeps_the_newer_assertion_state() {
     let send = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
         .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     assert_eq!(
         server
             .upload_bytes(send_envelope(
@@ -5210,15 +6625,15 @@ async fn a_continuation_keeps_the_newer_assertion_state() {
                 &send,
                 &first,
                 &first_blobs,
-                &assertion
+                &signature
             ))
             .await
             .0,
         StatusCode::CREATED
     );
 
-    let newer = signed_session_request(&mut server, RequestDomain::Session).await;
-    let (status, body) = post_json(&server.app, "/api/session", &newer).await;
+    let key = server.session_key.clone();
+    let (status, body) = server.sign_in_body(&key).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
     assert_eq!(
@@ -5228,7 +6643,7 @@ async fn a_continuation_keeps_the_newer_assertion_state() {
                 &send,
                 &second,
                 &second_blobs,
-                &assertion
+                &signature
             ))
             .await
             .0,
@@ -5244,16 +6659,25 @@ async fn a_continuation_keeps_the_newer_assertion_state() {
     let credential: webauthn_rs::prelude::Credential = passkey.into();
     assert_eq!(credential.counter, 2);
 
-    // SoftPasskey cannot emit two assertions with the same counter, so the
-    // equal-counter transition is covered by the store CAS tests.
-    let follow_on = signed_session_request(&mut server, RequestDomain::Session).await;
-    let (status, body) = post_json(&server.app, "/api/session", &follow_on).await;
+    // A later sign-in keeps the newer assertion state and leaves the earlier
+    // session able to act.
+    let (status, body) = server.sign_in_body(&key).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let credential_json: String = sqlx::query_scalar("SELECT webauthn_credential FROM credentials")
+        .fetch_one(&server.db)
+        .await
+        .expect("credential");
+    let passkey: webauthn_rs::prelude::Passkey =
+        serde_json::from_str(&credential_json).expect("stored passkey");
+    let credential: webauthn_rs::prelude::Credential = passkey.into();
+    assert_eq!(credential.counter, 3);
 }
 
 struct SyncedPasskey {
     key: SigningKey,
     credential_id: Vec<u8>,
+    session_key: SigningKey,
+    token: String,
 }
 
 impl SyncedPasskey {
@@ -5261,7 +6685,14 @@ impl SyncedPasskey {
         Self {
             key: SigningKey::from_slice(&[9u8; 32]).expect("valid P-256 scalar"),
             credential_id: credential_id.to_vec(),
+            session_key: session_key(9),
+            token: String::new(),
         }
+    }
+
+    fn session_signature(&self, challenge: &Challenge) -> SessionSignature {
+        let signature: Signature = self.session_key.sign(challenge.as_bytes());
+        SessionSignature::from_bytes(signature.to_bytes().into())
     }
 
     async fn register(&self, app: &Router, display_handle: &str, flags: u8) {
@@ -5393,14 +6824,26 @@ fn attestation_object(auth_data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn sign_in_challenge(nonce: &Nonce, key: &SigningKey) -> (Challenge, Vec<u8>) {
+    let public_key = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+    let challenge = Challenge::for_sign_in(
+        nonce,
+        &request_digest(RequestDomain::Session, &[]),
+        public_key.as_slice().try_into().expect("65"),
+    );
+    (challenge, public_key)
+}
+
 fn synced_session_request(
     nonce: &Nonce,
     challenge: &Challenge,
+    public_key: &[u8],
     assertion: Value,
     pow: bool,
 ) -> Value {
     let mut body = assertion;
     body["nonce"] = json!(b64(nonce.as_bytes()));
+    body["public_key"] = json!(b64(public_key));
     if pow {
         body["pow"] = json!(
             solve(challenge, 1, &pow_params(), 0)
@@ -5418,10 +6861,11 @@ async fn a_synced_zero_counter_profile_completes_registration_and_session() {
     passkey.register(&server.app, "Jake!", 0x5d).await;
 
     let nonce = server.nonce().await;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, ""));
+    let (challenge, public_key) = sign_in_challenge(&nonce, &passkey.session_key);
     let request = synced_session_request(
         &nonce,
         &challenge,
+        &public_key,
         passkey.assertion(&challenge, 0x1d),
         true,
     );
@@ -5436,10 +6880,11 @@ async fn a_synced_zero_counter_profile_completes_registration_and_session() {
         .to_owned();
 
     let nonce = server.nonce().await;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, ""));
+    let (challenge, public_key) = sign_in_challenge(&nonce, &passkey.session_key);
     let request = synced_session_request(
         &nonce,
         &challenge,
+        &public_key,
         passkey.assertion(&challenge, 0x1d),
         false,
     );
@@ -5447,26 +6892,24 @@ async fn a_synced_zero_counter_profile_completes_registration_and_session() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["display_handle"], "Jake!");
 
-    let nonce = server.nonce().await;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::SessionRevoke, ""));
-    let request = synced_session_request(
-        &nonce,
-        &challenge,
-        passkey.assertion(&challenge, 0x1d),
-        false,
+    let time = now_seconds().to_string();
+    let digest = request_digest(
+        RequestDomain::SessionRead,
+        &bind(&[b"GET", b"/api/session", time.as_bytes()]),
     );
-    let (status, body) = post_json(&server.app, "/api/session/revoke", &request).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-
+    let signature: Signature = passkey.session_key.sign(digest.as_bytes());
     let restore = Request::builder()
         .uri("/api/session")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(
+            "x-looklab-signature",
+            SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
+        )
+        .header("x-looklab-time", &time)
         .body(Body::empty())
         .expect("restore request");
     let (status, _, body) = send(&server.app, restore).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let error: Value = serde_json::from_slice(&body).expect("error response");
-    assert_eq!(error["error"], "TOKEN_UNKNOWN");
+    assert_eq!(status, StatusCode::OK, "{body:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5481,10 +6924,11 @@ async fn a_credential_id_an_assertion_cannot_carry_is_rejected_at_registration()
     let (status, body) = longest.register_response(&server.app, "Jake!", 0x5d).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let nonce = server.nonce().await;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, ""));
+    let (challenge, public_key) = sign_in_challenge(&nonce, &longest.session_key);
     let request = synced_session_request(
         &nonce,
         &challenge,
+        &public_key,
         longest.assertion(&challenge, 0x1d),
         true,
     );
@@ -5504,10 +6948,11 @@ async fn an_assertion_without_user_verification_is_rejected() {
     passkey.register(&server.app, "Jake!", 0x5d).await;
 
     let nonce = server.nonce().await;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, ""));
+    let (challenge, public_key) = sign_in_challenge(&nonce, &passkey.session_key);
     let request = synced_session_request(
         &nonce,
         &challenge,
+        &public_key,
         passkey.assertion(&challenge, 0x19),
         true,
     );
@@ -5523,10 +6968,11 @@ async fn an_assertion_with_backup_state_but_no_eligibility_is_rejected() {
     passkey.register(&server.app, "Jake!", 0x45).await;
 
     let nonce = server.nonce().await;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, ""));
+    let (challenge, public_key) = sign_in_challenge(&nonce, &passkey.session_key);
     let request = synced_session_request(
         &nonce,
         &challenge,
+        &public_key,
         passkey.assertion(&challenge, 0x15),
         true,
     );
@@ -5582,15 +7028,12 @@ fn confirmation_with(
 fn confirmation_request(
     nonce: &Nonce,
     send: &SendManifest,
-    assertion: &WebAuthnAssertion,
+    session_signature: &SessionSignature,
     confirmation: &ManualConfirmation,
 ) -> ManualConfirmationRequest {
     ManualConfirmationRequest {
         nonce: b64(nonce.as_bytes()),
-        credential_id: b64(&assertion.credential_id),
-        authenticator_data: b64(&assertion.authenticator_data),
-        client_data_json: b64(&assertion.client_data_json),
-        signature: b64(&assertion.signature),
+        session_signature: *session_signature,
         send_manifest: b64(&canonical_send_manifest_bytes(send)),
         confirmation: confirmation.clone(),
     }
@@ -5602,7 +7045,7 @@ fn envelope_with_send(
     manifest: &BatchManifest,
     blobs: &[Vec<u8>],
     serial: Option<&RawSerial>,
-    assertion: &WebAuthnAssertion,
+    session_signature: &SessionSignature,
 ) -> Vec<u8> {
     let pow = solve(
         &Challenge::new(&nonce, &manifest_hash(manifest)),
@@ -5615,7 +7058,7 @@ fn envelope_with_send(
         nonce,
         send_manifest: send,
         manifest,
-        assertion,
+        session_signature,
         pow: &pow,
         serial,
         blobs,
@@ -5634,9 +7077,9 @@ async fn post_standalone_confirmation(
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let request = confirmation_request(&nonce, &send, &assertion, confirmation);
-    post_confirmation(&server.app, &request).await.0
+    let signature = server.session_signature(&challenge);
+    let request = confirmation_request(&nonce, &send, &signature, confirmation);
+    post_confirmation(server, &request).await.0
 }
 
 async fn standalone_confirmation_request(
@@ -5651,8 +7094,8 @@ async fn standalone_confirmation_request(
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    confirmation_request(&nonce, &send, &assertion, confirmation)
+    let signature = server.session_signature(&challenge);
+    confirmation_request(&nonce, &send, &signature, confirmation)
 }
 
 async fn post_standalone_confirmation_response(
@@ -5660,7 +7103,7 @@ async fn post_standalone_confirmation_response(
     confirmation: &ManualConfirmation,
 ) -> (StatusCode, Value) {
     let request = standalone_confirmation_request(server, confirmation).await;
-    post_confirmation(&server.app, &request).await
+    post_confirmation(server, &request).await
 }
 
 async fn synced_confirmation_request(
@@ -5676,41 +7119,42 @@ async fn synced_confirmation_request(
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = passkey.assertion(&challenge, 0x1d);
     ManualConfirmationRequest {
         nonce: b64(nonce.as_bytes()),
-        credential_id: assertion["credential_id"]
-            .as_str()
-            .expect("credential id")
-            .to_owned(),
-        authenticator_data: assertion["authenticator_data"]
-            .as_str()
-            .expect("authenticator data")
-            .to_owned(),
-        client_data_json: assertion["client_data_json"]
-            .as_str()
-            .expect("client data")
-            .to_owned(),
-        signature: assertion["signature"]
-            .as_str()
-            .expect("signature")
-            .to_owned(),
+        session_signature: passkey.session_signature(&challenge),
         send_manifest: b64(&canonical_send_manifest_bytes(&send)),
         confirmation: confirmation.clone(),
     }
 }
 
-async fn synced_sign_in(server: &TestServer, passkey: &SyncedPasskey) {
+async fn post_synced_confirmation(
+    server: &TestServer,
+    passkey: &SyncedPasskey,
+    confirmation: &ManualConfirmation,
+) -> (StatusCode, Value) {
+    let request = synced_confirmation_request(server, passkey, confirmation).await;
+    post_canonical_for(
+        server,
+        &passkey.token,
+        "/api/manual-confirmations",
+        request.canonical_bytes(),
+    )
+    .await
+}
+
+async fn synced_sign_in(server: &TestServer, passkey: &SyncedPasskey) -> String {
     let nonce = server.nonce().await;
-    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::Session, ""));
+    let (challenge, public_key) = sign_in_challenge(&nonce, &passkey.session_key);
     let request = synced_session_request(
         &nonce,
         &challenge,
+        &public_key,
         passkey.assertion(&challenge, 0x1d),
         true,
     );
     let (status, body) = post_json(&server.app, "/api/session", &request).await;
     assert_eq!(status, StatusCode::OK, "session: {body}");
+    body["status_token"].as_str().expect("token").to_owned()
 }
 
 async fn synced_owner(
@@ -5718,9 +7162,9 @@ async fn synced_owner(
     credential_id: &[u8],
     display_handle: &str,
 ) -> (SyncedPasskey, String) {
-    let passkey = SyncedPasskey::new(credential_id);
+    let mut passkey = SyncedPasskey::new(credential_id);
     passkey.register(&server.app, display_handle, 0x5d).await;
-    synced_sign_in(server, &passkey).await;
+    passkey.token = synced_sign_in(server, &passkey).await;
     let uuid = server.credential_uuid_for(credential_id).await;
     (passkey, uuid)
 }
@@ -5728,7 +7172,7 @@ async fn synced_owner(
 async fn insert_serial_contribution(db: &SqlitePool, id: &str, credential: &str, hmac: [u8; 32]) {
     sqlx::query(
         "INSERT INTO contributions
-         (id, credential_id, batch_manifest_hash, signature, pow, kind, serial_hmac, intent,
+         (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent,
           body_id, firmware_version, sim_key, settings, status, created_at)
          VALUES (?, ?, x'00', x'00', 'pow', 'chart', ?, 'native',
                  'fujifilm/x-t5', '2.10', 'classic-chrome', '{}', 'pending', 0)",
@@ -5791,7 +7235,7 @@ async fn insert_confirmation_with_firmware(
     let result = sqlx::query(
         "INSERT INTO manual_confirmations
          (credential_id, camera_id, camera_digest, firmware, scope_kind, scope_json,
-          payload_digest, assertion_hash, send_nonce, created_at)
+          payload_digest, session_token_hash, send_nonce, created_at)
          VALUES (?, ?, ?, ?, 'controls', '{}', ?, x'00', NULL, ?)",
     )
     .bind(credential)
@@ -5850,16 +7294,12 @@ async fn manual_summary(server: &TestServer, make: &str, model: &str) -> Value {
     serde_json::from_slice(&body).expect("summary json")
 }
 
-async fn moderation_queue(server: &TestServer, token: &str) -> Value {
-    let request = Request::builder()
-        .method("GET")
-        .uri("/api/mod/queue")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::empty())
-        .expect("queue request");
-    let (status, _, body) = send(&server.app, request).await;
-    assert_eq!(status, StatusCode::OK, "queue: {body:?}");
-    serde_json::from_slice(&body).expect("queue json")
+async fn moderation_queue(server: &TestServer, _token: &str) -> Value {
+    let (status, queue) = server
+        .signed_get("/api/mod/queue", RequestDomain::ModQueue)
+        .await;
+    assert_eq!(status, StatusCode::OK, "queue: {queue}");
+    queue
 }
 
 async fn post_json_with_token(
@@ -5910,7 +7350,7 @@ async fn manual_routes_lookup_catalog_camera_ids() {
 }
 
 #[tokio::test]
-async fn manual_confirmation_after_photos_reuses_the_send_assertion() {
+async fn a_confirmation_joins_its_send_from_the_same_session() {
     let mut server = TestServer::start().await;
     let camera = documented_camera("fujifilm/x-t5");
     let confirmation = confirmation_for(&camera, "native_simulations", "2.10");
@@ -5923,7 +7363,7 @@ async fn manual_confirmation_after_photos_reuses_the_send_assertion() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let serial = RawSerial::from_envelope_ascii(SERIAL.as_bytes()).expect("serial");
     let (status, body) = server
         .upload_bytes(envelope_with_send(
@@ -5932,13 +7372,13 @@ async fn manual_confirmation_after_photos_reuses_the_send_assertion() {
             &manifest,
             &blobs,
             Some(&serial),
-            &assertion,
+            &signature,
         ))
         .await;
     assert_eq!(status, StatusCode::CREATED, "upload: {body}");
 
-    let request = confirmation_request(&nonce, &send, &assertion, &confirmation);
-    let (status, summary) = post_confirmation(&server.app, &request).await;
+    let request = confirmation_request(&nonce, &send, &signature, &confirmation);
+    let (status, summary) = post_confirmation(&server, &request).await;
     assert_eq!(status, StatusCode::OK, "confirmation: {summary}");
     let control = summary_control(&summary, "native_simulations");
     assert_eq!(control["state"], "owner_reported");
@@ -5950,7 +7390,7 @@ async fn manual_confirmation_after_photos_reuses_the_send_assertion() {
     assert!(!summary_text.contains(SERIAL));
     assert!(!summary_text.contains(&hex(hmac.as_bytes())));
 
-    let (status, _) = post_confirmation(&server.app, &request).await;
+    let (status, _) = post_confirmation(&server, &request).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
     let contribution = body["contribution_id"]
@@ -5961,7 +7401,8 @@ async fn manual_confirmation_after_photos_reuses_the_send_assertion() {
         .signed_fields("withdraw", contribution.as_bytes())
         .await;
     withdraw["contribution_ids"] = json!([contribution]);
-    let (status, response) = post_json(&server.app, "/api/withdraw", &withdraw).await;
+    let (status, response) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &withdraw).await;
     assert_eq!(status, StatusCode::OK, "withdraw: {response}");
     let withdrawn: Option<i64> =
         sqlx::query_scalar("SELECT withdrawn_at FROM manual_confirmations LIMIT 1")
@@ -5973,7 +7414,7 @@ async fn manual_confirmation_after_photos_reuses_the_send_assertion() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_upload_and_manual_attestation_under_one_send_both_succeed() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     server.persist_credential().await;
     let camera = documented_camera("fujifilm/x-t5");
     let confirmation = confirmation_for(&camera, "native_simulations", "2.10");
@@ -5986,13 +7427,13 @@ async fn concurrent_upload_and_manual_attestation_under_one_send_both_succeed() 
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let serial = RawSerial::from_envelope_ascii(SERIAL.as_bytes()).expect("serial");
-    let upload = envelope_with_send(nonce, &send, &manifest, &blobs, Some(&serial), &assertion);
-    let request = confirmation_request(&nonce, &send, &assertion, &confirmation);
+    let upload = envelope_with_send(nonce, &send, &manifest, &blobs, Some(&serial), &signature);
+    let request = confirmation_request(&nonce, &send, &signature, &confirmation);
     let (upload_result, confirmation_result) = tokio::join!(
         server.upload_bytes(upload),
-        post_confirmation(&server.app, &request),
+        post_confirmation(&server, &request),
     );
     assert_eq!(upload_result.0, StatusCode::CREATED);
     assert_eq!(confirmation_result.0, StatusCode::OK);
@@ -6010,7 +7451,7 @@ async fn concurrent_upload_and_manual_attestation_under_one_send_both_succeed() 
     assert_eq!(confirmations, 1);
 
     let other_nonce = server.nonce().await;
-    let other = send_envelope(other_nonce, &send, &manifest, &blobs, &assertion);
+    let other = send_envelope(other_nonce, &send, &manifest, &blobs, &signature);
     let (status, body) = server.upload_bytes(other).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "SIGNATURE_INVALID");
@@ -6030,7 +7471,7 @@ async fn withdrawn_send_rejects_a_late_confirmation() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let serial = RawSerial::from_envelope_ascii(SERIAL.as_bytes()).expect("serial");
     let (status, body) = server
         .upload_bytes(envelope_with_send(
@@ -6039,7 +7480,7 @@ async fn withdrawn_send_rejects_a_late_confirmation() {
             &manifest,
             &blobs,
             Some(&serial),
-            &assertion,
+            &signature,
         ))
         .await;
     assert_eq!(status, StatusCode::CREATED, "upload: {body}");
@@ -6051,12 +7492,13 @@ async fn withdrawn_send_rejects_a_late_confirmation() {
         .signed_fields("withdraw", contribution.as_bytes())
         .await;
     withdraw["contribution_ids"] = json!([contribution]);
-    let (status, response) = post_json(&server.app, "/api/withdraw", &withdraw).await;
+    let (status, response) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &withdraw).await;
     assert_eq!(status, StatusCode::OK, "withdraw: {response}");
 
     let (status, _) = post_confirmation(
-        &server.app,
-        &confirmation_request(&nonce, &send, &assertion, &confirmation),
+        &server,
+        &confirmation_request(&nonce, &send, &signature, &confirmation),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -6064,7 +7506,7 @@ async fn withdrawn_send_rejects_a_late_confirmation() {
 
 #[tokio::test]
 async fn standalone_attestation_only_send_is_valid_and_replays_rejected() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     server.persist_credential().await;
     let camera = documented_camera("fujifilm/x-t5");
     let confirmation = confirmation_for(&camera, "native_simulations", "2.10");
@@ -6076,16 +7518,16 @@ async fn standalone_attestation_only_send_is_valid_and_replays_rejected() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let request = confirmation_request(&nonce, &send, &assertion, &confirmation);
-    let (status, summary) = post_confirmation(&server.app, &request).await;
+    let signature = server.session_signature(&challenge);
+    let request = confirmation_request(&nonce, &send, &signature, &confirmation);
+    let (status, summary) = post_confirmation(&server, &request).await;
     assert_eq!(status, StatusCode::OK, "confirmation: {summary}");
     assert_eq!(
         summary_control(&summary, "native_simulations")["agreeing_groups"],
         0
     );
 
-    let (status, _) = post_confirmation(&server.app, &request).await;
+    let (status, _) = post_confirmation(&server, &request).await;
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
@@ -6161,8 +7603,7 @@ async fn two_unlinked_profiles_report_owner_reported_without_a_conflict() {
     assert_eq!(first["receipt"]["owner_linkage"], "unlinked");
 
     let (owner_two, owner_two_id) = synced_owner(&server, b"owner-reported-two", "Owner Two").await;
-    let request = synced_confirmation_request(&server, &owner_two, &confirmation).await;
-    let (status, second) = post_confirmation(&server.app, &request).await;
+    let (status, second) = post_synced_confirmation(&server, &owner_two, &confirmation).await;
     assert_eq!(status, StatusCode::OK, "second: {second}");
     assert_eq!(second["receipt"]["owner_linkage"], "unlinked");
 
@@ -6223,8 +7664,7 @@ async fn unlinked_disagreement_creates_one_conflict_with_every_option() {
     assert_eq!(status, StatusCode::OK, "first: {first}");
 
     let (owner_two, _) = synced_owner(&server, b"disagree-two", "Owner Two").await;
-    let request = synced_confirmation_request(&server, &owner_two, &matching).await;
-    let (status, second) = post_confirmation(&server.app, &request).await;
+    let (status, second) = post_synced_confirmation(&server, &owner_two, &matching).await;
     assert_eq!(status, StatusCode::OK, "second: {second}");
 
     let corrected = confirmation_with(
@@ -6237,8 +7677,7 @@ async fn unlinked_disagreement_creates_one_conflict_with_every_option() {
         },
     );
     let (owner_three, _) = synced_owner(&server, b"disagree-three", "Owner Three").await;
-    let request = synced_confirmation_request(&server, &owner_three, &corrected).await;
-    let (status, third) = post_confirmation(&server.app, &request).await;
+    let (status, third) = post_synced_confirmation(&server, &owner_three, &corrected).await;
     assert_eq!(status, StatusCode::OK, "third: {third}");
 
     let summary = manual_summary(&server, "Fujifilm", "X-T5").await;
@@ -6292,8 +7731,7 @@ async fn moderator_decision_overrides_owner_reports_for_its_scope() {
         ("three-corrected", corrected("3.00")),
     ] {
         let (owner, _) = synced_owner(&server, label.as_bytes(), label).await;
-        let request = synced_confirmation_request(&server, &owner, &confirmation).await;
-        let (status, body) = post_confirmation(&server.app, &request).await;
+        let (status, body) = post_synced_confirmation(&server, &owner, &confirmation).await;
         assert_eq!(status, StatusCode::OK, "{label}: {body}");
     }
 
@@ -6381,8 +7819,7 @@ async fn conflict_needs_a_matching_moderator_scope() {
         },
     );
     let (owner_two, _) = synced_owner(&server, b"scope-conflict", "Scope Conflict").await;
-    let request = synced_confirmation_request(&server, &owner_two, &corrected).await;
-    let (status, body) = post_confirmation(&server.app, &request).await;
+    let (status, body) = post_synced_confirmation(&server, &owner_two, &corrected).await;
     assert_eq!(status, StatusCode::OK, "second: {body}");
 
     let token = server.moderator_token().await;
@@ -6520,8 +7957,7 @@ async fn serial_photo_moves_the_newest_answer_into_the_linked_count() {
         let (owner, owner_id) = synced_owner(&server, label.as_bytes(), label).await;
         insert_serial_contribution(&server.db, &format!("contrib-{label}"), &owner_id, serial)
             .await;
-        let request = synced_confirmation_request(&server, &owner, &corrected).await;
-        let (status, body) = post_confirmation(&server.app, &request).await;
+        let (status, body) = post_synced_confirmation(&server, &owner, &corrected).await;
         assert_eq!(status, StatusCode::OK, "{label}: {body}");
     }
 
@@ -6645,8 +8081,8 @@ async fn moderator_watermark_separates_later_same_second_checks() {
             domain: looklab_schema::CapabilityDomain::Unspecified,
         },
     );
-    let later = synced_confirmation_request(&server, &later_passkey, &later_confirmation).await;
-    let (status, submitted) = post_confirmation(&server.app, &later).await;
+    let (status, submitted) =
+        post_synced_confirmation(&server, &later_passkey, &later_confirmation).await;
     assert_eq!(status, StatusCode::OK, "later: {submitted}");
 
     let later_occurrence: i64 =
@@ -6707,8 +8143,7 @@ async fn three_linked_owners_count_toward_agreement() {
     let (owner_three, owner_three_id) = synced_owner(&server, b"owner-three", "Owner Three").await;
     insert_serial_contribution(&server.db, "contrib-owner-three", &owner_three_id, [3; 32]).await;
     for passkey in [&owner_two, &owner_three] {
-        let request = synced_confirmation_request(&server, passkey, &confirmation).await;
-        let (status, body) = post_confirmation(&server.app, &request).await;
+        let (status, body) = post_synced_confirmation(&server, passkey, &confirmation).await;
         assert_eq!(status, StatusCode::OK, "linked owner: {body}");
         assert_eq!(body["receipt"]["owner_linkage"], "linked");
     }
@@ -6813,8 +8248,7 @@ async fn moderator_scope_leaves_outside_firmware_counted() {
     );
     let (outside_owner, _) = synced_owner(&server, b"outside-owner", "Outside Owner").await;
     let outside = confirmation_for(&camera, "native_simulations", "3.00");
-    let request = synced_confirmation_request(&server, &outside_owner, &outside).await;
-    let (status, body) = post_confirmation(&server.app, &request).await;
+    let (status, body) = post_synced_confirmation(&server, &outside_owner, &outside).await;
     assert_eq!(status, StatusCode::OK, "outside firmware: {body}");
 
     let token = server.moderator_token().await;
@@ -6907,7 +8341,8 @@ async fn withdrawn_photo_linkage_reads_unlinked() {
         .signed_fields("withdraw", contribution.as_bytes())
         .await;
     withdraw["contribution_ids"] = json!([contribution]);
-    let (status, response) = post_json(&server.app, "/api/withdraw", &withdraw).await;
+    let (status, response) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &withdraw).await;
     assert_eq!(status, StatusCode::OK, "withdraw: {response}");
 
     let (status, resubmitted) =
@@ -6983,8 +8418,7 @@ async fn unspecified_moderator_scope_reviews_earlier_checks_only() {
 
     let (later_owner, _) = synced_owner(&server, b"later-unspecified", "Later Owner").await;
     let later = confirmation_for(&camera, "native_simulations", "3.00");
-    let request = synced_confirmation_request(&server, &later_owner, &later).await;
-    let (status, submitted) = post_confirmation(&server.app, &request).await;
+    let (status, submitted) = post_synced_confirmation(&server, &later_owner, &later).await;
     assert_eq!(status, StatusCode::OK, "later: {submitted}");
 
     let queue = moderation_queue(&server, &token).await;
@@ -7070,8 +8504,7 @@ async fn moderator_rejection_reviews_earlier_covered_checks() {
             domain: looklab_schema::CapabilityDomain::Unspecified,
         },
     );
-    let request = synced_confirmation_request(&server, &later_owner, &later).await;
-    let (status, submitted) = post_confirmation(&server.app, &request).await;
+    let (status, submitted) = post_synced_confirmation(&server, &later_owner, &later).await;
     assert_eq!(status, StatusCode::OK, "later: {submitted}");
 
     let summary = manual_summary(&server, "Fujifilm", "X-T5").await;
@@ -7171,7 +8604,7 @@ async fn owner_withdrawal_clears_the_check_from_queue_and_intake() {
     );
 
     let request = server.withdrawal_request(&camera.id).await;
-    let (status, body) = post_withdrawal(&server.app, &request).await;
+    let (status, body) = post_withdrawal(&server, &request).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "withdraw: {body}");
 
     let summary = manual_summary(&server, "Fujifilm", "X-T5").await;
@@ -7211,8 +8644,7 @@ async fn identical_same_second_checks_keep_submission_order() {
     assert_eq!(submitted["receipt"]["owner_linkage"], "linked");
 
     let (owner_two, _) = synced_owner(&server, b"order-two", "Order Two").await;
-    let request = synced_confirmation_request(&server, &owner_two, &confirmation).await;
-    let (status, submitted) = post_confirmation(&server.app, &request).await;
+    let (status, submitted) = post_synced_confirmation(&server, &owner_two, &confirmation).await;
     assert_eq!(status, StatusCode::OK, "second: {submitted}");
     assert_eq!(submitted["receipt"]["owner_linkage"], "unlinked");
 
@@ -7254,9 +8686,9 @@ async fn owner_withdraws_standalone_confirmation() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let request = confirmation_request(&nonce, &send, &assertion, &confirmation);
-    let (status, _) = post_confirmation(&server.app, &request).await;
+    let signature = server.session_signature(&challenge);
+    let request = confirmation_request(&nonce, &send, &signature, &confirmation);
+    let (status, _) = post_confirmation(&server, &request).await;
     assert_eq!(status, StatusCode::OK);
 
     let credential = server.credential_uuid().await;
@@ -7268,7 +8700,7 @@ async fn owner_withdraws_standalone_confirmation() {
     );
 
     let request = server.withdrawal_request(&camera.id).await;
-    let (status, _) = post_withdrawal(&server.app, &request).await;
+    let (status, _) = post_withdrawal(&server, &request).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
     let audit: String = sqlx::query_scalar(
@@ -7290,9 +8722,9 @@ async fn owner_withdraws_standalone_confirmation() {
 
     let nonce = server.nonce().await;
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let request = confirmation_request(&nonce, &send, &assertion, &confirmation);
-    let (status, _) = post_confirmation(&server.app, &request).await;
+    let signature = server.session_signature(&challenge);
+    let request = confirmation_request(&nonce, &send, &signature, &confirmation);
+    let (status, _) = post_confirmation(&server, &request).await;
     assert_eq!(status, StatusCode::OK);
     let summary = manual_summary(&server, "Fujifilm", "X-T5").await;
     assert_eq!(
@@ -7315,7 +8747,7 @@ async fn owner_withdrawal_fences_a_mixed_send_without_dropping_photos() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let serial = RawSerial::from_envelope_ascii(SERIAL.as_bytes()).expect("serial");
     let (status, body) = server
         .upload_bytes(envelope_with_send(
@@ -7324,7 +8756,7 @@ async fn owner_withdrawal_fences_a_mixed_send_without_dropping_photos() {
             &manifest,
             &blobs,
             Some(&serial),
-            &assertion,
+            &signature,
         ))
         .await;
     assert_eq!(status, StatusCode::CREATED, "upload: {body}");
@@ -7334,11 +8766,11 @@ async fn owner_withdrawal_fences_a_mixed_send_without_dropping_photos() {
         .to_owned();
 
     let withdraw = server.withdrawal_request(&camera.id).await;
-    let (status, body) = post_withdrawal(&server.app, &withdraw).await;
+    let (status, body) = post_withdrawal(&server, &withdraw).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "withdraw: {body}");
 
-    let delayed = confirmation_request(&nonce, &send, &assertion, &confirmation);
-    let (status, body) = post_confirmation(&server.app, &delayed).await;
+    let delayed = confirmation_request(&nonce, &send, &signature, &confirmation);
+    let (status, body) = post_confirmation(&server, &delayed).await;
     assert_eq!(status, StatusCode::CONFLICT, "delayed: {body}");
 
     let contribution_status: String =
@@ -7363,9 +8795,9 @@ async fn owner_withdrawal_fences_a_mixed_send_without_dropping_photos() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let fresh = confirmation_request(&nonce, &send, &assertion, &confirmation);
-    let (status, summary) = post_confirmation(&server.app, &fresh).await;
+    let signature = server.session_signature(&challenge);
+    let fresh = confirmation_request(&nonce, &send, &signature, &confirmation);
+    let (status, summary) = post_confirmation(&server, &fresh).await;
     assert_eq!(status, StatusCode::OK, "fresh: {summary}");
 }
 
@@ -7390,17 +8822,13 @@ async fn manual_withdrawal_rejects_noncanonical_bytes_and_undocumented_cameras()
     let request = server.withdrawal_request(&camera.id).await;
     let mut noncanonical = request.canonical_bytes();
     noncanonical.insert(1, b' ');
-    let (status, _) = post_canonical(
-        &server.app,
-        "/api/manual-confirmations/withdraw",
-        noncanonical,
-    )
-    .await;
+    let (status, _) =
+        post_canonical(&server, "/api/manual-confirmations/withdraw", noncanonical).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let unknown_camera = BodyId::new("unknown/camera").expect("body id");
     let unknown = server.withdrawal_request(&unknown_camera).await;
-    let (status, _) = post_withdrawal(&server.app, &unknown).await;
+    let (status, _) = post_withdrawal(&server, &unknown).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     let summary = manual_summary(&server, "Fujifilm", "X-T5").await;
@@ -7452,11 +8880,11 @@ async fn manual_confirmation_rejects_invalid_structure_before_persistence() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
-    let request = confirmation_request(&nonce, &send, &assertion, &confirmation);
+    let signature = server.session_signature(&challenge);
+    let request = confirmation_request(&nonce, &send, &signature, &confirmation);
     let mut noncanonical = request.canonical_bytes();
     noncanonical.insert(1, b' ');
-    let (status, _) = post_canonical(&server.app, "/api/manual-confirmations", noncanonical).await;
+    let (status, _) = post_canonical(&server, "/api/manual-confirmations", noncanonical).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM manual_confirmations")
@@ -7473,7 +8901,7 @@ async fn manual_confirmation_rejects_invalid_structure_before_persistence() {
 
 #[tokio::test]
 async fn confirmation_before_photos_reserves_the_declared_batches() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     server.persist_credential().await;
     let camera = documented_camera("fujifilm/x-t5");
     let confirmation = confirmation_for(&camera, "native_simulations", "2.10");
@@ -7486,10 +8914,10 @@ async fn confirmation_before_photos_reserves_the_declared_batches() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
 
-    let request = confirmation_request(&nonce, &send, &assertion, &confirmation);
-    let (status, summary) = post_confirmation(&server.app, &request).await;
+    let request = confirmation_request(&nonce, &send, &signature, &confirmation);
+    let (status, summary) = post_confirmation(&server, &request).await;
     assert_eq!(status, StatusCode::OK, "confirmation: {summary}");
 
     let serial = RawSerial::from_envelope_ascii(SERIAL.as_bytes()).expect("serial");
@@ -7500,7 +8928,7 @@ async fn confirmation_before_photos_reserves_the_declared_batches() {
             &manifest,
             &blobs,
             Some(&serial),
-            &assertion,
+            &signature,
         ))
         .await;
     assert_eq!(status, StatusCode::CREATED, "upload: {body}");
@@ -7508,7 +8936,7 @@ async fn confirmation_before_photos_reserves_the_declared_batches() {
 
 #[tokio::test]
 async fn manual_confirmation_rejects_unbound_manifests_and_content() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     server.persist_credential().await;
     let camera = documented_camera("fujifilm/x-t5");
     let confirmation = confirmation_for(&camera, "native_simulations", "2.10");
@@ -7518,10 +8946,10 @@ async fn manual_confirmation_rejects_unbound_manifests_and_content() {
     let batch_only = SendManifest::canonical(vec![ManifestHash::from_bytes(*digest.as_bytes())])
         .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&batch_only));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let (status, _) = post_confirmation(
-        &server.app,
-        &confirmation_request(&nonce, &batch_only, &assertion, &confirmation),
+        &server,
+        &confirmation_request(&nonce, &batch_only, &signature, &confirmation),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -7534,10 +8962,10 @@ async fn manual_confirmation_rejects_unbound_manifests_and_content() {
         attestations: vec![AttestationHash::from_bytes(*same.as_bytes())],
     };
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&overlapping));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let (status, _) = post_confirmation(
-        &server.app,
-        &confirmation_request(&nonce, &overlapping, &assertion, &confirmation),
+        &server,
+        &confirmation_request(&nonce, &overlapping, &signature, &confirmation),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -7549,28 +8977,40 @@ async fn manual_confirmation_rejects_unbound_manifests_and_content() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
 
     let mut altered = serde_json::to_value(confirmation_request(
         &nonce,
         &send,
-        &assertion,
+        &signature,
         &confirmation,
     ))
     .expect("confirmation json");
     altered["confirmation"]["firmware"] = json!("9.99");
-    let (status, _) = post_json(&server.app, "/api/manual-confirmations", &altered).await;
+    let (status, _) = post_json_with_token(
+        &server.app,
+        "/api/manual-confirmations",
+        &server.token,
+        &altered,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let mut extra = serde_json::to_value(confirmation_request(
         &nonce,
         &send,
-        &assertion,
+        &signature,
         &confirmation,
     ))
     .expect("confirmation json");
     extra["unbound"] = json!(true);
-    let (status, _) = post_json(&server.app, "/api/manual-confirmations", &extra).await;
+    let (status, _) = post_json_with_token(
+        &server.app,
+        "/api/manual-confirmations",
+        &server.token,
+        &extra,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
@@ -7871,13 +9311,7 @@ async fn moderator_evidence_is_role_gated_and_audited() {
     server
         .set_credential_tier_roles(&server.credential_id, "new", "[\"moderator\"]")
         .await;
-    let signed = server.signed_fields("mod-session", &[]).await;
-    let (status, session) = post_json(&server.app, "/api/mod/session", &signed).await;
-    assert_eq!(status, StatusCode::OK, "session: {session}");
-    let token = session["session_token"]
-        .as_str()
-        .expect("session token")
-        .to_owned();
+    let token = server.moderator_token().await;
     let path = "/api/manual-confirmations/fujifilm/x-t5/native_simulations/moderate";
     let camera = documented_camera("fujifilm/x-t5");
     let key = CapabilityKey::NativeSimulations;
@@ -8010,13 +9444,7 @@ async fn moderator_decision_rejects_a_changed_control_definition() {
     server
         .set_credential_tier_roles(&server.credential_id, "new", "[\"moderator\"]")
         .await;
-    let signed = server.signed_fields("mod-session", &[]).await;
-    let (status, session) = post_json(&server.app, "/api/mod/session", &signed).await;
-    assert_eq!(status, StatusCode::OK, "session: {session}");
-    let token = session["session_token"]
-        .as_str()
-        .expect("session token")
-        .to_owned();
+    let token = server.moderator_token().await;
     let camera = documented_camera("fujifilm/x-t5");
     let key = CapabilityKey::NativeSimulations;
     let stale = Sha256Hex::from_bytes([0; 32]);
@@ -8061,11 +9489,11 @@ async fn moderator_decision_rejects_a_changed_control_definition() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_old_envelope_version_requests_a_reload() {
-    let mut server = TestServer::start().await;
+    let server = TestServer::start().await;
     let (manifest, blobs) = manifest(valid_settings());
     let nonce = server.nonce().await;
     let challenge = send_challenge(&nonce, &manifest);
-    let assertion = server.assertion(&challenge).await;
+    let signature = server.session_signature(&challenge);
     let pow = solve(
         &Challenge::new(&nonce, &manifest_hash(&manifest)),
         u32::try_from(manifest.images.len()).expect("image count"),
@@ -8073,12 +9501,14 @@ async fn an_old_envelope_version_requests_a_reload() {
         0,
     )
     .expect("proof-of-work");
-    let mut bytes = envelope(nonce, &manifest, &blobs, None, &assertion, &pow);
+    let mut bytes = envelope(nonce, &manifest, &blobs, None, &signature, &pow);
     bytes[6..8].copy_from_slice(&3u16.to_le_bytes());
-    let (status, body) = server.upload_bytes(bytes).await;
+    let (status, body) = server.upload_with(bytes.clone(), None).await;
     assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "upload: {body}");
     assert_eq!(body["error"], "ENVELOPE_VERSION_UNSUPPORTED");
     assert_eq!(body["action"], "reload_and_prepare");
+    let (status, body) = server.upload_bytes(bytes).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "upload: {body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8189,7 +9619,8 @@ async fn withdrawal_reconciles_a_new_promotion() {
         .signed_fields("withdraw", contribution.as_bytes())
         .await;
     withdraw["contribution_ids"] = json!([contribution.as_str()]);
-    let (status, response) = post_json(&server.app, "/api/withdraw", &withdraw).await;
+    let (status, response) =
+        post_json_with_token(&server.app, "/api/withdraw", &server.token, &withdraw).await;
     assert_eq!(status, StatusCode::OK, "withdraw: {response}");
 
     let after = manual_summary(&server, "Fujifilm", "X-T5").await;
@@ -8571,6 +10002,7 @@ async fn lut_submission_rejects_bad_bytes_and_duplicate_links() {
         .method("POST")
         .uri("/api/proposals/lut")
         .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", server.token))
         .body(Body::from(frame))
         .expect("request");
     let (status, _, _) = send(&server.app, request).await;

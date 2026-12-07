@@ -614,8 +614,7 @@ fn qualified_match(fixture: &CameraFixture) -> Command {
         .arg("--publication")
         .arg(&fixture.site)
         .arg("--permalink")
-        .arg("match.permalink")
-        .args(["--seed", "7"]);
+        .arg("match.permalink");
     command
 }
 
@@ -677,8 +676,7 @@ fn unselected_camera_matching_records_the_winners_revision() {
         .arg("--bundle")
         .arg(&fixture.bundle)
         .arg("--permalink")
-        .arg(&path)
-        .args(["--seed", "7"]);
+        .arg(&path);
     ok(command);
     let permalink =
         Permalink::parse(&std::fs::read_to_string(&path).expect("permalink")).expect("parse");
@@ -709,8 +707,7 @@ fn unselected_camera_matching_rejects_physical_context_flags() {
             .arg("--bundle")
             .arg(&fixture.bundle)
             .arg(flag)
-            .arg(value)
-            .args(["--seed", "7"]);
+            .arg(value);
         let stderr = rejected(command.output().expect("run"));
         assert!(stderr.contains("--selection"), "{stderr}");
     }
@@ -862,8 +859,7 @@ fn verify_rejects_contradictory_camera_pins() {
         .arg("--bundle")
         .arg(&fixture.bundle)
         .arg("--permalink")
-        .arg(&unselected_path)
-        .args(["--seed", "7"]);
+        .arg(&unselected_path);
     ok(command);
     let mut unselected =
         Permalink::parse(&std::fs::read_to_string(&unselected_path).expect("permalink"))
@@ -921,8 +917,7 @@ fn unselected_adobe_match(fixture: &CameraFixture) -> (PathBuf, String) {
         .arg(&fixture.bundle)
         .args(["--output-encoding", "adobe-rgb"])
         .arg("--permalink")
-        .arg(&path)
-        .args(["--seed", "7"]);
+        .arg(&path);
     let stdout = ok(command);
     (path, stdout)
 }

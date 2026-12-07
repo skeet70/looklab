@@ -17,10 +17,12 @@ use looklab_prep_module::{
 use looklab_upload::{
     BatchManifest, BlobKind, BodyId, CardDeclaration, Challenge, CommunitySnapshotVersion,
     ContributionKind, ControlEntry, ControlKey, ControlSettings, EnvelopeParts, FirmwareId,
-    FirmwareVersion, FirmwareVersionString, Intent, ManifestHash, ManifestImage,
-    MonochromeAuthorization, Nonce, POW_K, PowParams, RawSerial, RenderClass, RerenderGroupId,
-    SendManifest, SettingSource, SimKey, StepIndex, Tagged, WebAuthnAssertion, encode_envelope,
-    manifest_hash, parse_render_tag, send_manifest_hash, solve,
+    FirmwareVersion, FirmwareVersionString, Intent, MAGIC, ManifestHash, ManifestImage,
+    MonochromeAuthorization, Nonce, POW_K, PowParams, RawSerial, RenderClass, RequestDomain,
+    RerenderGroupId, SendManifest, SessionPublicKey, SessionSignature, SettingSource, SimKey,
+    StepIndex, Tagged, VERSION_V4, WebAuthnAssertion, canonical_manifest_bytes,
+    canonical_send_manifest_bytes, encode_envelope, manifest_hash, parse_render_tag,
+    request_digest, send_manifest_hash, solve,
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use serde_json::{Value, json};
@@ -33,6 +35,14 @@ const SEED: [u8; 32] = [0x10; 32];
 const PRIOR_VERSION: u32 = 3;
 const CREDENTIAL: &[u8] = b"credential-alpha";
 const OTHER_CREDENTIAL: &[u8] = b"credential-beta";
+const PASSKEY_SEED: [u8; 32] = [7; 32];
+const SESSION_SEED: [u8; 32] = [9; 32];
+const OTHER_SESSION_SEED: [u8; 32] = [10; 32];
+const SESSION_NONCE: [u8; 32] = [0x24; 32];
+const SESSION_TOKEN: [u8; 32] = [0x31; 32];
+/// The signed Unix time a recorded bodyless request carries.
+const HEADER_TIME: i64 = 1_760_000_000;
+const OTHER_SESSION_TOKEN: [u8; 32] = [0x32; 32];
 const BODY: &str = "fujifilm/x-s10";
 const FIRMWARE: &str = "1.00";
 const CONFIRMATION_FIRMWARE: &str = "owner-reported-1.00";
@@ -43,6 +53,7 @@ const POW: PowParams = PowParams {
     difficulty_bits_per_image: 0.0,
 };
 
+#[derive(Clone)]
 struct Fixture {
     dir: PathBuf,
     data: PathBuf,
@@ -699,9 +710,14 @@ struct Site {
     rp_id: String,
     client_extra: Option<(String, Value)>,
     extensions: Option<Vec<(String, i64)>>,
+    /// The sign-in assertion's challenge, when a test overrides it.
     challenge: Option<Challenge>,
     serial: Option<Vec<u8>>,
     nonce: Nonce,
+    sign_in_nonce: Nonce,
+    session_seed: [u8; 32],
+    certified_seed: [u8; 32],
+    token: [u8; 32],
 }
 
 impl Site {
@@ -746,6 +762,10 @@ impl Site {
             challenge: None,
             serial: None,
             nonce: Nonce::from_bytes([0x42; 32]),
+            sign_in_nonce: Nonce::from_bytes(SESSION_NONCE),
+            session_seed: SESSION_SEED,
+            certified_seed: SESSION_SEED,
+            token: SESSION_TOKEN,
         }
     }
 
@@ -793,6 +813,16 @@ impl Site {
 
     fn with_credential(mut self, credential: &[u8]) -> Self {
         self.credential_id = credential.to_vec();
+        self
+    }
+
+    fn with_session_seed(mut self, seed: [u8; 32]) -> Self {
+        self.session_seed = seed;
+        self
+    }
+
+    fn with_certified_seed(mut self, seed: [u8; 32]) -> Self {
+        self.certified_seed = seed;
         self
     }
 
@@ -873,13 +903,37 @@ impl Site {
         self
     }
 
-    fn body(&self) -> Vec<u8> {
-        let nonce = self.nonce;
-        let send =
-            SendManifest::canonical(vec![manifest_hash(&self.manifest)]).expect("send manifest");
-        let challenge = self
-            .challenge
-            .unwrap_or_else(|| Challenge::for_send(&nonce, &send_manifest_hash(&send)));
+    fn token_string(&self) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.token)
+    }
+
+    fn certified_public_key(&self) -> SessionPublicKey {
+        let key = SigningKey::from_slice(&self.certified_seed).expect("valid P-256 scalar");
+        let encoded = key.verifying_key().to_sec1_point(false);
+        SessionPublicKey::from_slice(encoded.as_bytes()).expect("uncompressed SEC1 point")
+    }
+
+    fn sign(&self, challenge: &Challenge) -> SessionSignature {
+        let key = SigningKey::from_slice(&self.session_seed).expect("valid P-256 scalar");
+        let signature: Signature = key.sign(challenge.as_bytes());
+        SessionSignature::from_slice(&signature.to_bytes()).expect("64-byte ECDSA signature")
+    }
+
+    fn sign_in_body(&self) -> Vec<u8> {
+        self.sign_in_body_with(self.sign_in_challenge())
+    }
+
+    fn sign_in_challenge(&self) -> Challenge {
+        self.challenge.unwrap_or_else(|| {
+            Challenge::for_sign_in(
+                &self.sign_in_nonce,
+                &request_digest(RequestDomain::Session, &[]),
+                self.certified_public_key().as_bytes(),
+            )
+        })
+    }
+
+    fn sign_in_body_with(&self, challenge: Challenge) -> Vec<u8> {
         let assertion = assertion(
             &challenge,
             &self.origin,
@@ -888,14 +942,32 @@ impl Site {
             self.client_extra.as_ref(),
             self.extensions.as_deref(),
         );
-        self.body_with(&nonce, &send, &assertion)
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        serde_json::to_vec(&json!({
+            "nonce": engine.encode(self.sign_in_nonce.as_bytes()),
+            "credential_id": engine.encode(&assertion.credential_id),
+            "authenticator_data": engine.encode(&assertion.authenticator_data),
+            "client_data_json": engine.encode(&assertion.client_data_json),
+            "signature": engine.encode(&assertion.signature),
+            "public_key": self.certified_public_key().to_base64url(),
+        }))
+        .expect("sign-in body JSON")
+    }
+
+    fn body(&self) -> Vec<u8> {
+        let nonce = self.nonce;
+        let send =
+            SendManifest::canonical(vec![manifest_hash(&self.manifest)]).expect("send manifest");
+        let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
+        let signature = self.sign(&challenge);
+        self.body_with(&nonce, &send, &signature)
     }
 
     fn body_with(
         &self,
         nonce: &Nonce,
         send: &SendManifest,
-        assertion: &WebAuthnAssertion,
+        signature: &SessionSignature,
     ) -> Vec<u8> {
         let challenge = Challenge::new(nonce, &manifest_hash(&self.manifest));
         let pow = solve(&challenge, self.manifest.images.len() as u32, &POW, 0)
@@ -908,7 +980,7 @@ impl Site {
             nonce: *nonce,
             send_manifest: send,
             manifest: &self.manifest,
-            assertion,
+            session_signature: signature,
             pow: &pow,
             serial: serial.as_ref(),
             blobs: &self.blobs,
@@ -961,7 +1033,7 @@ fn assertion(
 
     let mut message = authenticator_data.clone();
     message.extend_from_slice(&Sha256::digest(&client_data_json));
-    let key = SigningKey::from_slice(&[7u8; 32]).expect("valid P-256 scalar");
+    let key = SigningKey::from_slice(&PASSKEY_SEED).expect("valid P-256 scalar");
     let signature: Signature = key.sign(&message);
     WebAuthnAssertion {
         credential_id: credential_id.to_vec(),
@@ -972,10 +1044,14 @@ fn assertion(
 }
 
 fn default_har(site: &Site) -> HarBuilder {
+    default_har_with_sign_in(site, &site.sign_in_body())
+}
+
+fn default_har_with_sign_in(site: &Site, body: &[u8]) -> HarBuilder {
     HarBuilder::new()
         .post("https://looklab.test/api/nonce")
+        .sign_in_body(site, body)
         .upload(site.body())
-        .get("https://looklab.test/status/abc123")
         .post_body(
             "https://looklab.test/api/passkey/register/start",
             br#"{"display_handle":"alice"}"#,
@@ -986,7 +1062,7 @@ fn default_har(site: &Site) -> HarBuilder {
         )
 }
 
-/// One send whose single assertion covers every site's batch.
+/// One send whose single session key covers every site's batch.
 fn send_har(sites: &[&Site]) -> HarBuilder {
     let uploaded = (0..sites.len()).collect::<Vec<_>>();
     send_har_of(sites, &uploaded)
@@ -1001,47 +1077,121 @@ fn send_har_of(sites: &[&Site], uploaded: &[usize]) -> HarBuilder {
         .collect::<Vec<_>>();
     let send = SendManifest::canonical(hashes).expect("send manifest");
     let first = sites[0];
-    let challenge = first
-        .challenge
-        .unwrap_or_else(|| Challenge::for_send(&nonce, &send_manifest_hash(&send)));
-    let assertion = assertion(
-        &challenge,
-        &first.origin,
-        &first.rp_id,
-        &first.credential_id,
-        first.client_extra.as_ref(),
-        first.extensions.as_deref(),
-    );
-    let mut har = HarBuilder::new().post("https://looklab.test/api/nonce");
+    let signature = first.sign(&Challenge::for_send(&nonce, &send_manifest_hash(&send)));
+    let mut har = HarBuilder::new()
+        .post("https://looklab.test/api/nonce")
+        .sign_in(first);
     for &index in uploaded {
-        har = har.upload(sites[index].body_with(&nonce, &send, &assertion));
+        har = har.upload(sites[index].body_with(&nonce, &send, &signature));
     }
-    har.get("https://looklab.test/status/abc123")
+    har
 }
 
 struct HarBuilder {
     entries: Vec<Value>,
+    token: Option<String>,
 }
 
 impl HarBuilder {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
+            token: None,
         }
     }
 
+    fn with_token(mut self, token: &str) -> Self {
+        self.token = Some(token.to_owned());
+        self
+    }
+
+    fn sign_in(self, site: &Site) -> Self {
+        self.sign_in_body(site, &site.sign_in_body())
+    }
+
+    fn sign_in_body(mut self, site: &Site, body: &[u8]) -> Self {
+        let mut value = entry(
+            "POST",
+            "https://looklab.test/api/session",
+            Some(body),
+            None,
+            false,
+        );
+        value["request"]["postData"]["mimeType"] = json!("application/json");
+        value["response"] = json!({
+            "content": {
+                "text": json!({
+                    "status_token": site.token_string(),
+                    "expires_at": 1_800_000_000_u64,
+                    "roles": [],
+                    "tier": "visitor",
+                })
+                .to_string(),
+            }
+        });
+        self.entries.push(value);
+        self.token = Some(site.token_string());
+        self
+    }
+
     fn get(mut self, url: &str) -> Self {
-        self.entries.push(entry("GET", url, None));
+        self.entries.push(entry("GET", url, None, None, false));
+        self
+    }
+
+    fn get_signed(mut self, url: &str) -> Self {
+        self.entries
+            .push(entry("GET", url, None, self.token.as_deref(), true));
+        self
+    }
+
+    fn get_signed_at(mut self, url: &str, time: &str) -> Self {
+        self.entries.push(entry_at(
+            "GET",
+            url,
+            None,
+            self.token.as_deref(),
+            true,
+            time,
+        ));
+        self
+    }
+
+    fn started_at(mut self, started: &str) -> Self {
+        let Some(entry) = self.entries.last_mut() else {
+            panic!("a start time needs a request");
+        };
+        entry["startedDateTime"] = json!(started);
         self
     }
 
     fn post(mut self, url: &str) -> Self {
-        self.entries.push(entry("POST", url, None));
+        self.entries.push(entry("POST", url, None, None, false));
         self
     }
 
     fn post_body(mut self, url: &str, body: &[u8]) -> Self {
-        self.entries.push(entry("POST", url, Some(body)));
+        self.entries
+            .push(entry("POST", url, Some(body), None, false));
+        self
+    }
+
+    fn post_auth(mut self, url: &str, body: &[u8]) -> Self {
+        let mut value = entry("POST", url, Some(body), self.token.as_deref(), false);
+        value["request"]["postData"]["mimeType"] = json!("application/json");
+        self.entries.push(value);
+        self
+    }
+
+    fn post_signed(mut self, url: &str) -> Self {
+        self.entries
+            .push(entry("POST", url, None, self.token.as_deref(), true));
+        self
+    }
+
+    fn delete_signed(mut self, url: &str) -> Self {
+        self.entries
+            .push(entry("DELETE", url, None, self.token.as_deref(), true));
         self
     }
 
@@ -1050,6 +1200,8 @@ impl HarBuilder {
             "POST",
             "https://looklab.test/api/upload",
             Some(&body),
+            self.token.as_deref(),
+            false,
         ));
         self
     }
@@ -1059,6 +1211,8 @@ impl HarBuilder {
             "POST",
             "https://looklab.test/api/manual-confirmations",
             Some(body),
+            self.token.as_deref(),
+            false,
         );
         value["request"]["postData"]["mimeType"] = json!("application/json");
         self.entries.push(value);
@@ -1070,6 +1224,8 @@ impl HarBuilder {
             "POST",
             "https://looklab.test/api/manual-confirmations/withdraw",
             Some(body),
+            self.token.as_deref(),
+            false,
         );
         value["request"]["postData"]["mimeType"] = json!("application/json");
         self.entries.push(value);
@@ -1081,12 +1237,21 @@ impl HarBuilder {
             "GET",
             &format!("https://looklab.test/api/manual-confirmations/{camera}"),
             None,
+            None,
+            false,
         ));
         self
     }
 
     fn get_body(mut self, url: &str, body: &[u8]) -> Self {
-        self.entries.push(entry("GET", url, Some(body)));
+        self.entries
+            .push(entry("GET", url, Some(body), None, false));
+        self
+    }
+
+    fn get_signed_body(mut self, url: &str, body: &[u8]) -> Self {
+        self.entries
+            .push(entry("GET", url, Some(body), self.token.as_deref(), true));
         self
     }
 
@@ -1101,6 +1266,25 @@ impl HarBuilder {
         self
     }
 
+    fn without_header(mut self, name: &str) -> Self {
+        let Some(last) = self.entries.last_mut() else {
+            panic!("a header needs a request");
+        };
+        last["request"]["headers"]
+            .as_array_mut()
+            .expect("headers are an array")
+            .retain(|header| {
+                !header["name"]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(name))
+            });
+        self
+    }
+
+    fn without_authorization(self) -> Self {
+        self.without_header("authorization")
+    }
+
     fn json(&self) -> String {
         json!({
             "log": {
@@ -1113,15 +1297,71 @@ impl HarBuilder {
     }
 }
 
-fn entry(method: &str, url: &str, body: Option<&[u8]>) -> Value {
+fn header_domain(method: &str, path: &str) -> RequestDomain {
+    match (method, path) {
+        ("GET", "/api/session") => RequestDomain::SessionRead,
+        ("GET", "/api/session/status") => RequestDomain::ContributionFeed,
+        ("DELETE", "/api/session") => RequestDomain::SessionRevokeOne,
+        ("POST", "/api/session/revoke") => RequestDomain::SessionRevoke,
+        ("GET", "/api/mod/queue") => RequestDomain::ModQueue,
+        _ => RequestDomain::ModProposal,
+    }
+}
+
+fn entry(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    token: Option<&str>,
+    signature: bool,
+) -> Value {
+    entry_at(
+        method,
+        url,
+        body,
+        token,
+        signature,
+        &HEADER_TIME.to_string(),
+    )
+}
+
+fn entry_at(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    token: Option<&str>,
+    signature: bool,
+    time: &str,
+) -> Value {
+    let mut headers = vec![
+        json!({"name": "Host", "value": "looklab.test"}),
+        json!({"name": "Accept", "value": "*/*"}),
+        json!({"name": "Sec-Fetch-Site", "value": "same-origin"}),
+    ];
+    if let Some(token) = token {
+        headers.push(json!({"name": "Authorization", "value": format!("Bearer {token}")}));
+    }
+    if signature {
+        let path = url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.find('/').map(|index| &rest[index..]))
+            .unwrap_or(url);
+        let digest = request_digest(
+            header_domain(method, path),
+            &looklab_upload::bind(&[method.as_bytes(), path.as_bytes(), time.as_bytes()]),
+        );
+        let key = SigningKey::from_slice(&SESSION_SEED).expect("valid P-256 scalar");
+        let signature: Signature = key.sign(digest.as_bytes());
+        let value = SessionSignature::from_slice(&signature.to_bytes())
+            .expect("64-byte ECDSA signature")
+            .to_base64url();
+        headers.push(json!({"name": "X-Looklab-Signature", "value": value}));
+        headers.push(json!({"name": "X-Looklab-Time", "value": time}));
+    }
     let mut request = json!({
         "method": method,
         "url": url,
-        "headers": [
-            {"name": "Host", "value": "looklab.test"},
-            {"name": "Accept", "value": "*/*"},
-            {"name": "Sec-Fetch-Site", "value": "same-origin"}
-        ],
+        "headers": headers,
     });
     if let Some(body) = body {
         request["postData"] = json!({
@@ -1130,7 +1370,10 @@ fn entry(method: &str, url: &str, body: Option<&[u8]>) -> Value {
             "encoding": "base64",
         });
     }
-    json!({"request": request})
+    json!({
+        "startedDateTime": "2025-10-09T08:53:20.000Z",
+        "request": request,
+    })
 }
 
 fn run(fixture: &Fixture, hars: &[&Path], state: &Path) -> (bool, String) {
@@ -1267,6 +1510,54 @@ fn splice_manifest(body: &[u8], extra: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Rebuilds a version-4 envelope, which a HAR recorded before the cutover carries.
+fn v4_body(
+    site: &Site,
+    nonce: Nonce,
+    send: &SendManifest,
+    assertion: &WebAuthnAssertion,
+) -> Vec<u8> {
+    let send_bytes = canonical_send_manifest_bytes(send);
+    let manifest_bytes = canonical_manifest_bytes(&site.manifest);
+    let mut out = Vec::new();
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&VERSION_V4.to_le_bytes());
+    out.extend_from_slice(nonce.as_bytes());
+    out.extend_from_slice(&(send_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&send_bytes);
+    out.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&manifest_bytes);
+    out.push(assertion.credential_id.len() as u8);
+    out.extend_from_slice(&assertion.credential_id);
+    for part in [
+        &assertion.authenticator_data,
+        &assertion.client_data_json,
+        &assertion.signature,
+    ] {
+        out.extend_from_slice(&(part.len() as u16).to_le_bytes());
+        out.extend_from_slice(part);
+    }
+    let challenge = Challenge::new(&nonce, &manifest_hash(&site.manifest));
+    let pow = solve(&challenge, site.manifest.images.len() as u32, &POW, 0)
+        .expect("proof-of-work solves");
+    out.push(POW_K as u8);
+    for solution in pow.iter() {
+        out.extend_from_slice(&solution.to_le_bytes());
+    }
+    match &site.serial {
+        Some(serial) => RawSerial::from_envelope_ascii(serial)
+            .expect("valid serial")
+            .write_envelope_field(&mut out),
+        None => out.push(0),
+    }
+    out.extend_from_slice(&(site.blobs.len() as u16).to_le_bytes());
+    for blob in &site.blobs {
+        out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        out.extend_from_slice(blob);
+    }
+    out
+}
+
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(bytes);
     let mut output = [0u8; 32];
@@ -1278,30 +1569,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn session_body(site: &Site, digest: [u8; 32], extra: Option<(&str, Value)>) -> Vec<u8> {
-    let nonce = Nonce::from_bytes([0x24; 32]);
-    let challenge = Challenge::new(&nonce, &ManifestHash::from_bytes(digest));
-    let assertion = assertion(
-        &challenge,
-        &site.origin,
-        &site.rp_id,
-        &site.credential_id,
-        None,
-        None,
-    );
-    let base64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let mut value = json!({
-        "nonce": base64.encode(nonce.as_bytes()),
-        "credential_id": base64.encode(&assertion.credential_id),
-        "authenticator_data": base64.encode(&assertion.authenticator_data),
-        "client_data_json": base64.encode(&assertion.client_data_json),
-        "signature": base64.encode(&assertion.signature),
-        "pow": vec![0_u64; POW_K],
-    });
+fn session_body(site: &Site, extra: Option<(&str, Value)>) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(&site.sign_in_body()).expect("sign-in body JSON");
     if let Some((key, extra)) = extra {
         value[key] = extra;
     }
     serde_json::to_vec(&value).expect("session body JSON")
+}
+
+fn session_body_with_digest(site: &Site, digest: [u8; 32]) -> Vec<u8> {
+    let challenge = Challenge::new(&site.sign_in_nonce, &ManifestHash::from_bytes(digest));
+    site.sign_in_body_with(challenge)
 }
 
 #[test]
@@ -1344,6 +1622,46 @@ fn reproduces_an_upload_and_passes() {
     let recorded: Value =
         serde_json::from_str(&std::fs::read_to_string(&state).expect("state file")).expect("json");
     assert_eq!(recorded["credentials"][0]["credential_id"], hex(CREDENTIAL));
+}
+
+#[test]
+fn unresolved_payload_reproduces_only_without_a_settings_mapping() {
+    let installed = fixture();
+    let site = Site::new()
+        .with_sim(looklab_upload::SimSelection::UNRESOLVED_WIRE)
+        .with_settings(ControlSettings::new(Vec::new()).unwrap());
+    let har = har_path("unresolved", &default_har(&site).json());
+
+    let (success, output) = run(installed, &[&har], &state_path("unresolved-mapped"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("sim key is unresolved, reproduced provia"),
+        "{output}"
+    );
+
+    let data = tempfile::tempdir().unwrap();
+    let bodies = data.path().join("bodies");
+    std::fs::create_dir(&bodies).unwrap();
+    std::fs::copy(
+        installed.data.join("bodies/fujifilm-x-s10.body.yaml"),
+        bodies.join("fujifilm-x-s10.body.yaml"),
+    )
+    .unwrap();
+    std::fs::write(
+        bodies.join("fujifilm-x-s10.yaml"),
+        "body: fujifilm/x-s10\nepochs: []\n",
+    )
+    .unwrap();
+    let unresolved = Fixture {
+        data: data.path().to_owned(),
+        ..installed.clone()
+    };
+    let (success, output) = run(&unresolved, &[&har], &state_path("unresolved-unmapped"));
+    assert!(success, "{output}");
+    assert!(
+        output.contains("reproduced and declared fields match, byte for byte"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -1736,10 +2054,13 @@ fn fails_on_an_extra_manifest_field() {
     let fixture = fixture();
     let site = Site::new();
     let mut har = default_har(&site);
-    har.entries[1] = entry(
+    let token = site.token_string();
+    har.entries[2] = entry(
         "POST",
         "https://looklab.test/api/upload",
         Some(&splice_manifest(&site.body(), b"\x00")),
+        Some(&token),
+        false,
     );
     let har = har_path("extra-field", &har.json());
     let (success, output) = run(fixture, &[har.as_path()], &state_path("extra-field"));
@@ -1834,6 +2155,7 @@ fn fails_when_a_batch_is_uploaded_twice() {
         "extra-batch",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .upload(body.clone())
             .upload(body)
             .json(),
@@ -1859,6 +2181,7 @@ fn fails_when_a_batch_is_not_in_the_send_manifest() {
         "not-in-manifest",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&provia)
             .upload(bytes)
             .json(),
     );
@@ -1882,26 +2205,16 @@ fn fails_when_a_batch_is_signed_by_another_credential() {
     ])
     .expect("send");
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
-    let first = assertion(
-        &challenge,
-        &provia.origin,
-        &provia.rp_id,
-        &provia.credential_id,
-        None,
-        None,
-    );
-    let other = assertion(
-        &challenge,
-        &provia.origin,
-        &provia.rp_id,
-        b"credential-beta",
-        None,
-        None,
-    );
+    let first = provia.sign(&challenge);
+    let other = chrome
+        .clone()
+        .with_session_seed(OTHER_SESSION_SEED)
+        .sign(&challenge);
     let har = har_path(
         "another-credential",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&provia)
             .upload(provia.body_with(&nonce, &send, &first))
             .upload(chrome.body_with(&nonce, &send, &other))
             .json(),
@@ -1909,7 +2222,82 @@ fn fails_when_a_batch_is_signed_by_another_credential() {
     let (success, output) = run(fixture, &[har.as_path()], &state_path("another-credential"));
 
     assert!(!success, "{output}");
-    assert!(output.contains("different assertions"), "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_a_sends_batches_carry_different_session_signatures() {
+    let fixture = simulation_fixture();
+    let (provia, chrome) = simulation_batches(fixture);
+    let nonce = Nonce::from_bytes([0x42; 32]);
+    let send = SendManifest::canonical(vec![
+        manifest_hash(&provia.manifest),
+        manifest_hash(&chrome.manifest),
+    ])
+    .expect("send");
+    let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
+    let first = provia.sign(&challenge);
+    let second = chrome
+        .clone()
+        .with_session_seed(OTHER_SESSION_SEED)
+        .sign(&challenge);
+    assert_ne!(first, second, "the two batches carry different bytes");
+    let har = har_path(
+        "different-signatures",
+        &HarBuilder::new()
+            .post("https://looklab.test/api/nonce")
+            .sign_in(&provia)
+            .upload(provia.body_with(&nonce, &send, &first))
+            .upload(chrome.body_with(&nonce, &send, &second))
+            .json(),
+    );
+    let (success, output) = run(
+        fixture,
+        &[har.as_path()],
+        &state_path("different-signatures"),
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("carry different session signatures"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_a_confirmation_carries_a_different_session_signature() {
+    let fixture = fixture();
+    let site = Site::from_fixture(fixture);
+    let confirmation = manual_confirmation(fixture);
+    let (send, signature) = confirmation_send(&site, &confirmation);
+    let challenge = Challenge::for_send(&site.nonce, &send_manifest_hash(&send));
+    let other = site
+        .clone()
+        .with_session_seed(OTHER_SESSION_SEED)
+        .sign(&challenge);
+    assert_ne!(signature, other, "the confirmation carries different bytes");
+    let body = confirmation_body(&site.nonce, &send, &other, &confirmation);
+    let har = har_path(
+        "confirmation-different-signature",
+        &HarBuilder::new()
+            .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
+            .upload(site.body_with(&site.nonce, &send, &signature))
+            .confirmation(&body)
+            .json(),
+    );
+    let (success, output) = run(
+        fixture,
+        &[har.as_path()],
+        &state_path("confirmation-different-signature"),
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("uploads and confirmations carry different session signatures"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -1923,30 +2311,21 @@ fn fails_when_a_send_mixes_nonces() {
         manifest_hash(&chrome.manifest),
     ])
     .expect("send");
-    let first_challenge = Challenge::for_send(&first_nonce, &send_manifest_hash(&send));
-    let first_assertion = assertion(
-        &first_challenge,
-        &provia.origin,
-        &provia.rp_id,
-        &provia.credential_id,
-        None,
-        None,
-    );
-    let second_challenge = Challenge::for_send(&second_nonce, &send_manifest_hash(&send));
-    let second_assertion = assertion(
-        &second_challenge,
-        &chrome.origin,
-        &chrome.rp_id,
-        &chrome.credential_id,
-        None,
-        None,
-    );
+    let first_signature = provia.sign(&Challenge::for_send(
+        &first_nonce,
+        &send_manifest_hash(&send),
+    ));
+    let second_signature = provia.sign(&Challenge::for_send(
+        &second_nonce,
+        &send_manifest_hash(&send),
+    ));
     let har = har_path(
         "mixed-nonce",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
-            .upload(provia.body_with(&first_nonce, &send, &first_assertion))
-            .upload(chrome.body_with(&second_nonce, &send, &second_assertion))
+            .sign_in(&provia)
+            .upload(provia.body_with(&first_nonce, &send, &first_signature))
+            .upload(chrome.body_with(&second_nonce, &send, &second_signature))
             .json(),
     );
     let (success, output) = run(fixture, &[har.as_path()], &state_path("mixed-nonce"));
@@ -1991,6 +2370,7 @@ fn fails_on_trailing_bytes() {
     body.push(0);
     let har = HarBuilder::new()
         .post("https://looklab.test/api/nonce")
+        .sign_in(&site)
         .upload(body)
         .json();
     let har = har_path("trailing", &har);
@@ -2009,6 +2389,7 @@ fn fails_on_altered_low_order_sample_bits() {
     body[last] ^= 0x01;
     let har = HarBuilder::new()
         .post("https://looklab.test/api/nonce")
+        .sign_in(&site)
         .upload(body)
         .json();
     let har = har_path("bits", &har);
@@ -2037,11 +2418,7 @@ fn fails_on_an_unexpected_request() {
 fn accepts_a_passkey_session_request() {
     let fixture = fixture();
     let site = Site::new();
-    let digest = sha256(b"looklab-request-v1:session:");
-    let body = session_body(&site, digest, None);
-    let har = default_har(&site)
-        .post_body("https://looklab.test/api/session", &body)
-        .json();
+    let har = default_har(&site).json();
     let har = har_path("session", &har);
     let (success, output) = run(fixture, &[har.as_path()], &state_path("session"));
 
@@ -2051,7 +2428,9 @@ fn accepts_a_passkey_session_request() {
         "{output}"
     );
     assert!(
-        output.contains("H(nonce ‖ H(looklab-request-v1:session:)) matches client_data_json"),
+        output.contains(
+            "H(nonce ‖ H(looklab-request-v1:session:) ‖ session public key) matches client_data_json"
+        ),
         "{output}"
     );
 }
@@ -2060,11 +2439,8 @@ fn accepts_a_passkey_session_request() {
 fn fails_on_a_session_body_with_an_extra_field() {
     let fixture = fixture();
     let site = Site::new();
-    let digest = sha256(b"looklab-request-v1:session:");
-    let body = session_body(&site, digest, Some(("hidden", json!(1))));
-    let har = default_har(&site)
-        .post_body("https://looklab.test/api/session", &body)
-        .json();
+    let body = session_body(&site, Some(("hidden", json!(1))));
+    let har = default_har_with_sign_in(&site, &body).json();
     let har = har_path("session-extra", &har);
     let (success, output) = run(fixture, &[har.as_path()], &state_path("session-extra"));
 
@@ -2076,11 +2452,8 @@ fn fails_on_a_session_body_with_an_extra_field() {
 fn fails_on_a_session_challenge_over_another_payload() {
     let fixture = fixture();
     let site = Site::new();
-    let digest = sha256(b"looklab-request-v1:mod-session:");
-    let body = session_body(&site, digest, None);
-    let har = default_har(&site)
-        .post_body("https://looklab.test/api/session", &body)
-        .json();
+    let body = session_body_with_digest(&site, sha256(b"looklab-request-v1:mod-session:"));
+    let har = default_har_with_sign_in(&site, &body).json();
     let har = har_path("session-digest", &har);
     let (success, output) = run(fixture, &[har.as_path()], &state_path("session-digest"));
 
@@ -2089,58 +2462,44 @@ fn fails_on_a_session_challenge_over_another_payload() {
 }
 
 #[test]
-fn session_restoration_requires_the_upload_capability_and_no_body_or_query() {
+fn session_restore_requires_the_session_token_and_header_signature() {
     let fixture = fixture();
     let site = Site::new();
-    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x31; 32]);
-    let other = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x32; 32]);
-    for (name, authorization, url, body, expected) in [
-        (
-            "valid",
-            format!("Bearer {token}"),
-            "https://looklab.test/api/session",
-            None,
-            None,
-        ),
+    let url = "https://looklab.test/api/session";
+    let other = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(OTHER_SESSION_TOKEN);
+    for (name, har, expected) in [
+        ("valid", default_har(&site).get_signed(url), None),
         (
             "mismatch",
-            format!("Bearer {other}"),
-            "https://looklab.test/api/session",
-            None,
-            Some("differs from the upload response"),
+            default_har(&site).with_token(&other).get_signed(url),
+            Some("other than the one recorded at sign-in"),
         ),
         (
             "invalid",
-            "Bearer payload".to_owned(),
-            "https://looklab.test/api/session",
-            None,
-            Some("32-byte base64url status token"),
+            default_har(&site)
+                .get_signed(url)
+                .without_header("authorization")
+                .header("Authorization", "Bearer payload"),
+            Some("not 43 base64url characters"),
+        ),
+        (
+            "unsigned",
+            default_har(&site)
+                .get_signed(url)
+                .without_header("x-looklab-signature"),
+            Some("no X-Looklab-Signature"),
         ),
         (
             "query",
-            format!("Bearer {token}"),
-            "https://looklab.test/api/session?payload=secret",
-            None,
+            default_har(&site).get_signed("https://looklab.test/api/session?payload=secret"),
             Some("unexpected request"),
         ),
         (
             "body",
-            format!("Bearer {token}"),
-            "https://looklab.test/api/session",
-            Some(b"payload".as_slice()),
+            default_har(&site).get_signed_body(url, b"payload"),
             Some("carries a body"),
         ),
     ] {
-        let mut har = default_har(&site);
-        let upload = har
-            .entries
-            .iter_mut()
-            .find(|entry| entry["request"]["url"] == "https://looklab.test/api/upload")
-            .expect("upload request");
-        upload["response"] =
-            json!({"content": {"text": json!({"status_token": token}).to_string()}});
-        har.entries.push(entry("GET", url, body));
-        let har = har.header("Authorization", &authorization);
         let har = har_path(&format!("restore-{name}"), &har.json());
         let (success, output) = run(
             fixture,
@@ -2160,15 +2519,12 @@ fn fails_on_payload_bytes_in_a_session_body() {
     let site = Site::new();
     let body = session_body(
         &site,
-        sha256(b"looklab-request-v1:session:"),
         Some((
             "payload",
             json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(site.body())),
         )),
     );
-    let har = default_har(&site)
-        .post_body("https://looklab.test/api/session", &body)
-        .json();
+    let har = default_har_with_sign_in(&site, &body).json();
     let har = har_path("session-payload", &har);
     let (success, output) = run(fixture, &[har.as_path()], &state_path("session-payload"));
     assert!(!success, "{output}");
@@ -2210,6 +2566,7 @@ fn fails_on_a_body_in_a_nonce_request() {
     let site = Site::new();
     let har = HarBuilder::new()
         .post_body("https://looklab.test/api/nonce", b"{\"hidden\":1}")
+        .sign_in(&site)
         .upload(site.body())
         .json();
     let har = har_path("nonce-body", &har);
@@ -2318,6 +2675,474 @@ fn fails_when_the_credential_id_changes_between_runs() {
 }
 
 #[test]
+fn fails_when_an_action_carries_another_session_token() {
+    let fixture = fixture();
+    let site = Site::new();
+    let other = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(OTHER_SESSION_TOKEN);
+    let har = default_har(&site)
+        .with_token(&other)
+        .get_signed("https://looklab.test/api/session/status")
+        .json();
+    let har = har_path("another-token", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("another-token"));
+
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("other than the one recorded at sign-in"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_the_upload_carries_no_authorization() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = HarBuilder::new()
+        .post("https://looklab.test/api/nonce")
+        .sign_in(&site)
+        .upload(site.body())
+        .without_authorization()
+        .json();
+    let har = har_path("upload-no-auth", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("upload-no-auth"));
+
+    assert!(!success, "{output}");
+    assert!(output.contains("carries no Authorization"), "{output}");
+}
+
+#[test]
+fn fails_when_a_v5_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::new().with_certified_seed(OTHER_SESSION_SEED);
+    let har = har_path("wrong-certified-key", &default_har(&site).json());
+    let (success, output) = run(
+        fixture,
+        &[har.as_path()],
+        &state_path("wrong-certified-key"),
+    );
+
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
+    );
+}
+
+#[test]
+fn accepts_a_revoke_request_with_the_same_token() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .delete_signed("https://looklab.test/api/session")
+        .post_signed("https://looklab.test/api/session/revoke")
+        .json();
+    let har = har_path("revoke", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("revoke"));
+
+    assert!(success, "{output}");
+    assert!(
+        output.contains("[expected] DELETE https://looklab.test/api/session"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[expected] POST https://looklab.test/api/session/revoke"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_the_signed_time_is_not_canonical() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .get_signed_at(
+            "https://looklab.test/api/session",
+            &format!("+{HEADER_TIME}"),
+        )
+        .json();
+    let har = har_path("noncanonical-time", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("noncanonical-time"));
+
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not the canonical decimal Unix time"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_the_signed_time_is_far_from_the_har_start() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .get_signed("https://looklab.test/api/session")
+        .started_at("2025-10-09T10:53:20.000Z")
+        .json();
+    let har = har_path("time-offset", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("time-offset"));
+
+    assert!(!success, "{output}");
+    assert!(output.contains("more than 5 s from its HAR"), "{output}");
+}
+
+#[test]
+fn fails_when_the_har_start_time_is_malformed() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .get_signed("https://looklab.test/api/session")
+        .started_at("yesterday")
+        .json();
+    let har = har_path("bad-start-time", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("bad-start-time"));
+
+    assert!(!success, "{output}");
+    assert!(output.contains("not an ISO 8601 UTC time"), "{output}");
+}
+
+#[test]
+fn accepts_a_signed_time_within_the_har_tolerance() {
+    let fixture = fixture();
+    let site = Site::new();
+    let har = default_har(&site)
+        .get_signed("https://looklab.test/api/session")
+        .started_at("2025-10-09T08:53:23.000Z")
+        .json();
+    let har = har_path("time-tolerance", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("time-tolerance"));
+
+    assert!(success, "{output}");
+}
+
+#[test]
+fn accepts_a_withdraw_request_with_a_session_signature() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::Withdraw, b"contribution-1"),
+    );
+    let body = serde_json::to_vec(&json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "session_signature": site.sign(&challenge).to_base64url(),
+        "contribution_ids": ["contribution-1"],
+    }))
+    .expect("withdraw body");
+    let har = default_har(&site)
+        .post_auth("https://looklab.test/api/withdraw", &body)
+        .json();
+    let har = har_path("withdraw-action", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("withdraw-action"));
+
+    assert!(success, "{output}");
+    assert!(
+        output.contains("[expected] POST https://looklab.test/api/withdraw"),
+        "{output}"
+    );
+}
+
+/// A signature over `value` by a key the recorded sign-in did not certify.
+fn wrong_key_signature(value: &[u8; 32]) -> String {
+    let key = SigningKey::from_slice(&OTHER_SESSION_SEED).expect("valid P-256 scalar");
+    let signature: Signature = key.sign(value);
+    SessionSignature::from_slice(&signature.to_bytes())
+        .expect("64-byte ECDSA signature")
+        .to_base64url()
+}
+
+#[test]
+fn fails_when_a_withdraw_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::Withdraw, b"contribution-1"),
+    );
+    let body = serde_json::to_vec(&json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "session_signature": wrong_key_signature(challenge.as_bytes()),
+        "contribution_ids": ["contribution-1"],
+    }))
+    .expect("withdraw body");
+    let har = default_har(&site)
+        .post_auth("https://looklab.test/api/withdraw", &body)
+        .json();
+    let har = har_path("withdraw-wrong-key", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("withdraw-wrong-key"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_a_moderation_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let payload = looklab_upload::bind(&[b"proposal-1", b"approve", b"reviewed"]);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::ModDecision, &payload),
+    );
+    let body = serde_json::to_vec(&json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "session_signature": wrong_key_signature(challenge.as_bytes()),
+        "proposal_id": "proposal-1",
+        "decision": "approve",
+        "reason": "reviewed",
+    }))
+    .expect("moderation body");
+    let har = default_har(&site)
+        .post_auth("https://looklab.test/api/mod/decision", &body)
+        .json();
+    let har = har_path("mod-wrong-key", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("mod-wrong-key"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_when_a_header_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::new();
+    let path = "/api/session";
+    let time = HEADER_TIME.to_string();
+    let digest = request_digest(
+        RequestDomain::SessionRead,
+        &looklab_upload::bind(&[b"GET", path.as_bytes(), time.as_bytes()]),
+    );
+    let har = default_har(&site)
+        .get_signed("https://looklab.test/api/session")
+        .without_header("X-Looklab-Signature")
+        .header(
+            "X-Looklab-Signature",
+            &wrong_key_signature(digest.as_bytes()),
+        )
+        .json();
+    let har = har_path("restore-wrong-key", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("restore-wrong-key"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_on_a_withdraw_body_without_a_session_signature() {
+    let fixture = fixture();
+    let site = Site::new();
+    let body = serde_json::to_vec(&json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "contribution_ids": ["contribution-1"],
+    }))
+    .expect("withdraw body");
+    let har = default_har(&site)
+        .post_auth("https://looklab.test/api/withdraw", &body)
+        .json();
+    let har = har_path("withdraw-unsigned", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("withdraw-unsigned"));
+
+    assert!(!success, "{output}");
+    assert!(output.contains("has no session_signature"), "{output}");
+}
+
+#[test]
+fn accepts_a_moderation_action_with_nonce_and_signature() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let payload = looklab_upload::bind(&[b"proposal-1", b"approve", b"reviewed"]);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::ModDecision, &payload),
+    );
+    let body = serde_json::to_vec(&json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "session_signature": site.sign(&challenge).to_base64url(),
+        "proposal_id": "proposal-1",
+        "decision": "approve",
+        "reason": "reviewed",
+    }))
+    .expect("moderation body");
+    let har = default_har(&site)
+        .post_auth("https://looklab.test/api/mod/decision", &body)
+        .json();
+    let har = har_path("mod-action", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("mod-action"));
+
+    assert!(success, "{output}");
+    assert!(
+        output.contains("[expected] POST https://looklab.test/api/mod/decision"),
+        "{output}"
+    );
+}
+
+#[test]
+fn moderation_signature_covers_the_corrected_yaml() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let corrected = "body: fujifilm/x-t5\n";
+    let payload =
+        looklab_upload::bind(&[b"proposal-1", b"approve", b"reviewed", corrected.as_bytes()]);
+    let challenge = Challenge::new(
+        &nonce,
+        &request_digest(RequestDomain::ModDecision, &payload),
+    );
+    for (case, sent, accepted) in [
+        ("mod-corrected", corrected, true),
+        ("mod-correction-tampered", "body: fujifilm/x-pro3\n", false),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+            "session_signature": site.sign(&challenge).to_base64url(),
+            "proposal_id": "proposal-1",
+            "decision": "approve",
+            "reason": "reviewed",
+            "correction": sent,
+        }))
+        .expect("moderation body");
+        let har = default_har(&site)
+            .post_auth("https://looklab.test/api/mod/decision", &body)
+            .json();
+        let har = har_path(case, &har);
+        let (success, output) = run(fixture, &[har.as_path()], &state_path(case));
+        assert_eq!(success, accepted, "{output}");
+    }
+}
+
+#[test]
+fn look_moderation_rejects_fields_from_other_actions_without_rejecting_the_signature() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = Nonce::from_bytes(SESSION_NONCE);
+    let payload = looklab_upload::bind(&[b"hide", b"provia", b"reviewed"]);
+    let challenge = Challenge::new(&nonce, &request_digest(RequestDomain::ModLook, &payload));
+    let mut body = json!({
+        "nonce": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SESSION_NONCE),
+        "session_signature": site.sign(&challenge).to_base64url(),
+        "look": "provia",
+        "reason": "reviewed",
+    });
+    let request = |body: &serde_json::Value| {
+        default_har(&site)
+            .post_auth(
+                "https://looklab.test/api/mod/look/hide",
+                &serde_json::to_vec(body).expect("moderation body"),
+            )
+            .json()
+    };
+    let valid = har_path("mod-look-valid", &request(&body));
+    let (success, output) = run(fixture, &[valid.as_path()], &state_path("mod-look-valid"));
+    assert!(success, "{output}");
+
+    body["rejected_contributions"] = json!({"unbound": "private data"});
+    let hidden = har_path("mod-look-hidden", &request(&body));
+    let (success, output) = run(fixture, &[hidden.as_path()], &state_path("mod-look-hidden"));
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("unaccounted key \"rejected_contributions\""),
+        "{output}"
+    );
+}
+
+#[test]
+fn fails_on_a_moderation_action_without_a_nonce() {
+    let fixture = fixture();
+    let site = Site::new();
+    let body = serde_json::to_vec(&json!({
+        "session_signature": SessionSignature::from_bytes([0u8; 64]).to_base64url(),
+        "reason": "reviewed",
+    }))
+    .expect("moderation body");
+    let har = default_har(&site)
+        .post_auth("https://looklab.test/api/mod/decision", &body)
+        .json();
+    let har = har_path("mod-no-nonce", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("mod-no-nonce"));
+
+    assert!(!success, "{output}");
+    assert!(output.contains("has no nonce"), "{output}");
+}
+
+#[test]
+fn a_v4_har_still_verifies_and_is_reported_as_superseded() {
+    let fixture = fixture();
+    let site = Site::new();
+    let nonce = site.nonce;
+    let send = SendManifest::canonical(vec![manifest_hash(&site.manifest)]).expect("send manifest");
+    let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
+    let assertion = assertion(
+        &challenge,
+        &site.origin,
+        &site.rp_id,
+        &site.credential_id,
+        None,
+        None,
+    );
+    let body = v4_body(&site, nonce, &send, &assertion);
+    let har = HarBuilder::new()
+        .post("https://looklab.test/api/nonce")
+        .upload(body)
+        .json();
+    let har = har_path("v4", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("v4"));
+
+    assert!(success, "{output}");
+    assert!(
+        output.contains(
+            "recorded under the superseded passkey-per-send protocol (envelope version 4)"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.contains("v4 upload: superseded protocol, no session token"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_mixed_har_reports_each_send_by_version() {
+    let fixture = simulation_fixture();
+    let (provia, chrome) = simulation_batches(fixture);
+    let v4_nonce = Nonce::from_bytes([0x44; 32]);
+    let send = SendManifest::canonical(vec![manifest_hash(&provia.manifest)]).expect("send");
+    let challenge = Challenge::for_send(&v4_nonce, &send_manifest_hash(&send));
+    let assertion = assertion(
+        &challenge,
+        &provia.origin,
+        &provia.rp_id,
+        &provia.credential_id,
+        None,
+        None,
+    );
+    let har = HarBuilder::new()
+        .post("https://looklab.test/api/nonce")
+        .sign_in(&provia)
+        .upload(v4_body(&provia, v4_nonce, &send, &assertion))
+        .without_authorization()
+        .upload(chrome.with_nonce(Nonce::from_bytes([0x45; 32])).body())
+        .json();
+    let har = har_path("mixed-versions", &har);
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("mixed-versions"));
+
+    assert!(success, "{output}");
+    assert!(
+        output.contains("version-4 batch(es) (superseded)"),
+        "{output}"
+    );
+    assert!(output.contains("version-5 batch(es)"), "{output}");
+}
+
+#[test]
 fn marks_an_unknown_client_data_key_for_review() {
     let fixture = fixture();
     let site = Site::new().with_extra_key("animal", json!("cat"));
@@ -2347,15 +3172,15 @@ fn marks_an_unexpected_top_origin_for_review() {
 fn marks_a_non_canonical_client_data_json_for_review() {
     let fixture = fixture();
     let site = Site::new();
-    let assertion = site.body();
     let har = default_har(&site);
     // Re-encode the same client_data_json with whitespace and a Unicode escape.
-    let body = rewrite_client_data(&assertion, |json| {
+    let body = rewrite_sign_in_client_data(&site.sign_in_body(), |json| {
         json.replacen("{\"type\"", "{ \"type\"", 1)
             .replace("https://looklab.test", "https:\\u002f\\u002flooklab.test")
     });
     let mut har = har;
-    har.entries[1] = entry("POST", "https://looklab.test/api/upload", Some(&body));
+    har.entries[1]["request"]["postData"]["text"] =
+        json!(base64::engine::general_purpose::STANDARD.encode(&body));
     let har = har_path("non-canonical", &har.json());
     let (success, output) = run(fixture, &[har.as_path()], &state_path("non-canonical"));
 
@@ -2367,25 +3192,20 @@ fn marks_a_non_canonical_client_data_json_for_review() {
     );
 }
 
-fn rewrite_client_data(body: &[u8], rewrite: impl Fn(String) -> String) -> Vec<u8> {
-    let mut out = body.to_vec();
-    let start = batch_manifest_start(&out);
-    let manifest_len =
-        u32::from_le_bytes(out[start - 4..start].try_into().expect("manifest length")) as usize;
-    let mut index = start + manifest_len;
-    let credential_len = usize::from(out[index]);
-    index += 1 + credential_len;
-    let authenticator_len = usize::from(u16::from_le_bytes([out[index], out[index + 1]]));
-    index += 2 + authenticator_len;
-    let client_start = index + 2;
-    let client_len = usize::from(u16::from_le_bytes([out[index], out[index + 1]]));
-    let client_end = client_start + client_len;
-    let client = String::from_utf8(out[client_start..client_end].to_vec()).expect("client data");
-    let replacement = rewrite(client).into_bytes();
+fn rewrite_sign_in_client_data(body: &[u8], rewrite: impl Fn(String) -> String) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(body).expect("sign-in body JSON");
+    let encoded = value["client_data_json"]
+        .as_str()
+        .expect("client_data_json field");
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .expect("client_data_json base64url");
+    let client = String::from_utf8(decoded).expect("client_data_json is UTF-8");
+    let replacement = rewrite(client);
     assert!(replacement.len() <= 1024, "client_data_json stays in limit");
-    out.splice(client_start..client_end, replacement.iter().copied());
-    out[index..index + 2].copy_from_slice(&(replacement.len() as u16).to_le_bytes());
-    out
+    value["client_data_json"] =
+        json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(replacement.as_bytes()));
+    serde_json::to_vec(&value).expect("sign-in body JSON")
 }
 
 #[test]
@@ -2435,7 +3255,7 @@ fn manual_confirmation(fixture: &Fixture) -> looklab_schema::ManualConfirmation 
 fn confirmation_send(
     site: &Site,
     confirmation: &looklab_schema::ManualConfirmation,
-) -> (SendManifest, WebAuthnAssertion) {
+) -> (SendManifest, SessionSignature) {
     let digest = confirmation.digest();
     let send = SendManifest::canonical_with_attestations(
         vec![manifest_hash(&site.manifest)],
@@ -2445,30 +3265,19 @@ fn confirmation_send(
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&site.nonce, &send_manifest_hash(&send));
-    let assertion = assertion(
-        &challenge,
-        &site.origin,
-        &site.rp_id,
-        &site.credential_id,
-        None,
-        None,
-    );
-    (send, assertion)
+    (send, site.sign(&challenge))
 }
 
 fn confirmation_body(
     nonce: &Nonce,
     send: &SendManifest,
-    assertion: &WebAuthnAssertion,
+    signature: &SessionSignature,
     confirmation: &looklab_schema::ManualConfirmation,
 ) -> Vec<u8> {
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     looklab_upload::ManualConfirmationRequest {
         nonce: engine.encode(nonce.as_bytes()),
-        credential_id: engine.encode(&assertion.credential_id),
-        authenticator_data: engine.encode(&assertion.authenticator_data),
-        client_data_json: engine.encode(&assertion.client_data_json),
-        signature: engine.encode(&assertion.signature),
+        session_signature: *signature,
         send_manifest: engine.encode(looklab_upload::canonical_send_manifest_bytes(send)),
         confirmation: confirmation.clone(),
     }
@@ -2478,7 +3287,7 @@ fn confirmation_body(
 fn attestation_only_confirmation(
     site: &Site,
     confirmation: &looklab_schema::ManualConfirmation,
-) -> (SendManifest, WebAuthnAssertion) {
+) -> (SendManifest, SessionSignature) {
     let send = SendManifest::canonical_with_attestations(
         Vec::new(),
         vec![looklab_upload::AttestationHash::from_bytes(
@@ -2487,15 +3296,20 @@ fn attestation_only_confirmation(
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&site.nonce, &send_manifest_hash(&send));
-    let assertion = assertion(
-        &challenge,
-        &site.origin,
-        &site.rp_id,
-        &site.credential_id,
-        None,
-        None,
-    );
-    (send, assertion)
+    (send, site.sign(&challenge))
+}
+
+fn confirmation_har(
+    site: &Site,
+    send: &SendManifest,
+    signature: &SessionSignature,
+    body: &[u8],
+) -> HarBuilder {
+    HarBuilder::new()
+        .post("https://looklab.test/api/nonce")
+        .sign_in(site)
+        .upload(site.body_with(&site.nonce, send, signature))
+        .confirmation(body)
 }
 
 #[test]
@@ -2503,17 +3317,12 @@ fn manual_confirmation_request_is_bound_to_the_send() {
     let fixture = fixture();
     let site = Site::from_fixture(fixture);
     let confirmation = manual_confirmation(fixture);
-    let (send, assertion) = confirmation_send(&site, &confirmation);
-    let body = confirmation_body(&site.nonce, &send, &assertion, &confirmation);
+    let (send, signature) = confirmation_send(&site, &confirmation);
+    let body = confirmation_body(&site.nonce, &send, &signature, &confirmation);
 
     let har = har_path(
         "manual-confirmation",
-        &HarBuilder::new()
-            .post("https://looklab.test/api/nonce")
-            .upload(site.body_with(&site.nonce, &send, &assertion))
-            .confirmation(&body)
-            .get("https://looklab.test/status/abc123")
-            .json(),
+        &confirmation_har(&site, &send, &signature, &body).json(),
     );
     let (success, output) = run(
         fixture,
@@ -2544,12 +3353,7 @@ fn manual_confirmation_request_is_bound_to_the_send() {
         looklab_schema::ReportedFirmware::new("9.99").expect("firmware");
     let har = har_path(
         "manual-confirmation-altered",
-        &HarBuilder::new()
-            .post("https://looklab.test/api/nonce")
-            .upload(site.body_with(&site.nonce, &send, &assertion))
-            .confirmation(&altered.canonical_bytes())
-            .get("https://looklab.test/status/abc123")
-            .json(),
+        &confirmation_har(&site, &send, &signature, &altered.canonical_bytes()).json(),
     );
     let (success, output) = run(
         fixture,
@@ -2565,12 +3369,13 @@ fn manual_confirmation_request_is_bound_to_the_send() {
     extra["unbound"] = json!(true);
     let har = har_path(
         "manual-confirmation-extra",
-        &HarBuilder::new()
-            .post("https://looklab.test/api/nonce")
-            .upload(site.body_with(&site.nonce, &send, &assertion))
-            .confirmation(&serde_json::to_vec(&extra).expect("extra body"))
-            .get("https://looklab.test/status/abc123")
-            .json(),
+        &confirmation_har(
+            &site,
+            &send,
+            &signature,
+            &serde_json::to_vec(&extra).expect("extra body"),
+        )
+        .json(),
     );
     let (success, output) = run(
         fixture,
@@ -2581,32 +3386,20 @@ fn manual_confirmation_request_is_bound_to_the_send() {
 
     let other_challenge =
         Challenge::for_send(&Nonce::from_bytes([0x56; 32]), &send_manifest_hash(&send));
-    let other = self::assertion(
-        &other_challenge,
-        &site.origin,
-        &site.rp_id,
-        &site.credential_id,
-        None,
-        None,
-    );
+    let other = site.sign(&other_challenge);
     let swapped = confirmation_body(&site.nonce, &send, &other, &confirmation);
     let har = har_path(
-        "manual-confirmation-assertion",
-        &HarBuilder::new()
-            .post("https://looklab.test/api/nonce")
-            .upload(site.body_with(&site.nonce, &send, &assertion))
-            .confirmation(&swapped)
-            .get("https://looklab.test/status/abc123")
-            .json(),
+        "manual-confirmation-signature",
+        &confirmation_har(&site, &send, &signature, &swapped).json(),
     );
     let (success, output) = run(
         fixture,
         &[har.as_path()],
-        &state_path("manual-confirmation-assertion"),
+        &state_path("manual-confirmation-signature"),
     );
     assert!(
         !success,
-        "a confirmation with a different assertion must not verify: {output}"
+        "a confirmation with a different session signature must not verify: {output}"
     );
 
     let canonical: Value = serde_json::from_slice(&body).expect("confirmation body");
@@ -2614,12 +3407,7 @@ fn manual_confirmation_request_is_bound_to_the_send() {
     non_canonical = non_canonical.replace("\"fujifilm/x-s10\"", "\"fujifilm\\/x-s10\"");
     let har = har_path(
         "manual-confirmation-non-canonical",
-        &HarBuilder::new()
-            .post("https://looklab.test/api/nonce")
-            .upload(site.body_with(&site.nonce, &send, &assertion))
-            .confirmation(non_canonical.as_bytes())
-            .get("https://looklab.test/status/abc123")
-            .json(),
+        &confirmation_har(&site, &send, &signature, non_canonical.as_bytes()).json(),
     );
     let (success, output) = run(
         fixture,
@@ -2649,14 +3437,14 @@ fn declared_confirmation_payload_is_printed_for_review() {
         },
     };
 
-    let (send, assertion) = attestation_only_confirmation(&site, &confirmation);
-    let body = confirmation_body(&site.nonce, &send, &assertion, &confirmation);
+    let (send, signature) = attestation_only_confirmation(&site, &confirmation);
+    let body = confirmation_body(&site.nonce, &send, &signature, &confirmation);
     let har = har_path(
         "declared-payload",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .confirmation(&body)
-            .get("https://looklab.test/status/abc123")
             .json(),
     );
     let (success, output) = run_minimal(fixture, har.as_path(), &state_path("declared-payload"));
@@ -2719,14 +3507,14 @@ fn structurally_invalid_confirmations_fail() {
         ("oversized-confirmation", oversized),
     ];
     for (name, confirmation) in cases {
-        let (send, assertion) = attestation_only_confirmation(&site, &confirmation);
-        let body = confirmation_body(&site.nonce, &send, &assertion, &confirmation);
+        let (send, signature) = attestation_only_confirmation(&site, &confirmation);
+        let body = confirmation_body(&site.nonce, &send, &signature, &confirmation);
         let har = har_path(
             &format!("invalid-{name}"),
             &HarBuilder::new()
                 .post("https://looklab.test/api/nonce")
+                .sign_in(&site)
                 .confirmation(&body)
-                .get("https://looklab.test/status/abc123")
                 .json(),
         );
         let (success, output) = run_minimal(
@@ -2755,21 +3543,14 @@ fn attestation_only_har_verifies_without_a_photo_upload() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&site.nonce, &send_manifest_hash(&send));
-    let assertion = assertion(
-        &challenge,
-        &site.origin,
-        &site.rp_id,
-        &site.credential_id,
-        None,
-        None,
-    );
-    let body = confirmation_body(&site.nonce, &send, &assertion, &confirmation);
+    let signature = site.sign(&challenge);
+    let body = confirmation_body(&site.nonce, &send, &signature, &confirmation);
     let har = har_path(
         "attestation-only",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .confirmation(&body)
-            .get("https://looklab.test/status/abc123")
             .json(),
     );
     let (success, output) = run_minimal(fixture, har.as_path(), &state_path("attestation-only"));
@@ -2787,21 +3568,14 @@ fn attestation_only_har_verifies_without_a_photo_upload() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&site.nonce, &send_manifest_hash(&batch_declared));
-    let assertion = self::assertion(
-        &challenge,
-        &site.origin,
-        &site.rp_id,
-        &site.credential_id,
-        None,
-        None,
-    );
-    let body = confirmation_body(&site.nonce, &batch_declared, &assertion, &confirmation);
+    let signature = site.sign(&challenge);
+    let body = confirmation_body(&site.nonce, &batch_declared, &signature, &confirmation);
     let har = har_path(
         "attestation-only-batch",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .confirmation(&body)
-            .get("https://looklab.test/status/abc123")
             .json(),
     );
     let (success, output) = run_minimal(
@@ -2829,21 +3603,14 @@ fn supplied_photos_without_an_upload_are_rejected() {
     )
     .expect("send manifest");
     let challenge = Challenge::for_send(&site.nonce, &send_manifest_hash(&send));
-    let assertion = assertion(
-        &challenge,
-        &site.origin,
-        &site.rp_id,
-        &site.credential_id,
-        None,
-        None,
-    );
-    let body = confirmation_body(&site.nonce, &send, &assertion, &confirmation);
+    let signature = site.sign(&challenge);
+    let body = confirmation_body(&site.nonce, &send, &signature, &confirmation);
     let har = har_path(
         "attestation-only-with-files",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .confirmation(&body)
-            .get("https://looklab.test/status/abc123")
             .json(),
     );
     let (success, output) = run(
@@ -2858,26 +3625,12 @@ fn supplied_photos_without_an_upload_are_rejected() {
 }
 
 fn withdrawal_body(site: &Site, nonce: &Nonce, camera: &str) -> Vec<u8> {
-    let digest = looklab_server::request_digest(
-        looklab_server::RequestDomain::WithdrawManualConfirmation,
-        camera.as_bytes(),
-    );
-    let challenge = Challenge::new(nonce, &digest);
-    let assertion = assertion(
-        &challenge,
-        &site.origin,
-        &site.rp_id,
-        &site.credential_id,
-        None,
-        None,
-    );
+    let digest = request_digest(RequestDomain::WithdrawManualConfirmation, camera.as_bytes());
+    let signature = site.sign(&Challenge::new(nonce, &digest));
     let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     looklab_upload::ManualWithdrawalRequest {
         nonce: engine.encode(nonce.as_bytes()),
-        credential_id: engine.encode(&assertion.credential_id),
-        authenticator_data: engine.encode(&assertion.authenticator_data),
-        client_data_json: engine.encode(&assertion.client_data_json),
-        signature: engine.encode(&assertion.signature),
+        session_signature: signature,
         camera: BodyId::new(camera).expect("camera id"),
     }
     .canonical_bytes()
@@ -2894,6 +3647,7 @@ fn withdrawal_har_is_recognized_and_bound_to_the_camera() {
         "withdrawal",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .withdrawal(&body)
             .manual_summary(camera)
             .json(),
@@ -2915,6 +3669,7 @@ fn withdrawal_har_is_recognized_and_bound_to_the_camera() {
         "withdrawal-unknown-camera",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .withdrawal(&body)
             .json(),
     );
@@ -2936,6 +3691,7 @@ fn withdrawal_har_is_recognized_and_bound_to_the_camera() {
         "withdrawal-spaced",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .withdrawal(spaced.as_bytes())
             .json(),
     );
@@ -2952,6 +3708,7 @@ fn withdrawal_har_is_recognized_and_bound_to_the_camera() {
         "withdrawal-escaped",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .withdrawal(escaped.as_bytes())
             .json(),
     );
@@ -2966,6 +3723,7 @@ fn withdrawal_har_is_recognized_and_bound_to_the_camera() {
         "withdrawal-no-catalog",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .withdrawal(&body)
             .json(),
     );
@@ -2978,6 +3736,124 @@ fn withdrawal_har_is_recognized_and_bound_to_the_camera() {
     assert!(
         !success,
         "a withdrawal without a local manual catalog must not verify: {output}"
+    );
+}
+
+fn manual_moderation_body(
+    signer: &Site,
+    nonce: &Nonce,
+    camera: &looklab_schema::ManualCamera,
+) -> Vec<u8> {
+    let key = looklab_schema::CapabilityKey::NativeSimulations;
+    let capability = camera
+        .capabilities
+        .iter()
+        .find(|capability| capability.key == key)
+        .expect("documented control");
+    let definition_digest = capability.definition_digest(camera);
+    let moderation = looklab_upload::ManualModeration {
+        camera: camera.id.clone(),
+        key,
+        definition_digest,
+        confirmed: true,
+        evidence: looklab_schema::ModeratorEvidence {
+            kind: looklab_schema::ModeratorEvidenceKind::Physical,
+            url: None,
+            description: "Body review confirms the documented control.".to_owned(),
+            firmware_scope: looklab_schema::ModeratorFirmwareScope::Unspecified {},
+        },
+    };
+    let digest = request_digest(
+        RequestDomain::ModerateManualConfirmation,
+        &moderation.canonical_bytes(),
+    );
+    let signature = signer.sign(&Challenge::new(nonce, &digest));
+    let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        nonce: &'a str,
+        session_signature: SessionSignature,
+        definition_digest: looklab_schema::Sha256Hex,
+        confirmed: bool,
+        evidence: Evidence<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct Evidence<'a> {
+        kind: looklab_schema::ModeratorEvidenceKind,
+        description: &'a str,
+        firmware_scope: looklab_schema::ModeratorFirmwareScope,
+    }
+    serde_json::to_vec(&Request {
+        nonce: &engine.encode(nonce.as_bytes()),
+        session_signature: signature,
+        definition_digest,
+        confirmed: true,
+        evidence: Evidence {
+            kind: looklab_schema::ModeratorEvidenceKind::Physical,
+            description: "Body review confirms the documented control.",
+            firmware_scope: looklab_schema::ModeratorFirmwareScope::Unspecified {},
+        },
+    })
+    .expect("moderation body")
+}
+
+fn manual_moderation_har(site: &Site, signer: &Site) -> (String, HarBuilder) {
+    let fixture = fixture();
+    let camera = manual_camera(fixture);
+    let confirmation = manual_confirmation(fixture);
+    let (send, signature) = confirmation_send(site, &confirmation);
+    let confirmed = confirmation_body(&site.nonce, &send, &signature, &confirmation);
+    let nonce = Nonce::from_bytes([0x59; 32]);
+    let body = manual_moderation_body(signer, &nonce, &camera);
+    let url = format!(
+        "https://looklab.test/api/manual-confirmations/{}/{}/moderate",
+        camera.id.as_str(),
+        "native_simulations"
+    );
+    let har = HarBuilder::new()
+        .post("https://looklab.test/api/nonce")
+        .sign_in(site)
+        .upload(site.body_with(&site.nonce, &send, &signature))
+        .confirmation(&confirmed)
+        .post_auth(&url, &body)
+        .manual_summary(camera.id.as_str());
+    (url, har)
+}
+
+#[test]
+fn accepts_a_manual_moderation_with_a_session_signature() {
+    let fixture = fixture();
+    let site = Site::from_fixture(fixture);
+    let (url, har) = manual_moderation_har(&site, &site);
+    let har = har_path("manual-moderation", &har.json());
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("manual-moderation"));
+    assert!(success, "{output}");
+    assert!(
+        output.contains(&url),
+        "the moderation is not printed: {output}"
+    );
+    assert!(
+        output.contains("manual moderation"),
+        "the moderation is not audited: {output}"
+    );
+}
+
+#[test]
+fn fails_when_a_manual_moderation_signature_is_not_by_the_certified_key() {
+    let fixture = fixture();
+    let site = Site::from_fixture(fixture);
+    let other = site.clone().with_session_seed(OTHER_SESSION_SEED);
+    let (_url, har) = manual_moderation_har(&site, &other);
+    let har = har_path("manual-moderation-wrong-key", &har.json());
+    let (success, output) = run(
+        fixture,
+        &[har.as_path()],
+        &state_path("manual-moderation-wrong-key"),
+    );
+    assert!(!success, "{output}");
+    assert!(
+        output.contains("not by the certified session key"),
+        "{output}"
     );
 }
 
@@ -2995,6 +3871,7 @@ fn the_camera_summary_request_is_checked() {
         "withdrawal-summary-query",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .withdrawal(&body)
             .get(&query)
             .json(),
@@ -3013,6 +3890,7 @@ fn the_camera_summary_request_is_checked() {
         "withdrawal-summary-body",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .withdrawal(&body)
             .get_body(&url, b"{}")
             .json(),
@@ -3031,6 +3909,7 @@ fn the_camera_summary_request_is_checked() {
         "withdrawal-summary-unknown-camera",
         &HarBuilder::new()
             .post("https://looklab.test/api/nonce")
+            .sign_in(&site)
             .withdrawal(&body)
             .manual_summary("leak/00112233445566778899aabbccddeeff")
             .json(),

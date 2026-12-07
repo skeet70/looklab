@@ -27,6 +27,28 @@ impl ImageId {
     pub fn as_str(&self) -> String {
         self.value.hyphenated().to_string()
     }
+
+    pub fn uuid_bytes(self) -> [u8; 16] {
+        *self.value.as_bytes()
+    }
+}
+
+impl serde::Serialize for ImageId {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ImageId {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom("image id is not a UUID"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,26 +374,6 @@ pub async fn clear_refit_request(
     Ok(())
 }
 
-pub async fn body_refitted_after(
-    pool: &SqlitePool,
-    look: &LookSlug,
-    body: &str,
-    version: u32,
-) -> Result<bool> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM release_body_params p
-         JOIN look_versions v ON v.look = p.look AND v.version = p.version
-         WHERE p.look = ? AND p.body = ? AND p.version > ?
-           AND v.status IN ('published', 'rooted')",
-    )
-    .bind(look.as_str())
-    .bind(body)
-    .bind(i64::from(version))
-    .fetch_one(pool)
-    .await?;
-    Ok(count > 0)
-}
-
 fn parse_tier(value: &str) -> Result<Tier> {
     Ok(match value {
         "new" => Tier::New,
@@ -535,7 +537,11 @@ pub async fn body_pool_conn(
     let sql = format!(
         "SELECT {CONTRIBUTION_COLUMNS} FROM contributions c
          WHERE c.body_id = ? AND c.intent != 'card' AND c.render_class = 'colour'
-           AND c.status NOT IN ('withdrawn', 'quarantined') ORDER BY c.id"
+           AND c.deferred_until IS NULL
+           AND c.status NOT IN ('withdrawn', 'quarantined')
+           AND NOT EXISTS (SELECT 1 FROM credential_evidence_exclusions e
+                           WHERE e.credential_id = c.credential_id)
+         ORDER BY c.id"
     );
     let contributions = sqlx::query(&sql)
         .bind(body.as_str())
@@ -565,10 +571,12 @@ pub async fn deferred_serial_links_conn(
     now: i64,
 ) -> Result<Vec<(CredentialId, SerialHmac)>> {
     let rows = sqlx::query(
-        "SELECT DISTINCT credential_id, serial_hmac FROM contributions
-         WHERE body_id = ? AND intent != 'card' AND render_class = 'monochrome'
-           AND deferred_until IS NOT NULL AND deferred_until > ?
-           AND status IN ('pending', 'accepted') AND serial_hmac IS NOT NULL
+        "SELECT DISTINCT c.credential_id, c.serial_hmac FROM contributions c
+         WHERE c.body_id = ? AND c.intent != 'card' AND c.render_class = 'monochrome'
+           AND c.deferred_until IS NOT NULL AND c.deferred_until > ?
+           AND c.status IN ('pending', 'accepted') AND c.serial_hmac IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM credential_evidence_exclusions e
+                           WHERE e.credential_id = c.credential_id)
          ORDER BY credential_id",
     )
     .bind(body.as_str())
@@ -594,6 +602,9 @@ pub async fn all_contributions(pool: &SqlitePool) -> Result<Vec<ContributionRow>
         "SELECT {CONTRIBUTION_COLUMNS} FROM contributions c
          WHERE c.status NOT IN ('withdrawn', 'quarantined')
            AND c.intent != 'card' AND c.render_class = 'colour'
+           AND c.deferred_until IS NULL
+           AND NOT EXISTS (SELECT 1 FROM credential_evidence_exclusions e
+                           WHERE e.credential_id = c.credential_id)
          ORDER BY c.id"
     );
     let rows = sqlx::query(&sql).fetch_all(pool).await?;
@@ -778,7 +789,11 @@ pub async fn insert_gate_failure(
 ) -> Result<()> {
     sqlx::query(
         "INSERT INTO gate_failures (id, look, version, report, status, created_at)
-         VALUES (?, ?, ?, ?, 'pending', ?)",
+         SELECT ?1, ?2, ?3, ?4, 'pending', ?5
+         WHERE NOT EXISTS (
+             SELECT 1 FROM gate_failures
+             WHERE look = ?2 AND version = ?3 AND report = ?4 AND status = 'pending'
+         )",
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(look)
@@ -919,18 +934,33 @@ pub async fn expire_deferred_contribution(
     pool: &SqlitePool,
     contribution: &ContributionId,
     now: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let due: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM deferred_expiries
+                       WHERE contribution_id = ? AND status = 'pending' AND due_at <= ?)",
+    )
+    .bind(contribution.as_str())
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !due {
+        return Ok(false);
+    }
     sqlx::query(
         "UPDATE contributions SET status = 'withdrawn'
-         WHERE id = ? AND render_class = 'monochrome' AND status != 'withdrawn'",
+         WHERE id = ? AND status != 'withdrawn'",
     )
     .bind(contribution.as_str())
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM unmapped_contributions WHERE contribution_id = ?")
+        .bind(contribution.as_str())
+        .execute(&mut *tx)
+        .await?;
     looklab_server::contribution_identity_changed(&mut tx, contribution, now).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 pub async fn mark_deferred_expiry_deleted(
@@ -1087,66 +1117,6 @@ pub async fn record_pool_fingerprint(
     Ok(())
 }
 
-/// The two stages of the hierarchical fit (docs/02 §4.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BodyStage {
-    Native,
-    Recipe,
-}
-
-impl BodyStage {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Native => "native",
-            Self::Recipe => "recipe",
-        }
-    }
-}
-
-pub async fn store_release_body_params(
-    pool: &SqlitePool,
-    look: &str,
-    version: u32,
-    body: &str,
-    stage: BodyStage,
-    params: &str,
-    now: i64,
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO release_body_params (look, version, body, stage, params, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT (look, version, body, stage) DO UPDATE SET params = excluded.params",
-    )
-    .bind(look)
-    .bind(i64::from(version))
-    .bind(body)
-    .bind(stage.as_str())
-    .bind(params)
-    .bind(now)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn release_body_params(
-    pool: &SqlitePool,
-    look: &str,
-    version: u32,
-    body: &str,
-    stage: BodyStage,
-) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT params FROM release_body_params
-         WHERE look = ? AND version = ? AND body = ? AND stage = ?",
-    )
-    .bind(look)
-    .bind(i64::from(version))
-    .bind(body)
-    .bind(stage.as_str())
-    .fetch_optional(pool)
-    .await?)
-}
-
 /// Whether a version manifest was already committed for these inputs.
 pub async fn manifest_exists(pool: &SqlitePool, look: &str, version: u32) -> Result<bool> {
     let count: i64 = sqlx::query_scalar(
@@ -1191,4 +1161,62 @@ pub async fn apply_reputation_once(
         .execute(&mut **tx)
         .await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn identical_gate_holds_share_one_moderation_item() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pool = looklab_server::open_database(&dir.path().join("db.sqlite"))
+            .await
+            .expect("database");
+        let look = "classic-chrome";
+        let report = r#"{"passed":false,"reason":"root regression"}"#;
+        let changed = r#"{"passed":false,"reason":"excessive drift"}"#;
+        for (report, at) in [(report, 100), (report, 200), (changed, 300)] {
+            insert_gate_failure(&pool, look, 2, report, at)
+                .await
+                .expect("hold candidate");
+        }
+
+        let catalog = looklab_schema::ManualCatalog {
+            catalog_version: looklab_schema::MANUAL_CATALOG_VERSION,
+            cameras: Vec::new(),
+        };
+        let queue = admin::mod_queue(&pool, looklab_server::Tier::Seeder, &catalog)
+            .await
+            .expect("moderation queue");
+        let items: Vec<_> = queue
+            .failed_gates
+            .iter()
+            .map(|item| {
+                (
+                    item.look.as_str(),
+                    item.version,
+                    item.created_at,
+                    &item.report.0,
+                )
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                (
+                    look,
+                    2,
+                    100,
+                    &serde_json::json!({"passed": false, "reason": "root regression"})
+                ),
+                (
+                    look,
+                    2,
+                    300,
+                    &serde_json::json!({"passed": false, "reason": "excessive drift"})
+                ),
+            ]
+        );
+    }
 }

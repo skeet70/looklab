@@ -23,6 +23,8 @@ pub enum ExportError {
     SingularMatrix { cct: f64 },
     #[error("look clip settings are outside the v1 range")]
     InvalidClip,
+    #[error("a display_encoded_post_tone bake needs a layered Look, not a LUT composition")]
+    PostToneComposition,
     #[error("invalid artifact: {0}")]
     InvalidArtifact(&'static str),
     #[error("invalid CCT {0}")]

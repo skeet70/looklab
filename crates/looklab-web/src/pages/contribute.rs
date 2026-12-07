@@ -328,6 +328,9 @@ fn missing_required_values(
         .filter(|group| group.is_sent())
         .filter_map(|group| {
             let schema = catalog.and_then(|catalog| catalog.schema_for(group));
+            if schema.is_some_and(looklab_schema::ControlSchema::needs_mapping) {
+                return None;
+            }
             let validation = validate_controls(
                 &group.fields.controls,
                 &group.unmapped,
@@ -1385,12 +1388,12 @@ impl HelpWay {
                 impact: Impact::High,
                 description: "Try the same photos with other built-in looks.",
                 steps: &[
-                    "Choose 3 RAW photos with a mix of colors, shadows and highlights. Keep the original RAW files.",
+                    "Choose 3 RAW photos with a mix of colors, shadows and highlights. Keep the original RAW and camera JPEG files.",
                     "Use your camera's playback menu to open RAW conversion. Select a built-in look and save a new JPEG.",
                     "Repeat with other built-in looks for the same 3 RAWs. Save each JPEG without overwriting the earlier versions.",
-                    "Add the original RAWs and all the re-rendered JPEGs together. We group the versions on this device.",
+                    "Add each RAW, its original camera JPEG and all its re-rendered JPEGs together in one upload. This lets us link the versions as one capture. Separate uploads of the same RAW count as separate captures.",
                 ],
-                action: "Add the re-rendered JPEGs",
+                action: "Add the photos",
             },
             Self::PhonePattern => HelpGuide {
                 title: "Photograph a pattern on your phone",
@@ -1429,7 +1432,7 @@ impl HelpWay {
                     "Shoot RAW+JPEG Fine at the lowest native ISO. Turn off lens corrections where possible.",
                     "Use one built-in look for all 3 shots, such as Provia / Standard on Fujifilm, and set white balance to the light.",
                     "Take 3 shots total: 0, −1 and −2 EV exposure compensation. Keep all 3 original RAW+JPEG pairs. You do not need to repeat the bracket for each look.",
-                    "Want to contribute more? Re-render just the 0 EV RAW in camera using other built-in looks, keeping the other settings unchanged. Add those JPEGs with the original files. No re-renders of the −1 and −2 EV RAWs are needed.",
+                    "Want to contribute more? Re-render just the 0 EV RAW in camera using other built-in looks, keeping the other settings unchanged. Add those JPEGs with the original RAW+JPEG pairs in one upload. No re-renders of the −1 and −2 EV RAWs are needed.",
                     "For now, chart shots count as ordinary photos; chart analysis is not available yet.",
                 ],
                 action: "Add the chart shots",
@@ -1673,9 +1676,7 @@ pub fn ContributePage() -> impl IntoView {
         furthest.set(StepIndex(1));
         current.set(StepIndex(1));
         busy.set(true);
-        message.set(Some(
-            "Checking the camera and its published settings.".to_owned(),
-        ));
+        message.set(Some("Checking the camera and its settings.".to_owned()));
         let (raws, renders) = batches.with(|set| {
             set.get(id)
                 .map(|group| (group.raws.clone(), group.renders.clone()))
@@ -1731,6 +1732,25 @@ pub fn ContributePage() -> impl IntoView {
                         })
                     }
                 });
+            }
+            if site.schema.needs_mapping() {
+                batches.update(|set| {
+                    set.update(id, |group| {
+                        group.fields.body.clone_from(&site.body);
+                        group.fields.sim.clear();
+                        group.fields.controls.clear();
+                        group.reproduced.clear();
+                        group.unmapped.clear();
+                        group.unavailable.clear();
+                        group.family = None;
+                        group.mono_filter = None;
+                        group.camera_ready = true;
+                        group.blocked = None;
+                    });
+                });
+                message.set(Some(WAITING_MAPPING.to_owned()));
+                busy.set(false);
+                return;
             }
             let prefill = parsed_metadata.with_value(|parsed| {
                 let pair_files = parsed
@@ -1800,7 +1820,6 @@ pub fn ContributePage() -> impl IntoView {
             ));
         }
     });
-    let status_links = RwSignal::new(Vec::<String>::new());
     let available = crate::base::server_available();
     let no_platform_store = RwSignal::new(false);
     let draft_loaded = RwSignal::new(false);
@@ -2029,6 +2048,7 @@ pub fn ContributePage() -> impl IntoView {
         );
     });
     Effect::new(move |_| {
+        batch_epoch.get();
         let Some(facts) = plan.with(|plan| plan.as_ref().map(|plan| plan.facts.clone())) else {
             return;
         };
@@ -2044,11 +2064,14 @@ pub fn ContributePage() -> impl IntoView {
                 let bodies = batches.with_untracked(|set| bodies_to_load(&facts, &index, set));
                 let mut schemas = Vec::new();
                 for body in bodies {
-                    if let Ok(page) = data::body(body.make(), body.model()).await
-                        && let Ok(schema) = looklab_schema::validate_control_schema(&page.schema)
+                    if let Ok(site) = site_body_from_index(&index, body.make(), body.model()).await
                     {
+                        let schema = site.schema;
                         schemas.push(schema);
                     }
+                }
+                if catalog_generation.get_untracked() != generation {
+                    return;
                 }
                 catalog.update(|catalog| match catalog {
                     Some(catalog) => {
@@ -2091,7 +2114,6 @@ pub fn ContributePage() -> impl IntoView {
                     points.set(Vec::new());
                     furthest.set(StepIndex(1));
                     draft_complete.set(false);
-                    status_links.set(Vec::new());
                     match draft_file_entries(&files) {
                         Ok((references, entries)) => {
                             let pending = draft_store
@@ -2150,6 +2172,11 @@ pub fn ContributePage() -> impl IntoView {
             current.set(StepIndex(1));
             return;
         }
+        if let Err(error) = validate_batch_sims(&batches, catalog.get_untracked().as_ref()) {
+            message.set(Some(error));
+            current.set(StepIndex(1));
+            return;
+        }
         busy.set(true);
         processed.set(Vec::new());
         furthest.set(StepIndex(2));
@@ -2158,13 +2185,6 @@ pub fn ContributePage() -> impl IntoView {
             "Processing locally. Nothing leaves this page yet.".to_owned(),
         ));
         spawn_local(async move {
-            let validation = validate_batch_sims(&batches).await;
-            if let Err(error) = validation {
-                message.set(Some(error));
-                current.set(StepIndex(1));
-                busy.set(false);
-                return;
-            }
             let result = run_files_progress(
                 &pairing,
                 &batches,
@@ -2297,6 +2317,10 @@ pub fn ContributePage() -> impl IntoView {
                 serial,
             });
         }
+        if let Err(error) = validate_batch_sims(&set, catalog.as_ref()) {
+            message.set(Some(error));
+            return;
+        }
         if pending.is_empty() {
             message.set(Some("Nothing is left to send.".to_owned()));
             return;
@@ -2336,40 +2360,15 @@ pub fn ContributePage() -> impl IntoView {
         confirmations.truncate(looklab_upload::DEFAULT_MAX_ATTESTATIONS);
         busy.set(true);
         spawn_local(async move {
-            if let Err(error) = validate_batch_sims(&set).await {
-                message.set(Some(error));
-                busy.set(false);
-                return;
-            }
             send_parts.set(Some((0, photos)));
             message.set(Some(
-                "Confirm once on your device. Preparing your photos (this keeps spam out)."
-                    .to_owned(),
+                "Preparing your photos (this keeps spam out).".to_owned(),
             ));
             let outcome = upload_send(session_context, pending, confirmations, send_parts).await;
             if outcome.reload_required {
                 reload_required.set(true);
             }
-            for (id, reply) in outcome.accepted {
-                if let Some(token) = reply.status_token.as_ref()
-                    && let Ok(token) = webauthn::StatusToken::try_from(token.clone())
-                {
-                    let context = session_context;
-                    if let crate::session::SessionState::SignedIn(mut profile) =
-                        context.state.get_untracked()
-                    {
-                        profile.status_token = token;
-                        if context.set_signed_in(profile.clone()).await.is_err() {
-                            context
-                                .state
-                                .set(crate::session::SessionState::SignedIn(profile));
-                        }
-                    }
-                }
-                if let Some(token) = reply.status_token.as_ref() {
-                    let link = crate::base::site_url(&format!("/status/{token}"));
-                    status_links.update(|links| links.push(link));
-                }
+            for (id, _reply) in outcome.accepted {
                 completed.update(|done| done.push(id));
             }
             if let Some((_, error)) = outcome.error {
@@ -2572,6 +2571,8 @@ pub fn ContributePage() -> impl IntoView {
                 disabled=Signal::derive(move || busy.get() || !draft_loaded.get())
                 prompt="Drop RAW+JPEG files or a folder here. Photos stay on this device, even when you send color samples.".to_owned()
             />
+            <p>"Re-rendered a RAW? Drop the RAW, its original camera JPEG and its re-rendered JPEGs together in one upload so we can link them as one capture. Separate uploads of the same RAW count as separate captures."</p>
+            <p>"Sharing recipe renders? If you have one, include a built-in look JPEG with default settings from the same RAW in the same upload. At the next calibration release this lets us pin the photo's exposure and measure the recipe's effect separately."</p>
             <p class="muted">"Your files, settings and prepared samples stay in a local draft in this browser. Keep your originals in case browser storage is cleared."</p>
         </section>
 
@@ -3069,18 +3070,6 @@ pub fn ContributePage() -> impl IntoView {
                     </section>
                 })
             }}
-            {move || {
-                let links = status_links.get();
-                (!links.is_empty()).then(|| view! {
-                    <Disclosure summary="Keep a link to these contributions".to_owned()>
-                        <ul class="status-links">
-                            {links.into_iter().map(|link| view! {
-                                <li><a href=link.clone()>{link.clone()}</a></li>
-                            }).collect_view()}
-                        </ul>
-                    </Disclosure>
-                })
-            }}
         </section>
         </div>
     }
@@ -3287,6 +3276,19 @@ fn BatchEditor(
     let card_version_id = format!("card-firmware-version{suffix}");
     let controls_id = format!("controls{suffix}");
 
+    let unmapped_body = move || {
+        batches.with(|set| {
+            catalog.with(|catalog| {
+                set.get(id)
+                    .and_then(|group| {
+                        catalog
+                            .as_ref()
+                            .and_then(|catalog| catalog.schema_for(group))
+                    })
+                    .is_some_and(looklab_schema::ControlSchema::needs_mapping)
+            })
+        })
+    };
     view! {
         <div class="batch-editor">
             <p class="muted">{raws}</p>
@@ -3296,8 +3298,10 @@ fn BatchEditor(
                 on:input=move |event| write_body(event_target_value(&event))
                 on:change=move |event| revalidate_body(event_target_value(&event))/>
             <label for=firmware_id.clone()>"Firmware"</label>
-            <input id=firmware_id type="text" prop:value=firmware
+            <input id=firmware_id type="text" prop:value=firmware disabled=unmapped_body
                 on:input=move |event| write_firmware(event_target_value(&event))/>
+            {move || unmapped_body().then(|| view! { <p role="status">{WAITING_MAPPING}</p> })}
+            <div hidden=unmapped_body>
             <label for=sim_id.clone()>"Film simulation"</label>
             <input id=sim_id type="text" prop:value=sim
                 on:input=move |event| write_sim(event_target_value(&event))/>
@@ -3307,6 +3311,7 @@ fn BatchEditor(
             {move || mono_filter.get().map(|filter| view! {
                 <p class="muted">{format!("Normalized monochrome filter: {filter:?}")}</p>
             })}
+            </div>
             <label>
                 <input type="checkbox" prop:checked=recipe
                     on:change=move |event| write_recipe(event_target_checked(&event))/>
@@ -3341,6 +3346,7 @@ fn BatchEditor(
                     "Some photos have an unreadable custom-firmware label. Choose custom firmware and enter its name and version, or remove those files."
                 </p>
             })}
+            <div hidden=unmapped_body>
             <h3>"Camera settings"</h3>
             {move || menu.get().into_iter().map(|key| {
                 let control = schema_controls.get().and_then(|controls| {
@@ -3399,6 +3405,7 @@ fn BatchEditor(
             <textarea id=controls_id rows="3" prop:value=controls
                 on:input=move |event| write_controls(event_target_value(&event))></textarea>
             </Disclosure>
+            </div>
             {move || blocked.get().map(|reason| view! {
                 <p class="warn" role="alert">{reason}</p>
             })}
@@ -3790,7 +3797,6 @@ struct SiteBody {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SiteBodyError {
     Transient(String),
-    /// The published catalog cannot admit this camera as it stands.
     Unavailable(String),
 }
 
@@ -3922,6 +3928,31 @@ async fn reading_for_render(
     };
     reading.body = site.body.clone();
     reading.ready = true;
+    if site.schema.needs_mapping() {
+        reading.note = Some(WAITING_MAPPING.to_owned());
+        if parsed
+            .iter()
+            .find(|(name, _)| name == render.as_str())
+            .and_then(|(_, metadata)| metadata.fuji.as_ref())
+            .and_then(|metadata| metadata.look.saturation.as_ref())
+            .is_some_and(|tag| {
+                matches!(
+                    tag.value,
+                    Some(
+                        looklab_meta::ColorSaturation::Monochrome(_)
+                            | looklab_meta::ColorSaturation::Acros(_)
+                    )
+                )
+            })
+        {
+            reading.render_class = RenderClass::Monochrome;
+            reading.monochrome.push(looklab_wasm::MonochromeRender {
+                file: render.as_str().to_owned(),
+                sim: "B&W".to_owned(),
+            });
+        }
+        return reading;
+    }
     if find_file(files, render.as_str()).is_none() {
         reading.note = Some("the JPEG is no longer available".to_owned());
         return reading;
@@ -4041,22 +4072,83 @@ async fn reading_for_render(
 
 async fn site_body(make: &str, model: &str) -> Result<SiteBody, SiteBodyError> {
     let index = data::index().await.map_err(SiteBodyError::Transient)?;
+    site_body_from_index(&index, make, model).await
+}
+
+async fn site_body_from_index(
+    index: &looklab_publish::SiteIndex,
+    make: &str,
+    model: &str,
+) -> Result<SiteBody, SiteBodyError> {
+    let unavailable = || {
+        SiteBodyError::Unavailable(format!(
+            "Camera settings are not available for {make} {model}."
+        ))
+    };
+    let yaml = match camera_schema_source(index, make, model)
+        .or_else(|| {
+            looklab_meta::make_has_look_fields(Some(make))
+                .then(|| looklab_schema::body_id_from_name(make, model).ok())
+                .flatten()
+                .map(CameraSchemaSource::Uncatalogued)
+        })
+        .ok_or_else(unavailable)?
+    {
+        CameraSchemaSource::Published(id) => {
+            data::body(id.make(), id.model())
+                .await
+                .map_err(SiteBodyError::Transient)?
+                .schema
+        }
+        CameraSchemaSource::Draft(id) => data::contribution_body_draft(id)
+            .await
+            .map_err(SiteBodyError::Transient)?
+            .ok_or_else(unavailable)?,
+        CameraSchemaSource::Uncatalogued(id) => data::contribution_body_draft(&id)
+            .await
+            .map_err(SiteBodyError::Transient)?
+            .ok_or_else(unavailable)?,
+    };
+    site_body_from_yaml(yaml)
+}
+
+enum CameraSchemaSource<'a> {
+    Published(&'a looklab_schema::BodyId),
+    Draft(&'a looklab_schema::BodyId),
+    Uncatalogued(looklab_schema::BodyId),
+}
+
+fn camera_schema_source<'a>(
+    index: &'a looklab_publish::SiteIndex,
+    make: &str,
+    model: &str,
+) -> Option<CameraSchemaSource<'a>> {
+    let id = looklab_schema::BodyId::new(&format!("{make}/{model}")).ok();
     let identity = looklab_prep::CameraIdentity::new(make, model);
-    let summary = index
+    let matches = |candidate: &looklab_schema::BodyId, known_make: &str, known_model: &str| {
+        id.as_ref() == Some(candidate)
+            || identity
+                .as_ref()
+                .is_some_and(|identity| identity.matches(known_make, known_model))
+    };
+    if let Some(body) = index
         .bodies
         .iter()
-        .find(|body| {
-            identity
-                .as_ref()
-                .is_some_and(|identity| identity.matches(&body.make, &body.model))
-        })
-        .ok_or_else(|| {
-            SiteBodyError::Unavailable(format!("the site data has no camera for {make} {model}"))
-        })?;
-    let page = data::body(summary.id.make(), summary.id.model())
-        .await
-        .map_err(SiteBodyError::Transient)?;
-    let schema = looklab_schema::validate_control_schema(&page.schema).map_err(|errors| {
+        .find(|body| matches(&body.id, &body.make, &body.model))
+    {
+        return Some(CameraSchemaSource::Published(&body.id));
+    }
+    index
+        .manuals
+        .iter()
+        .find(|camera| matches(&camera.id, &camera.make, &camera.model))
+        .map(|camera| CameraSchemaSource::Draft(&camera.id))
+}
+
+const WAITING_MAPPING: &str = "No camera settings mapping is available yet. You can send these photos, but they won't be checked or used until a mapping is available.";
+
+fn site_body_from_yaml(yaml: String) -> Result<SiteBody, SiteBodyError> {
+    let schema = looklab_schema::validate_control_schema(&yaml).map_err(|errors| {
         SiteBodyError::Unavailable(
             errors
                 .iter()
@@ -4066,8 +4158,8 @@ async fn site_body(make: &str, model: &str) -> Result<SiteBody, SiteBodyError> {
         )
     })?;
     Ok(SiteBody {
-        body: page.id.to_string(),
-        yaml: page.schema,
+        body: schema.body.to_string(),
+        yaml,
         schema,
     })
 }
@@ -4134,13 +4226,20 @@ fn group_settings(draft: DraftGroup<'_>) -> Result<GroupSettings, String> {
     }
     let monochrome_authorization = (render_class == RenderClass::Monochrome)
         .then_some(MonochromeAuthorization::ModelDevelopment180Days);
-    let validation = validate_controls(
-        draft.controls,
-        draft.unmapped,
-        draft.reproduced,
-        draft.schema,
-        draft.firmware,
-    );
+    let unmapped = draft
+        .schema
+        .is_some_and(looklab_schema::ControlSchema::needs_mapping);
+    let validation = if unmapped {
+        ControlValidation::default()
+    } else {
+        validate_controls(
+            draft.controls,
+            draft.unmapped,
+            draft.reproduced,
+            draft.schema,
+            draft.firmware,
+        )
+    };
     if validation.blocked() {
         let mut parts = Vec::new();
         if !validation.fields.is_empty() {
@@ -4209,8 +4308,16 @@ fn group_settings(draft: DraftGroup<'_>) -> Result<GroupSettings, String> {
         kind: ContributionKind::Library,
         intent,
         body: draft.body.trim().to_owned(),
-        firmware: draft.firmware.trim().to_owned(),
-        sim: draft.sim.trim().to_owned(),
+        firmware: if unmapped && draft.firmware.trim().is_empty() {
+            "unknown".to_owned()
+        } else {
+            draft.firmware.trim().to_owned()
+        },
+        sim: if unmapped {
+            looklab_upload::SimSelection::UNRESOLVED_WIRE.to_owned()
+        } else {
+            draft.sim.trim().to_owned()
+        },
         community_snapshot_version: draft.snapshot_version,
         controls: entries,
         render_class,
@@ -4255,12 +4362,23 @@ fn group_settings_for(
         || images
             .iter()
             .any(|image| image.metadata.render_tag_malformed);
+    let schema = catalog.and_then(|catalog| catalog.schema_for(group));
+    let (firmware, monochrome) = if schema.is_some_and(looklab_schema::ControlSchema::needs_mapping)
+    {
+        let first = images.first().ok_or("This batch has no prepared photos.")?;
+        (
+            first.metadata.firmware_for_unmapped(),
+            first.metadata.makernote_reports_monochrome(),
+        )
+    } else {
+        (group.fields.firmware.as_str(), group.is_monochrome())
+    };
     group_settings(DraftGroup {
         body: &group.fields.body,
-        firmware: &group.fields.firmware,
+        firmware,
         sim: &group.fields.sim,
         controls: &group.fields.controls,
-        schema: catalog.and_then(|catalog| catalog.schema_for(group)),
+        schema,
         reproduced: &group.reproduced,
         unmapped: &group.unmapped,
         snapshot_version,
@@ -4272,7 +4390,7 @@ fn group_settings_for(
         blocked: group.blocked.as_deref(),
         card_firmware_id: &group.fields.card_firmware_id,
         card_firmware_version: &group.fields.card_firmware_version,
-        monochrome: group.is_monochrome(),
+        monochrome,
         monochrome_opt_in: group.fields.monochrome_opt_in,
     })
 }
@@ -4574,8 +4692,7 @@ fn lane_indices(count: usize, lanes: usize) -> Vec<Vec<usize>> {
     lanes
 }
 
-async fn validate_batch_sims(batches: &BatchSet) -> Result<(), String> {
-    let mut sites = HashMap::new();
+fn validate_batch_sims(batches: &BatchSet, catalog: Option<&GroupCatalog>) -> Result<(), String> {
     for group in batches.groups() {
         if group.renders.is_empty() {
             continue;
@@ -4584,29 +4701,25 @@ async fn validate_batch_sims(batches: &BatchSet) -> Result<(), String> {
         if monochrome && !group.fields.monochrome_opt_in {
             continue;
         }
-        let body =
-            looklab_upload::BodyId::new(&group.fields.body).map_err(|error| error.to_string())?;
+        let schema = catalog
+            .and_then(|catalog| catalog.schema_for(group))
+            .ok_or_else(|| {
+                "Camera settings did not load. Check the camera before processing.".to_owned()
+            })?;
+        if schema.needs_mapping() {
+            continue;
+        }
         let sim =
             looklab_schema::SimKey::new(&group.fields.sim).map_err(|error| error.to_string())?;
-        let site = match sites.entry(body) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let site = site_body(entry.key().make(), entry.key().model())
-                    .await
-                    .map_err(|error| error.message().to_owned())?;
-                entry.insert(site)
-            }
-        };
-        let schema = &site.schema;
-        let epoch = schema.epoch_for(&group.fields.firmware).ok_or_else(|| {
-            "This firmware isn't listed in the camera's published schema.".to_owned()
-        })?;
+        let epoch = schema
+            .epoch_for(&group.fields.firmware)
+            .ok_or_else(|| "This firmware isn't listed in the camera's settings.".to_owned())?;
         let native = epoch
             .native_sims
             .iter()
             .find(|native| native.key == sim)
             .ok_or_else(|| {
-                "This built-in look isn't listed in the camera's published schema.".to_owned()
+                "This built-in look isn't listed in the camera's settings.".to_owned()
             })?;
         if monochrome && !group.fields.card && !native.monochrome {
             return Err(
@@ -4616,14 +4729,10 @@ async fn validate_batch_sims(batches: &BatchSet) -> Result<(), String> {
         }
         if monochrome {
             let family = group.family.as_ref().ok_or_else(|| {
-                "This B&W batch could not be classified against the camera's published schema."
-                    .to_owned()
+                "This B&W batch could not be classified against the camera's settings.".to_owned()
             })?;
             if !epoch.supports_monochrome_intake(family) {
-                return Err(
-                    "This camera's published schema does not accept B&W measurements yet."
-                        .to_owned(),
-                );
+                return Err("The camera's settings do not support B&W measurements yet.".to_owned());
             }
         }
         if !monochrome && !group.fields.card && native.monochrome {
@@ -5028,10 +5137,6 @@ async fn upload_send(
             "Sign in was cancelled. Your prepared samples are still here.".to_owned(),
         );
     }
-    let credential_id = match idb::get(idb::StorageKey::CREDENTIAL).await {
-        Ok(id) => id.and_then(|text| webauthn::decode_base64url(&text)),
-        Err(message) => return error(0, message),
-    };
     let nonce = match webauthn::fetch_nonce().await {
         Ok(nonce) => nonce,
         Err(message) => return error(0, message),
@@ -5087,14 +5192,8 @@ async fn upload_send(
         Ok(send) => send,
         Err(failure) => return error(0, failure.to_string()),
     };
-    let assertion = match webauthn::sign_batch(
-        send.challenge.as_bytes(),
-        credential_id.as_deref(),
-        &nonce.rp_id,
-    )
-    .await
-    {
-        Ok(assertion) => assertion,
+    let signature = match webauthn::sign_challenge(send.challenge.as_bytes()).await {
+        Ok(signature) => signature,
         Err(message) => return error(0, message),
     };
     let defaults = default_pow();
@@ -5146,7 +5245,7 @@ async fn upload_send(
             nonce.nonce,
             send.send_manifest_bytes.clone(),
             manifest.manifest_bytes.clone(),
-            assertion.clone(),
+            signature,
             pow,
             batch.serial.clone(),
             blobs,
@@ -5167,9 +5266,6 @@ async fn upload_send(
         };
         match webauthn::upload_envelope(envelope).await {
             Ok(reply) => {
-                if let Some(token) = &reply.status_token {
-                    let _ = idb::put(idb::StorageKey::STATUS_TOKEN, token).await;
-                }
                 accepted.push((batch.id, reply));
                 photos_sent += batch.images.len();
                 send_parts.set(Some((photos_sent, total_photos)));
@@ -5191,7 +5287,7 @@ async fn upload_send(
     if !accepted.is_empty() {
         for (label, envelope) in &confirmations {
             let result =
-                match envelope.request_body(&nonce.nonce, &assertion, &send.send_manifest_bytes) {
+                match envelope.request_body(&nonce.nonce, signature, &send.send_manifest_bytes) {
                     Ok(body) => crate::data::submit_manual_confirmation(&body)
                         .await
                         .map(|_| ()),
@@ -5269,7 +5365,7 @@ mod tests {
             },
             removed: Vec::new(),
             rerender_group: None,
-            alignment: looklab_prep_module::AlignmentSummary {
+            alignment: looklab_wasm::AlignmentSummary {
                 correlation: 0.0,
                 residual_px: 0.0,
             },
@@ -5934,6 +6030,71 @@ epochs:
                 .iter()
                 .any(|problem| problem.contains("Reload the page"))
         );
+    }
+
+    #[test]
+    fn a_camera_with_only_a_server_draft_reaches_the_process_step() {
+        let schema = x_m1_schema();
+        let mut catalog = x_m1_catalog(schema.clone());
+        let body = schema.body.clone();
+        catalog.index.manuals.push(looklab_publish::ManualSummary {
+            id: body.clone(),
+            make: "Fujifilm".to_owned(),
+            model: "X-M1".to_owned(),
+            introduced_year: None,
+            source_count: 1,
+            documented_controls: 4,
+            confirmed_controls: 0,
+            contradicted_controls: 0,
+            preparation: Default::default(),
+            artifact: looklab_publish::ManualArtifact {
+                path: looklab_publish::SitePath::new("data/manuals/fujifilm/x-m1.json".to_owned())
+                    .unwrap(),
+                sha256: looklab_publish::ArtifactHash::of(b"manual"),
+                bytes: 6,
+            },
+        });
+        assert!(matches!(
+            camera_schema_source(&catalog.index, "FUJIFILM", "X-M1"),
+            Some(CameraSchemaSource::Draft(id)) if id == &body
+        ));
+        let mut group = required_group(
+            BatchId(1),
+            &["dynamic_range", "white_balance", "wb_shift_r", "wb_shift_b"],
+            "dynamic_range=0\nwhite_balance=0\nwb_shift_r=0\nwb_shift_b=0",
+        );
+        group.fields.body = body.to_string();
+        group.fields.firmware = "1.00".to_owned();
+        let batches = BatchSet::from_groups(vec![group]);
+        assert!(validate_batch_sims(&batches, None).is_err());
+        assert!(missing_required_values(&batches, Some(&catalog), true).is_empty());
+        validate_batch_sims(&batches, Some(&catalog)).expect("processing can start");
+        let settings = group_settings_for(&batches.groups()[0], &[], 0, Some(&catalog)).unwrap();
+        assert_eq!(settings.body, body.as_str());
+        assert_eq!(settings.sim, "provia");
+        assert_eq!(settings.community_snapshot_version, 0);
+    }
+
+    #[test]
+    fn an_empty_draft_prepares_an_upload_without_inventing_settings() {
+        let schema =
+            looklab_schema::validate_control_schema("body: fujifilm/x-m1\nepochs: []\n").unwrap();
+        let catalog = x_m1_catalog(schema);
+        let mut group = required_group(BatchId(1), &[], "");
+        group.fields.body = "fujifilm/x-m1".to_owned();
+        group.fields.firmware = "4.00".to_owned();
+        group.fields.sim.clear();
+        let batches = BatchSet::from_groups(vec![group]);
+        assert!(missing_required_values(&batches, Some(&catalog), true).is_empty());
+        validate_batch_sims(&batches, Some(&catalog)).unwrap();
+        let mut image = prepared_image();
+        image.metadata.firmware = Some("1.00".to_owned());
+        let settings =
+            group_settings_for(&batches.groups()[0], &[image], 0, Some(&catalog)).unwrap();
+        assert_eq!(settings.body, "fujifilm/x-m1");
+        assert_eq!(settings.firmware, "1.00");
+        assert_eq!(settings.sim, looklab_upload::SimSelection::UNRESOLVED_WIRE);
+        assert!(settings.controls.is_empty());
     }
 
     #[test]

@@ -59,6 +59,9 @@ web-sys = { workspace = true, features = [
   "File",
   "FileList",
   "Crypto",
+  "CryptoKey",
+  "SubtleCrypto",
+  "console",
   "Event",
   "EventTarget",
   "IdbFactory",
@@ -69,6 +72,7 @@ web-sys = { workspace = true, features = [
   "IdbRequest",
   "IdbTransactionMode",
   "IdbVersionChangeEvent",
+  "DomStringList",
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

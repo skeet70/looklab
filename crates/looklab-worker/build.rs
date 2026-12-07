@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Build-time fingerprints of the numerical source closure.
 //!
-//! `fitter` covers the fit/trust/upload Cargo closure plus worker fit files;
+//! `fitter` covers the fit/trust/upload Cargo closure plus the worker's
+//! `FIT_INPUT_REVISION`;
 //! `evaluator` covers the model/match closure plus worker assessment files;
 //! `model` covers the `looklab-model` closure. Paths are package-relative.
 
@@ -34,19 +35,8 @@ const EVALUATOR_ROOTS: &[PackageName] =
     &[PackageName("looklab-model"), PackageName("looklab-match")];
 const MODEL_ROOTS: &[PackageName] = &[PackageName("looklab-model")];
 
-const FITTER_WORKER_PATHS: &[WorkerSource] = &[
-    WorkerSource("crates/looklab-worker/src/model_fit.rs"),
-    WorkerSource("crates/looklab-worker/src/model_fit"),
-    WorkerSource("crates/looklab-worker/src/pool.rs"),
-    WorkerSource("crates/looklab-worker/src/weights.rs"),
-    WorkerSource("crates/looklab-worker/src/roots.rs"),
-    WorkerSource("crates/looklab-worker/src/body.rs"),
-    WorkerSource("crates/looklab-worker/src/meta.rs"),
-    WorkerSource("crates/looklab-worker/src/split.rs"),
-    WorkerSource("crates/looklab-worker/src/bundle.rs"),
-    WorkerSource("crates/looklab-worker/src/db.rs"),
-    WorkerSource("crates/looklab-worker/src/source_identity.rs"),
-];
+const FITTER_WORKER_PATHS: &[WorkerSource] =
+    &[WorkerSource("crates/looklab-worker/FIT_INPUT_REVISION")];
 const EVALUATOR_WORKER_PATHS: &[WorkerSource] = &[
     WorkerSource("crates/looklab-worker/src/model_assessment.rs"),
     WorkerSource("crates/looklab-worker/src/model_assessment"),

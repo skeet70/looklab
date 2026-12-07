@@ -199,8 +199,8 @@ fn fit_matches_direct_evaluation_and_weights() {
 #[test]
 fn a_document_without_uncertainty_writes_unsupported_probes_with_an_infinite_sigma() {
     let document = LookDocument::decode(&load("valid/look.looklab")).expect("document");
-    let bare = LookDocument::from_look(document.file.look.clone(), document.look.clone())
-        .expect("document");
+    let layers = document.layers.clone().expect("native layers");
+    let bare = LookDocument::from_look(document.file.look.clone(), layers).expect("document");
     assert!(bare.uncertainty.support.is_none());
     let meta = meta_of(card().meta());
     let bytes = write_card(&bare, &meta, &CardOptions::with_grid(None)).expect("card");
@@ -332,7 +332,7 @@ fn f16_ulp(value: f64) -> f64 {
 }
 
 fn output_rgb(document: &LookDocument, xyz: looklab_color::Xyz) -> [f32; 3] {
-    let ucs = document.look.eval(xyz);
+    let ucs = document.target().expect("target").eval(xyz);
     let model = Cam16Model::new(&ViewingConditions::reference());
     let output = model.jmh_to_xyz(ucs_to_jmh(ucs, UcsSpace::Ucs));
     let rgb = RgbSpace::Rec2020.xyz_to_rgb_linear(output);
@@ -466,8 +466,8 @@ fn fix_header_crc(bytes: &mut [u8]) {
 #[test]
 fn a_covariance_only_sigma_is_the_square_root_of_the_trace() {
     let source = LookDocument::decode(&load("valid/look.looklab")).expect("document");
-    let mut document =
-        LookDocument::from_look(source.file.look.clone(), source.look.clone()).expect("document");
+    let layers = source.layers.clone().expect("native layers");
+    let mut document = LookDocument::from_look(source.file.look.clone(), layers).expect("document");
     let count = probes::V1_PROBE_COUNT;
     let mut values = vec![0.0_f64; count * 9];
     for probe in 0..count {

@@ -3,7 +3,7 @@
 
 use looklab_model::basis::{TONE_COEFS, TONE_KNOTS};
 use looklab_model::file::identity;
-use looklab_model::look::{ColorLayer, Look, Residual, Tint};
+use looklab_model::look::{ColorLayer, Look, Residual, ResidualBasis, Tint};
 use looklab_model::{ClipSettings, LookDocument, Tone};
 
 fn decorated() -> Look {
@@ -31,6 +31,7 @@ fn decorated() -> Look {
         values: (0..looklab_model::basis::RESIDUAL_COEFS)
             .map(|index| libm::sin(index as f64 * 0.01))
             .collect(),
+        basis: ResidualBasis::Grid,
     };
     Look::new(tone, tint, color, residual, ClipSettings::default_v1()).expect("valid look")
 }
@@ -42,7 +43,7 @@ fn round_trip_is_exact_for_spline_looks() {
         .expect("document");
     let bytes = document.encode().expect("encode");
     let decoded = LookDocument::decode(&bytes).expect("decode");
-    assert_eq!(decoded.look, look);
+    assert_eq!(decoded.layers, Some(look));
     assert_eq!(decoded.file, document.file);
     assert_eq!(decoded.encode().expect("re-encode"), bytes);
 }
@@ -54,7 +55,7 @@ fn round_trip_is_exact_for_colorimetric_looks() {
         .expect("document");
     let bytes = document.encode().expect("encode");
     let decoded = LookDocument::decode(&bytes).expect("decode");
-    assert_eq!(decoded.look, look);
+    assert_eq!(decoded.layers, Some(look));
     assert_eq!(decoded.encode().expect("re-encode"), bytes);
 }
 
@@ -65,7 +66,7 @@ fn coefficients_survive_bit_for_bit() {
         .expect("document");
     let decoded = LookDocument::decode(&document.encode().expect("encode")).expect("decode");
     let original = look.coef_vector();
-    let recovered = decoded.look.coef_vector();
+    let recovered = decoded.layers.expect("layers").coef_vector();
     assert_eq!(original.len(), recovered.len());
     for (a, b) in original.iter().zip(recovered.iter()) {
         assert_eq!(a.to_bits(), b.to_bits());
@@ -103,14 +104,16 @@ fn canonical_coefficient_refs_are_enforced() {
     let look = decorated();
     let mut file = looklab_model::LookFile::from_look(identity("refs", "1.0.0").unwrap(), &look)
         .expect("file");
-    file.layers.hue.coef_ref = looklab_model::BinRef::new("bin:G").unwrap();
+    file.layers.as_mut().expect("layers").hue.coef_ref =
+        looklab_model::BinRef::new("bin:G").unwrap();
     assert!(LookDocument::new(file, look.clone()).is_err());
 
     let colorimetric = Look::colorimetric();
     let mut file =
         looklab_model::LookFile::from_look(identity("refs2", "1.0.0").unwrap(), &colorimetric)
             .expect("file");
-    file.layers.tone.coef_ref = Some(looklab_model::BinRef::new("bin:T").unwrap());
+    file.layers.as_mut().expect("layers").tone.coef_ref =
+        Some(looklab_model::BinRef::new("bin:T").unwrap());
     assert!(LookDocument::new(file, colorimetric).is_err());
 }
 
@@ -151,6 +154,28 @@ fn uncertainty_arrays_round_trip() {
     assert_eq!(decoded.uncertainty.support, Some(support));
     assert_eq!(decoded.uncertainty.density, Some(density));
     assert_eq!(decoded.encode().expect("re-encode"), bytes);
+}
+
+#[test]
+fn exposure_reference_fields_round_trip_and_legacy_defaults_are_unknown() {
+    use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId, UncertaintyRecord};
+    let legacy: UncertaintyRecord = serde_json::from_str(r#"{"method":"sandwich"}"#).unwrap();
+    assert_eq!(legacy.exposure_origin_sd, None);
+    assert_eq!(legacy.exposure_origin_set, None);
+
+    let mut document = LookDocument::from_look(
+        identity("exposure-reference", "1.0.0").unwrap(),
+        Look::colorimetric(),
+    )
+    .unwrap();
+    let sd = ExposureOriginSd::checked(0.125);
+    let set = Some(ExposureOriginSetId::from_digest([42; 32]));
+    document.file.uncertainty.exposure_origin_sd = sd;
+    document.file.uncertainty.exposure_origin_set = set;
+    let decoded = LookDocument::decode(&document.encode().unwrap()).unwrap();
+    assert_eq!(decoded.file.uncertainty.exposure_origin_sd, sd);
+    assert_eq!(decoded.file.uncertainty.exposure_origin_set, set);
+    assert!(serde_json::from_str::<UncertaintyRecord>(r#"{"exposure_origin_sd":-0.1}"#).is_err());
 }
 
 #[test]

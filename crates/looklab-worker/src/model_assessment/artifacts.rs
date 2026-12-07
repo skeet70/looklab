@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Exact candidate and body-state artifacts an assessment evaluates.
 
+use std::collections::BTreeMap;
+
 use looklab_body::InputTransform;
 use looklab_fit::RgbSpace;
 use looklab_model::file::LookDocument;
 use looklab_model::realization::decode_crm;
 use looklab_publish::RELEASE_ARTIFACT;
 use looklab_schema::{
-    ArtifactBinding, ArtifactRole, BodyRealizationVersionId, MatchParams, MatchRealizationParams,
-    OutputEncoding,
+    ArtifactBinding, ArtifactRole, BodyRealizationVersionId, CaptureId, FirmwareId, FirmwareOffset,
+    MatchParams, MatchParamsFormat, MatchRealizationParams, OutputEncoding,
 };
 use looklab_server::model_store::{self, StoredRealizationRevision};
+use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::config::WorkerConfig;
 use crate::db;
 use crate::error::Result;
+use crate::model_fit::RecipeLocalModes;
 use crate::refit::{LOOK_ARTIFACT, ReleaseRecord};
 
-use super::predict::ExactModel;
+use super::predict::{ExactModel, Nuisance};
 
 pub(crate) struct LoadedRealization {
     pub revision: StoredRealizationRevision,
@@ -26,6 +30,26 @@ pub(crate) struct LoadedRealization {
     pub model: ExactModel,
     pub release: ReleaseRecord,
     pub output_encoding: OutputEncoding,
+    capture_nuisances: BTreeMap<CaptureId, Nuisance>,
+}
+
+impl LoadedRealization {
+    pub(crate) fn capture_nuisance(&self, id: CaptureId) -> Option<Nuisance> {
+        self.capture_nuisances.get(&id).copied()
+    }
+}
+
+#[derive(Deserialize)]
+struct RevisionFitArtifact {
+    state: RevisionCaptureState,
+}
+
+#[derive(Deserialize, Default)]
+struct RevisionCaptureState {
+    #[serde(default)]
+    capture_nuisances: Vec<looklab_fit::RealizationCaptureNuisance>,
+    #[serde(default)]
+    recipe_local_modes: Option<RecipeLocalModes>,
 }
 
 pub(crate) async fn load_realization(
@@ -61,9 +85,6 @@ pub(crate) async fn load_realization(
             revision.body_state_version.get()
         )
     })?;
-    let native = is_native_revision(&mut conn, &revision)
-        .await
-        .map_err(|error| error.to_string())?;
     drop(conn);
 
     let transform: InputTransform = serde_json::from_slice(&read_binding(
@@ -75,12 +96,47 @@ pub(crate) async fn load_realization(
     if transform.body().as_str() != candidate.realization.body.as_str() {
         return Err("input transform names another body".to_owned());
     }
-    let params: MatchParams = serde_json::from_slice(&read_binding(
+    let mut params: MatchParams = serde_json::from_slice(&read_binding(
         config,
         &state.pins.body_params,
         ArtifactRole::BodyRealizationParams,
     )?)
     .map_err(|error| format!("body realization params are not valid JSON: {error}"))?;
+    let capture_state = match revision
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.role == ArtifactRole::FitResume)
+    {
+        Some(binding) => {
+            serde_json::from_slice::<RevisionFitArtifact>(&read_binding(
+                config,
+                binding,
+                ArtifactRole::FitResume,
+            )?)
+            .map_err(|error| format!("realization fit artifact is not valid JSON: {error}"))?
+            .state
+        }
+        None => RevisionCaptureState::default(),
+    };
+    let mut capture_nuisances = BTreeMap::new();
+    for capture in capture_state.capture_nuisances {
+        let nuisance = Nuisance {
+            exposure: capture.exposure,
+            wb_r: capture.wb_log_r,
+            wb_b: capture.wb_log_b,
+        };
+        if ![nuisance.exposure, nuisance.wb_r, nuisance.wb_b]
+            .into_iter()
+            .all(f64::is_finite)
+            || capture_nuisances.insert(capture.id, nuisance).is_some()
+        {
+            return Err("realization capture nuisance is nonfinite or duplicated".to_owned());
+        }
+    }
+    if let Some(local) = capture_state.recipe_local_modes {
+        params.exposure.extend(local.exposure);
+        params.wb.extend(local.wb);
+    }
     params
         .validate(&candidate.realization.body)
         .map_err(|error| format!("body realization params are invalid: {error}"))?;
@@ -95,7 +151,8 @@ pub(crate) async fn load_realization(
     };
     let look = LookDocument::decode(&look_bytes)
         .map_err(|error| format!("realization Look does not decode: {error}"))?
-        .look;
+        .layers
+        .ok_or_else(|| "realization Look has no layers".to_owned())?;
     let crm = match revision
         .artifacts
         .iter()
@@ -109,32 +166,36 @@ pub(crate) async fn load_realization(
             )?)
             .map_err(|error| format!("control response does not decode: {error}"))?,
         ),
-        None if native => None,
-        None => {
-            return Err("realization revision has no control-response artifact".to_owned());
-        }
+        None => None,
     };
-    let realization_binding = revision
+    let crm_version = crm.as_ref().map_or(0, |crm| crm.version);
+    if revision.control_response_version != crm_version {
+        return Err("control response does not bind the candidate revision".to_owned());
+    }
+    let realization_params: MatchRealizationParams = match revision
         .artifacts
         .iter()
         .find(|artifact| artifact.role == ArtifactRole::RealizationParams)
-        .ok_or_else(|| "realization revision has no realization-params artifact".to_owned())?;
-    let realization_params: MatchRealizationParams = serde_json::from_slice(&read_binding(
-        config,
-        realization_binding,
-        ArtifactRole::RealizationParams,
-    )?)
-    .map_err(|error| format!("realization params are not valid JSON: {error}"))?;
-    if native {
-        realization_params.validate_native()
-    } else {
+    {
+        Some(binding) => serde_json::from_slice(&read_binding(
+            config,
+            binding,
+            ArtifactRole::RealizationParams,
+        )?)
+        .map_err(|error| format!("realization params are not valid JSON: {error}"))?,
+        None if crm.is_none() => reference_params(pool, config, candidate, &revision).await?,
+        None => return Err("realization revision has no realization-params artifact".to_owned()),
+    };
+    if crm.is_some() {
         realization_params.validate()
+    } else {
+        realization_params.validate_native()
     }
     .map_err(|error| format!("realization params are invalid: {error}"))?;
     if realization_params.realization != *candidate
         || realization_params.family != candidate.target
         || realization_params.version != candidate.version.get()
-        || realization_params.control_response_version != crm.as_ref().map_or(0, |crm| crm.version)
+        || realization_params.control_response_version != crm_version
         || (realization_params.clip_k - revision.clip_k).abs() > 1e-12
     {
         return Err("realization params do not bind the candidate revision".to_owned());
@@ -163,6 +224,58 @@ pub(crate) async fn load_realization(
         model,
         release,
         output_encoding,
+        capture_nuisances,
+    })
+}
+
+async fn reference_params(
+    pool: &SqlitePool,
+    config: &WorkerConfig,
+    candidate: &BodyRealizationVersionId,
+    revision: &StoredRealizationRevision,
+) -> Result<MatchRealizationParams, String> {
+    let mut conn = pool.acquire().await.map_err(|error| error.to_string())?;
+    let artifacts = model_store::artifacts(&mut conn, "realization_revision", revision.id.as_str())
+        .await
+        .map_err(|error| error.to_string())?;
+    drop(conn);
+    if artifacts
+        .iter()
+        .any(|artifact| artifact.role == ArtifactRole::NativeWarmState)
+    {
+        return Err("native realization revision has no realization-params artifact".to_owned());
+    }
+    // Recipe-stage revisions without a CRM store firmware offsets only in the private fit.
+    let fit = artifacts
+        .iter()
+        .find(|artifact| artifact.role == ArtifactRole::FitResume)
+        .ok_or_else(|| "reference realization has no fit artifact".to_owned())?;
+    let bytes = read_binding(config, fit, ArtifactRole::FitResume)?;
+    let firmware = crate::model_fit::decode_fit_firmware(
+        &bytes,
+        &candidate.realization,
+        &candidate.target.family,
+    )
+    .map_err(|error| format!("reference realization firmware does not decode: {error}"))?
+    .into_iter()
+    .map(|(id, [t_shift, log_g_shift])| FirmwareOffset {
+        firmware: FirmwareId {
+            body: id.body,
+            epoch: id.epoch,
+            version: id.version,
+        },
+        t_shift,
+        log_g_shift,
+    })
+    .collect();
+    Ok(MatchRealizationParams {
+        format: MatchParamsFormat::V1,
+        realization: candidate.clone(),
+        family: candidate.target.clone(),
+        version: candidate.version.get(),
+        control_response_version: 0,
+        clip_k: revision.clip_k,
+        firmware,
     })
 }
 
@@ -226,7 +339,7 @@ pub(crate) fn output_encoding(space: RgbSpace) -> OutputEncoding {
     }
 }
 
-/// Whether a revision carries the native-stage warm state, which only that stage writes.
+/// The native-stage marker is written only for native revisions.
 pub(crate) async fn is_native_revision(
     conn: &mut sqlx::SqliteConnection,
     revision: &StoredRealizationRevision,

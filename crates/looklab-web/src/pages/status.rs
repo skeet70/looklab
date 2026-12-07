@@ -1,25 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Per-image status from the capability token ([docs/06 §4](../../../docs/06-privacy-and-payload.md)).
+//! Per-image status for the signed-in browser ([docs/06 §4](../../../docs/06-privacy-and-payload.md)).
 
-use gloo_net::http::Request;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use leptos_router::hooks::use_params_map;
 use serde::Deserialize;
-use wasm_bindgen_futures::JsFuture;
 
-use crate::data::Load;
+use crate::data::{ContributionWait, Load};
 use crate::ui;
 
-#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
-export function copyStatusLink(text) {
-    if (!navigator.clipboard) return Promise.reject(new Error('clipboard unavailable'));
-    return navigator.clipboard.writeText(text);
+#[derive(Clone, Debug)]
+enum FeedError {
+    Ended,
+    Message(String),
 }
-"#)]
-extern "C" {
-    #[wasm_bindgen::prelude::wasm_bindgen(js_name = copyStatusLink)]
-    fn copy_status_link(text: &str) -> js_sys::Promise;
+
+impl From<String> for FeedError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -83,8 +81,13 @@ struct ContributionView {
     body_id: String,
     intent: IntentView,
     target_look: Option<String>,
-    sim_key: String,
+    sim_key: Option<looklab_upload::SimKey>,
     images: Vec<ImageFeedView>,
+    #[serde(default)]
+    new_camera: bool,
+    #[serde(default)]
+    body_rejected: bool,
+    waiting: Option<ContributionWait>,
     #[serde(default)]
     uses: Vec<ScopedUseView>,
 }
@@ -140,7 +143,7 @@ impl From<String> for ContributionStatus {
 impl ContributionStatus {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Pending => "Waiting for review",
+            Self::Pending => "Received",
             Self::Accepted => "Counted",
             Self::Quarantined => "Set aside",
             Self::Withdrawn => "Withdrawn",
@@ -158,6 +161,7 @@ struct ApplicabilityView {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ScopedUseView {
+    fit: Option<looklab_schema::FamilyTargetId>,
     capability: String,
     outcome: String,
     #[serde(default)]
@@ -184,8 +188,12 @@ impl ScopedUseView {
                     .unwrap_or(self.applicability.state.as_str())
             )
         };
+        let fit = self
+            .fit
+            .as_ref()
+            .map_or_else(String::new, |fit| format!(" for {}", fit.to_key()));
         format!(
-            "{scope} {}{}{applicability}",
+            "{scope} {}{}{fit}{applicability}",
             self.capability.replace('_', " "),
             self.outcome_suffix()
         )
@@ -244,70 +252,48 @@ impl ImageStatus {
 }
 
 #[component]
-pub fn StatusPage(#[prop(optional)] token_override: Option<String>) -> impl IntoView {
-    let params = use_params_map();
+pub fn MyContributions() -> impl IntoView {
     let session = crate::session::use_session();
-    let navigate = leptos_router::hooks::use_navigate();
-    let from_link = token_override.is_none();
-    let link_token = token_override
-        .as_deref()
-        .and_then(|token| crate::webauthn::StatusToken::try_from(token.to_owned()).ok());
-    let token = Signal::derive(move || {
-        token_override
-            .clone()
-            .unwrap_or_else(|| params.get().get("token").unwrap_or_default())
-    });
     let state = RwSignal::new(Load::<StatusResponse>::Loading);
-
+    let ended = RwSignal::new(false);
     let available = crate::base::server_available();
 
     Effect::new(move |_| {
         if !available {
             return;
         }
-        let requested = token.get();
-        let navigate = navigate.clone();
         spawn_local(async move {
-            if from_link {
-                let result = async {
-                    let status_token = crate::webauthn::StatusToken::try_from(requested.clone())?;
-                    crate::webauthn::restore_session(&status_token)
-                        .await
-                        .map_err(|error| error.to_string())
-                }
-                .await;
-                if token.get_untracked() != requested {
-                    return;
-                }
-                match result {
-                    Ok(profile) => {
-                        match session.set_status_link(profile).await {
-                            Ok(()) => navigate("/me", Default::default()),
-                            Err(_) => state.set(Load::Failed("This browser couldn't save the sign-in link. Allow site storage and try again.".to_owned())),
-                        }
-                    }
-                    Err(_) => state.set(Load::Failed("This status link no longer works. Your existing sign-in has not changed. Sign in with your passkey to see your contributions.".to_owned())),
-                }
-                return;
-            }
             let result = async {
-                let response = Request::get(&crate::base::api_url(&format!("/status/{requested}")))
-                    .send().await.map_err(|error| error.to_string())?;
-                if !response.ok() {
-                    if matches!(response.status(), 401 | 403 | 404)
-                        && matches!(session.state.get_untracked(), crate::session::SessionState::SignedIn(profile) if profile.status_token.as_str() == requested)
-                    {
-                        session.sign_out().await?;
-                    }
-                    return Err("Couldn't load your contributions. Try signing in again.".to_owned());
+                let request = crate::webauthn::signed_get(
+                    "/api/session/status",
+                    looklab_upload::RequestDomain::ContributionFeed,
+                )
+                .await?;
+                let response = request.send().await.map_err(|error| error.to_string())?;
+                if crate::webauthn::clock_skew(&response).await {
+                    return Err(FeedError::Message(
+                        crate::webauthn::SignInError::ClockSkew.to_string(),
+                    ));
                 }
-                response.json::<StatusResponse>().await.map_err(|error| error.to_string())
-            }.await;
-            if token.get_untracked() == requested {
-                state.set(match result {
-                    Ok(response) => Load::Ready(response),
-                    Err(error) => Load::Failed(error),
-                });
+                if crate::webauthn::session_ended(response.status()) {
+                    return Err(FeedError::Ended);
+                }
+                if !response.ok() {
+                    return Err(FeedError::Message(format!(
+                        "Couldn't load your contributions (HTTP {}). Try again.",
+                        response.status()
+                    )));
+                }
+                response
+                    .json::<StatusResponse>()
+                    .await
+                    .map_err(|error| FeedError::Message(error.to_string()))
+            }
+            .await;
+            match result {
+                Ok(response) => state.set(Load::Ready(response)),
+                Err(FeedError::Ended) => ended.set(true),
+                Err(FeedError::Message(error)) => state.set(Load::Failed(error)),
             }
         });
     });
@@ -315,10 +301,17 @@ pub fn StatusPage(#[prop(optional)] token_override: Option<String>) -> impl Into
     view! {
         <h1>"Your contributions"</h1>
         {(!available).then(ui::preview_notice)}
-        {move || link_token.clone().filter(|_| available).map(|token| view! { <PrivateStatusLinks token/> })}
         {move || {
             if !available {
                 return ().into_any();
+            }
+            if ended.get() {
+                return view! {
+                    <section class="account-intro">
+                        <p role="alert">"Your sign-in has ended."</p>
+                        <button on:click=move |_| session.dialog_open.set(true)>"Sign in again"</button>
+                    </section>
+                }.into_any();
             }
             match state.get() {
                 Load::Loading => ui::loading().into_any(),
@@ -328,82 +321,6 @@ pub fn StatusPage(#[prop(optional)] token_override: Option<String>) -> impl Into
                 }.into_any(),
             }
         }}
-    }
-}
-
-fn absolute_url(path: &str) -> Option<String> {
-    let base = web_sys::window()?.location().href().ok()?;
-    web_sys::Url::new_with_base(path, &base)
-        .ok()
-        .map(|url| url.href())
-}
-
-#[component]
-fn PrivateStatusLinks(token: crate::webauthn::StatusToken) -> impl IntoView {
-    let open = RwSignal::new(false);
-    let message = RwSignal::new(None::<String>);
-    let field = NodeRef::<leptos::html::Input>::new();
-    let link = absolute_url(&crate::base::site_url(&format!(
-        "/status/{}",
-        token.as_str()
-    )));
-    let feed = absolute_url(&crate::base::api_url(&format!(
-        "/status/{}.rss",
-        token.as_str()
-    )));
-    view! {
-        <p class="status-links">
-            <button type="button" on:click=move |_| {
-                message.set(None);
-                open.set(true);
-            }>"Private status link"</button>
-            {match feed {
-                Some(href) => view! {
-                    <a href=href rel="external" type="application/rss+xml">"Subscribe with RSS"</a>
-                }.into_any(),
-                None => ().into_any(),
-            }}
-        </p>
-        <ui::Dialog title="Private status link".to_owned() open=open>
-            <ui::Notice
-                message="Anyone you give this link to can read your contributions. Share it only with people you choose.".to_owned()
-                kind=ui::NoticeKind::Warning
-            />
-            {match link {
-                Some(address) => {
-                    let copied = address.clone();
-                    let copy = move |_| {
-                        let address = copied.clone();
-                        spawn_local(async move {
-                            match JsFuture::from(copy_status_link(&address)).await {
-                                Ok(_) => message.set(Some("Link copied.".to_owned())),
-                                Err(_) => {
-                                    if let Some(input) = field.get_untracked() {
-                                        input.select();
-                                    }
-                                    message.set(Some(
-                                        "Could not access the clipboard. The link is selected for copying."
-                                            .to_owned(),
-                                    ));
-                                }
-                            }
-                        });
-                    };
-                    view! {
-                        <label>"Private status link"
-                            <input node_ref=field type="text" readonly prop:value=address/>
-                        </label>
-                        <div class="field-row">
-                            <button type="button" on:click=copy>"Copy link"</button>
-                        </div>
-                    }.into_any()
-                },
-                None => view! {
-                    <p role="alert">"This browser could not prepare the link."</p>
-                }.into_any(),
-            }}
-            {move || message.get().map(|message| view! { <p role="status">{message}</p> })}
-        </ui::Dialog>
     }
 }
 
@@ -437,33 +354,41 @@ fn activity_panel(activity: ActivityView) -> impl IntoView {
     };
     let heading = format_day(activity.created_at);
     let meta = summary.meta_line();
-    let (label, detail) = summary.status_line();
-    let reasons = summary.reasons.clone();
     let deferred_until = summary.deferred_until;
     let withdrawn =
         summary.contributions > 0 && summary.withdrawn_contributions == summary.contributions;
     let contribution_ids = activity
         .contributions
         .iter()
+        .filter(|contribution| contribution.status != ContributionStatus::Withdrawn)
         .map(|contribution| contribution.id.clone())
+        .collect::<Vec<_>>();
+    let renewals = activity
+        .contributions
+        .iter()
+        .filter(|contribution| {
+            matches!(
+                contribution.waiting,
+                Some(ContributionWait::SettingsMapping)
+            )
+        })
+        .filter_map(|contribution| Some((contribution.id.clone(), contribution.deferred_until?)))
         .collect::<Vec<_>>();
     let technical = activity.contributions;
     view! {
         <section class="panel contribution-activity">
             <h2>{heading}</h2>
             <p class="activity-meta muted">{format!("{kind} · {meta}")}</p>
-            <p class="activity-status"><strong>{label}</strong> " · " {detail}</p>
-            {(!reasons.is_empty()).then(move || view! {
-                <ul class="activity-reasons">
-                    {reasons.into_iter().map(|reason| view! { <li>{reason}</li> }).collect_view()}
-                </ul>
-            })}
+            {activity_status(summary.into_feedback())}
             {deferred_until.map(|until| view! {
                 <p class="muted">{format!(
                     "Kept until {} for monochrome model development, then deleted unless the measurements enter monochrome analysis first. No published Look is promised.",
                     format_day(until)
                 )}</p>
             })}
+            {renewals.into_iter().map(|(id, until)| view! {
+                <RetentionRenewal id until/>
+            }).collect_view()}
             {(!withdrawn).then(move || view! {
                 <div class="field-row"><Withdrawal contribution_ids=contribution_ids/></div>
             })}
@@ -472,6 +397,28 @@ fn activity_panel(activity: ActivityView) -> impl IntoView {
             </ui::Disclosure>
         </section>
     }
+}
+
+fn activity_status(feedback: ActivityFeedback) -> impl IntoView {
+    let ActivityFeedback {
+        label,
+        detail,
+        reasons,
+    } = feedback;
+    view! {
+        <p class="activity-status"><strong>{label}</strong> " · " {detail}</p>
+        {(!reasons.is_empty()).then(move || view! {
+            <ul class="activity-reasons">
+                {reasons.into_iter().map(|reason| view! { <li>{reason}</li> }).collect_view()}
+            </ul>
+        })}
+    }
+}
+
+struct ActivityFeedback {
+    label: String,
+    detail: String,
+    reasons: Vec<String>,
 }
 
 #[derive(Default)]
@@ -489,30 +436,88 @@ struct ActivitySummary {
     withdrawn: usize,
     deferred: usize,
     deferred_until: Option<i64>,
+    body_rejected: usize,
+    waiting: usize,
+    waiting_settings: usize,
+    waiting_for_fit: usize,
+    used_fits: Vec<String>,
     measured_uses: usize,
     experimental_uses: usize,
     reasons: Vec<String>,
 }
 
 impl ActivitySummary {
+    fn into_feedback(self) -> ActivityFeedback {
+        let (label, detail) = self.status_line();
+        ActivityFeedback {
+            label,
+            detail,
+            reasons: self.reasons,
+        }
+    }
+
     fn of(activity: &ActivityView) -> Self {
         let mut summary = Self::default();
         for contribution in &activity.contributions {
             summary.contributions += 1;
             summary.photos += contribution.images.len();
             push_unique(&mut summary.cameras, camera_label(&contribution.body_id));
-            push_unique(&mut summary.looks, look_label(contribution));
+            if !matches!(
+                contribution.waiting,
+                Some(ContributionWait::SettingsMapping)
+            ) {
+                push_unique(&mut summary.looks, look_label(contribution));
+            }
             if contribution.status == ContributionStatus::Withdrawn {
                 summary.withdrawn_contributions += 1;
                 summary.withdrawn += contribution.images.len();
                 continue;
             }
-            for use_ in &contribution.uses {
-                match (use_.selection.as_deref(), use_.outcome.as_str()) {
-                    (Some("qualified"), "pass") => summary.measured_uses += 1,
-                    (Some("experimental"), "pass") => summary.experimental_uses += 1,
-                    _ => {}
+            if matches!(
+                contribution.waiting,
+                Some(ContributionWait::SettingsMapping)
+            ) {
+                summary.waiting_settings += contribution.images.len();
+                continue;
+            }
+            if contribution.new_camera && !contribution.body_rejected {
+                push_unique(
+                    &mut summary.reasons,
+                    format!(
+                        "{} is new here. Your photos are in. Its looks will be marked experimental.",
+                        camera_label(&contribution.body_id)
+                    ),
+                );
+            }
+            if contribution.body_rejected {
+                summary.body_rejected += contribution.images.len();
+                for image in &contribution.images {
+                    if let Some(reason) = &image.reason {
+                        push_unique(&mut summary.reasons, reason.clone());
+                    }
                 }
+                continue;
+            }
+            if let Some(ContributionWait::InputTransform { source }) = &contribution.waiting {
+                summary.waiting += contribution.images.len();
+                push_unique(
+                    &mut summary.reasons,
+                    format!(
+                        "Waiting for {source} for {}.",
+                        camera_label(&contribution.body_id)
+                    ),
+                );
+            }
+            let waiting_for_fit = match &contribution.waiting {
+                Some(ContributionWait::NumericalProgress { message }) => {
+                    summary.waiting_for_fit += contribution.images.len();
+                    push_unique(&mut summary.reasons, message.clone());
+                    true
+                }
+                _ => false,
+            };
+            for use_ in &contribution.uses {
+                summary.note_use(use_);
             }
             if contribution.deferred() {
                 summary.deferred += contribution.images.len();
@@ -521,11 +526,7 @@ impl ActivitySummary {
             }
             for image in &contribution.images {
                 for use_ in &image.uses {
-                    match (use_.selection.as_deref(), use_.outcome.as_str()) {
-                        (Some("qualified"), "pass") => summary.measured_uses += 1,
-                        (Some("experimental"), "pass") => summary.experimental_uses += 1,
-                        _ => {}
-                    }
+                    summary.note_use(use_);
                 }
                 match image.status {
                     ImageStatus::Accepted => summary.accepted += 1,
@@ -534,7 +535,7 @@ impl ActivitySummary {
                     ImageStatus::Pending => {
                         if contribution.status == ContributionStatus::Quarantined {
                             summary.quarantined += 1;
-                        } else {
+                        } else if !waiting_for_fit {
                             summary.pending += 1;
                         }
                     }
@@ -552,6 +553,17 @@ impl ActivitySummary {
             }
         }
         summary
+    }
+
+    fn note_use(&mut self, use_: &ScopedUseView) {
+        match (use_.selection.as_deref(), use_.outcome.as_str()) {
+            (Some("qualified"), "pass") => self.measured_uses += 1,
+            (Some("experimental"), "pass") => self.experimental_uses += 1,
+            _ => return,
+        }
+        if let Some(fit) = &use_.fit {
+            push_unique(&mut self.used_fits, fit.to_key());
+        }
     }
 
     fn meta_line(&self) -> String {
@@ -590,8 +602,30 @@ impl ActivitySummary {
         if self.quarantined > 0 {
             counts.push(format!("{} set aside", self.quarantined));
         }
-        if self.pending > 0 {
-            counts.push(format!("{} awaiting a fit", self.pending));
+        if self.body_rejected > 0 {
+            counts.push(format!(
+                "{} received but unused: camera registration rejected",
+                self.body_rejected
+            ));
+        }
+        if self.waiting > 0 {
+            counts.push(format!("{} waiting for an input transform", self.waiting));
+        }
+        if self.waiting_settings > 0 {
+            counts.push(format!(
+                "{} not checked yet, waiting for a camera settings mapping",
+                self.waiting_settings
+            ));
+        }
+        if self.waiting_for_fit > 0 {
+            counts.push(format!(
+                "{} waiting for the model fit",
+                self.waiting_for_fit
+            ));
+        }
+        let pending = self.pending.saturating_sub(self.waiting);
+        if pending > 0 {
+            counts.push(format!("{pending} awaiting a fit"));
         }
         if self.unknown > 0 {
             counts.push(format!("{} awaiting an update", self.unknown));
@@ -608,7 +642,12 @@ impl ActivitySummary {
             "Used to check an experimental model"
         } else if self.accepted > 0 || self.down_weighted > 0 {
             "Checked"
-        } else if self.pending > 0 || self.deferred > 0 {
+        } else if self.pending > 0
+            || self.deferred > 0
+            || self.body_rejected > 0
+            || self.waiting_settings > 0
+            || self.waiting_for_fit > 0
+        {
             "Received"
         } else if self.quarantined > 0 {
             "Set aside"
@@ -633,6 +672,11 @@ impl ActivitySummary {
             "Waiting for status.".to_owned()
         } else {
             counts.join(" · ")
+        };
+        let detail = if self.used_fits.is_empty() {
+            detail
+        } else {
+            format!("Used in {}. {detail}", self.used_fits.join(", "))
         };
         (label.to_owned(), detail)
     }
@@ -661,7 +705,10 @@ fn camera_label(body_id: &str) -> String {
 
 fn look_label(contribution: &ContributionView) -> String {
     match contribution.intent {
-        IntentView::Native => format!("Built-in {}", title_words(&contribution.sim_key)),
+        IntentView::Native => contribution.sim_key.as_ref().map_or_else(
+            || "Camera look not determined".to_owned(),
+            |key| format!("Built-in {}", title_words(key.as_str())),
+        ),
         IntentView::Recipe => contribution
             .target_look
             .as_deref()
@@ -717,18 +764,33 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                         let id = contribution.id.to_string();
                         let received = format_date(contribution.created_at);
                         let deferred = contribution.deferred();
-                        let status = if deferred {
+                        let waiting_settings = matches!(contribution.waiting, Some(ContributionWait::SettingsMapping));
+                        let status = if contribution.status == ContributionStatus::Withdrawn {
+                            contribution.status.as_str().to_owned()
+                        } else if contribution.body_rejected {
+                            "Received, unused: camera registration rejected".to_owned()
+                        } else if waiting_settings {
+                            "Received, not checked yet: waiting for camera settings".to_owned()
+                        } else if let Some(ContributionWait::InputTransform { source }) = &contribution.waiting {
+                            format!("Received, waiting for {source}")
+                        } else if let Some(ContributionWait::NumericalProgress { message }) = &contribution.waiting {
+                            format!("{}: waiting for the model fit. {message}", contribution.status.as_str())
+                        } else if deferred {
                             "received, awaiting monochrome analysis".to_owned()
                         } else {
                             contribution.status.as_str().to_owned()
                         };
-                        let render = match contribution.render_class {
-                            RenderClass::Colour => "Colour",
-                            RenderClass::Monochrome => "B&W",
-                            RenderClass::Unknown => "Unknown",
+                        let render = if waiting_settings {
+                            "Not checked"
+                        } else {
+                            match contribution.render_class {
+                                RenderClass::Colour => "Colour",
+                                RenderClass::Monochrome => "B&W",
+                                RenderClass::Unknown => "Unknown",
+                            }
                         };
                         let contribution_uses = contribution.uses.clone();
-                        let kept = if deferred {
+                        let kept = if deferred || waiting_settings {
                             contribution
                                 .deferred_until
                                 .map(format_date)
@@ -755,7 +817,9 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                                 .images
                                 .into_iter()
                                 .map(|image| {
-                                    let image_status = if deferred {
+                                    let image_status = if waiting_settings {
+                                        "Not checked yet".to_owned()
+                                    } else if deferred {
                                         "received, awaiting monochrome analysis".to_owned()
                                     } else {
                                         image.status.as_str().to_owned()
@@ -802,6 +866,76 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
 }
 
 #[component]
+fn RetentionRenewal(id: ContributionId, until: i64) -> impl IntoView {
+    let deadline = RwSignal::new(until);
+    let busy = RwSignal::new(false);
+    let failed = RwSignal::new(false);
+    view! {
+        <p class="muted">{move || format!("Unchecked photos are kept until {} unless checked or renewed. You can withdraw them at any time.", format_day(deadline.get()))}</p>
+        <button type="button" disabled=move || busy.get() on:click=move |_| {
+            let id = id.clone();
+            busy.set(true);
+            failed.set(false);
+            spawn_local(async move {
+                let result = async {
+                    contribution_action(&[id], looklab_upload::RequestDomain::RenewSettingsRetention, "/api/contributions/renew")
+                        .await?
+                        .json::<i64>().await.map_err(|error| error.to_string())
+                }.await;
+                match result {
+                    Ok(until) => deadline.set(until),
+                    Err(_) => failed.set(true),
+                }
+                busy.set(false);
+            });
+        }>"Keep these photos for another 180 days"</button>
+        {move || failed.get().then(|| view! {
+            <p role="status">"The retention date was not extended. Refresh to see whether these photos are still waiting."</p>
+        })}
+    }
+}
+
+async fn contribution_action(
+    ids: &[ContributionId],
+    domain: looklab_upload::RequestDomain,
+    path: &str,
+) -> Result<gloo_net::http::Response, String> {
+    let capacity = ids.iter().map(|id| id.0.len()).sum::<usize>() + ids.len().saturating_sub(1);
+    let mut canonical = String::with_capacity(capacity);
+    for id in ids {
+        if !canonical.is_empty() {
+            canonical.push('\n');
+        }
+        canonical.push_str(&id.0);
+    }
+    let signed = crate::webauthn::authorized_json(domain, canonical.as_bytes()).await?;
+    #[derive(serde::Serialize)]
+    struct RequestBody<'a> {
+        nonce: &'a str,
+        session_signature: looklab_upload::SessionSignature,
+        contribution_ids: &'a [ContributionId],
+    }
+    let body = RequestBody {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        contribution_ids: ids,
+    };
+    let response = signed
+        .post(&crate::base::api_url(path), &body)
+        .await?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(format!(
+            "Contribution action returned HTTP {}",
+            response.status()
+        ));
+    }
+    Ok(response)
+}
+
+#[component]
 fn Withdrawal(contribution_ids: Vec<ContributionId>) -> impl IntoView {
     let busy = RwSignal::new(false);
     let message = RwSignal::new(None::<String>);
@@ -813,25 +947,9 @@ fn Withdrawal(contribution_ids: Vec<ContributionId>) -> impl IntoView {
             spawn_local(async move {
                 ids.sort();
                 ids.dedup();
-                let capacity = ids.iter().map(|id| id.0.len()).sum::<usize>()
-                    + ids.len().saturating_sub(1);
-                let mut canonical = String::with_capacity(capacity);
-                for id in &ids {
-                    if !canonical.is_empty() {
-                        canonical.push('\n');
-                    }
-                    canonical.push_str(&id.0);
-                }
-                let result = async {
-                    let signed = crate::webauthn::sign_request(crate::request_digest::RequestDomain::Withdraw, canonical.as_bytes(), None).await?;
-                    #[derive(serde::Serialize)]
-                    struct RequestBody<'a> { #[serde(flatten)] signed: &'a crate::webauthn::SignedFields, contribution_ids: &'a [ContributionId] }
-                    let response = Request::post(&crate::base::api_url("/api/withdraw")).json(&RequestBody { signed: &signed.fields, contribution_ids: ids.as_slice() }).map_err(|error| error.to_string())?.send().await.map_err(|error| error.to_string())?;
-                    if !response.ok() { return Err("Withdrawal did not finish. Try again with the profile that shared these photos.".to_owned()); }
-                    Ok(())
-                }.await;
+                let result = contribution_action(&ids, looklab_upload::RequestDomain::Withdraw, "/api/withdraw").await;
                 match result {
-                    Ok(()) => { done.set(true); message.set(Some("Withdrawn. These photos no longer count toward new models.".to_owned())); }
+                    Ok(_) => { done.set(true); message.set(Some("Withdrawn. These photos no longer count toward new models.".to_owned())); }
                     Err(_) => message.set(Some("Withdrawal did not finish. Try again with the profile that shared these photos.".to_owned())),
                 }
                 busy.set(false);
@@ -861,5 +979,53 @@ fn format_day(seconds: i64) -> String {
         format_date(seconds)
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn received_photos_show_the_model_wait_and_its_reason() {
+        let activity: ActivityView = serde_json::from_str(
+            r#"{"source":"send","created_at":1700000000,"contributions":[
+                {"id":"sample","status":"pending","render_class":"colour","created_at":1700000000,
+                 "body_id":"fujifilm/x-t5","intent":"native",
+                 "waiting":{"reason":"numerical_progress","message":"The fit could not finish with the current measurements."},
+                 "images":[{"id":"photo","status":"pending"}]}
+            ]}"#,
+        )
+        .unwrap();
+        let feedback = ActivitySummary::of(&activity).into_feedback();
+        assert_eq!(feedback.label, "Received");
+        assert_eq!(feedback.detail, "1 waiting for the model fit");
+        assert_eq!(
+            feedback.reasons,
+            ["The fit could not finish with the current measurements."]
+        );
+    }
+
+    #[test]
+    fn existing_model_use_stays_visible_with_a_numerical_wait() {
+        let activity: ActivityView = serde_json::from_str(
+            r#"{"source":"send","created_at":1700000000,"contributions":[
+                {"id":"sample","status":"accepted","render_class":"colour","created_at":1700000000,
+                 "body_id":"fujifilm/x-t5","intent":"native",
+                 "waiting":{"reason":"numerical_progress","message":"The shared Look fit could not make further progress."},
+                 "images":[{"id":"photo","status":"accepted","uses":[
+                     {"capability":"color","outcome":"pass","selection":"qualified","applicability":{"state":"current"}}
+                 ]}]}
+            ]}"#,
+        )
+        .unwrap();
+        let feedback = ActivitySummary::of(&activity).into_feedback();
+        assert_eq!(feedback.label, "Used in a measured check");
+        assert!(feedback.detail.contains("1 counted"));
+        assert!(feedback.detail.contains("1 waiting for the model fit"));
+        assert_eq!(
+            feedback.reasons,
+            ["The shared Look fit could not make further progress."]
+        );
     }
 }

@@ -10,6 +10,7 @@ use looklab_publish::{
     LookPage, LookSummary, LookVisibility, PreparedScene, SceneKind, SceneName, SelectionScope,
     SiteIndex, VersionSummary,
 };
+use looklab_report::PriorDrivenSplit;
 use looklab_report::compare::{Comparison, ComparisonInput, FunctionName, LayerId, compare};
 use looklab_report::svg::{
     delta_e_histogram_svg, grl_svg, region_map_svg, tint_comparison_svg, tone_comparison_svg,
@@ -600,7 +601,7 @@ fn ComparisonView(ready: CompareReady) -> impl IntoView {
         .filter(|look| look.visibility == looklab_publish::LookVisibility::Public)
         .filter_map(|look| {
             let version = crate::selection::browsable_version(look)?;
-            let (scope, blockers) = crate::selection::browsable_scope(look);
+            let (scope, blockers) = crate::selection::browsable_scope(look, &ready.index);
             let cameras = ready
                 .index
                 .bodies
@@ -708,8 +709,18 @@ fn ComparisonView(ready: CompareReady) -> impl IntoView {
                 }
             };
             let probes = looklab_model::probes::v1();
-            let a_look = crate::diagnostics::DocumentLook::new(&a_layered.document, &probes);
-            let b_look = crate::diagnostics::DocumentLook::new(&b_layered.document, &probes);
+            let looks = crate::diagnostics::DocumentLook::new(&a_layered.document, &probes)
+                .and_then(|a| {
+                    crate::diagnostics::DocumentLook::new(&b_layered.document, &probes)
+                        .map(|b| (a, b))
+                });
+            let (a_look, b_look) = match looks {
+                Ok(looks) => looks,
+                Err(error) => {
+                    let _ = comparison.try_set(Load::Failed(error.to_string()));
+                    return;
+                }
+            };
             let result = compare(&ComparisonInput {
                 a: &a_look,
                 b: &b_look,
@@ -803,6 +814,14 @@ fn ComparisonView(ready: CompareReady) -> impl IntoView {
     }
 }
 
+/// Zero when `values` is empty.
+fn mean_magnitude(values: impl Iterator<Item = f64>) -> f64 {
+    let (sum, count) = values.fold((0.0, 0_usize), |(sum, count), value| {
+        (sum + value.abs(), count + 1)
+    });
+    sum / count.max(1) as f64
+}
+
 #[component]
 fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String) -> impl IntoView {
     let has_measurements =
@@ -842,11 +861,23 @@ fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String
     ]
     .into_iter()
     .map(|(layer, label, description)| {
-        let contribution = comparison
-            .attribution
-            .iter()
-            .find(|row| row.layer == layer)
-            .map_or(0.0, |row| row.contribution.abs());
+        let contribution = match layer {
+            LayerId::Tone => mean_magnitude(
+                comparison
+                    .tone
+                    .points
+                    .iter()
+                    .map(|point| point.distinguishable_delta()),
+            ),
+            LayerId::Tint => mean_magnitude(comparison.tint.points.iter().map(|point| {
+                (point.delta_a * point.delta_a + point.delta_b * point.delta_b).sqrt()
+            })),
+            _ => comparison
+                .attribution
+                .iter()
+                .find(|row| row.layer == layer)
+                .map_or(0.0, |row| row.contribution.abs()),
+        };
         let closeness =
             ui::closeness_level(ui::DeltaE::new(contribution).expect("finite layer contribution"))
                 .label()
@@ -869,13 +900,7 @@ fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String
         }
     })
     .collect_view();
-    let tone_delta = comparison
-        .tone
-        .points
-        .iter()
-        .map(|point| point.delta)
-        .sum::<f64>()
-        / comparison.tone.points.len().max(1) as f64;
+    let brightness = brightness_description(&comparison);
     let tint_delta = comparison
         .tint
         .points
@@ -883,13 +908,6 @@ fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String
         .map(|point| point.delta_b)
         .sum::<f64>()
         / comparison.tint.points.len().max(1) as f64;
-    let brightness = if tone_delta.abs() < 1.0 {
-        "similar brightness"
-    } else if tone_delta > 0.0 {
-        "brighter tones"
-    } else {
-        "darker tones"
-    };
     let warmth = if tint_delta.abs() < 0.5 {
         "a similar neutral tint"
     } else if tint_delta > 0.0 {
@@ -911,6 +929,23 @@ fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String
             <div class="compare-summary-line"><p>{summary}</p>{estimate.map(|estimate| view! { <ui::Closeness estimate/> })}</div>
             <div class="compare-breakdown">{rows}</div>
         </section>
+    }
+}
+
+fn brightness_description(comparison: &Comparison) -> &'static str {
+    let tone_delta = comparison
+        .tone
+        .points
+        .iter()
+        .map(|point| point.distinguishable_delta())
+        .sum::<f64>()
+        / comparison.tone.points.len().max(1) as f64;
+    if tone_delta.abs() < 1.0 {
+        "similar brightness"
+    } else if tone_delta > 0.0 {
+        "brighter tones"
+    } else {
+        "darker tones"
     }
 }
 
@@ -943,8 +978,14 @@ fn ComparisonMeasurements(comparison: Arc<Comparison>) -> impl IntoView {
         .collect_view();
     let measurement_summary = if has_measurements {
         format!(
-            "CAM16-UCS ΔE median {:.2}, p95 {:.2}. Uncertainty bands are not available for this comparison.",
-            comparison.delta_e.median, comparison.delta_e.p95
+            "CAM16-UCS ΔE median {:.2}, p95 {:.2}. {}",
+            comparison.delta_e.median,
+            comparison.delta_e.p95,
+            if comparison.shared_exposure_origin {
+                "The shared exposure reference cancels in tone differences."
+            } else {
+                "Tone uncertainty includes the uncertainty of each exposure reference when available."
+            }
         )
     } else {
         "Too few supported measurement samples overlap. The overlays show model predictions, not a measured rating.".to_owned()
@@ -953,16 +994,19 @@ fn ComparisonMeasurements(comparison: Arc<Comparison>) -> impl IntoView {
         <ui::Disclosure summary="Show measurements".to_owned()>
             <p>"Model estimates on supported colour samples. The difference image compares the displayed sRGB previews; these measurements compare the underlying looks."</p>
             <p>{measurement_summary}</p>
+            <p>{format!("{}: {}", comparison.a, looklab_report::compare::exposure_reference_label(comparison.exposure_origin_sd[0]))}</p>
+            <p>{format!("{}: {}", comparison.b, looklab_report::compare::exposure_reference_label(comparison.exposure_origin_sd[1]))}</p>
             <div class="compare-measurements-table" hidden=!has_measurements><table class="data-table"><caption>"Difference measurements"</caption>
                 <thead><tr><th>"Metric"</th><th>"Median"</th><th>"p95"</th><th>"Max"</th><th>"Weighted mean"</th><th>"Samples"</th></tr></thead>
                 <tbody>{measurement_rows}</tbody>
             </table></div>
-            <ui::Plot title="Contrast and brightness overlays".to_owned() svg=tone/>
-            <ui::Plot title="Neutral tint overlays".to_owned() svg=tint/>
+            <ui::Plot title="Contrast and brightness overlays: complete neutral response".to_owned() svg=tone/>
+            <ui::Plot title="Neutral tint overlays: complete neutral response".to_owned() svg=tint split=PriorDrivenSplit::WbTint/>
             {grl.map(|svg| view! { <ui::Plot title="Saturation, hue and colour brightness".to_owned() svg/> })}
             {has_measurements.then(|| view! { <ui::Plot title="ΔE distribution".to_owned() svg=histogram/><ui::Plot title="CIEDE2000 distribution".to_owned() svg=ciede/> })}
             <ui::Plot title="Region map".to_owned() svg=region/>
             <table class="data-table" hidden=!has_measurements><caption>"Layer attribution"</caption><thead><tr><th>"Layer"</th><th>"Mean ΔE reduction"</th></tr></thead><tbody>{attribution}</tbody></table>
+            <p class="muted prior-driven" hidden=!has_measurements>{PriorDrivenSplit::WbTint.note()}</p>
         </ui::Disclosure>
     }
 }
@@ -999,6 +1043,71 @@ mod tests {
         ArtifactHash, ArtifactName, LookStatus, SITE_FORMAT, SceneArtifact, SceneSummary,
         SelectedTargetSummary, SitePath, VersionSummary,
     };
+
+    #[test]
+    fn brightness_comparison_cancels_only_a_known_shared_origin() {
+        use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId};
+        use looklab_model::{Look, LookDocument, Tone};
+        let bytes = include_bytes!("../../../../data/card/conformance-v1/valid/look.looklab");
+        let mut first = LookDocument::decode(bytes).expect("document");
+        first.layers = Some(Look::colorimetric_spline().expect("spline"));
+        first.file.uncertainty.exposure_origin_sd = ExposureOriginSd::checked(5.0);
+        let id = ExposureOriginSetId::from_digest([1; 32]);
+        first.file.uncertainty.exposure_origin_set = Some(id);
+        let mut second = first.clone();
+        let look = second.layers.as_mut().expect("look");
+        let Tone::Spline { c0, beta } = look.tone else {
+            panic!("spline")
+        };
+        look.tone = Tone::spline(c0 + 3.0, beta).expect("shifted tone");
+        let probes = looklab_model::probes::v1();
+        let comparison = |first: &LookDocument, second: &LookDocument| {
+            let a = crate::diagnostics::DocumentLook::new(first, &probes).expect("first");
+            let b = crate::diagnostics::DocumentLook::new(second, &probes).expect("second");
+            compare(&ComparisonInput {
+                a: &a,
+                b: &b,
+                probes: &probes,
+                a_name: &FunctionName::new("A"),
+                b_name: &FunctionName::new("B"),
+            })
+        };
+        let shared = comparison(&first, &second);
+        assert_eq!(brightness_description(&shared), "brighter tones");
+        assert!(shared.shared_exposure_origin);
+        second.file.uncertainty.exposure_origin_set =
+            Some(ExposureOriginSetId::from_digest([2; 32]));
+        let independent = comparison(&first, &second);
+        assert_eq!(brightness_description(&independent), "similar brightness");
+        assert!(!independent.shared_exposure_origin);
+        let first_sd = first.file.uncertainty.exposure_origin_sd.take();
+        let second_sd = second.file.uncertainty.exposure_origin_sd.take();
+        let conditional = comparison(&first, &second);
+        first.file.uncertainty.exposure_origin_sd = first_sd;
+        let only_first = comparison(&first, &second);
+        first.file.uncertainty.exposure_origin_sd = None;
+        second.file.uncertainty.exposure_origin_sd = second_sd;
+        let only_second = comparison(&first, &second);
+        first.file.uncertainty.exposure_origin_sd = first_sd;
+        assert_eq!(shared.tone, conditional.tone);
+        for ((both, a), b) in independent
+            .tone
+            .points
+            .iter()
+            .zip(&only_first.tone.points)
+            .zip(&only_second.tone.points)
+        {
+            assert_eq!(both.sigma, [a.sigma[0], b.sigma[1]]);
+        }
+        second.file.uncertainty.exposure_origin_set = None;
+        assert_eq!(comparison(&first, &second).tone, independent.tone);
+        first.file.uncertainty.exposure_origin_set = None;
+        assert_eq!(comparison(&first, &second).tone, independent.tone);
+        second.file.uncertainty.exposure_origin_set = Some(id);
+        let unknown = comparison(&first, &second);
+        assert_eq!(unknown.tone, independent.tone);
+        assert_eq!(brightness_description(&unknown), "similar brightness");
+    }
 
     fn path(value: &str) -> SitePath {
         SitePath::new(value).expect("site path")

@@ -22,8 +22,8 @@ mod site;
 mod source_lut;
 
 pub use audit::{
-    AuditEntry, AuditEvent, AuditLog, ContributionRef, CredentialRef, Decision, LookRef,
-    ProposalRef, Role, SplitKind, Timestamp, VersionRef,
+    AuditEntry, AuditEvent, AuditLog, ContributionRef, CredentialEvidenceAction, CredentialRef,
+    Decision, LookRef, ProposalRef, Role, SplitKind, Timestamp, VersionRef,
 };
 pub use body::{
     Affect, BodyExtras, BodyKind, BodyPage, BodyStatus, CapabilitiesPage, ControlConstraint,

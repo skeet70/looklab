@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
@@ -42,9 +43,18 @@ struct Args {
     /// Job lease; a restarted process reclaims an interrupted job after at most this long.
     #[arg(long, default_value_t = 3_600)]
     lease_seconds: i64,
+    /// Maximum interval in seconds between checks for changed calibration inputs.
+    #[arg(long, default_value_t = 604_800, value_parser = clap::value_parser!(i64).range(1..=604_800))]
+    calibration_interval: i64,
     /// Drain ready jobs once instead of polling.
     #[arg(long)]
     once: bool,
+    /// Administrative fixed-state certification; requires --lane fit --once.
+    #[arg(long, requires = "once")]
+    native_endpoint: Option<PathBuf>,
+    /// Threads of one hierarchical fit; defaults to the available parallelism.
+    #[arg(long, env = "LOOKLAB_FIT_THREADS")]
+    fit_threads: Option<NonZeroUsize>,
 }
 
 #[tokio::main]
@@ -54,6 +64,9 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
     let args = Args::parse();
+    if args.native_endpoint.is_some() && args.lane != Lane::Fit {
+        anyhow::bail!("--native-endpoint requires --lane fit --once");
+    }
     let mut config = WorkerConfig::new(args.db, args.blobs);
     config.lane = args.lane;
     config.data = args.data;
@@ -63,11 +76,23 @@ async fn main() -> anyhow::Result<()> {
     config.transforms = args.transforms;
     config.seed = args.seed;
     config.lease_seconds = args.lease_seconds;
+    config.calibration_interval = args.calibration_interval;
+    if let Some(threads) = args.fit_threads {
+        config.fit_threads = looklab_fit::FitThreads::new(threads);
+    }
+    let certify_endpoint = args.native_endpoint.is_some();
+    config.native_endpoint = args.native_endpoint;
     let worker = Worker::open(config).await?;
     schedule_startup(&worker).await?;
     if args.once {
-        let completed = worker.run_until_idle().await?;
-        println!("completed {completed} job(s)");
+        if certify_endpoint {
+            let completed = usize::from(worker.run_once().await?.is_some());
+            anyhow::ensure!(completed == 1, "no ready refit job for native endpoint");
+            println!("completed {completed} job(s)");
+        } else {
+            let completed = worker.run_until_idle().await?;
+            println!("completed {completed} job(s)");
+        }
         Ok(())
     } else {
         worker
@@ -82,6 +107,14 @@ async fn main() -> anyhow::Result<()> {
 async fn schedule_startup(worker: &Worker) -> anyhow::Result<()> {
     let now = clock::now_unix();
     let lane = worker.config().lane;
+    if worker.config().native_endpoint.is_none()
+        && lane.includes(&JobKind::NightlyRefit)
+        && jobs::nightly_due(worker.pool(), now, worker.config().nightly_interval).await?
+    {
+        worker
+            .enqueue(&JobPayload::NightlyRefit { bodies: Vec::new() }, now)
+            .await?;
+    }
     if lane.includes(&JobKind::PublishSite) {
         jobs::enqueue_pending_publication(worker.pool(), now).await?;
     }
@@ -133,4 +166,29 @@ async fn shutdown_signal() {
         () = terminate => {}
     }
     tracing::info!("shutdown requested; finishing the current job");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_endpoint_requires_once() {
+        let error = Args::try_parse_from([
+            "looklab-worker",
+            "--db",
+            "private.sqlite3",
+            "--blobs",
+            "private-blobs",
+            "--lane",
+            "fit",
+            "--native-endpoint",
+            "endpoint.json",
+        ])
+        .expect_err("endpoint without one-shot execution");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
 }

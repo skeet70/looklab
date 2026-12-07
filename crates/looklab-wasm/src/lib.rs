@@ -27,17 +27,16 @@ pub mod worker_abi;
 pub use card::{CardCheckError, check_card};
 pub use dto::{MatchReply, VerifyReply};
 pub use error::FacadeError;
-pub use looklab_prep_module::{
-    AlignmentSummary, AssertionFields, PowParamsSpec, PreparedImageView,
-};
+pub use looklab_prep_module::{AlignmentSummary, PowParamsSpec, PreparedImageView};
+pub use looklab_upload::SessionSignature;
 pub use manual::{
     ManualConfirmationEnvelope, ManualModerationEnvelope, build_manual_confirmation,
     build_manual_moderation, manual_confirmation_bytes, manual_confirmation_digest,
     manual_withdraw_request,
 };
 pub use match_api::{
-    MatchInputs, MatchRequest, SimInputs, SimSources, VerifyRequestMessage, decode_match_reply,
-    decode_verify_reply, run_match, run_verify,
+    MatchInputs, MatchRequest, RecipePin, SimInputs, SimSources, VerifyRequestMessage,
+    decode_match_reply, decode_verify_reply, run_match, run_verify,
 };
 pub use match_api::{encode_match_request, encode_verify_request};
 pub use pairing::{

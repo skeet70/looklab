@@ -11,17 +11,22 @@ publish = false
 default = []
 integration = []
 full-scale = ["integration"]
+fit-replay = ["looklab-fit/replay"]
 
 [[bin]]
 name = "looklab-worker"
 path = "src/main.rs"
 
+[[example]]
+name = "conditional_replay"
+required-features = ["fit-replay"]
+
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 looklab-body.workspace = true
 looklab-color.workspace = true
-looklab-fit.workspace = true
+looklab-fit = { workspace = true, features = ["parallel"] }
 looklab-match.workspace = true
 looklab-meta.workspace = true
 looklab-model.workspace = true

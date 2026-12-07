@@ -10,8 +10,8 @@ use looklab_match::{
     settings_card_with_support,
 };
 use looklab_model::file::LookDocument;
-use looklab_model::realization::decode_crm;
-use looklab_model::{ProbeSet, ProbeSetVersion};
+use looklab_model::realization::{Settings, decode_crm};
+use looklab_model::{ProbeSet, ProbeSetVersion, Target};
 use looklab_publish::ExcludedSim;
 use looklab_schema::{
     AssessmentOutcome, BodyRealizationVersionId, ControlSchema, MatchParams, ModelSubject,
@@ -189,6 +189,14 @@ pub struct MatchInputs {
     pub output_encoding: Option<OutputEncoding>,
     pub approximated_base: Option<String>,
     pub destination_scope: Option<String>,
+    /// A pinned recipe: the result shows these settings instead of searching.
+    pub recipe: Option<RecipePin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecipePin {
+    pub sim: SimKey,
+    pub settings: Settings,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -351,7 +359,10 @@ impl Case {
                 None => None,
             };
             let mut model = MatchModel::new(
-                base.look.clone(),
+                &schema,
+                base.layers.clone().ok_or_else(|| {
+                    FacadeError::Input(format!("the base Look of {} has no layers", input.sim))
+                })?,
                 crm,
                 transform,
                 covariance,
@@ -363,7 +374,8 @@ impl Case {
                     |params| params.version,
                 ),
                 output_encoding,
-            )?;
+            )?
+            .with_exposure_origin_sd(base.file.uncertainty.exposure_origin_sd);
             if let Some(params) = &params {
                 model = model.with_params(params.clone())?;
             }
@@ -385,10 +397,7 @@ impl Case {
             schema,
             emphasis,
             probes: looklab_model::probes::v1(),
-            options: MatchOptions {
-                seed: inputs.seed,
-                ..MatchOptions::default()
-            },
+            options: MatchOptions::default(),
             sources: inputs.sources.clone(),
             inputs: inputs.clone(),
             sims,
@@ -398,6 +407,7 @@ impl Case {
 
     fn target<'a>(
         &'a self,
+        function: &'a Target<'a>,
         scoped: &'a ScopedProbes,
         mode: Option<SelectionMode>,
     ) -> Result<PreparedTarget<'a>, FacadeError> {
@@ -407,7 +417,7 @@ impl Case {
             .unwrap_or(&self.target.uncertainty);
         let spec = TargetSpec {
             probes: &scoped.probes,
-            function: &self.target.look,
+            function,
             uncertainty: Some(uncertainty),
             emphasis: self.emphasis,
             tau: 1.0,
@@ -421,7 +431,8 @@ impl Case {
             PreparedTarget::experimental(spec, ImageCount::of_document(&self.target))?
         } else {
             PreparedTarget::new(spec)?
-        })
+        }
+        .with_exposure_origin_sd(self.target.file.uncertainty.exposure_origin_sd))
     }
 
     fn probes(
@@ -573,6 +584,7 @@ impl Case {
         sim: &SimKey,
         calibration: &Calibration,
         mode: Option<SelectionMode>,
+        recipe: Option<&Settings>,
     ) -> Result<String, FacadeError> {
         let output = match self.appearance.pin() {
             Some(target) => Some(OutputContext {
@@ -627,6 +639,7 @@ impl Case {
                     firmware: selection.firmware.clone(),
                     wb_mode: selection.wb_mode.clone(),
                 }),
+            recipe: recipe.cloned(),
         }
         .canonical())
     }
@@ -647,14 +660,42 @@ pub fn run_match(message: &MatchRequest) -> Result<MatchReply, FacadeError> {
         .selection
         .as_ref()
         .map(|selection| selection.mode);
+    let function = case.target.target()?;
     let target = case
-        .target(&scoped, mode)?
+        .target(&function, &scoped, mode)?
         .with_declared_points(scoped.declared_points)?;
     let models = case.models(&plan)?;
-    let outcome = if domains.is_empty() {
-        optimize(&models, &target, &plan, &case.options)?
-    } else {
-        looklab_match::optimize_scoped(&models, &target, &plan, &case.options, &domains)?
+    let outcome = match &case.inputs.recipe {
+        Some(pin) => {
+            let index = case
+                .sims
+                .iter()
+                .position(|loaded| loaded.input.sim == pin.sim)
+                .ok_or_else(|| {
+                    FacadeError::Input(format!("no loaded input for sim {}", pin.sim))
+                })?;
+            let suggestion = looklab_match::evaluate(
+                &models[index],
+                &target,
+                &plan,
+                &pin.settings,
+                &case.options,
+            )?;
+            looklab_match::MatchOutcome {
+                results: vec![suggestion],
+                equivalent: Vec::new(),
+                stats: looklab_match::RunStats {
+                    sims_considered: models.len(),
+                    sims_kept: 1,
+                    supported_probes: target.supported.len(),
+                    probe_subset: target.supported.len(),
+                    exact_evaluations: 1,
+                    ..looklab_match::RunStats::default()
+                },
+            }
+        }
+        None if domains.is_empty() => optimize(&models, &target, &plan, &case.options)?,
+        None => looklab_match::optimize_scoped(&models, &target, &plan, &case.options, &domains)?,
     };
     let best = outcome
         .results
@@ -671,6 +712,7 @@ pub fn run_match(message: &MatchRequest) -> Result<MatchReply, FacadeError> {
         settings_card_with_support(&target, &plan, winner_model, best, domains.get(&best.sim))?;
     card.approximated_base = case.inputs.approximated_base.clone();
     card.destination_scope = case.inputs.destination_scope.clone();
+    card.equivalent = looklab_match::equivalent_settings(&plan, &outcome);
     let realization = winner_model.realize(&best.settings)?;
     let realization_lut = looklab_publish::bake_lut(&realization.look, |xyz| {
         winner_model.input_xyz(&realization, xyz)
@@ -684,7 +726,13 @@ pub fn run_match(message: &MatchRequest) -> Result<MatchReply, FacadeError> {
         epoch: case.inputs.epoch,
         epoch_map_version: case.epoch_map_version(),
         crm_version: winner.model.version(),
-        permalink: case.permalink(winner, &best.sim, &case.inputs.calibration, None)?,
+        permalink: case.permalink(
+            winner,
+            &best.sim,
+            &case.inputs.calibration,
+            None,
+            case.inputs.recipe.as_ref().map(|pin| &pin.settings),
+        )?,
         selection: case
             .inputs
             .selection
@@ -722,8 +770,9 @@ pub fn run_verify(message: &VerifyRequestMessage) -> Result<VerifyReply, FacadeE
         .selection
         .as_ref()
         .map(|selection| selection.mode);
+    let function = case.target.target()?;
     let target = case
-        .target(&scoped, mode)?
+        .target(&function, &scoped, mode)?
         .with_declared_points(scoped.declared_points)?;
     if case.sims.is_empty() {
         return Err(FacadeError::Input(
@@ -783,7 +832,7 @@ pub fn run_verify(message: &VerifyRequestMessage) -> Result<VerifyReply, FacadeE
     };
     let second_target = match &second_scoped {
         Some(scoped) => Some(
-            case.target(scoped, next_mode)?
+            case.target(&function, scoped, next_mode)?
                 .with_declared_points(scoped.declared_points)?,
         ),
         None => None,
@@ -800,6 +849,7 @@ pub fn run_verify(message: &VerifyRequestMessage) -> Result<VerifyReply, FacadeE
             &domains,
         )?
     };
+    let equivalent = looklab_match::equivalent_settings(&plan, &second_outcome);
     let second = second_outcome
         .results
         .into_iter()
@@ -834,9 +884,10 @@ pub fn run_verify(message: &VerifyRequestMessage) -> Result<VerifyReply, FacadeE
     } else {
         case.inputs.destination_scope.clone()
     };
+    card.equivalent = equivalent;
     let next_sim = case.sim(&second.sim)?;
     Ok(VerifyReply {
-        permalink: case.permalink(next_sim, &second.sim, &next_calibration, next_mode)?,
+        permalink: case.permalink(next_sim, &second.sim, &next_calibration, next_mode, None)?,
         first: SuggestionDto::from_suggestion(&first),
         second: SuggestionDto::from_suggestion(&second),
         first_measured: DeltaStatsDto::from_stats(&first_measured),
@@ -971,7 +1022,7 @@ mod tests {
 
     use super::{
         ControlsReport, FacadeError, LookDocument, MatchInputs, MatchRequest, MatchSelection,
-        SimInputs, SimSources, SourceNames,
+        RecipePin, SimInputs, SimSources, SourceNames,
     };
 
     fn sim_input(look: Look, crm: &ControlResponseModel) -> SimInputs {
@@ -1020,9 +1071,38 @@ mod tests {
                 output_encoding: None,
                 approximated_base: None,
                 destination_scope: None,
+                recipe: None,
             },
         };
         (request, document)
+    }
+
+    #[test]
+    fn a_pinned_recipe_shows_its_recorded_settings_without_searching() {
+        let body = synth::body(9).expect("synthetic body");
+        let (mut message, _) = request(
+            body.model.base_look.clone(),
+            vec![sim_input(body.model.base_look.clone(), &body.model.crm)],
+        );
+        message.inputs.metric = ScoringMetric::RenderedPostClipV1;
+        message.inputs.output_encoding = Some(OutputEncoding::Srgb);
+        let searched = crate::run_match(&round_trip(&message)).expect("match");
+        let mut recorded = synth::plan().default.clone();
+        recorded.set(
+            looklab_schema::ControlKey::new("highlight_tone").expect("key"),
+            looklab_model::realization::ControlValue::Step(3),
+        );
+        assert_ne!(searched.results[0].settings, recorded);
+        message.inputs.recipe = Some(RecipePin {
+            sim: body.model.sim().clone(),
+            settings: recorded.clone(),
+        });
+        let replayed = crate::run_match(&round_trip(&message)).expect("pinned match");
+        assert_eq!(replayed.results.len(), 1);
+        assert_eq!(replayed.results[0].settings, recorded);
+        let permalink = Permalink::parse(&replayed.permalink).expect("permalink");
+        assert_eq!(permalink.recipe, Some(recorded));
+        assert_eq!(permalink.optimizer, looklab_match::OPTIMIZER_VERSION);
     }
 
     #[test]
@@ -1426,12 +1506,20 @@ mod tests {
     #[test]
     fn a_rendered_match_pins_output_context_and_replays() {
         let mut fixture = qualified_request();
+        let reference_clip = looklab_model::output::REFERENCE_CLIP_K;
+        let mut target =
+            LookDocument::decode(&fixture.message.inputs.target_look).expect("target document");
+        target.file.output_clip.k = reference_clip;
+        target.layers.as_mut().expect("target layers").clip.k = reference_clip;
+        fixture.message.inputs.target_look = target.encode().expect("target encoding");
         fixture.message.inputs.metric = ScoringMetric::RenderedPostClipV1;
         fixture.message.inputs.output_encoding = Some(OutputEncoding::Srgb);
         let reply = crate::run_match(&fixture.wire()).expect("match");
         assert_eq!(reply.card.metric, ScoringMetric::RenderedPostClipV1);
         let context = reply.card.output.expect("output context");
         assert_eq!(context.camera.encoding, OutputEncoding::Srgb);
+        assert_eq!(context.target.clip_k, reference_clip);
+        assert_eq!(context.camera.clip_k, 0.03);
         let permalink = Permalink::parse(&reply.permalink).expect("permalink");
         assert_eq!(permalink.metric, ScoringMetric::RenderedPostClipV1);
         assert_eq!(permalink.output, Some(context));
@@ -1668,6 +1756,7 @@ mod tests {
             metric: ScoringMetric::LegacyPreClipV1,
             output: None,
             selection: Some(fixture.selection),
+            recipe: None,
         };
         let error = Permalink::parse(&permalink.canonical()).expect_err("qualified calibration");
         assert!(error.to_string().contains("identity calibration"));
@@ -1697,6 +1786,7 @@ mod tests {
             metric: ScoringMetric::LegacyPreClipV1,
             output: None,
             selection: Some(fixture.selection),
+            recipe: None,
         };
         let text = permalink.canonical().replacen(
             "|bundle=",
@@ -1772,16 +1862,13 @@ mod tests {
 
     #[test]
     fn identity_realization_and_target_share_full_grid_clipping() {
-        let mut crm = ControlResponseModel::zeroed(
+        let crm = ControlResponseModel::zeroed(
             &synth::schema(),
             1,
             &SimKey::new(synth::SYNTH_SIM).expect("sim"),
             1,
         )
         .expect("zeroed CRM");
-        for step in &mut crm.exposure.steps {
-            step.ev_per_step = 0.0;
-        }
         let (request, document) = request(
             Look::colorimetric(),
             vec![sim_input(Look::colorimetric(), &crm)],
@@ -1790,7 +1877,7 @@ mod tests {
         assert_finite_bounded_lut(&reply.realization_lut);
         assert_eq!(
             reply.realization_lut,
-            looklab_publish::bake_preview_lut(&document)
+            looklab_publish::bake_preview_lut(&document).expect("preview LUT")
         );
     }
 

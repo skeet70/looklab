@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use looklab_color::{RgbSpace, Xyz};
 use looklab_fit::{
-    ContributorId, FitImage, FitOptions, ImageFitStats, PreviousSupport, Verdict, fit_with_history,
-    post_clip,
+    ContributorId, FitImage, FitOptions, PreviousSupport, Verdict, fit_with_history, post_clip,
 };
 use looklab_meta::{RawSerial, SerialHmac, SerialHmacKey};
 use looklab_model::{Look, LookInput, ProbeId, ProbeSet, probes};
@@ -132,6 +131,7 @@ pub struct Version {
     pub exposures: BTreeMap<ImageRef, f64>,
     /// Per probe-set index, in this version's own gauge.
     pub probes: Vec<ProbeEstimate>,
+    pub exposure_origin_sd: Option<looklab_model::file::ExposureOriginSd>,
     /// The reference output encoding the post-clip prediction goes through.
     pub space: RgbSpace,
     pub clip_k: f64,
@@ -219,6 +219,8 @@ pub struct Sim {
     next_image: u64,
     next_contribution: u128,
     root_admitted: bool,
+    /// Images whose latest verdict is a quarantine.
+    quarantined: BTreeSet<ImageRef>,
 }
 
 impl Sim {
@@ -261,6 +263,7 @@ impl Sim {
             next_image: 0,
             next_contribution: 0,
             root_admitted: false,
+            quarantined: BTreeSet::new(),
         })
     }
 
@@ -463,6 +466,7 @@ impl Sim {
             gauge: source.gauge,
             exposures: source.exposures,
             probes: source.probes,
+            exposure_origin_sd: source.exposure_origin_sd,
             space: source.space,
             clip_k: source.clip_k,
             status: VersionStatus::Published,
@@ -555,6 +559,20 @@ impl Sim {
                 } else {
                     f64::MAX
                 },
+                exposure_origin_set: None,
+                origin_sigma_post_clip: if feasible {
+                    crate::gates::origin_sigma_post_clip(result.probes.exposure_origin_sd, |ev| {
+                        post_clip(
+                            &result.look,
+                            probe.xyz.scale(libm::exp2(ev)),
+                            result.output_space,
+                            result.realization.clip_k,
+                        )
+                        .to_array()
+                    })
+                } else {
+                    0.0
+                },
                 bias_de: estimate.bias_de,
                 support: if feasible {
                     ProbeSupport {
@@ -562,6 +580,7 @@ impl Sim {
                         density: estimate.supported_density,
                         clusters: estimate.supported_clusters,
                         bias: estimate.supported_bias,
+                        evidence: estimate.supported_evidence,
                     }
                 } else {
                     ProbeSupport::default()
@@ -592,6 +611,7 @@ impl Sim {
             gauge,
             exposures,
             probes,
+            exposure_origin_sd: result.probes.exposure_origin_sd,
             space: result.output_space,
             clip_k: result.realization.clip_k,
             status: VersionStatus::Provisional,
@@ -672,14 +692,29 @@ impl Sim {
             None
         };
 
-        let quarantined = result
+        let verdicts: Vec<Verdict> = result
             .image_stats
             .iter()
             .zip(&fit_indices)
-            .filter(|(stat, _)| stat.verdict == Verdict::Quarantine)
+            .map(|(stat, &index)| {
+                Verdict::from_z(stat.z, self.quarantined.contains(&self.pool[index].id))
+            })
+            .collect();
+        for (verdict, &index) in verdicts.iter().zip(&fit_indices) {
+            let id = &self.pool[index].id;
+            if *verdict == Verdict::Quarantine {
+                self.quarantined.insert(id.clone());
+            } else {
+                self.quarantined.remove(id);
+            }
+        }
+        let quarantined = verdicts
+            .iter()
+            .zip(&fit_indices)
+            .filter(|(verdict, _)| **verdict == Verdict::Quarantine)
             .map(|(_, &index)| self.pool[index].id.clone())
             .collect();
-        self.update_reputations(&weights, &result.image_stats, &fit_indices)?;
+        self.update_reputations(&weights, &verdicts, &fit_indices)?;
         self.release_index += 1;
 
         Ok(ReleaseOutcome {
@@ -791,6 +826,19 @@ impl Sim {
                     post_clip: post_clip(&version.look, xyz, version.space, version.clip_k)
                         .to_array(),
                     sigma_post_clip: stored.sigma_post_clip,
+                    exposure_origin_set: None,
+                    origin_sigma_post_clip: crate::gates::origin_sigma_post_clip(
+                        version.exposure_origin_sd,
+                        |ev| {
+                            post_clip(
+                                &version.look,
+                                xyz.scale(libm::exp2(ev)),
+                                version.space,
+                                version.clip_k,
+                            )
+                            .to_array()
+                        },
+                    ),
                     bias_de: stored.bias_de,
                     support: stored.support,
                     pre_clip_identified: stored.pre_clip_identified,
@@ -986,13 +1034,13 @@ impl Sim {
     fn update_reputations(
         &mut self,
         weights: &LookWeightReport,
-        stats: &[ImageFitStats],
+        verdicts: &[Verdict],
         fit_indices: &[usize],
     ) -> HarnessResult<()> {
-        let verdicts: BTreeMap<usize, Verdict> = stats
+        let verdicts: BTreeMap<usize, Verdict> = verdicts
             .iter()
             .zip(fit_indices)
-            .map(|(stat, &index)| (index, stat.verdict))
+            .map(|(verdict, &index)| (index, *verdict))
             .collect();
         let mut totals: BTreeMap<CredentialId, (usize, usize, u32)> = BTreeMap::new();
         for image in &weights.images {

@@ -68,7 +68,7 @@ fn gradient_matches_central_differences() {
     let mut best = f64::INFINITY;
     for step in steps {
         let mut worst = 0.0_f64;
-        for axis in 0..DOMAIN_AXES {
+        for (axis, analytic) in base.gradient.iter().copied().enumerate() {
             let (plus_values, plus_paths) = shifted(&values, &paths, axis_at(axis), step);
             let (minus_values, minus_paths) = shifted(&values, &paths, axis_at(axis), -step);
             let plus = evaluate(&plus_values, &plus_paths)
@@ -78,7 +78,6 @@ fn gradient_matches_central_differences() {
                 .expect("negative perturbation is feasible")
                 .value;
             let numerical = (plus - minus) / (2.0 * step);
-            let analytic = base.gradient[axis];
             let scale = analytic.abs().max(numerical.abs()).max(1e-6);
             worst = worst.max((analytic - numerical).abs() / scale);
         }
@@ -97,7 +96,7 @@ fn hessian_matches_central_differences_of_the_gradient() {
     let mut best = f64::INFINITY;
     for step in steps {
         let mut worst = 0.0_f64;
-        for axis in 0..DOMAIN_AXES {
+        for (axis, hessian_row) in base.hessian.iter().enumerate() {
             let (plus_values, plus_paths) = shifted(&values, &paths, axis_at(axis), step);
             let (minus_values, minus_paths) = shifted(&values, &paths, axis_at(axis), -step);
             let plus = evaluate(&plus_values, &plus_paths)
@@ -106,9 +105,8 @@ fn hessian_matches_central_differences_of_the_gradient() {
             let minus = evaluate(&minus_values, &minus_paths)
                 .expect("negative perturbation is feasible")
                 .gradient;
-            for column in 0..DOMAIN_AXES {
+            for (column, analytic) in hessian_row.iter().copied().enumerate() {
                 let numerical = (plus[column] - minus[column]) / (2.0 * step);
-                let analytic = base.hessian[axis][column];
                 let scale = analytic.abs().max(numerical.abs()).max(1e-5);
                 worst = worst.max((analytic - numerical).abs() / scale);
             }

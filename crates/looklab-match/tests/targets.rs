@@ -38,10 +38,7 @@ fn label(plan: &Plan, settings: &Settings) -> String {
 fn recovers_held_out_targets_within_one_step_or_05_delta_e() {
     let plan = synth::plan();
     let probes = synth::probes();
-    let options = MatchOptions {
-        seed: 7,
-        ..MatchOptions::default()
-    };
+    let options = MatchOptions::default();
     let cases = 12;
     let mut passed = 0;
     for seed in 0..cases {

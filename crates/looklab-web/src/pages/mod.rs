@@ -44,4 +44,4 @@ pub use pattern::PatternPage;
 pub use privacy::PrivacyPage;
 pub use proposal::ProposalDetail;
 pub use propose::ProposePage;
-pub use status::StatusPage;
+pub use status::MyContributions;

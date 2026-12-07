@@ -9,7 +9,7 @@ use looklab_color::{Mat3, Rgb, RgbSpace, Xyz};
 use looklab_export::card::read_card;
 use looklab_meta::{FirmwareId, FirmwareVersion, RenderLookSlug, RenderLookVersion};
 use looklab_model::solve::ucs_of_xyz;
-use looklab_model::{Look, LookDocument};
+use looklab_model::{LookDocument, Target};
 use looklab_publish::CARD_ARTIFACT;
 use looklab_samples::{OutputSpace, SampleSet};
 use looklab_upload::{BodyId, CardDeclaration, RenderTag};
@@ -41,7 +41,7 @@ pub async fn run(db_pool: &SqlitePool, config: &WorkerConfig) -> Result<()> {
 
     let mut transforms: HashMap<BodyId, crate::body::BodyTransforms> = HashMap::new();
     let mut unavailable: HashSet<BodyId> = HashSet::new();
-    let mut looks: HashMap<(String, String), Look> = HashMap::new();
+    let mut looks: HashMap<(String, String), LookDocument> = HashMap::new();
     let mut groups: BTreeMap<VerdictKey, Vec<f64>> = BTreeMap::new();
 
     for row in &rows {
@@ -84,7 +84,10 @@ pub async fn run(db_pool: &SqlitePool, config: &WorkerConfig) -> Result<()> {
             let Some(tag) = tag else {
                 continue;
             };
-            let Some(look) = published_look(db_pool, config, &tag, &mut looks).await? else {
+            let Some(document) = published_look(db_pool, config, &tag, &mut looks).await? else {
+                continue;
+            };
+            let Ok(look) = document.target() else {
                 continue;
             };
             let hash: Vec<u8> = image.get("samples_hash");
@@ -279,18 +282,18 @@ fn per_image_tag(image: &sqlx::sqlite::SqliteRow) -> Result<Option<RenderTag>> {
     Ok(meta.render_tag)
 }
 
-async fn published_look(
+async fn published_look<'a>(
     db_pool: &SqlitePool,
     config: &WorkerConfig,
     tag: &RenderTag,
-    cache: &mut HashMap<(String, String), Look>,
-) -> Result<Option<Look>> {
+    cache: &'a mut HashMap<(String, String), LookDocument>,
+) -> Result<Option<&'a LookDocument>> {
     let key = (
         tag.look_slug.as_str().to_owned(),
         tag.look_version.as_str().to_owned(),
     );
-    if let Some(look) = cache.get(&key) {
-        return Ok(Some(look.clone()));
+    if cache.contains_key(&key) {
+        return Ok(cache.get(&key));
     }
     let Some(major) = tag
         .look_version
@@ -310,13 +313,12 @@ async fn published_look(
         .find(|artifact| artifact.name == LOOK_ARTIFACT)
         .ok_or_else(|| WorkerError::Data("manifest has no look artifact".to_owned()))?;
     let bytes = std::fs::read(config.blobs.join(&artifact.sha256))?;
-    let look = LookDocument::decode(&bytes)?.look;
-    cache.insert(key, look.clone());
-    Ok(Some(look))
+    let document = LookDocument::decode(&bytes)?;
+    Ok(Some(cache.entry(key).or_insert(document)))
 }
 
 /// Mean CAM16-UCS ΔE of the render against the Look.
-fn mean_delta_e(look: &Look, samples: &SampleSet, transform: &Mat3) -> Result<Option<f64>> {
+fn mean_delta_e(look: &Target<'_>, samples: &SampleSet, transform: &Mat3) -> Result<Option<f64>> {
     let space = match samples.header().output_space {
         OutputSpace::Srgb => RgbSpace::Srgb,
         OutputSpace::AdobeRgb => RgbSpace::AdobeRgb,

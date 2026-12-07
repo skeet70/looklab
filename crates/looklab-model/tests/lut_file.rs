@@ -6,11 +6,44 @@ use looklab_model::file::{
     MatchRefusal, OutputEncoding, Slug,
 };
 use looklab_model::{
-    Look, LookDocument, LookIdentity, LookKind, ProbeScalars, UncertaintyData, WbPolicy,
+    ClipSettings, Look, LookDocument, LookFile, LookIdentity, LookKind, ProbeScalars, Target,
+    UncertaintyData, WbPolicy,
 };
 
 fn identity(slug: &str) -> LookIdentity {
     LookIdentity::new(slug, "1.0.0", LookKind::LutDefined, WbPolicy::Adaptive).expect("identity")
+}
+
+fn composition(slug: &str, definition: LutDefinition) -> LookDocument {
+    LookDocument::from_composition(
+        identity(slug),
+        definition,
+        lut(),
+        None,
+        ClipSettings::default_v1(),
+    )
+    .expect("document")
+}
+
+fn measured_base(slug: &str) -> LookDocument {
+    LookDocument::from_look(
+        LookIdentity::new(slug, "1.0.0", LookKind::NativeFamily, WbPolicy::Adaptive)
+            .expect("identity"),
+        Look::colorimetric(),
+    )
+    .expect("base")
+}
+
+fn pinned_display_definition() -> LutDefinition {
+    let mut definition = scene_definition();
+    definition.encoding = DeclaredEncoding::DisplayReferred {
+        base: BaseReference::Look {
+            slug: Slug::new("measured-base").expect("slug"),
+            version: LookVersion::new("1.0.0").expect("version"),
+        },
+        status: BaseStatus::Pinned,
+    };
+    definition
 }
 
 fn lut() -> LutData {
@@ -56,13 +89,7 @@ fn scene_definition() -> LutDefinition {
 
 #[test]
 fn lut_defined_round_trip_is_exact() {
-    let document = LookDocument::from_lut_definition(
-        identity("scene-look"),
-        Look::colorimetric(),
-        scene_definition(),
-        lut(),
-    )
-    .expect("document");
+    let document = composition("scene-look", scene_definition());
     let bytes = document.encode().expect("encode");
     let decoded = LookDocument::decode(&bytes).expect("decode");
     assert_eq!(decoded.lut, Some(lut()));
@@ -88,13 +115,7 @@ fn display_base_is_recorded_and_pending_is_not_matchable() {
             base: BaseReference::neutral_baseline(),
             status,
         };
-        let document = LookDocument::from_lut_definition(
-            identity("display-look"),
-            Look::colorimetric(),
-            definition,
-            lut(),
-        )
-        .expect("document");
+        let document = composition("display-look", definition);
         assert_eq!(document.is_matchable(), matchable);
         assert_eq!(document.match_refusal(), refusal);
         assert_eq!(
@@ -102,6 +123,60 @@ fn display_base_is_recorded_and_pending_is_not_matchable() {
             Some(BaseReference::neutral_baseline())
         );
     }
+}
+
+#[test]
+fn a_composition_with_its_embedded_base_round_trips_exactly() {
+    let document = LookDocument::from_composition(
+        identity("display-look"),
+        pinned_display_definition(),
+        lut(),
+        Some(measured_base("measured-base")),
+        ClipSettings::default_v1(),
+    )
+    .expect("document");
+    let bytes = document.encode().expect("encode");
+    let decoded = LookDocument::decode(&bytes).expect("decode");
+    assert_eq!(decoded, document);
+    assert_eq!(decoded.encode().expect("re-encode"), bytes);
+    assert!(matches!(decoded.target(), Ok(Target::Composition(_))));
+}
+
+#[test]
+fn a_composition_without_its_pinned_base_is_rejected() {
+    for base in [None, Some(measured_base("other-base"))] {
+        assert!(
+            LookDocument::from_composition(
+                identity("display-look"),
+                pinned_display_definition(),
+                lut(),
+                base,
+                ClipSettings::default_v1(),
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_legacy_layered_lut_document_decodes_through_its_layers() {
+    let look = Look::colorimetric();
+    let definition = pinned_display_definition();
+    let mut file = LookFile::from_look(identity("legacy"), &look).expect("file");
+    file.provenance.base = definition.base().cloned();
+    file.definition = Some(definition);
+    let document = LookDocument {
+        file,
+        layers: Some(look.clone()),
+        uncertainty: UncertaintyData::default(),
+        lut: Some(lut()),
+        base: None,
+    };
+    let decoded = LookDocument::decode(&document.encode().expect("encode")).expect("decode");
+    assert_eq!(decoded, document);
+    let target = decoded.target().expect("target");
+    assert!(matches!(target, Target::Layered(_)));
+    assert_eq!(target.layers(), Some(&look));
 }
 
 #[test]
@@ -185,13 +260,7 @@ fn family_base_is_identified_but_not_matchable() {
         base,
         status: BaseStatus::BaseIdentifiedUnmeasured,
     };
-    let document = LookDocument::from_lut_definition(
-        identity("family-look"),
-        Look::colorimetric(),
-        definition,
-        lut(),
-    )
-    .expect("document");
+    let document = composition("family-look", definition);
     assert!(!document.is_matchable());
 }
 
@@ -294,13 +363,7 @@ fn native_rendering_round_trips_and_lut_defined_looks_cannot_declare_one() {
         Some(rendering.clone())
     );
 
-    let mut lut_document = LookDocument::from_lut_definition(
-        identity("scene-look"),
-        Look::colorimetric(),
-        scene_definition(),
-        lut(),
-    )
-    .expect("document");
+    let mut lut_document = composition("scene-look", scene_definition());
     lut_document.file.rendering = Some(rendering);
     assert!(lut_document.encode().is_err());
 }

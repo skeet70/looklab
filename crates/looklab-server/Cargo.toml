@@ -27,8 +27,10 @@ looklab-schema = { workspace = true, features = ["fs"] }
 looklab-trust.workspace = true
 looklab-upload.workspace = true
 postcard.workspace = true
+rawler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
@@ -39,9 +41,9 @@ tracing-subscriber.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 webauthn-rs = { workspace = true, features = ["danger-credential-internals"] }
 webauthn-rs-core.workspace = true
+p256.workspace = true
 
 [dev-dependencies]
-p256.workspace = true
 tempfile.workspace = true
 tower.workspace = true
 webauthn-authenticator-rs.workspace = true

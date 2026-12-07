@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::error::{BlobKind, Error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "replay", derive(serde::Deserialize))]
 pub enum InputSpace {
     CameraRgbWbLinear,
 }
@@ -26,6 +27,7 @@ impl InputSpace {
 
 /// The space the in-camera reference samples are expressed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "replay", derive(serde::Deserialize))]
 pub enum OutputSpace {
     Srgb,
     AdobeRgb,
@@ -44,6 +46,7 @@ impl OutputSpace {
 /// Client-assigned id shared by every image rendered from one RAW. Members of a
 /// group carry an identical `in_rgb` column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "replay", derive(serde::Deserialize))]
 #[serde(transparent)]
 pub struct RerenderGroupId([u8; 16]);
 
@@ -59,6 +62,7 @@ impl RerenderGroupId {
 
 /// Registered preparation version id (docs/06 §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "replay", derive(serde::Deserialize))]
 #[serde(transparent)]
 pub struct PrepVersion(u32);
 
@@ -74,6 +78,7 @@ impl PrepVersion {
 
 /// Body input-transform version used for density sampling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "replay", derive(serde::Deserialize))]
 #[serde(transparent)]
 pub struct PriorTransformVersion(u32);
 
@@ -88,6 +93,7 @@ impl PriorTransformVersion {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(feature = "replay", derive(serde::Deserialize))]
 #[serde(transparent)]
 pub struct PrepParamsHash([u8; 32]);
 
@@ -103,7 +109,16 @@ impl PrepParamsHash {
 
 /// Bits above bit 2 are undefined in version 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "replay", derive(Serialize))]
 pub struct SampleFlags(u8);
+
+#[cfg(feature = "replay")]
+impl<'de> serde::Deserialize<'de> for SampleFlags {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bits = <u8 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::from_bits(bits).ok_or_else(|| serde::de::Error::custom("unknown sample flag bits"))
+    }
+}
 
 impl SampleFlags {
     pub const NONE: Self = Self(0);
@@ -139,6 +154,7 @@ impl core::ops::BitOr for SampleFlags {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(feature = "replay", derive(serde::Deserialize))]
 pub struct SampleHeader {
     pub n: u32,
     pub input_space: InputSpace,
@@ -267,12 +283,36 @@ pub(crate) fn check_rgb(field: Field, index: usize, rgb: &[f32; 3]) -> Result<()
 /// Columns that passed every check the reader applies. [`SampleSet::new`] and
 /// [`crate::decode`] are its only constructors.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "replay", derive(Serialize))]
 pub struct SampleSet {
     header: SampleHeader,
     in_rgb: Vec<[f32; 3]>,
     out_rgb: Vec<[f32; 3]>,
     density_w: Vec<f32>,
     flags: Vec<SampleFlags>,
+}
+
+#[cfg(feature = "replay")]
+impl<'de> serde::Deserialize<'de> for SampleSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Columns {
+            header: SampleHeader,
+            in_rgb: Vec<[f32; 3]>,
+            out_rgb: Vec<[f32; 3]>,
+            density_w: Vec<f32>,
+            flags: Vec<SampleFlags>,
+        }
+        let columns = Columns::deserialize(deserializer)?;
+        Self::new(
+            columns.header,
+            columns.in_rgb,
+            columns.out_rgb,
+            columns.density_w,
+            columns.flags,
+        )
+        .map_err(serde::de::Error::custom)
+    }
 }
 
 impl SampleSet {

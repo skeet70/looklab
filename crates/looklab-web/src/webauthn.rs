@@ -8,10 +8,9 @@ use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use looklab_wasm::AssertionFields;
+use looklab_upload::{Challenge, Nonce, RequestDomain, SessionSignature, request_digest};
 
-use crate::base::api_url;
-use crate::request_digest::{RequestDomain, challenge, request_digest};
+use crate::base::{api_path, api_url};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialId(Vec<u8>);
@@ -61,22 +60,29 @@ pub struct NonceReply {
     pub pow: Option<PowParameters>,
 }
 
-/// The assertion fields the intake API expects alongside a request payload.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct SignedFields {
+/// What one authorized JSON action carries besides its own fields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionSignature {
     pub nonce: String,
-    pub credential_id: String,
-    pub authenticator_data: String,
-    pub client_data_json: String,
-    pub signature: String,
+    pub session_signature: SessionSignature,
+    pub challenge: [u8; 32],
+    pub pow: Option<PowParameters>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct SignedRequest {
-    pub nonce: [u8; 32],
-    pub pow: Option<PowParameters>,
-    pub fields: SignedFields,
+/// One passkey assertion, which only sign-in makes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasskeyAssertion {
+    pub credential_id: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub client_data_json: Vec<u8>,
+    pub signature: Vec<u8>,
 }
+
+/// The header a bodyless request carries its session-key signature in.
+pub const SIGNATURE_HEADER: &str = "X-Looklab-Signature";
+
+/// The header a bodyless request carries the signed Unix time in.
+pub const SIGNATURE_TIME_HEADER: &str = "X-Looklab-Time";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PowParameters {
@@ -87,7 +93,6 @@ pub struct PowParameters {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadReply {
-    pub status_token: Option<String>,
     pub contribution_id: String,
 }
 
@@ -191,15 +196,15 @@ pub async fn create_profile(
     Ok(CredentialId(id))
 }
 
-/// Signs one batch challenge with the contributing passkey.
+/// Asks the passkey for one assertion over `challenge`.
 ///
 /// # Errors
 /// Reports a WebAuthn failure or a malformed assertion.
-pub async fn sign_batch(
+pub async fn passkey_assertion(
     challenge: &[u8],
     credential_id: Option<&[u8]>,
     rp_id: &RpId,
-) -> Result<AssertionFields, String> {
+) -> Result<PasskeyAssertion, String> {
     let public_key = Object::new();
     set(&public_key, "challenge", &Uint8Array::from(challenge))?;
     set(&public_key, "rpId", &JsValue::from_str(rp_id.as_str()))?;
@@ -226,47 +231,133 @@ pub async fn sign_batch(
     assertion_from_json(&json)
 }
 
+/// Signs one action with the session key over a fresh single-use nonce.
+///
 /// # Errors
-/// Reports a server failure while issuing the nonce, or a WebAuthn failure.
-pub async fn sign_request(
+/// Reports a missing session, a server failure while issuing the nonce, or an
+/// unavailable session key.
+pub async fn authorized_json(
     domain: RequestDomain,
     payload: &[u8],
-    credential_id: Option<&[u8]>,
-) -> Result<SignedRequest, String> {
-    sign_request_classified(domain, payload, credential_id)
-        .await
-        .map_err(|error| match error {
-            SigningFailure::Nonce(message) | SigningFailure::Prompt(message) => message,
-        })
-}
-
-enum SigningFailure {
-    Nonce(String),
-    Prompt(String),
-}
-
-async fn sign_request_classified(
-    domain: RequestDomain,
-    payload: &[u8],
-    credential_id: Option<&[u8]>,
-) -> Result<SignedRequest, SigningFailure> {
-    let nonce = fetch_nonce().await.map_err(SigningFailure::Nonce)?;
-    let digest = request_digest(domain, payload);
-    let challenge = challenge(&nonce.nonce, &digest);
-    let assertion = sign_batch(&challenge, credential_id, &nonce.rp_id)
-        .await
-        .map_err(SigningFailure::Prompt)?;
-    Ok(SignedRequest {
-        nonce: nonce.nonce,
+) -> Result<ActionSignature, String> {
+    let nonce = fetch_nonce().await?;
+    let challenge = Challenge::new(
+        &Nonce::from_bytes(nonce.nonce),
+        &request_digest(domain, payload),
+    );
+    let session_signature = crate::session_key::sign(challenge.as_bytes()).await?;
+    Ok(ActionSignature {
+        nonce: encode_base64url(&nonce.nonce),
+        session_signature,
+        challenge: *challenge.as_bytes(),
         pow: nonce.pow,
-        fields: SignedFields {
-            nonce: encode_base64url(&nonce.nonce),
-            credential_id: encode_base64url(&assertion.credential_id),
-            authenticator_data: encode_base64url(&assertion.authenticator_data),
-            client_data_json: encode_base64url(&assertion.client_data_json),
-            signature: encode_base64url(&assertion.signature),
-        },
     })
+}
+
+/// Signs the send challenge the module reports, for the upload envelope.
+///
+/// # Errors
+/// Reports an unavailable session key.
+pub async fn sign_challenge(challenge: &[u8; 32]) -> Result<SessionSignature, String> {
+    crate::session_key::sign(challenge).await
+}
+
+impl ActionSignature {
+    /// The JSON request this signature authorizes.
+    ///
+    /// # Errors
+    /// Reports a missing session or an unserializable body.
+    pub async fn post<T: serde::Serialize>(&self, path: &str, body: &T) -> Result<Request, String> {
+        let token = stored_token().await?;
+        Request::post(path)
+            .header("Authorization", &format!("Bearer {}", token.as_str()))
+            .json(body)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The request for a body the module already serialized.
+    ///
+    /// # Errors
+    /// Reports a missing session.
+    pub async fn post_bytes(&self, path: &str, body: &[u8]) -> Result<Request, String> {
+        let token = stored_token().await?;
+        Request::post(path)
+            .header("Authorization", &format!("Bearer {}", token.as_str()))
+            .header("Content-Type", "application/json")
+            .body(Some(JsValue::from(Uint8Array::from(body))))
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// A bodyless request whose signature covers the method, the path and the
+/// current Unix time, so a recorded signature cannot be replayed later.
+///
+/// # Errors
+/// Reports a missing session or an unavailable session key.
+pub async fn signed_bodyless(
+    method: &str,
+    path: &str,
+    domain: RequestDomain,
+) -> Result<Request, String> {
+    let (text, pair) = crate::idb::session_bundle().await?;
+    let text = text.ok_or_else(|| "Sign in to continue.".to_owned())?;
+    let pair = pair.ok_or_else(|| "Sign in again to continue.".to_owned())?;
+    let session: Session =
+        serde_json::from_str(&text).map_err(|_| "Sign in again to continue.".to_owned())?;
+    signed_bodyless_with_pair(method, path, domain, &session.status_token, &pair).await
+}
+
+async fn signed_bodyless_with_pair(
+    method: &str,
+    path: &str,
+    domain: RequestDomain,
+    token: &StatusToken,
+    pair: &JsValue,
+) -> Result<Request, String> {
+    let url = api_url(path);
+    let signed_path = api_path(path);
+    let time = format!("{}", (js_sys::Date::now() / 1000.0) as i64);
+    let digest = request_digest(
+        domain,
+        &looklab_upload::bind(&[method.as_bytes(), signed_path.as_bytes(), time.as_bytes()]),
+    );
+    let signature = crate::session_key::sign_with_pair(pair, digest.as_bytes()).await?;
+    let builder = match method {
+        "GET" => Request::get(&url),
+        "DELETE" => Request::delete(&url),
+        _ => Request::post(&url),
+    };
+    builder
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
+        .header(SIGNATURE_HEADER, &signature.to_base64url())
+        .header(SIGNATURE_TIME_HEADER, &time)
+        .build()
+        .map_err(|error| error.to_string())
+}
+
+/// # Errors
+/// Reports a missing session or an unavailable session key.
+pub async fn signed_get(path: &str, domain: RequestDomain) -> Result<Request, String> {
+    signed_bodyless("GET", path, domain).await
+}
+
+/// The token of the stored session.
+///
+/// # Errors
+/// Reports a missing session.
+pub async fn stored_token() -> Result<StatusToken, String> {
+    let text = crate::idb::get(crate::idb::StorageKey::SESSION)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Sign in to continue.".to_owned())?;
+    let session: Session =
+        serde_json::from_str(&text).map_err(|_| "Sign in again to continue.".to_owned())?;
+    Ok(session.status_token)
+}
+
+/// Whether a response means the session must be established again.
+pub fn session_ended(status: u16) -> bool {
+    status == 401 || status == 403 || status == 404
 }
 
 pub async fn stored_credential() -> Result<CredentialId, SignInError> {
@@ -280,14 +371,12 @@ pub async fn stored_credential() -> Result<CredentialId, SignInError> {
         .ok_or(SignInError::MissingCredential)
 }
 
-pub async fn profile_credential(
-    session: crate::session::SessionContext,
-) -> Result<CredentialId, String> {
+pub async fn require_signed_in(session: crate::session::SessionContext) -> Result<(), String> {
     session
         .require_profile()
         .await
-        .ok_or_else(|| "Sign-in was cancelled.".to_owned())?;
-    stored_credential().await.map_err(|error| error.to_string())
+        .map(|_| ())
+        .ok_or_else(|| "Sign-in was cancelled.".to_owned())
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
@@ -371,9 +460,18 @@ pub enum SessionTier {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct Session {
     pub status_token: StatusToken,
+    pub expires_at: i64,
     pub roles: Vec<SessionRole>,
     pub tier: SessionTier,
     pub display_handle: Option<DisplayHandle>,
+}
+
+impl Session {
+    /// Whether the server-reported expiry has already passed.
+    pub fn expired(&self) -> bool {
+        let now = (js_sys::Date::now() / 1000.0) as i64;
+        self.expires_at <= now
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -388,6 +486,7 @@ pub enum SignInError {
     InvalidResponse,
     MissingCredential,
     Expired,
+    ClockSkew,
     Storage,
 }
 
@@ -404,6 +503,7 @@ impl core::fmt::Display for SignInError {
             Self::InvalidResponse => "looklab returned an unreadable response. Try again later.",
             Self::MissingCredential => "Sign out here, then sign in with your profile's passkey before continuing.",
             Self::Expired => "This sign-in link no longer works. Sign in with your passkey instead.",
+            Self::ClockSkew => "Your device's clock is more than two minutes away from looklab's. Set the date and time to automatic, then reload this page.",
             Self::Storage => "This browser couldn't remember your sign-in. Allow site storage and try again.",
         })
     }
@@ -422,32 +522,57 @@ struct SessionErrorReply {
     error: SessionErrorCode,
 }
 
+#[derive(Deserialize)]
+struct ErrorReply {
+    error: String,
+}
+
+/// The server's error code for a rejected request, without consuming successful replies.
+async fn error_code(response: &gloo_net::http::Response) -> Option<String> {
+    if response.ok() {
+        return None;
+    }
+    response
+        .json::<ErrorReply>()
+        .await
+        .ok()
+        .map(|reply| reply.error)
+}
+
+/// Whether the server refused the request because the device clock is off.
+pub async fn clock_skew(response: &gloo_net::http::Response) -> bool {
+    error_code(response).await.as_deref() == Some("CLOCK_SKEW")
+}
+
 /// # Errors
-/// Reports a server rejection or a WebAuthn failure.
+/// Reports a server rejection, an unavailable session key or a WebAuthn failure.
 pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInError> {
+    let pair = crate::session_key::generate()
+        .await
+        .map_err(|_| SignInError::Storage)?;
+    let public_key = crate::session_key::public_key_of(&pair)
+        .await
+        .map_err(|_| SignInError::Storage)?;
     let pending = crate::idb::get(crate::idb::StorageKey::PENDING_PROFILE)
         .await
         .map_err(|_| SignInError::Storage)?;
-    let signed = sign_request_classified(RequestDomain::Session, &[], selected.map(|id| &**id))
+    let nonce = fetch_nonce().await.map_err(|_| SignInError::Nonce)?;
+    let digest = request_digest(RequestDomain::Session, &[]);
+    let challenge = Challenge::for_sign_in(
+        &Nonce::from_bytes(nonce.nonce),
+        &digest,
+        public_key.as_bytes(),
+    );
+    let assertion = passkey_assertion(challenge.as_bytes(), selected.map(|id| &**id), &nonce.rp_id)
         .await
-        .map_err(|error| match error {
-            SigningFailure::Nonce(_) => SignInError::Nonce,
-            SigningFailure::Prompt(_) => SignInError::Prompt,
-        })?;
-    #[derive(serde::Serialize)]
-    struct SessionRequest<'a> {
-        #[serde(flatten)]
-        signed: &'a SignedFields,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pow: Option<Vec<u64>>,
-    }
-    let pending_profile = pending.as_deref() == Some(signed.fields.credential_id.as_str());
+        .map_err(|_| SignInError::Prompt)?;
+    let credential_id = encode_base64url(&assertion.credential_id);
+    let pending_profile = pending.as_deref() == Some(credential_id.as_str());
     let pow = if pending_profile {
-        let digest = request_digest(RequestDomain::Session, &[]);
         Some(
             crate::data::solve_pow(
-                challenge(&signed.nonce, &digest),
-                signed.pow.unwrap_or_else(crate::data::default_parameters),
+                *challenge.as_bytes(),
+                nonce.pow.unwrap_or_else(crate::data::default_parameters),
             )
             .await
             .map_err(|_| SignInError::Work)?,
@@ -455,9 +580,25 @@ pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInE
     } else {
         None
     };
+    #[derive(serde::Serialize)]
+    struct SessionRequest<'a> {
+        nonce: &'a str,
+        credential_id: &'a str,
+        authenticator_data: String,
+        client_data_json: String,
+        signature: String,
+        public_key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pow: Option<Vec<u64>>,
+    }
     let response = Request::post(&api_url("/api/session"))
         .json(&SessionRequest {
-            signed: &signed.fields,
+            nonce: &encode_base64url(&nonce.nonce),
+            credential_id: &credential_id,
+            authenticator_data: encode_base64url(&assertion.authenticator_data),
+            client_data_json: encode_base64url(&assertion.client_data_json),
+            signature: encode_base64url(&assertion.signature),
+            public_key: public_key.to_base64url(),
             pow,
         })
         .map_err(|_| SignInError::InvalidResponse)?
@@ -472,32 +613,34 @@ pub async fn sign_in(selected: Option<&CredentialId>) -> Result<Session, SignInE
             _ => SignInError::Rejected,
         });
     }
-    let session = response
+    let session: Session = response
         .json()
         .await
         .map_err(|_| SignInError::InvalidResponse)?;
-    crate::idb::put(
-        crate::idb::StorageKey::CREDENTIAL,
-        &signed.fields.credential_id,
+    let serialized = serde_json::to_string(&session).map_err(|_| SignInError::Storage)?;
+    crate::idb::store_session(
+        &serialized,
+        &pair,
+        &credential_id,
+        pending_profile.then_some(crate::idb::StorageKey::PENDING_PROFILE),
     )
     .await
     .map_err(|_| SignInError::Storage)?;
-    if pending_profile {
-        crate::idb::remove(crate::idb::StorageKey::PENDING_PROFILE)
-            .await
-            .map_err(|_| SignInError::Storage)?;
-    }
     Ok(session)
 }
 
-pub async fn restore_session(token: &StatusToken) -> Result<Session, SignInError> {
-    let response = Request::get(&api_url("/api/session"))
-        .header("Authorization", &format!("Bearer {}", token.as_str()))
-        .send()
+/// # Errors
+/// Reports a missing or expired session, or a server failure.
+pub async fn restore_session() -> Result<Session, SignInError> {
+    let request = signed_get("/api/session", RequestDomain::SessionRead)
         .await
-        .map_err(|_| SignInError::Network)?;
+        .map_err(|_| SignInError::Storage)?;
+    let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
-        return Err(if matches!(response.status(), 401 | 403 | 404) {
+        if error_code(&response).await.as_deref() == Some("CLOCK_SKEW") {
+            return Err(SignInError::ClockSkew);
+        }
+        return Err(if session_ended(response.status()) {
             SignInError::Expired
         } else {
             SignInError::Rejected
@@ -509,23 +652,51 @@ pub async fn restore_session(token: &StatusToken) -> Result<Session, SignInError
         .map_err(|_| SignInError::InvalidResponse)
 }
 
+/// Revokes this browser's session only.
+///
 /// # Errors
-/// Reports a server rejection or a WebAuthn failure.
-pub async fn sign_out_everywhere() -> Result<(), SignInError> {
-    let credential = stored_credential().await?;
-    let signed = sign_request_classified(RequestDomain::SessionRevoke, &[], Some(&credential))
-        .await
-        .map_err(|error| match error {
-            SigningFailure::Nonce(_) => SignInError::Nonce,
-            SigningFailure::Prompt(_) => SignInError::Prompt,
-        })?;
-    let response = Request::post(&api_url("/api/session/revoke"))
-        .json(&signed.fields)
-        .map_err(|_| SignInError::InvalidResponse)?
-        .send()
-        .await
-        .map_err(|_| SignInError::Network)?;
+/// Reports a server rejection or an unavailable session key.
+pub async fn revoke_session(text: &str, pair: &JsValue) -> Result<(), SignInError> {
+    let session: Session = serde_json::from_str(text).map_err(|_| SignInError::Storage)?;
+    let request = signed_bodyless_with_pair(
+        "DELETE",
+        "/api/session",
+        RequestDomain::SessionRevokeOne,
+        &session.status_token,
+        pair,
+    )
+    .await
+    .map_err(|_| SignInError::Storage)?;
+    let response = request.send().await.map_err(|_| SignInError::Network)?;
     if !response.ok() {
+        if error_code(&response).await.as_deref() == Some("CLOCK_SKEW") {
+            return Err(SignInError::ClockSkew);
+        }
+        return Err(SignInError::Rejected);
+    }
+    Ok(())
+}
+
+/// Revokes every session of this credential.
+///
+/// # Errors
+/// Reports a server rejection or an unavailable session key.
+pub async fn sign_out_everywhere(text: &str, pair: &JsValue) -> Result<(), SignInError> {
+    let session: Session = serde_json::from_str(text).map_err(|_| SignInError::Storage)?;
+    let request = signed_bodyless_with_pair(
+        "POST",
+        "/api/session/revoke",
+        RequestDomain::SessionRevoke,
+        &session.status_token,
+        pair,
+    )
+    .await
+    .map_err(|_| SignInError::Storage)?;
+    let response = request.send().await.map_err(|_| SignInError::Network)?;
+    if !response.ok() {
+        if error_code(&response).await.as_deref() == Some("CLOCK_SKEW") {
+            return Err(SignInError::ClockSkew);
+        }
         return Err(SignInError::Rejected);
     }
     Ok(())
@@ -562,6 +733,9 @@ fn upload_error(status: u16, body: &str) -> UploadError {
     if status == 426 || code.as_deref() == Some("ENVELOPE_VERSION_UNSUPPORTED") {
         return UploadError::ReloadRequired;
     }
+    if code.as_deref() == Some("SESSION_EXPIRED") || code.as_deref() == Some("TOKEN_UNKNOWN") {
+        return UploadError::Rejected("Sign in again to send your photos.".to_owned());
+    }
     if code.as_deref() == Some("CREDENTIAL_BLOCKED") {
         return UploadError::Rejected(
             "This profile cannot send new contributions. Existing uploads can still be withdrawn from the status link."
@@ -574,7 +748,9 @@ fn upload_error(status: u16, body: &str) -> UploadError {
 /// # Errors
 /// Reports a server rejection of the envelope.
 pub async fn upload_envelope(envelope: Vec<u8>) -> Result<UploadReply, UploadError> {
+    let token = stored_token().await.map_err(UploadError::Rejected)?;
     let response = Request::post(&api_url("/api/upload"))
+        .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/octet-stream")
         .body(Some(JsValue::from(Uint8Array::from(envelope.as_slice()))))
         .map_err(|error| UploadError::Rejected(error.to_string()))?
@@ -588,7 +764,6 @@ pub async fn upload_envelope(envelope: Vec<u8>) -> Result<UploadReply, UploadErr
     }
     #[derive(Deserialize)]
     struct Wire {
-        status_token: Option<String>,
         contribution_id: String,
     }
     let wire: Wire = response
@@ -596,7 +771,6 @@ pub async fn upload_envelope(envelope: Vec<u8>) -> Result<UploadReply, UploadErr
         .await
         .map_err(|error| UploadError::Rejected(error.to_string()))?;
     Ok(UploadReply {
-        status_token: wire.status_token,
         contribution_id: wire.contribution_id,
     })
 }
@@ -753,12 +927,12 @@ fn js_bytes(value: &JsValue) -> Vec<u8> {
     Uint8Array::new(value).to_vec()
 }
 
-fn assertion_from_json(json: &Value) -> Result<AssertionFields, String> {
+fn assertion_from_json(json: &Value) -> Result<PasskeyAssertion, String> {
     let credential_id = field_bytes(json, "rawId")?;
     let response = json
         .get("response")
         .ok_or_else(|| "assertion has no response".to_owned())?;
-    Ok(AssertionFields {
+    Ok(PasskeyAssertion {
         credential_id,
         authenticator_data: field_bytes(response, "authenticatorData")?,
         client_data_json: field_bytes(response, "clientDataJSON")?,

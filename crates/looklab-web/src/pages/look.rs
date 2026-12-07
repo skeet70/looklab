@@ -6,6 +6,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_params_map, use_query_map};
 use looklab_publish::{LookPage, LookVersionPage, PreparedScene, SceneIndex, SiteIndex, WeakSpot};
+use looklab_report::PriorDrivenSplit;
 use looklab_report::svg::{grl_svg, tint_curve_svg, tone_curve_svg};
 
 use crate::data::{self, Load, LoadedVersion};
@@ -145,6 +146,8 @@ fn LookPageView(page: LookPage) -> impl IntoView {
     let evidence_slug = page.slug.to_string();
     let card_eligible = RwSignal::new(false);
     let card_experimental = RwSignal::new(false);
+    let can_match = RwSignal::new(false);
+    let card_error = RwSignal::new(None::<String>);
     let scene_index = RwSignal::new(Load::<SceneIndex>::Loading);
     let scene_name = RwSignal::new(String::new());
     let scene = RwSignal::new(Load::<Arc<PreparedScene>>::Loading);
@@ -164,6 +167,11 @@ fn LookPageView(page: LookPage) -> impl IntoView {
         let mine = version_generation.get_untracked() + 1;
         version_generation.set(mine);
         version.set(Load::Loading);
+        version_scope.set(looklab_publish::SelectionScope::Unassessed);
+        version_blockers.set(Vec::new());
+        card_eligible.set(false);
+        can_match.set(false);
+        card_error.set(None);
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let loaded = data::version(&slug, &chosen).await;
             if version_generation.try_get_untracked() != Some(mine) {
@@ -183,7 +191,18 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                             crate::selection::version_scope(&page, &index, page_version);
                         version_scope.set(scope);
                         version_blockers.set(blockers);
-                        card_eligible.set(page_version.card_eligible);
+                        let permits = crate::selection::version_permits_new_outputs(
+                            &page,
+                            &index,
+                            page_version,
+                        );
+                        let offers_outputs = matches!(
+                            scope,
+                            looklab_publish::SelectionScope::Qualified
+                                | looklab_publish::SelectionScope::Experimental
+                        );
+                        card_eligible.set(page_version.card_eligible && permits && offers_outputs);
+                        can_match.set(page_version.matchable && permits && offers_outputs);
                         card_experimental.set(
                             page_version.support
                                 == looklab_publish::PublishedSupport::EarlyEstimate,
@@ -325,19 +344,6 @@ fn LookPageView(page: LookPage) -> impl IntoView {
     let description = page.description.clone();
     let card_slug = page.slug.to_string();
     let superseded_by = page.superseded_by.clone();
-    let version_matchability = {
-        let versions: Vec<(String, bool)> = page
-            .versions
-            .iter()
-            .map(|entry| (entry.version().to_string(), entry.matchable))
-            .collect();
-        Signal::derive(move || {
-            versions
-                .iter()
-                .find(|(version, _)| *version == selected.get())
-                .is_none_or(|(_, matchable)| *matchable)
-        })
-    };
 
     view! {
         <article class="look">
@@ -352,6 +358,14 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                             <crate::pages::ExperimentalEvidence detail=evidence.get()/>
                         })}
                         {version_blockers.get().into_iter().map(|blocker| view! { <p class="notice">{blocker}</p> }).collect_view()}
+                        {loaded.manifest.provenance.cross_body_agreement_unassessed.as_ref().map(|limitation| view! {
+                            <p class="notice">{format!("{} at publication: {} common supported probes. Across {} probes, the descriptive disagreement of the diagnostic Looks at reference clip k=0.005 after shared-calibration exposure alignment was {:.2} median and {:.2} p95 ΔE.",
+                                looklab_schema::Limitation::CrossBodyAgreementUnassessed.as_str(),
+                                limitation.common_supported_probes,
+                                limitation.compared_probes,
+                                limitation.median_de(),
+                                limitation.p95_de())}</p>
+                        })}
                         <p class="lede">{character}</p>
                         <ul class="character-tags">{tags.into_iter().map(|tag|view! { <li>{tag}</li> }).collect_view()}</ul>
                     }.into_any()
@@ -480,45 +494,81 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                     }
                 }, _ => ().into_any()
             }}
-            {move || {
-                if !version_matchability.get() {
-                    return view! {
-                        <p class="muted">"This version is a preview only. There are no settings to match and no download."</p>
-                    }.into_any();
-                }
-                match index.get() {
-                    Load::Ready(index) => {
-                        let slug = match_slug.clone();
-                        let href = move || crate::base::site_url(&format!(
-                            "/match?camera={}&look={slug}&version={}",
-                            camera.get().map(|id| id.to_string()).unwrap_or_default(),
-                            selected.get(),
-                        ));
-                        view! {
-                            <h2>"Get this look on your camera"</h2>
-                            <ui::CameraPicker cameras=index.bodies selected=camera/>
-                            <a class="button" href=href>"Find my settings"</a>
-                        }.into_any()
+            {move || match version.get() {
+                Load::Ready(_) if can_match.get() => {
+                    match index.get() {
+                        Load::Ready(index) => {
+                            let slug = match_slug.clone();
+                            let href = move || crate::base::site_url(&format!(
+                                "/match?camera={}&look={slug}&version={}",
+                                camera.get().map(|id| id.to_string()).unwrap_or_default(),
+                                selected.get(),
+                            ));
+                            let edit_slug = match_slug.clone();
+                            let edit_href = crate::base::site_url(&format!(
+                                "/match?apply=software&look={edit_slug}&version={}",
+                                selected.get(),
+                            ));
+                            view! {
+                                <h2>"Get this look on your camera"</h2>
+                                <ui::CameraPicker cameras=index.bodies selected=camera/>
+                                <p class="field-row">
+                                    <a class="button" href=href>"Find my settings"</a>
+                                    {(!card_experimental.get()).then(|| view! {
+                                        <a href=edit_href>"Editing app"</a>
+                                    })}
+                                </p>
+                            }.into_any()
+                        }
+                        _ => ().into_any(),
                     }
-                    _ => ().into_any(),
                 }
+                Load::Ready(loaded) if matches!(&loaded.content, data::VersionContent::SourcePreview(_)) => {
+                    view! {
+                        <p class="muted">"This version is a preview only. There are no settings to match and no download."</p>
+                    }.into_any()
+                }
+                _ => ().into_any(),
             }}
-            {move || card_eligible.get().then(|| {
+            {move || {
+                if !card_eligible.get() {
+                    return ().into_any();
+                }
                 let slug = card_slug.clone();
+                let file_name = crate::files::card_filename(&slug);
+                let download_name = file_name.clone();
+                let href_slug = card_slug.clone();
+                let card_href = crate::base::site_url(&format!(
+                    "/match?apply=card&look={href_slug}&version={}",
+                    selected.get(),
+                ));
                 view! {
                     <p>
                         <button on:click=move |_| {
                             let slug = slug.clone();
+                            let download_name = download_name.clone();
                             let version = selected.get_untracked();
                             spawn_local(async move {
-                                if let Ok(bytes) = data::card(&slug, &version, data::CardUse::Download).await {
-                                    let _ = crate::files::download("LOOK0001.LLK", &bytes, "application/octet-stream");
-                                }
+                                let result = data::card(&slug, &version, data::CardUse::Download)
+                                    .await
+                                    .and_then(|bytes| {
+                                        crate::files::download(
+                                            &download_name,
+                                            &bytes,
+                                            "application/octet-stream",
+                                        )
+                                    });
+                                card_error.set(result.err());
                             });
                         }>"Download the firmware card (.LLK)"</button>
+                        <a class="button secondary" href=card_href>"Custom firmware"</a>
                     </p>
+                    <p class="muted">{format!("File name: {file_name}")}</p>
                     <p class="muted">"This card is for the look itself, not for one camera. It does not use camera settings or a matching result. Firmware translates it, and that translation is not checked here."</p>
-                }
+                }.into_any()
+            }}
+            {move || card_error.get().map(|error| view! {
+                <p role="alert">{error}</p>
             })}
             {move || (card_eligible.get() && card_experimental.get()).then(|| view! {
                 <p class="notice" role="note">
@@ -570,15 +620,28 @@ fn LookPageView(page: LookPage) -> impl IntoView {
 #[component]
 fn VersionView(loaded: Arc<LoadedVersion>, details: VersionDetails) -> impl IntoView {
     let manifest = &loaded.manifest;
+    let verified: Vec<&str> = loaded
+        .artifacts
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
     let artifacts = manifest
         .artifacts
         .iter()
         .map(|artifact| {
+            let checked = verified.contains(&artifact.name.as_str());
             view! {
                 <tr>
                     <th scope="row">{artifact.name.as_str().to_owned()}</th>
                     <td><code>{artifact.sha256.as_str().to_owned()}</code></td>
                     <td>{artifact.bytes}</td>
+                    <td>
+                        {if checked {
+                            view! { <span class="pass">"matches version manifest"</span> }.into_any()
+                        } else {
+                            view! { <span class="muted">"not downloaded for this view"</span> }.into_any()
+                        }}
+                    </td>
                 </tr>
             }
         })
@@ -596,7 +659,9 @@ fn VersionView(loaded: Arc<LoadedVersion>, details: VersionDetails) -> impl Into
             <p>
                 <ui::StatusBadge status=manifest.status/>
                 " "
-                <span class="pass">"matches version manifest"</span>
+                {(!loaded.artifacts.is_empty()).then(|| view! {
+                    <span class="pass">"Files used on this page match the version manifest"</span>
+                })}
             </p>
             {details.notice.clone().map(|notice| view! {
                 <p class="notice" role="note">{notice}</p>
@@ -635,6 +700,7 @@ fn VersionView(loaded: Arc<LoadedVersion>, details: VersionDetails) -> impl Into
                         <th scope="col">"Artifact"</th>
                         <th scope="col">"SHA-256"</th>
                         <th scope="col">"Bytes"</th>
+                        <th scope="col">"Check"</th>
                     </tr>
                 </thead>
                 <tbody>{artifacts}</tbody>
@@ -713,8 +779,9 @@ fn Measurements(loaded: Arc<LoadedVersion>) -> impl IntoView {
             view! {
                 <section aria-labelledby="diagnostics">
                     <h2 id="diagnostics">"Measurements"</h2>
-                    <ui::Plot title="Tone: J′ against scene exposure".to_owned() svg=tone/>
-                    <ui::Plot title="Neutral tint in a′b′".to_owned() svg=tint/>
+                    <p>{layered.exposure_reference_label()}</p>
+                    <ui::Plot title="Tone: complete neutral response against scene exposure".to_owned() svg=tone/>
+                    <ui::Plot title="Neutral tint: complete neutral response in a′b′".to_owned() svg=tint split=PriorDrivenSplit::WbTint/>
                     {grl.map(|svg| view! { <ui::Plot title="Chroma, hue and lightness layers by hue".to_owned() svg=svg/> })}
                 </section>
             }
@@ -763,7 +830,9 @@ fn layered_character(
     use looklab_report::compare::{ComparisonInput, FunctionName, compare};
     let probes = looklab_model::probes::v1();
     let reference = looklab_model::Look::colorimetric();
-    let look = crate::diagnostics::DocumentLook::new(document, &probes);
+    let Ok(look) = crate::diagnostics::DocumentLook::new(document, &probes) else {
+        return description.to_owned();
+    };
     let summary = compare(&ComparisonInput {
         a: &reference,
         b: &look,
@@ -877,5 +946,29 @@ fn Charts(loaded: Arc<LoadedVersion>, index: SceneIndex) -> impl IntoView {
     });
     view! { <div class="chart-picker">{charts.into_iter().map(|chart| { let name=chart.name.to_string(); view! { <button type="button" on:click=move |_|selected.set(name.clone())>{chart.title}</button> } }).collect_view()}</div>
         {move ||match scene.get() { Load::Ready(scene)=>view! { <ui::Viewer lut_a=Signal::stored(loaded.lut.clone()) scene=Signal::stored(scene) label_a="Test chart".to_owned()/> }.into_any(),Load::Failed(error)=>ui::failure(&error).into_any(),_=>ui::loading().into_any() }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use looklab_model::file::ExposureOriginSd;
+
+    #[test]
+    fn layered_version_shows_its_exposure_reference() {
+        let bytes = include_bytes!("../../../../data/card/conformance-v1/valid/look.looklab");
+        let mut document = looklab_model::LookDocument::decode(bytes).expect("document");
+        document.file.uncertainty.exposure_origin_sd = ExposureOriginSd::checked(0.24);
+        let probes = looklab_model::probes::v1();
+        let adapter = crate::diagnostics::DocumentLook::new(&document, &probes).expect("look");
+        let diagnostics = looklab_report::look_diagnostics(&adapter, &probes);
+        let version = data::LayeredVersion {
+            document,
+            diagnostics,
+        };
+        assert_eq!(
+            version.exposure_reference_label(),
+            "Exposure reference ± 0.24 EV"
+        );
     }
 }

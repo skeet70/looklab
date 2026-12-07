@@ -31,5 +31,5 @@ pub use config::WorkerConfig;
 pub use error::{Result, WorkerError};
 pub use jobs::{JobId, JobKind, JobPayload};
 pub use publish::{PublishConfig, PublishSummary, publish_site, write_site_root};
-pub use refit::{ReleaseRecord, StoredProbe, gate_summary};
+pub use refit::{ReleaseRecord, ReleaseTarget, StoredProbe, gate_summary};
 pub use worker::Worker;

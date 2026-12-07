@@ -2,12 +2,14 @@
 
 use looklab_color::ucs::Ucs;
 use looklab_color::{Mat3, Xyz};
+use looklab_model::file::ExposureOriginSd;
 use looklab_model::realization::{
-    ControlResponseModel, ControlValue, Realization, Settings, realize,
+    ControlResponseModel, ControlValue, ExposureInput, ExposureStep, Realization, Settings, realize,
 };
 use looklab_model::{Look, LookInput};
 use looklab_schema::{
-    ControlKey, FirmwareId, MatchParams, MatchRealizationParams, OutputEncoding, SimKey, WbModeKey,
+    ControlKey, ControlSchema, FirmwareId, MatchParams, MatchRealizationParams, OutputEncoding,
+    SimKey, WbModeKey,
 };
 
 use crate::covariance::{ControlCovariance, CovarianceGroup, SparseDelta};
@@ -18,9 +20,11 @@ use crate::metric::{OutputPin, ScoringMetric};
 pub struct MatchModel {
     pub base_look: Look,
     pub crm: ControlResponseModel,
+    pub(crate) fixed_exposure: Vec<ExposureStep>,
     pub transform: Mat3,
     pub(crate) inverse: Mat3,
     pub covariance: Option<ControlCovariance>,
+    pub exposure_origin_sd: Option<ExposureOriginSd>,
     pub groups: Vec<CovarianceGroup>,
     pub input_transform_version: u32,
     pub realization_params_version: u32,
@@ -32,7 +36,9 @@ pub struct MatchModel {
 }
 
 impl MatchModel {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        schema: &ControlSchema,
         base_look: Look,
         crm: ControlResponseModel,
         transform: Mat3,
@@ -43,6 +49,13 @@ impl MatchModel {
     ) -> Result<Self> {
         crm.validate()
             .map_err(|error| MatchError::Schema(error.to_string()))?;
+        let epoch = schema
+            .epochs
+            .iter()
+            .find(|epoch| epoch.id == crm.epoch)
+            .ok_or(MatchError::UnknownEpoch(crm.epoch))?;
+        let fixed_exposure = ExposureStep::from_controls(&epoch.controls)
+            .map_err(|error| MatchError::Schema(error.to_string()))?;
         let inverse = transform.inverse().ok_or(MatchError::SingularTransform)?;
         let groups = match &covariance {
             Some(covariance) => covariance.groups(&base_look, &crm)?,
@@ -51,9 +64,11 @@ impl MatchModel {
         Ok(Self {
             base_look,
             crm,
+            fixed_exposure,
             transform,
             inverse,
             covariance,
+            exposure_origin_sd: None,
             groups,
             input_transform_version,
             realization_params_version,
@@ -63,6 +78,11 @@ impl MatchModel {
             wb_mode: None,
             firmware: None,
         })
+    }
+
+    pub fn with_exposure_origin_sd(mut self, sd: Option<ExposureOriginSd>) -> Self {
+        self.exposure_origin_sd = sd;
+        self
     }
 
     pub fn with_params(mut self, params: MatchParams) -> Result<Self> {
@@ -91,6 +111,14 @@ impl MatchModel {
 
     pub fn version(&self) -> u32 {
         self.crm.version
+    }
+
+    pub(crate) fn has_fixed_exposure(&self, key: &ControlKey) -> bool {
+        self.fixed_exposure.iter().any(|step| &step.key == key)
+    }
+
+    pub(crate) fn fixed_exposure_ev(&self, settings: &Settings) -> f64 {
+        ExposureInput::Scene(&self.fixed_exposure).ev(&[], settings)
     }
 
     fn exposure_offset(
@@ -138,8 +166,16 @@ impl MatchModel {
     }
 
     pub fn realize(&self, settings: &Settings) -> Result<Realization> {
+        self.realize_input(settings, ExposureInput::Scene(&self.fixed_exposure))
+    }
+
+    pub fn realize_captured(&self, settings: &Settings) -> Result<Realization> {
+        self.realize_input(settings, ExposureInput::CapturedRaw)
+    }
+
+    fn realize_input(&self, settings: &Settings, input: ExposureInput<'_>) -> Result<Realization> {
         let look = self.realized_look()?;
-        let mut realization = realize(&look, &self.crm, settings)
+        let mut realization = realize(&look, Some(&self.crm), settings, input)
             .map_err(|error| MatchError::Schema(error.to_string()))?;
         let (wb, exposure) = self.body_offsets(settings)?;
         realization.exposure_ev += exposure;
@@ -276,17 +312,8 @@ impl MatchModel {
         single.set(key.clone(), value.clone());
         let (delta, wb) = self.crm.delta(&single);
         let entries = delta.coefficient_entries(&self.base_look);
-        let mut exposure = 0.0_f64;
-        for mode in &self.crm.exposure.modes {
-            if single.get(&mode.control) == Some(&mode.value) {
-                exposure += mode.ev;
-            }
-        }
-        for step in &self.crm.exposure.steps {
-            if let Some(ControlValue::Step(value)) = single.get(&step.key) {
-                exposure += (*value - step.default) as f64 * step.ev_per_step;
-            }
-        }
+        let exposure =
+            ExposureInput::Scene(&self.fixed_exposure).ev(&self.crm.exposure.modes, &single);
         Ok((SparseDelta::from_entries(entries), wb, exposure))
     }
 
@@ -337,9 +364,11 @@ impl MatchModel {
         Self {
             base_look: self.base_look.clone(),
             crm,
+            fixed_exposure: self.fixed_exposure.clone(),
             transform: self.transform,
             inverse: self.inverse,
             covariance: self.covariance.clone(),
+            exposure_origin_sd: self.exposure_origin_sd,
             groups: self.groups.clone(),
             input_transform_version: self.input_transform_version,
             realization_params_version: self.realization_params_version,
@@ -352,24 +381,29 @@ impl MatchModel {
     }
 
     pub fn with_crm(&self, crm: ControlResponseModel) -> Result<Self> {
-        Self::new(
-            self.base_look.clone(),
+        crm.validate()
+            .map_err(|error| MatchError::Schema(error.to_string()))?;
+        let groups = match &self.covariance {
+            Some(covariance) => covariance.groups(&self.base_look, &crm)?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            base_look: self.base_look.clone(),
             crm,
-            self.transform,
-            self.covariance.clone(),
-            self.input_transform_version,
-            self.realization_params_version,
-            self.output_encoding,
-        )
-        .and_then(|model| match &self.params {
-            Some(params) => model.with_params(params.clone()),
-            None => Ok(model),
+            fixed_exposure: self.fixed_exposure.clone(),
+            transform: self.transform,
+            inverse: self.inverse,
+            covariance: self.covariance.clone(),
+            exposure_origin_sd: self.exposure_origin_sd,
+            groups,
+            input_transform_version: self.input_transform_version,
+            realization_params_version: self.realization_params_version,
+            output_encoding: self.output_encoding,
+            params: self.params.clone(),
+            realization: self.realization.clone(),
+            wb_mode: self.wb_mode.clone(),
+            firmware: self.firmware.clone(),
         })
-        .map(|model| match &self.realization {
-            Some(realization) => model.with_realization(realization.clone()),
-            None => model,
-        })
-        .map(|model| model.with_modes(self.wb_mode.clone(), self.firmware.clone()))
     }
 
     pub fn realization_module_version() -> &'static str {

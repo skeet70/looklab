@@ -3,11 +3,9 @@
 
 use looklab_color::ucs::Ucs;
 use looklab_color::{Rgb, RgbSpace, Xyz};
-use looklab_export::{
-    Lut3d, LutLookError, OutputSpace, in_gamut, perceptual_clip, preview_composed_encoded,
-    ucs_to_xyz,
-};
-use looklab_model::{Look, LookDocument};
+use looklab_export::{OutputSpace, in_gamut, perceptual_clip, ucs_to_xyz};
+use looklab_model::file::{BaseReference, DeclaredEncoding, LutData, OutputEncoding};
+use looklab_model::{Composition, CompositionError, Look, LookDocument, Target};
 
 use crate::PublishError;
 use crate::scene::{Scene, SceneKind, SceneName};
@@ -55,50 +53,84 @@ pub fn preview_unshaper(coordinate: f64) -> f64 {
 }
 
 /// Encoded-sRGB preview of a published Look with an identity input transform.
-pub fn bake_preview_lut(document: &LookDocument) -> Vec<u8> {
-    bake_lut(&document.look, |xyz| xyz)
+pub fn bake_preview_lut(document: &LookDocument) -> Result<Vec<u8>, CompositionError> {
+    Ok(match document.target()? {
+        Target::Layered(look) => bake_lut(look, |xyz| xyz),
+        Target::Composition(composition) => {
+            bake_grid(|xyz| composition_encoded(&composition, None, xyz))
+        }
+    })
 }
 
-/// Encoded-sRGB preview of a LUT composed on an explicit baseline, on the [`bake_lut`] grid.
+/// Encoded-sRGB preview of a LUT composed on an explicit baseline, on the [`bake_lut`]
+/// grid. Where the baseline or its rendering is unavailable, the neutral baseline
+/// renders.
 pub fn bake_lut_preview(
-    lut: &Lut3d,
-    encoding: &looklab_model::file::DeclaredEncoding,
-    output: looklab_model::file::OutputEncoding,
-    record: &looklab_model::file::LutRecord,
-    baseline: &looklab_model::file::BaseReference,
+    lut: &LutData,
+    encoding: &DeclaredEncoding,
+    output: OutputEncoding,
+    baseline: &BaseReference,
     base_look: Option<&LookDocument>,
-) -> Result<Vec<u8>, LutLookError> {
+) -> Result<Vec<u8>, CompositionError> {
+    let (composition, fallback) = match encoding {
+        DeclaredEncoding::SceneReferred { .. } => {
+            (Composition::new(encoding, output, lut, None)?, None)
+        }
+        DeclaredEncoding::DisplayReferred { .. } => {
+            let neutral =
+                Composition::on_baseline(output, lut, &BaseReference::neutral_baseline(), None)?;
+            match Composition::on_baseline(output, lut, baseline, base_look) {
+                Ok(composition) => (composition, Some(neutral)),
+                Err(_) => (neutral, None),
+            }
+        }
+    };
+    Ok(bake_grid(|xyz| {
+        composition_encoded(&composition, fallback.as_ref(), xyz)
+    }))
+}
+
+/// An undefined input renders through `fallback`, else contracts toward the neutral
+/// of its luminance.
+fn composition_encoded(
+    composition: &Composition<'_>,
+    fallback: Option<&Composition<'_>>,
+    xyz: Xyz,
+) -> Rgb {
+    if let Ok(encoded) = composition.encoded(xyz) {
+        return encoded;
+    }
+    if let Some(encoded) = fallback.and_then(|fallback| fallback.encoded(xyz).ok()) {
+        return encoded;
+    }
+    let linear = RgbSpace::Srgb.xyz_to_rgb_linear(ucs_to_xyz(
+        Target::Composition(composition.clone()).eval(xyz),
+    ));
+    Rgb::new(
+        RgbSpace::Srgb.encode(linear.r),
+        RgbSpace::Srgb.encode(linear.g),
+        RgbSpace::Srgb.encode(linear.b),
+    )
+}
+
+fn bake_grid(encoded: impl Fn(Xyz) -> Rgb) -> Vec<u8> {
     let mut out = Vec::with_capacity(LUT_BYTES);
     let scale = 1.0 / (LUT_SIZE - 1) as f64;
     for r in 0..LUT_SIZE {
         for g in 0..LUT_SIZE {
             for b in 0..LUT_SIZE {
-                let xyz = RgbSpace::Rec2020.rgb_linear_to_xyz(Rgb::new(
+                let encoded = encoded(RgbSpace::Rec2020.rgb_linear_to_xyz(Rgb::new(
                     preview_unshaper(r as f64 * scale),
                     preview_unshaper(g as f64 * scale),
                     preview_unshaper(b as f64 * scale),
-                ));
-                let encoded = match preview_composed_encoded(
-                    lut, encoding, output, record, baseline, base_look, xyz,
-                ) {
-                    Ok(encoded) => encoded,
-                    Err(_) => preview_composed_encoded(
-                        lut,
-                        encoding,
-                        output,
-                        record,
-                        &looklab_model::file::BaseReference::neutral_baseline(),
-                        None,
-                        xyz,
-                    )?,
-                };
+                )));
                 for channel in [encoded.r, encoded.g, encoded.b] {
                     out.extend_from_slice(&(channel.clamp(0.0, 1.0) as f32).to_le_bytes());
                 }
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// Encoded-sRGB output, little-endian `f32`, red slowest.
@@ -502,7 +534,7 @@ mod tests {
             Look::colorimetric(),
         )
         .expect("document");
-        let lut = bake_preview_lut(&document);
+        let lut = bake_preview_lut(&document).expect("preview");
         assert_eq!(lut.len(), LUT_BYTES);
         let scene = PreparedScene::new(
             Scene::new(
@@ -526,6 +558,7 @@ mod tests {
     fn nontrivial_lut_is_finite_and_bounded_across_the_full_shaped_grid() {
         for lightness_offset in [-300.0, 0.0, 300.0] {
             let mut look = Look::colorimetric();
+            look.residual.basis = looklab_model::ResidualBasis::Grid;
             look.tint.a.fill(6.0);
             look.tint.b.fill(-4.0);
             look.color.g.plane.fill(0.2);
@@ -537,7 +570,7 @@ mod tests {
             let document =
                 LookDocument::from_look(identity("finite-preview", "1.0.0").expect("id"), look)
                     .expect("document");
-            let lut = bake_preview_lut(&document);
+            let lut = bake_preview_lut(&document).expect("preview");
             assert_eq!(lut.len(), LUT_BYTES);
             for (index, bytes) in lut.as_chunks::<4>().0.iter().enumerate() {
                 let value = f32::from_le_bytes(*bytes);

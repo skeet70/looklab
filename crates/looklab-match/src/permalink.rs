@@ -3,14 +3,19 @@
 use std::collections::BTreeMap;
 
 use looklab_model::ProbeSetVersion;
-use looklab_schema::{LookId, PublishedTargetId, RealizationRevisionId, Sha256Hex, TargetVersion};
+use looklab_model::realization::{ControlValue, Settings};
+use looklab_schema::{
+    ControlKey, LookId, PublishedTargetId, RealizationRevisionId, Sha256Hex, TargetVersion,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::Calibration;
 use crate::emphasis::Emphasis;
 use crate::error::{MatchError, Result};
 use crate::metric::{OutputContext, ScoringMetric};
-use crate::optimizer::{OPTIMIZER_VERSION, PRE_CLIP_OPTIMIZER_VERSION};
+use crate::optimizer::{
+    OPTIMIZER_VERSION, PRE_CLIP_OPTIMIZER_VERSION, SUPERSEDED_OPTIMIZER_VERSION,
+};
 
 pub const PERMALINK_FORMAT: &str = "looklab-match/1";
 
@@ -21,6 +26,10 @@ pub const SELECTION_PERMALINK_FORMAT: &str = "looklab-match/3";
 
 /// A link that records the post-clip scoring metric and its output context.
 pub const RENDERED_PERMALINK_FORMAT: &str = "looklab-match/4";
+
+/// The `seed` new links record. The search is deterministic and ignores a link's seed; the
+/// field stays so older links decode.
+pub const PERMALINK_SEED: u64 = 0x5eed_1234;
 
 const KNOWN_FIELDS: &[&str] = &[
     "look",
@@ -47,6 +56,7 @@ const KNOWN_FIELDS: &[&str] = &[
     "reports",
     "firmware",
     "wb_mode",
+    "recipe",
 ];
 
 const MAX_REPORT_PINS: usize = 256;
@@ -214,6 +224,8 @@ pub struct Permalink {
     pub calibration: Calibration,
     /// `None` for a legacy link that recorded no bundle revision or assessment context.
     pub selection: Option<SelectionContext>,
+    /// The settings a pinned recipe recorded for `sim`; replay shows them without searching.
+    pub recipe: Option<Settings>,
 }
 
 impl Permalink {
@@ -291,6 +303,9 @@ impl Permalink {
             if let Some(wb_mode) = &selection.wb_mode {
                 push("wb_mode", wb_mode.as_str());
             }
+        }
+        if let Some(recipe) = &self.recipe {
+            push("recipe", &recipe_field(recipe));
         }
         out
     }
@@ -458,6 +473,15 @@ impl Permalink {
                 "the pinned firmware belongs to another body or epoch".to_owned(),
             ));
         }
+        let recipe = match values.get("recipe") {
+            Some(_) if format != RENDERED_PERMALINK_FORMAT => {
+                return Err(MatchError::Permalink(format!(
+                    "recipe requires {RENDERED_PERMALINK_FORMAT}"
+                )));
+            }
+            Some(text) => Some(parse_recipe(text)?),
+            None => None,
+        };
         let permalink = Self {
             target_slug: target_slug.to_string(),
             target_version: target_version.to_string(),
@@ -481,6 +505,7 @@ impl Permalink {
             sources,
             calibration,
             selection,
+            recipe,
         };
         permalink.validate()?;
         Ok(permalink)
@@ -494,10 +519,17 @@ impl Permalink {
         }
         match self.metric {
             ScoringMetric::RenderedPostClipV1 => {
-                if self.optimizer != OPTIMIZER_VERSION {
+                if self.optimizer != OPTIMIZER_VERSION
+                    && self.optimizer != SUPERSEDED_OPTIMIZER_VERSION
+                {
                     return Err(MatchError::Permalink(format!(
-                        "the rendered metric requires optimizer {OPTIMIZER_VERSION}, got {:?}",
+                        "the rendered metric requires optimizer {OPTIMIZER_VERSION} or {SUPERSEDED_OPTIMIZER_VERSION}, got {:?}",
                         self.optimizer
+                    )));
+                }
+                if self.recipe.is_some() && self.optimizer != OPTIMIZER_VERSION {
+                    return Err(MatchError::Permalink(format!(
+                        "a recorded recipe requires optimizer {OPTIMIZER_VERSION}"
                     )));
                 }
                 if self.output.is_none() {
@@ -522,6 +554,44 @@ impl Permalink {
         }
         Ok(())
     }
+}
+
+/// `key=step:N`, `key=enum:NAME` or `key=bool:true|false`, joined by `;` in key order.
+fn recipe_field(recipe: &Settings) -> String {
+    recipe
+        .iter()
+        .map(|(key, value)| match value {
+            ControlValue::Step(step) => format!("{key}=step:{step}"),
+            ControlValue::Enum(name) => format!("{key}=enum:{name}"),
+            ControlValue::Bool(flag) => format!("{key}=bool:{flag}"),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn parse_recipe(text: &str) -> Result<Settings> {
+    let malformed = || MatchError::Permalink("recipe".to_string());
+    let mut recipe = Settings::new();
+    for entry in text.split(';') {
+        let (key, value) = entry.split_once('=').ok_or_else(malformed)?;
+        let key = ControlKey::new(key).map_err(|_| malformed())?;
+        let value = match value.split_once(':').ok_or_else(malformed)? {
+            ("step", step) => ControlValue::Step(step.parse().map_err(|_| malformed())?),
+            ("enum", name) => {
+                ControlValue::Enum(looklab_schema::EnumValue::new(name).map_err(|_| malformed())?)
+            }
+            ("bool", "true") => ControlValue::Bool(true),
+            ("bool", "false") => ControlValue::Bool(false),
+            _ => return Err(malformed()),
+        };
+        if recipe.get(&key).is_some() {
+            return Err(MatchError::Permalink(format!(
+                "duplicate recipe control {key}"
+            )));
+        }
+        recipe.set(key, value);
+    }
+    Ok(recipe)
 }
 
 fn reject_selection_fields(values: &BTreeMap<String, String>) -> Result<()> {

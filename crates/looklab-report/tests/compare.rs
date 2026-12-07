@@ -12,8 +12,8 @@ use looklab_report::compare::{
     Support, compare, hue_bins, look_diagnostics,
 };
 use looklab_report::{
-    ReportSource, delta_e_histogram_svg, grl_svg, look_page, region_map_svg, tint_comparison_svg,
-    tone_comparison_svg,
+    PriorDrivenSplit, ReportSource, delta_e_histogram_svg, grl_svg, look_page, region_map_svg,
+    tint_comparison_svg, tone_comparison_svg, tone_curve_svg,
 };
 use roxmltree::Document;
 
@@ -167,9 +167,9 @@ impl LookFunction for Uncertain {
 
     fn layer_covariance(&self, _input: &LookInput) -> Option<LayerCovariance> {
         Some(LayerCovariance {
-            t: 0.04,
-            n_a: 0.01,
-            n_b: 0.01,
+            j: 0.04,
+            a: 0.01,
+            b: 0.01,
             log_g: 0.004,
             r: 0.5,
             lambda: 0.02,
@@ -241,6 +241,160 @@ fn run(a: &dyn LookFunction, b: &dyn LookFunction, set: &ProbeSet) -> Comparison
     })
 }
 
+#[test]
+fn an_origin_shift_is_within_the_combined_tone_uncertainty() {
+    struct GaugedLook {
+        look: Look,
+        shift: f64,
+        sd: looklab_model::file::ExposureOriginSd,
+        set: Option<looklab_model::file::ExposureOriginSetId>,
+    }
+    impl LookFunction for GaugedLook {
+        fn predict(&self, xyz: Xyz) -> Ucs {
+            self.look.eval(xyz.scale(libm::exp2(self.shift)))
+        }
+        fn exposure_origin_sd(&self) -> Option<looklab_model::file::ExposureOriginSd> {
+            Some(self.sd)
+        }
+        fn exposure_origin_set(&self) -> Option<looklab_model::file::ExposureOriginSetId> {
+            self.set
+        }
+    }
+    let sd = looklab_model::file::ExposureOriginSd::checked(0.15).expect("valid sd");
+    let first = GaugedLook {
+        look: base_look(),
+        shift: 0.0,
+        sd,
+        set: Some(looklab_model::file::ExposureOriginSetId::from_digest(
+            [1; 32],
+        )),
+    };
+    let second = GaugedLook {
+        look: base_look(),
+        shift: 0.1,
+        sd,
+        set: None,
+    };
+    let comparison = run(&first, &second, &probes());
+    let midtone = comparison
+        .tone
+        .points
+        .iter()
+        .find(|point| point.s == 0.0)
+        .expect("midtone");
+    assert!(midtone.delta.abs() > 0.1);
+    assert_eq!(midtone.distinguishable_delta(), 0.0);
+    assert!(comparison.summary.contains("within combined uncertainty"));
+    let mut second = second;
+    second.set = Some(looklab_model::file::ExposureOriginSetId::from_digest(
+        [2; 32],
+    ));
+    let independent = run(&first, &second, &probes());
+    assert_eq!(independent.tone, comparison.tone);
+    second.set = first.set;
+    let shared = run(&first, &second, &probes());
+    let shared_midtone = shared
+        .tone
+        .points
+        .iter()
+        .find(|point| point.s == 0.0)
+        .expect("midtone");
+    assert_eq!(shared_midtone.distinguishable_delta(), midtone.delta);
+    assert_eq!(shared_midtone.sigma, [None, None]);
+    assert!(shared.delta_e.worst.iter().all(|probe| probe.sigma == 0.0));
+    let diagnostics = look_diagnostics(&first, &probes());
+    assert!(
+        diagnostics
+            .tone
+            .points
+            .iter()
+            .all(|point| point.sigma.is_none())
+    );
+    assert_eq!(diagnostics.exposure_origin_sd, Some(sd));
+    assert!(
+        look_page(&ReportSource::default(), &diagnostics).contains("Exposure reference ± 0.15 EV")
+    );
+}
+
+#[test]
+fn tone_difference_uncertainty_combines_conditional_and_independent_origin_variances() {
+    use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId};
+
+    struct LinearLook {
+        slope: f64,
+        offset: f64,
+        conditional_sd: f64,
+        origin_sd: ExposureOriginSd,
+        set: Option<ExposureOriginSetId>,
+    }
+
+    impl LookFunction for LinearLook {
+        fn predict(&self, xyz: Xyz) -> Ucs {
+            Ucs::new(
+                self.offset + self.slope * libm::log2(xyz.y / 0.18),
+                0.0,
+                0.0,
+            )
+        }
+
+        fn layer_covariance(&self, _: &LookInput) -> Option<LayerCovariance> {
+            Some(LayerCovariance {
+                j: self.conditional_sd * self.conditional_sd,
+                ..LayerCovariance::default()
+            })
+        }
+
+        fn exposure_origin_sd(&self) -> Option<ExposureOriginSd> {
+            Some(self.origin_sd)
+        }
+
+        fn exposure_origin_set(&self) -> Option<ExposureOriginSetId> {
+            self.set
+        }
+    }
+
+    let id = ExposureOriginSetId::from_digest([1; 32]);
+    let other = ExposureOriginSetId::from_digest([2; 32]);
+    let mut a = LinearLook {
+        slope: 2.0,
+        offset: 50.0,
+        conditional_sd: 3.0,
+        origin_sd: ExposureOriginSd::checked(2.0).expect("sd"),
+        set: Some(id),
+    };
+    let mut b = LinearLook {
+        slope: 3.0,
+        offset: 56.0,
+        conditional_sd: 4.0,
+        origin_sd: ExposureOriginSd::checked(1.0).expect("sd"),
+        set: Some(id),
+    };
+    let probes = probes();
+    for (a_id, b_id, expected, distinguishable) in [
+        (Some(id), Some(id), [3.0, 4.0], true),
+        (Some(id), Some(other), [5.0, 5.0], false),
+        (Some(id), None, [5.0, 5.0], false),
+        (None, Some(id), [5.0, 5.0], false),
+        (None, None, [5.0, 5.0], false),
+    ] {
+        a.set = a_id;
+        b.set = b_id;
+        let comparison = run(&a, &b, &probes);
+        let midtone = comparison
+            .tone
+            .points
+            .iter()
+            .find(|point| point.s == 0.0)
+            .expect("midtone");
+        for (actual, expected) in midtone.sigma.into_iter().zip(expected) {
+            assert!((actual.expect("sigma") - expected).abs() < 1e-8);
+        }
+        assert_eq!(comparison.shared_exposure_origin, distinguishable);
+        let expected_delta = if distinguishable { 6.0 } else { 0.0 };
+        assert!((midtone.distinguishable_delta() - expected_delta).abs() < 1e-8);
+    }
+}
+
 fn top_layer(comparison: &Comparison) -> LayerId {
     comparison.attribution[0].layer
 }
@@ -275,7 +429,8 @@ fn tint_shift_is_named_and_ranked_first() {
 
     assert_eq!(top_layer(&comparison), LayerId::Tint);
     assert!(comparison.summary.contains("warmer neutrals"));
-    assert!(comparison.summary.contains("b′ +1.2"));
+    let shift = number_between(&comparison.summary, "b′ ", ")");
+    assert!(shift > 0.5, "{}", comparison.summary);
 }
 
 #[test]
@@ -286,7 +441,8 @@ fn tint_shift_in_the_opposite_direction_is_signed() {
 
     assert_eq!(top_layer(&comparison), LayerId::Tint);
     assert!(comparison.summary.contains("cooler neutrals"));
-    assert!(comparison.summary.contains("b′ -1.2"));
+    let shift = number_between(&comparison.summary, "b′ ", ")");
+    assert!(shift < -0.5, "{}", comparison.summary);
 }
 
 #[test]
@@ -411,8 +567,80 @@ fn look_page_renders_well_formed_html_with_inline_svgs() {
     let svg = grl_svg(grl);
     Document::parse(&svg).expect("well-formed GRL SVG");
     assert!(svg.contains("fill-opacity=\"0.16\""));
-    Document::parse(&looklab_report::tone_curve_svg(&diagnostics.tone)).expect("tone SVG");
+    Document::parse(&tone_curve_svg(&diagnostics.tone)).expect("tone SVG");
     Document::parse(&looklab_report::tint_curve_svg(&diagnostics.tint)).expect("tint SVG");
+}
+
+/// Layer values from `layers`, predictions from `response`.
+struct SplitLayers {
+    layers: Look,
+    response: Look,
+}
+
+impl LookFunction for SplitLayers {
+    fn predict(&self, xyz: Xyz) -> Ucs {
+        self.response.eval(xyz)
+    }
+
+    fn layer_values(&self, input: &LookInput) -> Option<looklab_model::LayerValues> {
+        Some(Look::layer_values(&self.layers, input))
+    }
+
+    fn look(&self) -> Option<&Look> {
+        Some(&self.response)
+    }
+}
+
+#[test]
+fn the_neutral_curves_follow_the_complete_response_not_the_layer_values() {
+    let response = base_look();
+    let a = SplitLayers {
+        layers: with_tint(with_tone_lift(base_look(), 2.5), 1.2),
+        response: response.clone(),
+    };
+    let set = probes();
+    let first = look_diagnostics(&a, &set);
+    let second = look_diagnostics(&response, &set);
+    assert_eq!(tone_curve_svg(&first.tone), tone_curve_svg(&second.tone));
+    assert_eq!(
+        looklab_report::tint_curve_svg(&first.tint),
+        looklab_report::tint_curve_svg(&second.tint)
+    );
+
+    let comparison = run(&a, &response, &set);
+    assert!(
+        comparison
+            .tone
+            .points
+            .iter()
+            .all(|point| point.delta == 0.0)
+    );
+    assert!(
+        comparison
+            .tint
+            .points
+            .iter()
+            .all(|point| point.delta_a == 0.0 && point.delta_b == 0.0)
+    );
+}
+
+#[test]
+fn look_and_comparison_pages_label_prior_driven_splits() {
+    let look = with_tone_lift(base_look(), 1.0);
+    let set = probes();
+    let page = look_page(&ReportSource::default(), &look_diagnostics(&look, &set));
+    let comparison = run(&base_look(), &look, &set);
+    let compared = looklab_report::comparison_page(
+        &comparison,
+        &ReportSource::default(),
+        &ReportSource::default(),
+    );
+    let split = PriorDrivenSplit::WbTint;
+    assert!(page.contains(split.note()), "look page lacks {split:?}");
+    assert!(
+        compared.contains(split.note()),
+        "comparison lacks {split:?}"
+    );
 }
 
 #[test]
@@ -528,15 +756,15 @@ fn no_supported_probes_is_not_an_equivalence_claim() {
 }
 
 #[test]
-fn missing_layer_uncertainty_is_stated_in_every_plot() {
+fn missing_uncertainty_is_stated_in_every_plot() {
     let a = base_look();
     let b = with_tint(base_look(), 1.2);
     let comparison = run(&a, &b, &probes());
 
     let grl = grl_svg(comparison.grl.as_ref().expect("layer curves"));
     assert!(grl.contains("layer uncertainty unavailable"));
-    assert!(tone_comparison_svg(&comparison.tone).contains("layer uncertainty unavailable"));
-    assert!(tint_comparison_svg(&comparison.tint).contains("layer uncertainty unavailable"));
+    assert!(tone_comparison_svg(&comparison.tone).contains("uncertainty unavailable"));
+    assert!(tint_comparison_svg(&comparison.tint).contains("uncertainty unavailable"));
 }
 
 fn has_hatched_data_cell(svg: &str) -> bool {

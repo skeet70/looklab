@@ -322,8 +322,8 @@ fn check_path(
                     *minimum,
                 ));
             }
-            for other in 0..3 {
-                if !responses.second[channel][axis][other].is_finite() {
+            for value in &responses.second[channel][axis] {
+                if !value.is_finite() {
                     return Err(violation(
                         DomainViolationKind::NonFinite,
                         Some(path),

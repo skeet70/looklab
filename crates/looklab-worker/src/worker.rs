@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use sqlx::SqlitePool;
+use tracing::Instrument as _;
 
 use crate::clock::now_unix;
 use crate::config::WorkerConfig;
@@ -22,12 +23,20 @@ pub struct Worker {
 
 impl Worker {
     pub async fn open(config: WorkerConfig) -> Result<Self> {
+        if config.native_endpoint.is_some() && config.lane != jobs::Lane::Fit {
+            return Err(WorkerError::Data(
+                "native endpoint certification requires the fit lane".to_owned(),
+            ));
+        }
         std::fs::create_dir_all(&config.blobs)?;
         let pool = looklab_server::open_database(&config.db).await?;
         crate::source_identity::activate(&pool).await?;
         if config.lane.includes(&JobKind::ModelAssessment) {
             crate::model_assessment::enqueue_engine_verification(&pool, &config, now_unix())
                 .await?;
+        }
+        if config.native_endpoint.is_none() && config.lane.includes(&JobKind::ConsistencyScore) {
+            consistency::enqueue_unscored_selections(&pool, &config, now_unix()).await?;
         }
         Ok(Self { pool, config })
     }
@@ -56,15 +65,20 @@ impl Worker {
     /// A failed job is marked before the error returns.
     pub async fn run_once(&self) -> Result<Option<JobId>> {
         let now = now_unix();
-        if self.config.lane.includes(&JobKind::NightlyRefit) {
+        if self.config.native_endpoint.is_none()
+            && self.config.lane.includes(&JobKind::NightlyRefit)
+        {
             let _ = crate::model_fit::enqueue_pending(&self.pool, &self.config, now).await?;
         }
         if self.config.lane.includes(&JobKind::PublishSite) {
             let _ = jobs::enqueue_pending_publication(&self.pool, now).await?;
         }
-        let Some(job) =
+        let claimed = if self.config.native_endpoint.is_some() {
+            jobs::claim_refit(&self.pool, self.config.lease_seconds, now).await?
+        } else {
             jobs::claim(&self.pool, self.config.lease_seconds, now, self.config.lane).await?
-        else {
+        };
+        let Some(job) = claimed else {
             return Ok(None);
         };
         // Read before the snapshot: a request committed during publication then
@@ -74,9 +88,26 @@ impl Worker {
         } else {
             None
         };
+        tracing::info!(
+            job = %job.id,
+            kind = job.kind.as_str(),
+            attempts = job.attempts,
+            "job claimed"
+        );
+        let started = std::time::Instant::now();
         let renewal = self.spawn_renewal(&job);
-        let executed = self.execute(&job).await;
+        let executed = self
+            .execute(&job)
+            .instrument(tracing::info_span!("job", job = %job.id, kind = job.kind.as_str()))
+            .await;
         renewal.abort();
+        tracing::info!(
+            job = %job.id,
+            kind = job.kind.as_str(),
+            ok = executed.is_ok(),
+            elapsed_seconds = started.elapsed().as_secs_f64(),
+            "job finished"
+        );
         match executed {
             Ok(()) => {
                 if let Some(observed) = observed {
@@ -171,6 +202,11 @@ impl Worker {
 
     pub async fn run_until(&self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let mut shutdown = std::pin::pin!(shutdown);
+        if self.config.native_endpoint.is_some() {
+            return Err(WorkerError::Data(
+                "native endpoint certification requires one-shot execution".to_owned(),
+            ));
+        }
         loop {
             tokio::select! {
                 biased;
@@ -264,13 +300,14 @@ impl Worker {
         use looklab_server::model_store;
 
         let contribution = db::contribution(&self.pool, contribution_id).await?;
-        if contribution.intent == db::ContributionIntent::Card {
-            return cards::validate(&self.pool, &self.config, contribution_id).await;
-        }
         if contribution.status == db::ContributionStatus::Withdrawn
+            || contribution.deferred_until.is_some()
             || contribution.render_class == looklab_upload::RenderClass::Monochrome
         {
             return Ok(());
+        }
+        if contribution.intent == db::ContributionIntent::Card {
+            return cards::validate(&self.pool, &self.config, contribution_id).await;
         }
         if crate::body::TransformDir::new(&self.config.transforms)
             .load_optional(&contribution.body)?
@@ -322,6 +359,13 @@ impl Worker {
     }
 
     async fn execute(&self, job: &ClaimedJob) -> Result<()> {
+        if self.config.native_endpoint.is_some()
+            && !matches!(job.kind, JobKind::NightlyRefit | JobKind::RevertRefit)
+        {
+            return Err(WorkerError::Data(
+                "native endpoint certification requires a refit job".to_owned(),
+            ));
+        }
         match job.payload()? {
             JobPayload::ModelAssessment { request } => {
                 crate::model_assessment::run(&self.pool, &self.config, &request, &job.ownership())
@@ -333,12 +377,38 @@ impl Worker {
             }
             JobPayload::HonestDuplicateMerge => duplicates::run(&self.pool).await,
             JobPayload::NightlyRefit { bodies } => {
-                gc::run(&self.pool, &self.config, None).await?;
+                if self.config.native_endpoint.is_none() {
+                    gc::run(&self.pool, &self.config, None).await?;
+                }
                 self.refit_bodies(&bodies, &job.ownership()).await
             }
             JobPayload::RevertRefit => {
                 let outcomes =
                     refit::run_forced(&self.pool, &self.config, &job.ownership()).await?;
+                self.finish_refit(&outcomes).await
+            }
+            JobPayload::CalibrationRelease(request) => {
+                crate::model_fit::calibrate(&self.pool, &self.config, &job.ownership(), &request)
+                    .await
+            }
+            JobPayload::FamilyUpdate(request) => {
+                let outcomes = crate::model_fit::fit_family_job(
+                    &self.pool,
+                    &self.config,
+                    &job.ownership(),
+                    &request,
+                )
+                .await?;
+                self.finish_refit(&outcomes).await
+            }
+            JobPayload::RealizationFit(request) => {
+                let outcomes = crate::model_fit::fit_realization_job(
+                    &self.pool,
+                    &self.config,
+                    &job.ownership(),
+                    &request,
+                )
+                .await?;
                 self.finish_refit(&outcomes).await
             }
             JobPayload::BlobGc { contribution_id } => {
@@ -406,5 +476,25 @@ mod tests {
         let mut blocks: Vec<Vec<u8>> = (0..32).map(|_| vec![7_u8; 1 << 20]).collect();
         blocks.clear();
         super::trim_freed_heap();
+    }
+}
+
+#[cfg(test)]
+mod endpoint_execution_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn endpoint_on_non_fit_lane_is_rejected_before_creating_runtime_roots() {
+        let root = tempfile::TempDir::new().expect("runtime root");
+        let db = root.path().join("private.sqlite3");
+        let blobs = root.path().join("blobs");
+        let mut config = WorkerConfig::new(&db, &blobs);
+        config.native_endpoint = Some(root.path().join("endpoint.json"));
+        assert!(matches!(
+            Worker::open(config).await,
+            Err(WorkerError::Data(_))
+        ));
+        assert!(!db.exists());
+        assert!(!blobs.exists());
     }
 }

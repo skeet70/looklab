@@ -1,0 +1,5 @@
+# Worker fit-input revision. Part of the `fitter` numerical source identity.
+# Increment when a worker change alters the inputs, options, pins, gauges or
+# warm starts handed to the fitter, or how its results are persisted. A change
+# invalidates every published realization projection and forces a refit.
+4

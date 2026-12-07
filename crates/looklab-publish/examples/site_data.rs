@@ -510,6 +510,7 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
 fn community_provenance_summary() -> ProvenanceSummary {
     ProvenanceSummary {
         bodies: Vec::new(),
+        cross_body_agreement_unassessed: None,
         root_admissions: Vec::new(),
         anchor_version: String::new(),
         community_snapshot_version: 0,
@@ -1009,7 +1010,8 @@ fn covered_dataset(
             outputs,
             vec![1.0; n],
             vec![SampleFlags::NONE; n],
-        )?;
+        )?
+        .into();
         data.points[image_index] = points;
     }
     Ok(data)
@@ -1096,6 +1098,7 @@ fn provenance_summary(data: &SyntheticDataset) -> ProvenanceSummary {
             images: data.images.len() as u32,
             credentials: 1,
         }],
+        cross_body_agreement_unassessed: None,
         root_admissions: Vec::new(),
         anchor_version: "1.0.0".to_owned(),
         community_snapshot_version: 1,

@@ -4,14 +4,16 @@ use looklab_color::Xyz;
 use looklab_color::ucs::{Ucs, delta_e_ucs};
 use looklab_match::synth;
 use looklab_match::{
-    AssessmentStatus, Calibration, ControlCovariance, Emphasis, LinearCache, MatchOptions,
-    OPTIMIZER_VERSION, OutputContext, OutputPin, PERMALINK_FORMAT, Permalink, PermalinkSources,
-    PreparedTarget, QualificationRef, REACHABILITY_TOLERANCE_DE, ReachabilityStatus, ReportPin,
-    ReportSubject, ScoringMetric, SelectionContext, SelectionMode, TargetAppearance,
-    TargetFunction, TargetSpec, optimize, predicted_trace, settings_card,
+    AssessmentStatus, Calibration, ControlCovariance, ControlCoverage, Emphasis, LinearCache,
+    MatchOptions, OPTIMIZER_VERSION, OutputContext, OutputPin, PERMALINK_FORMAT, Permalink,
+    PermalinkSources, PreparedTarget, QualificationRef, REACHABILITY_TOLERANCE_DE,
+    ReachabilityStatus, ReportPin, ReportSubject, ScoringMetric, SelectionContext, SelectionMode,
+    Suggestion, TargetAppearance, TargetFunction, TargetSpec, optimize, predicted_trace,
+    settings_card,
 };
 use looklab_model::ProbeSetVersion;
 use looklab_model::file::{ProbeCovariance, ProbeScalars, UncertaintyData};
+use looklab_model::realization::{ControlValueEvidence, EvidenceKind, decode_crm, encode_crm};
 use looklab_schema::{
     ControlKey, LookId, OutputEncoding, PublishedTargetId, RealizationRevisionId, Sha256Hex,
     SimKey, TargetVersion,
@@ -47,6 +49,7 @@ fn permalink_round_trips_through_its_canonical_form() {
         },
         calibration: Calibration::default(),
         selection: None,
+        recipe: None,
     };
     let text = permalink.canonical();
     assert!(text.starts_with("looklab-match/1|"));
@@ -85,6 +88,7 @@ fn calibrated_permalink_round_trips_and_rejects_bad_overlays() {
         sources: PermalinkSources::default(),
         calibration: calibration.clone(),
         selection: None,
+        recipe: None,
     };
     let text = permalink.canonical();
     assert!(text.starts_with("looklab-match/2|"));
@@ -177,6 +181,121 @@ fn settings_card_lists_every_control_and_a_summary() {
 }
 
 #[test]
+fn a_card_labels_control_values_without_coverage_as_prior_driven() {
+    let plan = synth::plan();
+    let probes = synth::probes();
+    let mut body = synth::body(4).expect("synthetic body");
+    let target_function = body.target();
+    let target = PreparedTarget::new(TargetSpec {
+        probes: &probes,
+        function: &target_function,
+        uncertainty: None,
+        emphasis: Emphasis::Balanced,
+        tau: 1.0,
+        support_sigma: 1.5,
+        density_floor: None,
+        appearance: body.appearance(),
+    })
+    .expect("target");
+    let index = plan
+        .domains
+        .iter()
+        .position(|domain| {
+            domain.values.len() >= 3
+                && body
+                    .model
+                    .crm
+                    .controls
+                    .iter()
+                    .any(|control| control.key == domain.key)
+        })
+        .expect("a fitted control with two non-default values");
+    let domain = &plan.domains[index];
+    let mut others = (0..domain.values.len()).filter(|value| *value != domain.default);
+    let observed = domain.values[others.next().expect("first value")].clone();
+    let unobserved = domain.values[others.next().expect("second value")].clone();
+    body.model.crm.support = looklab_model::realization::Support {
+        controls: vec![looklab_model::realization::ControlSupport {
+            key: domain.key.clone(),
+            default: domain.values[domain.default].clone(),
+            observed: vec![domain.values[domain.default].clone(), observed.clone()],
+            evidence: Vec::new(),
+        }],
+    };
+    let card_at = |model: &looklab_match::MatchModel,
+                   value: looklab_model::realization::ControlValue| {
+        let suggestion = Suggestion {
+            sim: model.sim().clone(),
+            settings: looklab_model::realization::Settings::new().with(domain.key.clone(), value),
+            objective: 0.0,
+            median_delta_e: 0.0,
+            p95_delta_e: 0.0,
+            max_delta_e: 0.0,
+            sigma_band: None,
+            metric: target.metric(),
+            output: None,
+        };
+        settings_card(&target, &plan, model, &suggestion).expect("card")
+    };
+    let entry_of = |card: &looklab_match::SettingsCard| {
+        card.entries
+            .iter()
+            .find(|entry| entry.key == domain.key)
+            .expect("entry")
+            .clone()
+    };
+
+    let uncovered = card_at(&body.model, unobserved);
+    assert_eq!(entry_of(&uncovered).coverage, ControlCoverage::PriorDriven);
+    let text = uncovered.render_text();
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{}:", domain.key)))
+        .expect("entry line");
+    assert!(line.contains("prior-driven (no coverage)"), "{text}");
+
+    for kind in [
+        None,
+        Some(EvidenceKind::Pinned),
+        Some(EvidenceKind::RecipeOnly),
+    ] {
+        body.model.crm.support.controls[0].evidence = kind
+            .map(|kind| ControlValueEvidence {
+                value: observed.clone(),
+                kind,
+            })
+            .into_iter()
+            .collect();
+        let bytes = encode_crm(&body.model.crm).expect("encode CRM");
+        let bytes = if kind.is_none() {
+            let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).expect("CRM JSON");
+            legacy["model"]["support"]["controls"][0]
+                .as_object_mut()
+                .expect("control support object")
+                .remove("evidence");
+            serde_json::to_vec(&legacy).expect("legacy CRM JSON")
+        } else {
+            bytes
+        };
+        body.model.crm = decode_crm(&bytes).expect("published CRM decodes");
+        let covered = card_at(&body.model, observed.clone());
+        let expected = if kind == Some(EvidenceKind::RecipeOnly) {
+            ControlCoverage::RecipeOnly
+        } else {
+            ControlCoverage::Observed
+        };
+        assert_eq!(entry_of(&covered).coverage, expected);
+        let text = covered.render_text();
+        assert!(!text.contains("prior-driven"));
+        assert_eq!(
+            text.contains("brightness at this setting is estimated, not measured"),
+            kind == Some(EvidenceKind::RecipeOnly),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn covariance_round_trips_and_predicts_a_band() {
     let probes = synth::probes();
     let body = synth::body(6).expect("synthetic body");
@@ -195,6 +314,7 @@ fn covariance_round_trips_and_predicts_a_band() {
     assert_eq!(decoded, covariance);
 
     let model = looklab_match::MatchModel::new(
+        &synth::schema(),
         body.model.base_look.clone(),
         body.model.crm.clone(),
         body.model.transform,
@@ -258,12 +378,11 @@ fn residual_summary_includes_input_effects() {
     let sim = looklab_schema::SimKey::new(synth::SYNTH_SIM).expect("sim");
     let mut crm = looklab_model::realization::ControlResponseModel::zeroed(&schema, 1, &sim, 1)
         .expect("zeroed model");
-    for step in &mut crm.exposure.steps {
-        if step.key.as_str() == "exposure_compensation" {
-            step.ev_per_step = 1.0;
-        }
-    }
+    crm.controls.clear();
+    crm.wb.controls.clear();
+    crm.exposure.steps.clear();
     let model = looklab_match::MatchModel::new(
+        &schema,
         body.model.base_look.clone(),
         crm,
         body.model.transform,
@@ -295,6 +414,21 @@ fn residual_summary_includes_input_effects() {
         plan.key(ec).clone(),
         looklab_model::realization::ControlValue::Step(6),
     );
+    assert_eq!(
+        model
+            .realize(&settings)
+            .expect("scene prediction")
+            .exposure_ev,
+        2.0
+    );
+    assert_eq!(
+        model
+            .realize_captured(&settings)
+            .expect("capture prediction")
+            .exposure_ev,
+        0.0
+    );
+    assert!(!looklab_match::SearchSpace::new(&plan, &model).is_fixed(ec));
     let output = target
         .optional_output_context(&model, &settings)
         .expect("context");
@@ -331,9 +465,11 @@ fn confidence_rejects_support_that_only_covers_defaults() {
             key: domain.key.clone(),
             default: domain.default_value().clone(),
             observed: vec![domain.default_value().clone()],
+            evidence: Vec::new(),
         })
         .collect();
     let model = looklab_match::MatchModel::new(
+        &synth::schema(),
         body.model.base_look.clone(),
         crm,
         body.model.transform,
@@ -410,6 +546,7 @@ fn scoped_permalink(selection: Option<SelectionContext>) -> Permalink {
         sources: PermalinkSources::default(),
         calibration: Calibration::default(),
         selection,
+        recipe: None,
     }
 }
 
@@ -704,6 +841,48 @@ fn rendered_permalink_requires_metric_output_and_optimizer() {
     assert!(Permalink::parse(&legacy_with_metric).is_err());
 }
 
+#[test]
+fn a_pinned_recipe_round_trips_its_recorded_settings() {
+    let mut permalink = rendered_permalink();
+    let recipe = looklab_model::realization::Settings::new()
+        .with(
+            looklab_schema::ControlKey::new("highlight_tone").expect("key"),
+            looklab_model::realization::ControlValue::Step(-3),
+        )
+        .with(
+            looklab_schema::ControlKey::new("color_chrome_effect").expect("key"),
+            looklab_model::realization::ControlValue::Enum(
+                looklab_schema::EnumValue::new("weak").expect("value"),
+            ),
+        );
+    permalink.recipe = Some(recipe.clone());
+    let text = permalink.canonical();
+    let parsed = Permalink::parse(&text).expect("parse");
+    assert_eq!(parsed.recipe, Some(recipe));
+    assert_eq!(parsed.canonical(), text);
+
+    let superseded = text
+        .split('|')
+        .map(|field| match field.strip_prefix("optimizer=") {
+            Some(value) => format!("optimizer={}2", &value[..value.len() - 1]),
+            None => field.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    assert_ne!(superseded, text);
+    assert!(Permalink::parse(&superseded).is_err());
+}
+
+#[test]
+fn a_query_link_from_the_superseded_search_still_decodes() {
+    let mut permalink = rendered_permalink();
+    permalink.optimizer = looklab_match::SUPERSEDED_OPTIMIZER_VERSION.to_string();
+    let text = permalink.canonical();
+    let parsed = Permalink::parse(&text).expect("a looklab-match/2 link decodes");
+    assert_eq!(parsed, permalink);
+    assert!(parsed.recipe.is_none());
+}
+
 fn rendered_permalink() -> Permalink {
     let mut permalink = scoped_permalink(None);
     permalink.optimizer = OPTIMIZER_VERSION.to_string();
@@ -749,6 +928,81 @@ fn card_for(
         output,
     };
     settings_card(target, plan, model, &suggestion).expect("card")
+}
+
+#[test]
+fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_band() {
+    use looklab_model::file::ExposureOriginSd;
+    let plan = synth::plan();
+    let probes = synth::probes();
+    let body = synth::body(6).expect("synthetic body");
+    let target_function = body.target();
+    let mut covariance = vec![0.0; probes.probes.len() * 9];
+    for values in covariance.as_chunks_mut::<9>().0 {
+        values[0] = 0.25;
+    }
+    let uncertainty = UncertaintyData {
+        probe_cov_post: Some(
+            ProbeCovariance::new(probes.probes.len(), covariance).expect("target covariance"),
+        ),
+        ..UncertaintyData::default()
+    };
+    let prepare = || {
+        PreparedTarget::new(TargetSpec {
+            probes: &probes,
+            function: &target_function,
+            uncertainty: Some(&uncertainty),
+            emphasis: Emphasis::Balanced,
+            tau: 1.0,
+            support_sigma: 1.5,
+            density_floor: None,
+            appearance: body.appearance(),
+        })
+        .expect("target")
+    };
+    let sd = ExposureOriginSd::checked(0.1);
+    let low = prepare().with_exposure_origin_sd(sd);
+    let high = prepare().with_exposure_origin_sd(ExposureOriginSd::checked(0.4));
+    let ids = body.model.crm.parameter_ids();
+    let mut covariance = vec![0.0; ids.len() * ids.len()];
+    for index in 0..ids.len() {
+        covariance[index * ids.len() + index] = 0.01;
+    }
+    let camera = looklab_match::MatchModel::new(
+        &synth::schema(),
+        body.model.base_look.clone(),
+        body.model.crm.clone(),
+        body.model.transform,
+        Some(ControlCovariance {
+            parameter_ids: ids,
+            covariance,
+        }),
+        1,
+        1,
+        body.model.output_encoding,
+    )
+    .expect("camera")
+    .with_exposure_origin_sd(sd);
+    let low_card = card_for(&low, &plan, &camera, &body.settings);
+    let high_card = card_for(&high, &plan, &camera, &body.settings);
+    assert_eq!(low.weight, high.weight);
+    assert!(low_card.sigma_band.is_some_and(|band| band > 0.0));
+    assert_eq!(low_card.sigma_band, high_card.sigma_band);
+    let low_sd = low_card
+        .exposure_compensation_uncertainty
+        .expect("EC uncertainty")
+        .sd_ev();
+    let high_sd = high_card
+        .exposure_compensation_uncertainty
+        .expect("EC uncertainty")
+        .sd_ev();
+    assert!(low_sd > libm::hypot(0.1, 0.1));
+    assert!(((high_sd * high_sd - low_sd * low_sd) - 0.15).abs() < 1e-12);
+    assert!(
+        high_card
+            .render_text()
+            .contains("Exposure compensation uncertainty: ± ")
+    );
 }
 
 #[test]

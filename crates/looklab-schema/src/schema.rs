@@ -34,6 +34,10 @@ impl ControlSchema {
         &self.source
     }
 
+    pub fn needs_mapping(&self) -> bool {
+        self.epochs.iter().all(|epoch| epoch.native_sims.is_empty())
+    }
+
     /// An unknown firmware version takes the nearest lower epoch's range.
     pub fn epoch_for(&self, firmware: &str) -> Option<&Epoch> {
         let version: FirmwareVersion = firmware.parse().ok()?;
@@ -88,6 +92,25 @@ impl Epoch {
         self.native_sims
             .iter()
             .find(|sim| sim.key.as_str() == key.as_str())
+    }
+
+    /// The mode the default of the first exposure-affecting enum control names, else the
+    /// first declared mode; the same rule an image's settings select by.
+    pub fn default_exposure_mode(&self) -> Option<&ExposureModeKey> {
+        self.controls
+            .iter()
+            .filter(|control| {
+                control.kind == ControlType::Enum && control.affects.contains(&Affects::Exposure)
+            })
+            .find_map(|control| match &control.default {
+                ControlDefault::Enum(value) => self
+                    .exposure_modes
+                    .iter()
+                    .find(|mode| mode.key.as_str() == value.as_str())
+                    .map(|mode| &mode.key),
+                _ => None,
+            })
+            .or_else(|| self.exposure_modes.first().map(|mode| &mode.key))
     }
 
     pub fn monochrome_capability(&self) -> Option<&MonochromeCapability> {
@@ -391,6 +414,44 @@ pub fn apply_sim_mapping(
             ErrorKind::InvalidValue { expected },
         )]
     };
+    if schema.epochs.is_empty() {
+        #[derive(serde::Serialize)]
+        struct FirstMapping<'a> {
+            body: &'a BodyId,
+            epochs: [FirstEpoch<'a>; 1],
+        }
+        #[derive(serde::Serialize)]
+        struct FirstEpoch<'a> {
+            id: u32,
+            firmware: FirstFirmware<'a>,
+            native_sims: [&'a NativeSim; 1],
+            exposure_modes: [(); 0],
+            controls: [(); 0],
+            solve_plan: [(); 0],
+        }
+        #[derive(serde::Serialize)]
+        struct FirstFirmware<'a> {
+            from: &'a FirmwareVersion,
+            to: &'a FirmwareVersion,
+        }
+        let updated = serde_norway::to_string(&FirstMapping {
+            body: &schema.body,
+            epochs: [FirstEpoch {
+                id: epoch,
+                firmware: FirstFirmware {
+                    from: firmware_from,
+                    to: firmware_to.unwrap_or(firmware_from),
+                },
+                native_sims: [sim],
+                exposure_modes: [],
+                controls: [],
+                solve_plan: [],
+            }],
+        })
+        .map_err(ValidationError::syntax)?;
+        validate_control_schema(&updated)?;
+        return Ok(updated);
+    }
     let index = schema
         .epochs
         .iter()
@@ -418,6 +479,41 @@ pub fn apply_sim_mapping(
     }) {
         Some(slot) => *slot = entry,
         None => sims.push(entry),
+    }
+    let updated = serde_norway::to_string(&document).map_err(ValidationError::syntax)?;
+    validate_control_schema(&updated)?;
+    Ok(updated)
+}
+
+/// # Errors
+/// The current schema or the schema without the mapping does not validate.
+pub fn remove_sim_mapping(
+    schema: &ControlSchema,
+    epoch: u32,
+    key: &SimKey,
+    synthetic_epoch: bool,
+) -> Result<String, Vec<ValidationError>> {
+    let mut document: serde_norway::Value =
+        serde_norway::from_str(schema.source()).map_err(ValidationError::syntax)?;
+    if let Some(index) = schema
+        .epochs
+        .iter()
+        .position(|candidate| candidate.id == epoch)
+        && let Some(epochs) = document
+            .get_mut("epochs")
+            .and_then(serde_norway::Value::as_sequence_mut)
+    {
+        let epoch = &schema.epochs[index];
+        if synthetic_epoch && epoch.native_sims.len() == 1 && epoch.native_sims[0].key == *key {
+            epochs.remove(index);
+        } else if let Some(sims) = epochs[index]
+            .get_mut("native_sims")
+            .and_then(serde_norway::Value::as_sequence_mut)
+        {
+            sims.retain(|sim| {
+                sim.get("key").and_then(serde_norway::Value::as_str) != Some(key.as_str())
+            });
+        }
     }
     let updated = serde_norway::to_string(&document).map_err(ValidationError::syntax)?;
     validate_control_schema(&updated)?;
@@ -695,6 +791,14 @@ fn validate_schema(raw: &RawSchema, errors: &mut Vec<ValidationError>) {
 fn validate_epoch(epoch: &RawEpoch, path: &str, errors: &mut Vec<ValidationError>) {
     let mut sim_keys = HashSet::new();
     for (index, sim) in epoch.native_sims.iter().enumerate() {
+        if sim.key.as_str() == crate::UNRESOLVED_SIM_WIRE {
+            errors.push(ValidationError::new(
+                format!("{path}.native_sims[{index}].key"),
+                ErrorKind::InvalidValue {
+                    expected: "a simulation key other than the reserved unresolved upload value",
+                },
+            ));
+        }
         if !sim_keys.insert(sim.key.as_str()) {
             errors.push(ValidationError::new(
                 format!("{path}.native_sims[{index}].key"),

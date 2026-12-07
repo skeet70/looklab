@@ -5,7 +5,10 @@ use looklab_model::file::{
     BaseField, BaseReference, BaseStatus, BodyProvenance, CameraRendering, DeclaredEncoding,
     LookVersion, OutputEncoding, Provenance, RootProvenance,
 };
-use looklab_model::{Look, LookDocument, LookIdentity, LookKind, WbPolicy};
+use looklab_model::{
+    Look, LookDocument, LookIdentity, LookKind, ProbeCovariance, ProbeScalars, UncertaintyData,
+    WbPolicy,
+};
 use looklab_publish::{
     ArtifactEntry, ArtifactHash, ArtifactName, LUT_BYTES, PREVIEW_LUT_ARTIFACT, PreviewBaseline,
     SOURCE_CUBE_ARTIFACT, SOURCE_LUT_ARTIFACT, SourceLutFormat, SourceLutPreview,
@@ -200,6 +203,10 @@ async fn a_normal_budget_import_publishes_one_version() {
     .await
     .expect("current eligibility");
     assert_eq!(current, 1);
+    assert_eq!(
+        release_record(&fixture.worker, LOOK, 1).await.target,
+        looklab_worker::ReleaseTarget::LutComposition
+    );
 }
 
 fn hex_digest(text: &str) -> [u8; 32] {
@@ -208,6 +215,24 @@ fn hex_digest(text: &str) -> [u8; 32] {
         *slot = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).expect("hex");
     }
     bytes
+}
+
+#[cfg(feature = "integration")]
+async fn release_record(
+    worker: &Worker,
+    look: &str,
+    version: u32,
+) -> looklab_worker::ReleaseRecord {
+    let artifacts = looklab_worker::db::manifest_artifacts(worker.pool(), look, version)
+        .await
+        .expect("manifest")
+        .expect("version");
+    let release = artifacts
+        .iter()
+        .find(|artifact| artifact.name == looklab_publish::RELEASE_ARTIFACT)
+        .expect("release artifact");
+    let bytes = std::fs::read(worker.config().blobs.join(&release.sha256)).expect("release bytes");
+    serde_json::from_slice(&bytes).expect("release record")
 }
 
 fn look_slug(text: &str) -> LookSlug {
@@ -236,14 +261,11 @@ async fn publish_source_preview_base(worker: &Worker, slug: &str, version: u32) 
             missing: BaseField::FilmSimulation,
         },
     };
-    let record = looklab_export::lut_data_from_cube(&cube)
-        .expect("lut")
-        .record();
+    let lut = looklab_export::lut_data_from_cube(&cube).expect("lut");
     let preview = bake_lut_preview(
-        &cube.lut,
+        &lut,
         &encoding,
         OutputEncoding::Srgb,
-        &record,
         &BaseReference::neutral_baseline(),
         None,
     )
@@ -338,7 +360,7 @@ async fn publish_layered_base(
             input_transform_version: 1,
             realization_params_version: 0,
             control_response_version: 1,
-            clip_k: document.look.clip.k,
+            clip_k: document.layers.as_ref().expect("layers").clip.k,
             images: 1,
             credentials: 1,
         }],
@@ -353,6 +375,20 @@ async fn publish_layered_base(
         created: "2026-01-01T00:00:00Z".to_owned(),
         software: "looklab-worker test".to_owned(),
     };
+    if eligible {
+        let count = looklab_model::probes::v1().probes.len();
+        let covariance: Vec<f64> = (0..count)
+            .flat_map(|_| [0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001])
+            .collect();
+        document = document
+            .with_uncertainty(UncertaintyData {
+                probe_cov_post: Some(ProbeCovariance::new(count, covariance).expect("covariance")),
+                support: Some(ProbeScalars::new(vec![1.0; count]).expect("support")),
+                probe_pre_reliable: Some(ProbeScalars::new(vec![1.0; count]).expect("identified")),
+                ..UncertaintyData::default()
+            })
+            .expect("uncertainty");
+    }
     let bytes = document.encode().expect("encode");
     let sha256 = write_blob(worker, &bytes);
     admin::write_version_manifest(
@@ -678,7 +714,7 @@ async fn a_preview_on_the_latest_base_is_not_re_marked() {
 
 #[tokio::test]
 #[cfg(feature = "integration")]
-async fn an_approximated_fit_publishes_one_marked_version() {
+async fn a_composition_on_the_identified_base_publishes_one_marked_version() {
     let fixture = fixture().await;
     publish_source_preview_base(&fixture.worker, "base-look", 1).await;
     publish_layered_base(
@@ -723,6 +759,12 @@ async fn an_approximated_fit_publishes_one_marked_version() {
         looklab_worker::db::LookVersionStatus::parse(&status).expect("status"),
         looklab_worker::db::LookVersionStatus::Published
     );
+    assert_eq!(
+        release_record(&fixture.worker, "fitted-lut", 1)
+            .await
+            .target,
+        looklab_worker::ReleaseTarget::LutComposition
+    );
 
     let marked = admin::mark_lut_dependents(pool, 1).await.expect("mark");
     assert!(marked.is_empty());
@@ -737,18 +779,15 @@ async fn an_approximated_fit_publishes_one_marked_version() {
 #[tokio::test]
 async fn a_base_error_does_not_fail_the_preview_bake() {
     let cube = identity_cube();
-    let record = looklab_export::lut_data_from_cube(&cube)
-        .expect("lut")
-        .record();
+    let lut = looklab_export::lut_data_from_cube(&cube).expect("lut");
     let encoding = DeclaredEncoding::DisplayReferred {
         base: base_reference("missing-base", "1.0.0"),
         status: BaseStatus::BaseIdentifiedUnmeasured,
     };
     let preview = bake_lut_preview(
-        &cube.lut,
+        &lut,
         &encoding,
         OutputEncoding::Srgb,
-        &record,
         &base_reference("missing-base", "1.0.0"),
         None,
     )

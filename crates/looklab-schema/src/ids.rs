@@ -5,8 +5,18 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum CaptureId {
+    Rerender {
+        credential: [u8; 16],
+        group: [u8; 16],
+    },
+    Image([u8; 16]),
+}
+
 pub const MAX_SLUG_LEN: usize = 64;
 pub const MAX_BODY_ID_LEN: usize = 128;
+pub const UNRESOLVED_SIM_WIRE: &str = "unresolved";
 
 /// A rejected identifier.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

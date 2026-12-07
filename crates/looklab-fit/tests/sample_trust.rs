@@ -31,11 +31,10 @@ fn zero_sample_trust_removes_an_image_from_the_likelihood() {
     let mut images = pool(21, 3);
     let hint = images[2].exposure_hint;
     let n = images[2].samples.n();
-    images[2].sample_trust = Some(vec![0.0; n]);
+    images[2].sample_trust = Some(vec![0.0; n].into());
     let fitted = fit(&images, &options).expect("muted");
 
-    // No likelihood contribution means no gradient on the image's exposure nuisance, so it
-    // stays at its prior centre.
+    // The exposure gauge owns the mean of captures with positive likelihood mass.
     assert!(
         (fitted.images[2].exposure - hint).abs() < 1e-9,
         "muted image moved its exposure from {hint} to {}",
@@ -49,12 +48,45 @@ fn zero_sample_trust_removes_an_image_from_the_likelihood() {
         .map(|(fitted, image)| (fitted.exposure - image.exposure_hint).abs())
         .fold(0.0_f64, f64::max);
     assert!(moved > 1e-3, "the weighted images did not move at all");
+    let mean = fitted
+        .images
+        .iter()
+        .take(2)
+        .zip(images.iter())
+        .map(|(fit, image)| fit.exposure - image.exposure_hint)
+        .sum::<f64>()
+        / 2.0;
+    assert!(mean.abs() < 1e-9, "active capture mean {mean}");
+    let without = fit(&images[..2], &options).expect("without muted image");
+    for (actual, expected) in fitted.images.iter().zip(&without.images) {
+        for delta in [
+            actual.exposure - expected.exposure,
+            actual.wb_log_r - expected.wb_log_r,
+            actual.wb_log_b - expected.wb_log_b,
+        ] {
+            assert!(delta.abs() < 1e-3, "active nuisance changed by {delta}");
+        }
+    }
+    let max_error = looklab_model::probes::v1()
+        .probes
+        .iter()
+        .map(|probe| {
+            looklab_color::ucs::delta_e_ucs(
+                fitted.look.eval(probe.xyz),
+                without.look.eval(probe.xyz),
+            )
+        })
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_error < 1e-2,
+        "muted image changed the Look by {max_error} ΔE"
+    );
 }
 
 #[test]
 fn sample_trust_must_match_the_sample_count() {
     let mut images = pool(22, 2);
-    images[0].sample_trust = Some(vec![1.0; 3]);
+    images[0].sample_trust = Some([1.0; 3].into());
     let error = fit(&images, &FitOptions::default()).expect_err("length check");
     assert!(matches!(
         error,
@@ -85,7 +117,7 @@ fn down_weighted_samples_pull_less() {
                 *value = 0.01;
             }
         }
-        image.sample_trust = Some(trust);
+        image.sample_trust = Some(trust.into());
     }
     let shaded = fit(&images, &options).expect("shaded");
     let left = plain.look.coef_vector();

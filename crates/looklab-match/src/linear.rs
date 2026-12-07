@@ -6,6 +6,7 @@ use crate::covariance::SparseDelta;
 use crate::error::Result;
 use crate::metric::{RenderJacobian, ScoringMetric};
 use crate::model::MatchModel;
+use crate::search_space::SearchSpace;
 use crate::settings::Plan;
 use crate::target::PreparedTarget;
 
@@ -68,6 +69,72 @@ impl LinearCache {
         subset: &ProbeSubset,
         beta: f64,
     ) -> Result<Self> {
+        Self::with_rows(
+            model,
+            plan,
+            target,
+            settings,
+            subset,
+            beta,
+            value_rows(model, plan)?,
+            None,
+        )
+    }
+
+    /// A cache whose contributions cover only `space`'s values; any other value is NaN.
+    pub(crate) fn for_search(
+        model: &MatchModel,
+        plan: &Plan,
+        target: &PreparedTarget<'_>,
+        settings: &Settings,
+        subset: &ProbeSubset,
+        beta: f64,
+        space: &SearchSpace,
+    ) -> Result<Self> {
+        Self::with_rows(
+            model,
+            plan,
+            target,
+            settings,
+            subset,
+            beta,
+            value_rows(model, plan)?,
+            Some(space),
+        )
+    }
+
+    /// [`Self::for_search`] for the same sim and probes at `settings`.
+    pub(crate) fn relinearized(
+        &self,
+        plan: &Plan,
+        target: &PreparedTarget<'_>,
+        settings: &Settings,
+        subset: &ProbeSubset,
+        space: &SearchSpace,
+    ) -> Result<Self> {
+        Self::with_rows(
+            &self.model,
+            plan,
+            target,
+            settings,
+            subset,
+            self.beta,
+            self.rows.clone(),
+            Some(space),
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn with_rows(
+        model: &MatchModel,
+        plan: &Plan,
+        target: &PreparedTarget<'_>,
+        settings: &Settings,
+        subset: &ProbeSubset,
+        beta: f64,
+        rows: Vec<Vec<Row>>,
+        space: Option<&SearchSpace>,
+    ) -> Result<Self> {
         let metric = target.metric();
         let realization = model.realize(settings)?;
         let mut output = Vec::with_capacity(subset.indices.len());
@@ -107,19 +174,6 @@ impl LinearCache {
             derivatives.push(derivatives_at(model, &realization, xyz));
         }
 
-        let mut rows: Vec<Vec<Row>> = vec![Vec::new(); plan.domains.len()];
-        for (control, domain) in plan.domains.iter().enumerate() {
-            let key = &domain.key;
-            for value in &domain.values {
-                let (delta, wb, exposure) = model.value_row(key, value)?;
-                rows[control].push(Row {
-                    delta,
-                    wb,
-                    exposure,
-                });
-            }
-        }
-
         let mut contributions = vec![vec![Vec::new(); plan.domains.len()]; indices.len()];
         let mut covariance = vec![vec![Vec::new(); plan.domains.len()]; indices.len()];
         let mut valid = vec![true; indices.len()];
@@ -127,6 +181,17 @@ impl LinearCache {
             let key = &plan.domains[control].key;
             let current_index = plan.value_index(control, settings);
             for (value_index, value) in plan.domains[control].values.iter().enumerate() {
+                if value_index != current_index
+                    && space.is_some_and(|space| {
+                        space.values(control).binary_search(&value_index).is_err()
+                    })
+                {
+                    for probe in 0..indices.len() {
+                        contributions[probe][control].push([f64::NAN; 3]);
+                        covariance[probe][control].push(f64::NAN);
+                    }
+                    continue;
+                }
                 let row = &rows[control][value_index];
                 let current_row = &rows[control][current_index];
                 let single_value = Settings::new().with(key.clone(), value.clone());
@@ -236,9 +301,9 @@ impl LinearCache {
         let layout = scratch.look.layout();
         let mut wb = self.model.crm.wb.omega;
         let mut exposure = 0.0_f64;
-        for control in 0..plan.domains.len() {
+        for (control, values) in self.rows[..plan.domains.len()].iter().enumerate() {
             let value = plan.value_index(control, settings);
-            let row = &self.rows[control][value];
+            let row = &values[value];
             for (index, coefficient) in &row.delta.terms {
                 if let Some(slot) = scratch.coef.get_mut(*index) {
                     *slot += *coefficient;
@@ -285,9 +350,9 @@ impl LinearCache {
         let layout = look.layout();
         let mut wb = self.model.crm.wb.omega;
         let mut exposure = 0.0_f64;
-        for control in 0..plan.domains.len() {
+        for (control, values) in self.rows[..plan.domains.len()].iter().enumerate() {
             let value = plan.value_index(control, settings);
-            let row = &self.rows[control][value];
+            let row = &values[value];
             for (index, coefficient) in &row.delta.terms {
                 if let Some(slot) = coef.get_mut(*index) {
                     *slot += *coefficient;
@@ -375,6 +440,21 @@ impl LinearCache {
         }
         out
     }
+}
+
+fn value_rows(model: &MatchModel, plan: &Plan) -> Result<Vec<Vec<Row>>> {
+    let mut rows: Vec<Vec<Row>> = vec![Vec::new(); plan.domains.len()];
+    for (control, domain) in plan.domains.iter().enumerate() {
+        for value in &domain.values {
+            let (delta, wb, exposure) = model.value_row(&domain.key, value)?;
+            rows[control].push(Row {
+                delta,
+                wb,
+                exposure,
+            });
+        }
+    }
+    Ok(rows)
 }
 
 fn project_difference(

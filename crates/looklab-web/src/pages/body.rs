@@ -133,10 +133,29 @@ fn BodyDetailView(body: BodyPage, manual: Option<ManualPage>) -> impl IntoView {
     let match_camera = body.id.clone();
     let navigate = leptos_router::hooks::use_navigate();
     let ready = body.preparation.is_ready();
+    let experimental = RwSignal::new(None);
+    if crate::base::server_available() {
+        let id = body.id.clone();
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            experimental.set(Some(data::experimental_body_proposals(&id).await));
+        });
+    }
 
     view! {
         <h1>{format!("{} {}", body.make, body.model)}</h1>
         <p class="lede">"Its built-in looks, the evidence behind them, and settings to get one on your camera."</p>
+        {move || match experimental.get() {
+            Some(Ok(proposals)) if !proposals.is_empty() => view! {
+                <section aria-label="Experimental camera settings">
+                    <p>"Some camera settings are experimental and still open for moderator review."</p>
+                    <ul>{proposals.into_iter().map(|id| view! {
+                        <li><A href=format!("/proposals/{id}")>"Review experimental proposal"</A></li>
+                    }).collect_view()}</ul>
+                </section>
+            }.into_any(),
+            Some(Err(_)) => view! { <p class="muted">"Could not check whether these camera settings are experimental."</p> }.into_any(),
+            _ => ().into_any(),
+        }}
         <h2>"Built-in looks"</h2>
         {move || match gallery.get() { Load::Ready(LookGallery { index, scene, preview_error }) => {
             let items=super::looks::cards(&index, None);
@@ -612,7 +631,7 @@ fn ManualSection(
                 </thead>
                 <tbody>{rows}</tbody>
             </table>
-            {move || (crate::data::moderation_session_open() && counts_signal.get()).then(|| view! {
+            {move || (session.can_review() && counts_signal.get()).then(|| view! {
                 <ManualModerationPanel manual=moderation_manual.clone() summary=summary/>
             })}
             {contribution_supported.then(|| view! {

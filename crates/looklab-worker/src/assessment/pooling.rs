@@ -19,6 +19,7 @@ use crate::assessment::{
     engine_prerequisite, evidence_membership, evidence_request, limitation, median, metric,
     outcome, supported_mask,
 };
+use crate::refit::HeldOutRefit;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -77,6 +78,7 @@ pub struct CrossBodyEvidence {
     pub member_scope: Option<ReportScope>,
     pub member_mask: Option<SupportedMask>,
     pub report: Option<ModelReportId>,
+    pub held_out_refit: HeldOutRefit,
 }
 
 pub struct CrossBodyAssessmentInput {
@@ -243,6 +245,12 @@ pub fn assess_cross_body(input: CrossBodyAssessmentInput) -> ProtocolAssessment 
     let mut by_probe: BTreeMap<&looklab_model::ProbeId, BTreeMap<&BodyId, (Ucs, bool)>> =
         BTreeMap::new();
     for body in &bodies {
+        if body.held_out_refit == HeldOutRefit::Conditional {
+            limitations.push(limitation(format!(
+                "body {}: K-fold probe support is conditional on the pinned calibration",
+                body.body
+            )));
+        }
         for prediction in &body.predictions {
             if !finite_ucs(prediction.ucs) {
                 execution = true;
@@ -278,10 +286,22 @@ pub fn assess_cross_body(input: CrossBodyAssessmentInput) -> ProtocolAssessment 
     }
     if common_cells.is_empty() {
         insufficient = true;
-        requests.push(evidence_request(
-            EvidenceRequestKind::MissingCrossBodyEvidence,
-            "no probe is supported by every assessed body",
-        ));
+        let unconverged: Vec<&BodyId> = bodies
+            .iter()
+            .filter(|body| body.held_out_refit == HeldOutRefit::NotConverged)
+            .map(|body| &body.body)
+            .collect();
+        if unconverged.is_empty() {
+            requests.push(evidence_request(
+                EvidenceRequestKind::MissingCrossBodyEvidence,
+                "no probe is supported by every assessed body",
+            ));
+        }
+        for body in unconverged {
+            limitations.push(limitation(format!(
+                "body {body}: a held-out model-error refit did not converge; no probe carries held-out evidence"
+            )));
+        }
     }
     let disagreement = median(&disagreements);
     if let Some(value) = disagreement {

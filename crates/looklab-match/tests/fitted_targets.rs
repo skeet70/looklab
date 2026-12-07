@@ -11,8 +11,9 @@ use looklab_match::{
     Emphasis, MatchModel, MatchOptions, OutputPin, Plan, PreparedTarget, Settings,
     TargetAppearance, TargetSpec, optimize,
 };
-use looklab_model::realization::ControlValue;
-use looklab_schema::{OutputEncoding, SimKey};
+use looklab_model::realization::{ControlResponseModel, ControlSupport, ControlValue, LayerKind};
+use looklab_model::{Look, ProbeGroup};
+use looklab_schema::{ControlKey, OutputEncoding, SimKey};
 use rand_chacha::ChaCha12Rng;
 use rand_chacha::rand_core::SeedableRng;
 
@@ -107,6 +108,91 @@ fn labels(plan: &Plan, settings: &Settings) -> String {
 }
 
 #[test]
+fn exposure_and_tone_recover_jointly_when_neither_move_improves_alone() {
+    let schema = looklab_schema::validate_control_schema(SCHEMA).expect("schema");
+    let epoch = schema.epochs[0].id;
+    let sim = SimKey::new("classic_chrome").expect("sim");
+    let tone = ControlKey::new("highlight_tone").expect("key");
+    let ec = ControlKey::new("exposure_compensation").expect("key");
+    let tone_value = ControlValue::Step(-2);
+    let ev_value = ControlValue::Step(1);
+    let look = Look::colorimetric_spline().expect("look");
+    let mut probes = synth::probes();
+    probes
+        .probes
+        .retain(|probe| probe.group == ProbeGroup::GrayRamp && (0.14..0.23).contains(&probe.xyz.y));
+    let xyz = probes.probes[probes.probes.len() / 2].xyz;
+    let offset = look.eval(xyz).j - look.eval(xyz.scale(libm::exp2(1.0 / 3.0))).j + 0.2;
+    let mut crm = ControlResponseModel::zeroed(&schema, epoch, &sim, 1).expect("response");
+    let response = crm
+        .controls
+        .iter_mut()
+        .find(|entry| entry.key == tone)
+        .unwrap();
+    response
+        .values
+        .iter_mut()
+        .find(|value| value.value == tone_value)
+        .unwrap()
+        .delta
+        .add(LayerKind::Tone, 0, offset);
+    crm.support.controls.push(ControlSupport {
+        key: tone.clone(),
+        default: ControlValue::Step(0),
+        observed: vec![ControlValue::Step(0), tone_value.clone()],
+        evidence: Vec::new(),
+    });
+    let model = MatchModel::new(
+        &schema,
+        look,
+        crm,
+        RgbSpace::Srgb.to_xyz_matrix(),
+        None,
+        1,
+        1,
+        OutputEncoding::Srgb,
+    )
+    .expect("model");
+    let plan = Plan::new(&schema, epoch).expect("plan");
+    let tone_only = plan.default.clone().with(tone.clone(), tone_value.clone());
+    let ec_only = plan.default.clone().with(ec.clone(), ev_value.clone());
+    let settings = tone_only.clone().with(ec, ev_value);
+    let function = synth::RealizationTarget {
+        model: model.clone(),
+        settings: settings.clone(),
+    };
+    let target = PreparedTarget::new(TargetSpec {
+        probes: &probes,
+        function: &function,
+        uncertainty: None,
+        emphasis: Emphasis::Balanced,
+        tau: 1.0,
+        support_sigma: 1.5,
+        density_floor: None,
+        appearance: appearance(&model),
+    })
+    .expect("target");
+    let options = MatchOptions::default();
+    let score = |candidate: &Settings| {
+        looklab_match::evaluate(&model, &target, &plan, candidate, &options)
+            .unwrap()
+            .objective
+    };
+    assert!(score(&plan.default) < score(&tone_only));
+    assert!(score(&plan.default) < score(&ec_only));
+    let outcome =
+        optimize(std::slice::from_ref(&model), &target, &plan, &options).expect("optimize");
+    let best = &outcome.results[0];
+    assert!(
+        best.objective < 1e-8,
+        "{} objective {}",
+        labels(&plan, &best.settings),
+        best.objective
+    );
+    assert_eq!(best.settings, settings);
+}
+
+#[test]
 fn fitted_realization_recovers_held_out_nondefault_renders() {
     let seed = 21;
     let schema = looklab_schema::validate_control_schema(SCHEMA).expect("schema");
@@ -159,6 +245,7 @@ fn fitted_realization_recovers_held_out_nondefault_renders() {
     let response = result.control_response.as_ref().expect("control response");
     let transform = dataset.images[0].transform;
     let fitted = MatchModel::new(
+        &schema,
         result.look.clone(),
         response.model.clone(),
         transform,
@@ -169,6 +256,7 @@ fn fitted_realization_recovers_held_out_nondefault_renders() {
     )
     .expect("fitted model");
     let truth = MatchModel::new(
+        &schema,
         truth_look(seed),
         dataset.truth_model.clone(),
         transform,
@@ -180,12 +268,7 @@ fn fitted_realization_recovers_held_out_nondefault_renders() {
     .expect("truth model");
     let plan = Plan::new(&schema, epoch).expect("plan");
     let probes = synth::probes();
-    let options = MatchOptions {
-        seed,
-        warm_restarts: 8,
-        perturbation_rounds: 3,
-        ..MatchOptions::default()
-    };
+    let options = MatchOptions::default();
     let mut passed = 0;
     let targets = 10;
     for index in 0..targets {

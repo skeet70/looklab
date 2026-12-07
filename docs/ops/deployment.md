@@ -6,6 +6,8 @@ A host is one NixOS configuration that imports `nixosModules.looklab`. The modul
 
 Production at <https://looklab.fujimod.com> serves the SPA, API and published data from the VPS on one origin. GitHub Pages is a separate preview, not production's frontend.
 
+The module discards Caddy access and diagnostic logs. Server request logs contain status codes, not client addresses. A switch does not remove proxy log files retained from earlier deployments.
+
 ## Modes
 
 - **Single origin (recommended).** The server serves `/api/*`, `/healthz`, `/readyz`, `/data/*` and the SPA from `site.dist_dir` and `site.data_dir`. Set `origin`/`rp_id` to the public site hostname and leave `cors_origins` empty. Passkeys, fetches and the publication-root endpoint are all same-origin.
@@ -68,11 +70,11 @@ sudo -u looklab looklab publish --db /var/lib/looklab/looklab.sqlite3 --blobs /v
   --transforms /var/lib/looklab/data/transforms --out /var/lib/looklab/site
 ```
 
-Server-side colour fitting requires `data/transforms/<make>-<model>.yaml`. Browser preparation uses the RAW's local camera matrices, so a missing server prior does not block camera discovery or contribution admission. Local decoder, matrix and published control-schema checks still apply. The shipped X-S10 and X-T4 files contain DNG ColorMatrix endpoints extracted from the licensed or authorized local sources; they are input priors, not native Look measurements or root admissions.
+Server-side colour fitting uses an installed `data/transforms/<make>-<model>.yaml` first, then a usable A or D65 matrix from the pinned rawler camera database. Browser preparation uses the RAW's local camera matrices and checks settings against the published control schema or the server's draft. The shipped X-S10 and X-T4 files contain DNG ColorMatrix endpoints extracted from licensed or authorized local sources. These are input priors, not native Look measurements or root admissions.
 
 For another camera, `looklab prep --raw <RAW> --jpeg <JPEG> --out <private-directory>` emits a `transform.yaml` from the RAW's DNG profile. Review its body and version, then install that file under the worker's transform directory with the body's filename. Keep the photographs, samples and sensitive seed file private. Scoring fails when a required camera prior is absent; it does not substitute an identity matrix.
 
-Publication derives each body's fit readiness from that file. A body without one stays catalogued and selectable, with its menu documentation and contribution support; the missing transform blocks stock-settings fitting and match output, not contribution admission or discovery. A nightly refit skips it without failing fits for other bodies. Target-card downloads remain available when the target and manifested card are publishable.
+Without either transform source, a body stays catalogued and can receive contributions. Its evidence waits for the named input transform while unrelated fits proceed. Target-card downloads remain available when the target and manifested card are publishable.
 
 The server creates the secret with OS randomness when the file is absent and keeps it stable across restarts. Changing it invalidates serial HMACs and every outstanding signed upload, so back it up with the database. Do not place the database, blob store, secret, `data/bodies` source tree or donation fixtures under `site.distDir`; only the worker output belongs at `/data/`.
 
@@ -90,6 +92,8 @@ The worker claims jobs from one SQLite table. `--lane` splits the claim by job k
 `--lane all` is the default and keeps the single-process behaviour, including unknown job kinds stored by a newer server. A lane filters candidates in SQL, keeps the queue order, and never reclaims another lane's expired lease. The `publish_site` single-writer guard is unchanged: one publisher writes the site tree at a time.
 
 The module runs `looklab-worker` with `--lane fit` and its refit memory limits, plus `looklab-publisher` from the same package with `--lane publish` and lower limits. Both use the same arguments, run after `looklab-seed-data`, and restart when the packaged data changes. `lut_import` and `lut_rebase` run `import_lut_look`, and `model_assessment` evaluates fitted probes under the fit options, so they stay in the fit lane. `bounties` loads every sample pool for a target and scores it, which is long numerical work, so it also stays in the fit lane. `card_verification` re-scores accepted card images without fitting, but it shares the fit lane with `consistency_score` and refit completion, which enqueue it with `enqueue_if_idle`; keeping it serial with its enqueuers means a run cannot miss a card accepted while it is queued. `honest_duplicate_merge` clears and rewrites duplicate links with separate statements, so it stays serial with the fits that read them.
+
+Fit progress goes to the worker's journal at INFO: `journalctl -u looklab-worker -f`. Each job logs `job claimed` and `job finished` with its id, kind and elapsed seconds; lines inside a job carry `job`, `fit_component`, `family`, `outer`, `component` or `model_error_fold` span fields. A hierarchical fit logs each outer iteration, body block, conditional Look sweep, joint component sweep and certificate, each held-out model-error fold, release gates and persisted family subjects. The lines carry counts, costs, sweep numbers and body and family ids, never contributor ids or sample values. `looklab-ovh` caps the journal at 256 MB in 32 MB files and 14 days.
 
 ## Hosts
 
@@ -109,6 +113,8 @@ services.looklab = {
 `hostname` sets the Caddy site and the default `origin` (`https://${hostname}`) and `rpId`. `users.users.root.openssh.authorizedKeys.keys` currently lists this workstation's public keys; replace the list with the owner's.
 
 The worker has no CLI switch for refit batch size; peak memory tracks the batch a job carries, and `worker.memoryMax` / `worker.memoryHigh` bound it with cgroup limits. `worker.leaseSeconds` and `worker.seed` map to `--lease-seconds` and `--seed`. The VPS-1 has 2 vCPU and 3825 MiB, so the shipped limits are 2.5G max and 2G high: a 1,000-image refit in one batch does not fit, and needs small batches or VPS-2.
+
+A hierarchical fit uses up to `--fit-threads` threads (environment `LOOKLAB_FIT_THREADS`; default the available parallelism, which honours the unit's CPU quota) for concurrent family solves and joint-refinement row evaluation. Each concurrent family holds its own pool and solver working set, so the family stages' peak memory grows with the thread count; the joint refinement buffers at most three 8-row chunks per thread, about 20 MiB at two threads. `LOOKLAB_FIT_THREADS=1` restores the serial memory profile without changing results.
 
 Adding a staging host is a new file plus one entry:
 
@@ -245,7 +251,7 @@ sudo -u looklab looklab admin import-lut \
 
 A display-referred entry whose declared base is not a published Look, whether an intended family rendering or a body rendering with a missing field, publishes a labelled approximate preview on the neutral baseline rather than a matchable target.
 
-**Revert a Look and reject contributions.** The same audited CLI actor restores a published version as a new version, rejects named contributions and queues the refit. Each rejected id must belong to the reverted Look's evidence. The command reports whether the restored copy is current or a historical copy that needs rebuilding.
+**Revert a Look and reject contributions.** The same audited CLI actor restores a published version as a new version, rejects named contributions and queues repair for their families. Each rejected id must belong to the reverted Look's evidence. If calibration used it, numerical calibration repair is due at the next scheduled release. The command reports whether the restored copy is current or a historical copy that needs rebuilding.
 
 ```sh
 sudo -u looklab looklab admin revert \
@@ -257,6 +263,19 @@ sudo -u looklab looklab admin revert \
   --reason "the contribution mislabels the rendering"
 ```
 
+**Designate a component's gauge reference.** The audited CLI actor records which body, exposure mode and WB mode fix `ξ = 0` and `ω = 1` for the component containing the body ([02 §2.1](../02-color-pipeline.md#21-exposure-and-wb-gauges)). The exposure mode must be the body schema's default; the WB mode is a key (a schema WB value or a physical WB mode the body's contributions recorded, such as `Custom`), never a class number. The command writes a `gauge_designation` audit row and queues the affected calibration release. The release queues each family's first update under that designation. Each update must pass its own re-anchor gate (root non-regression against the previous version) before it publishes, becomes the Look's anchor and logs a `re_anchor` row naming the designation. A failing family update is held independently.
+
+```sh
+sudo -u looklab looklab admin designate-gauge \
+  --db /var/lib/looklab/looklab.sqlite3 \
+  --bodies /var/lib/looklab/data/bodies \
+  --snapshot-dir /var/lib/looklab/community \
+  --body fujifilm/x-t4 \
+  --exposure-mode dr100 \
+  --wb-mode Custom \
+  --reason "G1 starts the canonical Look from white-balanced scene colour; Custom WB set from a neutral target is the closest class. AutoAmbiancePriority keeps warm light and has 3 images. Relies on the 17 Custom images having been set from a neutral target."
+```
+
 **Block future intake.** Blocking stops a profile from proposing, uploading, donating fixtures or confirming from files. It does not change the profile's tier, roles or reputation, and withdrawal still works. A repeated block records nothing new.
 
 ```sh
@@ -264,6 +283,19 @@ sudo -u looklab looklab admin block-intake \
   --db /var/lib/looklab/looklab.sqlite3 \
   --profile <internal-id> \
   --reason "repeated mislabelled uploads"
+```
+
+**Exclude or restore a credential's evidence.** Review the selected profile and possible serial-linked candidates first. Exclusion blocks intake and queues affected fits without changing tier or reputation. Restoration re-enables evidence and queues those subjects again; it does not remove an independent `block-intake` decision. Each serial-linked candidate requires its own decision. Both actions are audited.
+
+```sh
+sudo -u looklab looklab admin review-credential-evidence \
+  --db /var/lib/looklab/looklab.sqlite3 --profile <internal-id>
+sudo -u looklab looklab admin exclude-credential \
+  --db /var/lib/looklab/looklab.sqlite3 --profile <internal-id> \
+  --reason "suspected fabricated measurements"
+sudo -u looklab looklab admin restore-credential \
+  --db /var/lib/looklab/looklab.sqlite3 --profile <internal-id> \
+  --reason "measurements verified"
 ```
 
 ## Activate deferred monochrome intake
@@ -274,8 +306,8 @@ The verified X-T4 proposal payload is the complete `data/bodies/fujifilm-x-t4.ya
 
 1. Sign in with the real administrator account at `https://looklab.fujimod.com`.
 2. Open `/community/propose?kind=schema_change`, select the advanced payload editor and replace the example with the complete X-T4 YAML. The example is for a different camera.
-3. Submit the schema with the account's passkey.
-4. Open Review, authenticate the review session and approve that schema proposal with an audit reason, for example: "Enable deferred Acros, Monochrome and Sepia measurements for model development, with explicit consent and 180-day retention. This does not enable a monochrome fitter." The administrator role permits this decision; a seeder grant is not required.
+3. Submit the schema; the signed-in session authorizes it.
+4. Open Review and approve that schema proposal with an audit reason, for example: "Enable deferred Acros, Monochrome and Sepia measurements for model development, with explicit consent and 180-day retention. This does not enable a monochrome fitter." The administrator role permits this decision; a seeder grant is not required.
 5. Check the proposal's published snapshot and the camera data reached through `/data/index.json`. Confirm that the X-T4 epoch exposes monochrome capability before asking for a resubmission.
 
 Approval publishes the camera catalog independently of fitting. A new monochrome send requires explicit model-development authorization, has a 180-day retention limit, and receives no colour-fitting or scientific credit. Do not reseed the production data directory, edit its authority files directly or substitute a test credential for the administrator.
@@ -314,6 +346,20 @@ curl -fsS http://127.0.0.1:8080/readyz
 
 `litestream reset` drops the metadata for the replaced file so the next sync writes a fresh snapshot instead of continuing the old chain. The replica holds contribution metadata, serial HMACs and WebAuthn credentials; blobs, the server secret and the published site tree are not covered and need their own backups.
 
+### Schema-changing cutovers
+
+A NixOS generation rollback does not restore SQLite or the mutable state directory. Migration 38 renames session/signature fields, revokes existing sessions and clears in-flight sends. A generation-28 binary rejects a database with migration 38 applied.
+
+1. Fence public writes before stopping services. Stop the server, both worker lanes and replication if enabled. Server startup, both worker lanes and administrative commands apply migrations.
+2. Preserve a coherent backup of SQLite, blobs, the server secret, community snapshots, data and the publication tree, plus the generated configuration and previous NixOS generation. Keep backups private and outside the state directory.
+3. Keep worker and publisher startup fenced during the switch. Their service ordering does not prevent them from starting if server initialization fails.
+4. Start the new server behind the write fence. Check schema, database integrity, preserved contribution counts, the secret, artifact hashes and browser behavior before reopening ingress.
+5. Verify a schema-compatible fallback before accepting new writes. A pre-migration state restore is usable only while no later writes need preservation.
+
+After accepting post-cutover writes, retain the migrated database and use a schema-compatible fallback or a forward fix. Restoring the old snapshot would discard later contributions, moderation decisions, audit rows and sessions. Do not remove migration rows or edit applied migrations to force older binaries to open the database.
+
+`/readyz` checks database access and index parsing, not database/publication consistency. It does not fence intake. Verify the selected versions and their manifests separately.
+
 ## Local runs
 
 For a local production-shaped run without systemd:
@@ -323,6 +369,16 @@ deploy/run-local.sh
 ```
 
 It stores state under `${XDG_STATE_HOME:-$HOME/.local/state}/looklab`, incrementally builds development binaries and the SPA from captured source generations, serves <http://localhost:8080>, and starts the worker before the server. Override the port with `LOOKLAB_PORT` and the state root with `LOOKLAB_STATE_DIR`. Set `LOOKLAB_DATA_DIR` to launch from another `data/` tree, for example one with prepared scenes under `scenes/`; that tree also supplies the bodies and transforms. Installed production services use the release binaries.
+
+### Administrative native endpoint certification
+
+`looklab-worker --lane fit --once --native-endpoint <endpoint.json>` certifies a saved native component without running its optimizer. This mode claims one ready refit job, leaving unrelated jobs and normally scheduled publication and follow-on jobs queued. Multiple components, pinned realizations and unsupported endpoint states are rejected. Ancillary diagnostic fitting is skipped. Ordinary worker defaults and `--once` draining are unchanged.
+
+Use a coherent SQLite backup in a new private recovery directory, with independent copies of every mutable runtime root (`blobs`, `data`, `community`, `site`). Never point recovery writes at production or the original evidence. Queue a refit only in that copy.
+
+The endpoint JSON has `checkpoint`, `family_clips` and `residual_masks` fields. `checkpoint` is the complete stored `model_fit_attempts.states["family"]` JSON value, decoded from its serialized string, including `state` and mode `inventories`. `family_clips` is an array of `{"target": <FamilyTargetId>, "clip": {"function": "tanh_soft_v1", "k": <terminal clip_k>}}` entries from the matching captured terminal families. `residual_masks` contains one `{"target": <FamilyTargetId>, "lambdas": <StageLambdas>, "residual_free": <boolean array>}` record per checkpoint family, taken from the matching component's captured `last_accepted.json`. Bind captured family ids and lambdas exactly to checkpoint targets; the rebuilt residual domain must match the captured mask. Preserve integer fingerprints exactly; do not process this JSON through JavaScript numbers. Check complete terminal target membership and bitwise saved Look/residual prefixes and lambdas before creating the file. Do not rewrite checkpoint generations, fingerprints, coefficients, masks or convergence flags.
+
+Certification reuses the worker's pool preparation, mode rebinding, admission, artifact persistence and publication scheduling. The core recomputes the joint and body certificates and required held-out model-error fits. A rejected or nonpublishable endpoint never falls back to optimization; existing publication gates still apply.
 
 ## Sizing
 
@@ -376,7 +432,7 @@ sqlite3 'file:/var/lib/looklab/looklab.sqlite3?mode=ro' \
 
 `nix build .#checks.x86_64-linux.looklab-deploy -L` boots the module in a VM, waits for the server and both worker units, checks that the fit unit has `LOOKLAB_TRIM_AFTER_JOB=1`, checks `/healthz`, `/readyz`, `/`, `/data/index.json`, the state-dir and secret permissions, then restarts the units and checks that the secret, the published index and the migrated database survive. It also holds a running fit job with an expired lease and a queued fit job that sorts first, requests a publication through the generation counter, and checks that the publisher rewrites the index while both fit jobs stay untouched. The published index must list the six photo scenes and the three test charts with CC0 provenance, and a scene PNG must match its listed digest.
 
-To prove persistence and publication from the browser: register a passkey, upload one batch, and note the status URL. Restart the server and worker units, then reload `/status/<token>` (the SPA page) and its `.rss` feed; the feed must list the same contribution. The worker log or the `jobs` query must show the queued scoring and publication rows moving to `done`, and `/data/index.json` must keep the same digest unless the catalog changed.
+To prove persistence and publication from the browser: create a profile, sign in, upload one batch, and open Your contributions. Restart both services, then reload `/me`; the contribution must still be listed. The worker log or the `jobs` query must show the queued scoring and publication rows moving to `done`, and `/data/index.json` must keep the same digest unless the catalog changed.
 
 ## Containers
 

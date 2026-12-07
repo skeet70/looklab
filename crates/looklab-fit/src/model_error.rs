@@ -83,7 +83,7 @@ fn sample_covariance(vectors: &[[f64; 3]], mean: [f64; 3]) -> Option<CellMoment>
 
 /// Jacobi rotations for a real symmetric 3x3 matrix (Golub & Van Loan, Matrix
 /// Computations, 4th ed., §8.5; eqs. 8.5.1 and 8.5.3; max-offdiagonal selection §8.5.3).
-fn project_psd(moment: CellMoment) -> CellMoment {
+fn symmetric_eigen(moment: CellMoment) -> ([f64; 3], Mat3) {
     let mut a: CellMoment =
         core::array::from_fn(|i| core::array::from_fn(|j| 0.5 * (moment[i][j] + moment[j][i])));
     let mut vectors = identity_moment(1.0);
@@ -112,11 +112,76 @@ fn project_psd(moment: CellMoment) -> CellMoment {
         a = rotation.transpose().mul(&Mat3(a)).mul(&rotation).0;
         vectors = Mat3(vectors).mul(&rotation).0;
     }
-    let diagonal = Mat3::diag([a[0][0].max(0.0), a[1][1].max(0.0), a[2][2].max(0.0)]);
-    Mat3(vectors)
-        .mul(&diagonal)
-        .mul(&Mat3(vectors).transpose())
+    ([a[0][0], a[1][1], a[2][2]], Mat3(vectors))
+}
+
+fn project_psd(moment: CellMoment) -> CellMoment {
+    let (values, vectors) = symmetric_eigen(moment);
+    vectors
+        .mul(&Mat3::diag(values.map(|value| value.max(0.0))))
+        .mul(&vectors.transpose())
         .0
+}
+
+/// Spectral clipping of the discrepancy in the cap-whitened coordinates
+/// (Golub & Van Loan, Matrix Computations, 4th ed., §8.7, symmetric definite eigenproblem).
+fn bound_discrepancy(moment: CellMoment, prior: CellMoment) -> (CellMoment, bool) {
+    let scale = prior.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
+    if scale == 0.0 {
+        return (prior, moment != prior);
+    }
+    let (values, vectors) = symmetric_eigen(moment_scale(prior, 1.0 / scale));
+    let roots = values.map(|value| (value.max(0.0) * scale).sqrt());
+    let rotated = vectors.transpose().mul(&Mat3(moment)).mul(&vectors);
+    let mut null_violation = false;
+    let whitened = core::array::from_fn(|i| {
+        core::array::from_fn(|j| {
+            if roots[i] > 0.0 && roots[j] > 0.0 {
+                rotated.0[i][j] / roots[i] / roots[j]
+            } else {
+                null_violation |= rotated.0[i][j] != 0.0;
+                0.0
+            }
+        })
+    });
+    let (values, directions) = symmetric_eigen(whitened);
+    if !null_violation && values.iter().all(|&value| value <= 1.0) {
+        return (moment, false);
+    }
+    let transform = vectors.mul(&Mat3::diag(roots)).mul(&directions);
+    let bounded = transform
+        .mul(&Mat3::diag(values.map(|value| value.clamp(0.0, 1.0))))
+        .mul(&transform.transpose())
+        .0;
+    (bounded, true)
+}
+
+fn transport_moment(inverse: Mat3, moment: CellMoment) -> CellMoment {
+    let transported = inverse.mul(&Mat3(moment)).mul(&inverse.transpose()).0;
+    core::array::from_fn(|i| {
+        core::array::from_fn(|j| 0.5 * (transported[i][j] + transported[j][i]))
+    })
+}
+
+/// Replace singular values of the inverse clip Jacobian above 1 with 1
+/// (Golub & Van Loan, Matrix Computations, 4th ed., §2.4).
+fn bound_transport(
+    inverse: Mat3,
+    model_post: CellMoment,
+    transported: CellMoment,
+    prior: CellMoment,
+) -> (CellMoment, bool) {
+    let (squared, vectors) = symmetric_eigen(inverse.transpose().mul(&inverse).0);
+    if squared.iter().all(|&value| value <= 1.0) {
+        return (transported, false);
+    }
+    let scaling = Mat3::diag(squared.map(|value| 1.0 / value.max(1.0).sqrt()));
+    let unit_inverse = inverse
+        .mul(&vectors)
+        .mul(&scaling)
+        .mul(&vectors.transpose());
+    let unit_moment = transport_moment(unit_inverse, model_post);
+    bound_discrepancy(transported, moment_add(prior, unit_moment))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -211,20 +276,210 @@ fn equivalent_images(a: &FitImage, b: &FitImage) -> bool {
         && a.samples == b.samples
 }
 
-fn deduplicate_copies(images: &[FitImage]) -> Vec<FitImage> {
-    let mut out: Vec<FitImage> = Vec::new();
-    for image in images {
-        let group = image.samples.header().rerender_group;
-        if group.is_some()
-            && out.iter().any(|kept| {
-                kept.samples.header().rerender_group == group && equivalent_images(image, kept)
-            })
-        {
-            continue;
-        }
-        out.push(image.clone());
+fn compare_optional<T: ?Sized>(
+    left: Option<&T>,
+    right: Option<&T>,
+    compare: impl FnOnce(&T, &T) -> core::cmp::Ordering,
+) -> core::cmp::Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => compare(left, right),
+        (None, None) => core::cmp::Ordering::Equal,
+        (None, Some(_)) => core::cmp::Ordering::Less,
+        (Some(_), None) => core::cmp::Ordering::Greater,
     }
-    out
+}
+
+fn compare_f32s(
+    left: impl IntoIterator<Item = f32>,
+    right: impl IntoIterator<Item = f32>,
+) -> core::cmp::Ordering {
+    left.into_iter()
+        .map(f32::to_bits)
+        .cmp(right.into_iter().map(f32::to_bits))
+}
+
+fn compare_sample_trust(left: Option<&[f32]>, right: Option<&[f32]>) -> core::cmp::Ordering {
+    compare_optional(left, right, |left, right| {
+        compare_f32s(left.iter().copied(), right.iter().copied())
+    })
+}
+
+fn compare_image_weights(
+    left: Option<&crate::types::ImageWeights>,
+    right: Option<&crate::types::ImageWeights>,
+) -> core::cmp::Ordering {
+    compare_optional(left, right, |left, right| {
+        left.trust_weight
+            .to_bits()
+            .cmp(&right.trust_weight.to_bits())
+            .then_with(|| left.duplicates.cmp(&right.duplicates))
+            .then_with(|| {
+                compare_sample_trust(left.sample_trust.as_deref(), right.sample_trust.as_deref())
+            })
+    })
+}
+
+fn compare_images(left: &FitImage, right: &FitImage) -> core::cmp::Ordering {
+    let a = left.samples.header();
+    let b = right.samples.header();
+    left.exposure_mode
+        .cmp(&right.exposure_mode)
+        .then_with(|| left.contributor.cmp(&right.contributor))
+        .then_with(|| (left.intent as u8).cmp(&(right.intent as u8)))
+        .then_with(|| left.settings.iter().cmp(right.settings.iter()))
+        .then_with(|| {
+            left.exposure_hint
+                .to_bits()
+                .cmp(&right.exposure_hint.to_bits())
+        })
+        .then_with(|| {
+            left.trust_weight
+                .to_bits()
+                .cmp(&right.trust_weight.to_bits())
+        })
+        .then_with(|| {
+            compare_sample_trust(left.sample_trust.as_deref(), right.sample_trust.as_deref())
+        })
+        .then_with(|| {
+            compare_image_weights(
+                left.stage_weights.native_body.as_ref(),
+                right.stage_weights.native_body.as_ref(),
+            )
+        })
+        .then_with(|| {
+            compare_image_weights(
+                left.stage_weights.native_look.as_ref(),
+                right.stage_weights.native_look.as_ref(),
+            )
+        })
+        .then_with(|| {
+            compare_image_weights(
+                left.stage_weights.published_body.as_ref(),
+                right.stage_weights.published_body.as_ref(),
+            )
+        })
+        .then_with(|| {
+            left.transform
+                .0
+                .iter()
+                .flatten()
+                .map(|value| value.to_bits())
+                .cmp(
+                    right
+                        .transform
+                        .0
+                        .iter()
+                        .flatten()
+                        .map(|value| value.to_bits()),
+                )
+        })
+        .then_with(|| {
+            (
+                a.n,
+                a.input_space as u8,
+                a.output_space as u8,
+                a.wb_multipliers.map(f32::to_bits),
+                a.cct_hint_k.to_bits(),
+                a.exposure_hint_ev.to_bits(),
+                a.prep_version.get(),
+                a.prior_transform_version.get(),
+            )
+                .cmp(&(
+                    b.n,
+                    b.input_space as u8,
+                    b.output_space as u8,
+                    b.wb_multipliers.map(f32::to_bits),
+                    b.cct_hint_k.to_bits(),
+                    b.exposure_hint_ev.to_bits(),
+                    b.prep_version.get(),
+                    b.prior_transform_version.get(),
+                ))
+        })
+        .then_with(|| {
+            a.rerender_group
+                .as_ref()
+                .map(|group| group.as_bytes())
+                .cmp(&b.rerender_group.as_ref().map(|group| group.as_bytes()))
+        })
+        .then_with(|| {
+            a.prep_params_hash
+                .as_bytes()
+                .cmp(b.prep_params_hash.as_bytes())
+        })
+        .then_with(|| {
+            compare_f32s(
+                left.samples.in_rgb().iter().flatten().copied(),
+                right.samples.in_rgb().iter().flatten().copied(),
+            )
+        })
+        .then_with(|| {
+            compare_f32s(
+                left.samples.out_rgb().iter().flatten().copied(),
+                right.samples.out_rgb().iter().flatten().copied(),
+            )
+        })
+        .then_with(|| {
+            compare_f32s(
+                left.samples.density_w().iter().copied(),
+                right.samples.density_w().iter().copied(),
+            )
+        })
+        .then_with(|| {
+            left.samples
+                .flags()
+                .iter()
+                .map(|flag| flag.bits())
+                .cmp(right.samples.flags().iter().map(|flag| flag.bits()))
+        })
+}
+
+fn fold_images(
+    images: &[FitImage],
+    indices: &[usize],
+    clips: Option<&[f64]>,
+) -> (Vec<FitImage>, Option<Vec<f64>>) {
+    let selected: Vec<_> = indices.iter().map(|&index| images[index].clone()).collect();
+    let mut kept: Vec<usize> = Vec::new();
+    for mut unit in image_units(&selected, |image| image.samples.header().rerender_group) {
+        unit.sort_unstable_by(|left, right| compare_images(&selected[*left], &selected[*right]));
+        for index in unit {
+            let image = &selected[index];
+            let group = image.samples.header().rerender_group;
+            if group.is_some()
+                && kept.iter().any(|&other| {
+                    let other_image = &selected[other];
+                    clips.is_none_or(|clips| clips[indices[index]] == clips[indices[other]])
+                        && other_image.samples.header().rerender_group == group
+                        && equivalent_images(image, other_image)
+                })
+            {
+                continue;
+            }
+            kept.push(index);
+        }
+    }
+    let selected_clips =
+        clips.map(|clips| kept.iter().map(|&index| clips[indices[index]]).collect());
+    let selected = kept
+        .into_iter()
+        .map(|index| selected[index].clone())
+        .collect();
+    (selected, selected_clips)
+}
+
+fn clip_rows<'a>(images: &[FitImage], clips: &[f64]) -> Vec<crate::problem::RowModel<'a>> {
+    images
+        .iter()
+        .zip(clips)
+        .map(|(image, &clip_k)| crate::problem::RowModel {
+            group: 0,
+            model: None,
+            clip_k,
+            firmware: [0.0; 2],
+            eligible_transform: image.transform,
+            eligible_hint: image.exposure_hint,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -318,30 +573,46 @@ impl RegionAccum {
     }
 }
 
-/// Groups images whose rerender group says they share one input.
-fn image_units(images: &[FitImage]) -> Vec<Vec<usize>> {
-    let mut units: Vec<(Option<looklab_samples::RerenderGroupId>, Vec<usize>)> = Vec::new();
+fn image_units<K: Eq + std::hash::Hash>(
+    images: &[FitImage],
+    key: impl Fn(&FitImage) -> Option<K>,
+) -> Vec<Vec<usize>> {
+    let mut indices = std::collections::HashMap::new();
+    let mut units: Vec<Vec<usize>> = Vec::new();
     for (index, image) in images.iter().enumerate() {
-        match image.samples.header().rerender_group {
-            Some(group) => {
-                if let Some((_, members)) = units
-                    .iter_mut()
-                    .find(|(candidate, _)| *candidate == Some(group))
-                {
-                    members.push(index);
-                } else {
-                    units.push((Some(group), vec![index]));
-                }
-            }
-            None => units.push((None, vec![index])),
+        let unit = key(image).map_or(units.len(), |key| {
+            *indices.entry(key).or_insert(units.len())
+        });
+        if unit == units.len() {
+            units.push(vec![index]);
+        } else {
+            units[unit].push(index);
         }
     }
-    units.into_iter().map(|(_, members)| members).collect()
+    units
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum FoldGroup {
+    Holdout(crate::HoldoutGroupId),
+    Rerender(looklab_samples::RerenderGroupId),
+}
+
+fn fold_units(images: &[FitImage]) -> Vec<Vec<usize>> {
+    image_units(images, |image| {
+        image.holdout_group.map(FoldGroup::Holdout).or_else(|| {
+            image
+                .samples
+                .header()
+                .rerender_group
+                .map(FoldGroup::Rerender)
+        })
+    })
 }
 
 fn image_folds(images: &[FitImage]) -> Vec<Vec<usize>> {
-    let units = image_units(images);
-    if units.is_empty() {
+    let units = fold_units(images);
+    if units.len() < 2 {
         return Vec::new();
     }
     // Three units per fold when possible, two for smaller pools; one-unit folds
@@ -446,6 +717,42 @@ pub fn estimate_model_error(
     options: &FitOptions,
     clip_k: f64,
 ) -> Result<ModelErrorField> {
+    estimate_model_error_impl(images, groups, model, options, clip_k, None, None)
+}
+
+pub(crate) struct ConditionalHoldout<'a> {
+    pub sigma: &'a [(crate::ContributorId, f64)],
+    pub lambdas: crate::StageLambdas,
+}
+
+pub(crate) fn estimate_family_model_error(
+    images: &[FitImage],
+    groups: &[BodyGroup],
+    options: &FitOptions,
+    clip_k: f64,
+    realization_clips: &[f64],
+    heldout: Option<ConditionalHoldout<'_>>,
+) -> Result<ModelErrorField> {
+    estimate_model_error_impl(
+        images,
+        groups,
+        None,
+        options,
+        clip_k,
+        Some(realization_clips),
+        heldout,
+    )
+}
+
+fn estimate_model_error_impl(
+    images: &[FitImage],
+    groups: &[BodyGroup],
+    model: Option<&ControlResponseModel>,
+    options: &FitOptions,
+    clip_k: f64,
+    realization_clips: Option<&[f64]>,
+    conditional: Option<ConditionalHoldout<'_>>,
+) -> Result<ModelErrorField> {
     if images.is_empty() {
         return Err(crate::types::FitError::NoImages);
     }
@@ -473,54 +780,116 @@ pub fn estimate_model_error(
     let mut single_body_units = (!body_holdouts).then(|| vec![Vec::new(); MODEL_ENCODINGS * cells]);
     let mut evidence = false;
     let mut failed = false;
+    let mut not_converged = false;
+    let mut workspace = crate::fit::FoldWorkspace::default();
     for (fold_index, held) in folds.iter().enumerate() {
-        let kept_raw: Vec<FitImage> = images
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !held.contains(index))
-            .map(|(_, image)| image.clone())
+        let _fold = tracing::info_span!("model_error_fold", fold = fold_index).entered();
+        let kept_indices: Vec<_> = (0..images.len())
+            .filter(|index| !held.contains(index))
             .collect();
-        let kept = deduplicate_copies(&kept_raw);
+        let (kept, kept_clips) = fold_images(images, &kept_indices, realization_clips);
+        tracing::info!(
+            folds = folds.len(),
+            held_body = body_holdouts
+                .then(|| {
+                    groups
+                        .iter()
+                        .filter(|group| !group.images.is_empty())
+                        .nth(fold_index)
+                        .map(|group| group.body.as_str())
+                })
+                .flatten(),
+            held_images = held.len(),
+            kept_images = kept.len(),
+            "held-out fold started"
+        );
         if kept.is_empty() {
             if model_error_diag() {
                 eprintln!("model_error fold {fold_index}: kept set empty");
             }
+            tracing::info!(outcome = "kept-empty", "held-out fold finished");
             failed = true;
             continue;
         }
-        let Ok(result) = crate::fit::run_quick(&kept, options, None, model) else {
+        let result = if let Some(pin) = &conditional {
+            let clips = kept_clips
+                .as_deref()
+                .expect("family holdout realization clips");
+            let rows = clip_rows(&kept, clips);
+            let mut remaining = options.sweep_budget;
+            crate::fit::run_look_only_rows(
+                &kept,
+                options,
+                None,
+                clip_k,
+                &rows,
+                None,
+                None,
+                None,
+                Some(pin.lambdas),
+                None,
+                true,
+                pin.sigma,
+                &mut remaining,
+                crate::fit::ProbeRequest::Defer(&mut None),
+            )
+            .map(|result| {
+                (
+                    result.look,
+                    None,
+                    result.final_state.is_some(),
+                    result.evaluations,
+                    None,
+                )
+            })
+        } else {
+            workspace.run_quick(&kept, options, model).map(|result| {
+                (
+                    result.look,
+                    result.control_response,
+                    result.diagnostics.converged,
+                    result.diagnostics.evaluations,
+                    Some(result.diagnostics.final_cost),
+                )
+            })
+        };
+        let Ok((look, response, converged, evaluations, cost)) = result else {
             if model_error_diag() {
                 eprintln!("model_error fold {fold_index}: kept quick fit failed");
             }
+            tracing::info!(outcome = "kept-fit-error", "held-out fold finished");
             failed = true;
             continue;
         };
         if model_error_diag() {
             eprintln!(
-                "model_error fold {fold_index}: kept converged={} cost={} evaluations={}",
-                result.diagnostics.converged,
-                result.diagnostics.final_cost,
-                result.diagnostics.evaluations,
+                "model_error fold {fold_index}: kept converged={converged} cost={} evaluations={evaluations}",
+                cost.unwrap_or(f64::NAN),
             );
         }
-        if !result.diagnostics.converged {
-            failed = true;
+        if !converged {
+            tracing::info!(outcome = "kept-fit-not-converged", "held-out fold finished");
+            not_converged = true;
             continue;
         }
-        let learned = result
-            .control_response
-            .as_ref()
-            .map(|fit| &fit.model)
-            .or(model);
-        let held_raw: Vec<FitImage> = held.iter().map(|index| images[*index].clone()).collect();
-        let held_images = deduplicate_copies(&held_raw);
+        let learned = response.as_ref().map(|fit| &fit.model).or(model);
+        let (held_images, held_clips) = fold_images(images, held, realization_clips);
         if held_images.is_empty() {
+            tracing::info!(outcome = "held-empty", "held-out fold finished");
             continue;
         }
-        let Ok(problem) = Problem::new_with(&held_images, learned, options) else {
+        let held_rows = held_clips
+            .as_ref()
+            .map(|clips| clip_rows(&held_images, clips));
+        let problem = match &held_rows {
+            Some(rows) => Problem::new_with_rows(&held_images, rows, options),
+            None => Problem::new_with(&held_images, learned, options),
+        };
+        let Ok(problem) = problem else {
             if model_error_diag() {
                 eprintln!("model_error fold {fold_index}: held problem construction failed");
             }
+            tracing::info!(outcome = "held-problem-error", "held-out fold finished");
             failed = true;
             continue;
         };
@@ -529,12 +898,23 @@ pub fn estimate_model_error(
             .iter()
             .map(|image| encoding_index(image.space))
             .collect();
-        let Ok(conditioned) =
-            crate::fit::condition_nuisances(&held_images, options, &result.look, learned, clip_k)
-        else {
+        let conditioned = if let Some(rows) = &held_rows {
+            crate::fit::condition_nuisances_with_rows(
+                &held_images,
+                options,
+                &look,
+                clip_k,
+                conditional.as_ref().map_or(&[], |pin| pin.sigma),
+                rows,
+            )
+        } else {
+            crate::fit::condition_nuisances(&held_images, options, &look, learned, clip_k)
+        };
+        let Ok(conditioned) = conditioned else {
             if model_error_diag() {
                 eprintln!("model_error fold {fold_index}: nuisance conditioning failed");
             }
+            tracing::info!(outcome = "conditioning-error", "held-out fold finished");
             failed = true;
             continue;
         };
@@ -549,11 +929,15 @@ pub fn estimate_model_error(
                     conditioned.gradient_max
                 );
             }
-            failed = true;
+            tracing::info!(
+                outcome = "conditioning-not-converged",
+                "held-out fold finished"
+            );
+            not_converged = true;
             continue;
         }
         let nuisances = conditioned.images;
-        let mut params = crate::fit::params_from_look(&problem, &result.look);
+        let mut params = crate::fit::params_from_look(&problem, &look);
         if let Some(model) = learned {
             crate::fit::seed_response_params(&problem, &mut params, model);
             crate::fit::seed_mode_params(&problem, &mut params, model);
@@ -564,7 +948,7 @@ pub fn estimate_model_error(
             params.theta[range.start + 1] = nuisance.wb_log_r;
             params.theta[range.start + 2] = nuisance.wb_log_b;
         }
-        params.theta[params.layout.clip] = crate::layout::zeta_from_clip(clip_k);
+        params.theta[params.layout.clip] = crate::layout::clip_coordinate(clip_k);
         let realized: Vec<Look> = (0..held_images.len())
             .map(|index| problem.realized_look(&params, index))
             .collect::<crate::types::Result<_>>()?;
@@ -572,6 +956,9 @@ pub fn estimate_model_error(
             .map(|_| vec![RegionAccum::default(); cells])
             .collect();
         for sample in &problem.samples {
+            if sample.observation.censored() {
+                continue;
+            }
             let index = sample.image as usize;
             let context = problem.image_ctx(&params, index);
             let xyz = looklab_color::Xyz::from_array(context.transform.mul_vec([
@@ -580,20 +967,19 @@ pub fn estimate_model_error(
                 sample.rgb[2] * context.wb_b * context.exposure_scale,
             ]));
             let input = LookInput::new(xyz);
-            let (prediction, _, penalty) = crate::predict::predict_only(
+            let Ok((prediction, _, _)) = crate::predict::predict_only(
                 &realized[index],
                 &context,
                 sample.rgb,
-                clip_k,
+                held_clips.as_ref().map_or(clip_k, |clips| clips[index]),
                 &sample.target,
-            );
-            if penalty.is_none() {
+            ) else {
                 if model_error_diag() {
                     eprintln!("model_error fold {fold_index}: held sample {index} left the domain");
                 }
                 failed = true;
                 continue;
-            }
+            };
             let target = &sample.target.ucs;
             let residual = [
                 prediction.j - target.j,
@@ -607,7 +993,7 @@ pub fn estimate_model_error(
             .iter()
             .map(|regions| regions.iter().map(RegionAccum::finish).collect())
             .collect();
-        let units = image_units(&held_images);
+        let units = fold_units(&held_images);
         for indexed in 0..MODEL_ENCODINGS * cells {
             let encoding = indexed / cells;
             let cell = indexed % cells;
@@ -645,9 +1031,13 @@ pub fn estimate_model_error(
                 evidence = true;
             }
         }
+        tracing::info!(outcome = "complete", "held-out fold finished");
     }
     if failed {
-        return Err(crate::types::FitError::NoModelErrorEvidence);
+        return Err(crate::types::FitError::ModelErrorFailed);
+    }
+    if not_converged {
+        return Err(crate::types::FitError::HeldOutRefitNotConverged);
     }
     if let Some(units_by_cell) = single_body_units {
         for (indexed, units) in units_by_cell.iter().enumerate() {
@@ -704,6 +1094,7 @@ pub fn estimate_model_error(
         return Err(crate::types::FitError::NoModelErrorEvidence);
     }
     let global_all = encoding_global.iter().copied().fold(0.0_f64, f64::max);
+    let diagnostic = model_error_diag();
     for indexed in 0..entries {
         let encoding = indexed / cells;
         let cell = indexed % cells;
@@ -725,6 +1116,19 @@ pub fn estimate_model_error(
                 post[indexed] = identity_moment(moment_trace(moment).max(fallback));
             }
             CellClass::Unknown => post[indexed] = identity_moment(fallback),
+        }
+        if diagnostic {
+            let source = match classes[indexed] {
+                CellClass::Supported(_) => "evidence",
+                CellClass::Local(moment) if moment_trace(moment) >= fallback => "local",
+                _ if region_supported > 0.0 => "region",
+                _ if encoding_supported[encoding] => "encoding",
+                _ => "global",
+            };
+            eprintln!(
+                "model_error source encoding={encoding} cell={cell} source={source} radial={:.8}",
+                moment_trace(post[indexed])
+            );
         }
     }
     field.post = post;
@@ -777,30 +1181,47 @@ pub fn apply_model_error(
 ) {
     let probes_v1 = looklab_model::probes::v1();
     let mut supported = 0usize;
+    let mut trace = model_error_diag().then(|| vec![(0usize, 0usize, 0.0); field.post.len()]);
+    let mut bound_counts = [0usize; 2];
     for (index, probe) in probes.probes.iter_mut().enumerate() {
         let input = looklab_model::LookInput::new(probes_v1.probes[index].xyz);
         let has_evidence = field.evidence_at(&input, space);
         let prediction = look.eval(probes_v1.probes[index].xyz);
         let chain = crate::predict::clip_jacobian(prediction, space, clip_k);
         let model_post = field.at(&input, space);
+        if let Some(trace) = &mut trace {
+            trace[post_index(&input, space)].0 += 1;
+        }
         for a in 0..3 {
             for b in 0..3 {
                 probe.post_covariance[a][b] += model_post[a][b];
             }
         }
-        let mut pre_clip_reliable =
-            crate::predict::clip_derivative_min(prediction, space, clip_k) >= 0.25;
+        let mut uncapped_pre = probe.covariance;
+        let mut pre_clip_reliable = crate::predict::pre_clip_identified(prediction, space, clip_k);
         if pre_clip_reliable {
             if let Some(inverse) = chain.inverse() {
-                let transported = inverse.mul(&Mat3(model_post)).mul(&inverse.transpose()).0;
-                let transported: CellMoment = core::array::from_fn(|i| {
-                    core::array::from_fn(|j| 0.5 * (transported[i][j] + transported[j][i]))
-                });
+                let transported = transport_moment(inverse, model_post);
                 if transported.iter().flatten().all(|value| value.is_finite()) {
+                    uncapped_pre = moment_add(uncapped_pre, transported);
+                    let (transported, bound) = probe
+                        .prior_covariance
+                        .map_or((transported, false), |prior| {
+                            bound_transport(inverse, model_post, transported, prior)
+                        });
+                    if bound {
+                        pre_clip_reliable = false;
+                        bound_counts[usize::from(has_evidence)] += 1;
+                    }
                     for a in 0..3 {
                         for b in 0..3 {
                             probe.covariance[a][b] += transported[a][b];
                         }
+                    }
+                    if let Some(trace) = &mut trace {
+                        let cell = &mut trace[post_index(&input, space)];
+                        cell.1 += 1;
+                        cell.2 += moment_trace(transported);
                     }
                 } else {
                     pre_clip_reliable = false;
@@ -812,7 +1233,7 @@ pub fn apply_model_error(
         probe.sigma_de = (probe.covariance[0][0] + probe.covariance[1][1] + probe.covariance[2][2])
             .max(0.0)
             .sqrt();
-        crate::uncertainty::floor_post_covariance(&probe.covariance, &mut probe.post_covariance);
+        crate::uncertainty::floor_post_covariance(&uncapped_pre, &mut probe.post_covariance);
         probe.post_sigma_de = (probe.post_covariance[0][0]
             + probe.post_covariance[1][1]
             + probe.post_covariance[2][2])
@@ -854,6 +1275,22 @@ pub fn apply_model_error(
         probe.supported = flags.all() && has_evidence && !probe.support_withheld;
         if probe.supported {
             supported += 1;
+        }
+    }
+    if let Some(trace) = trace {
+        eprintln!(
+            "model_error prior bound unsupported={} evidence={}",
+            bound_counts[0], bound_counts[1]
+        );
+        let cells = MODEL_HUE_BINS * MODEL_S_BINS * MODEL_C_BINS;
+        for (indexed, (probes, reliable, contribution)) in trace.into_iter().enumerate() {
+            if probes > 0 {
+                eprintln!(
+                    "model_error trace encoding={} cell={} probes={probes} reliable={reliable} pre={contribution:.8}",
+                    indexed / cells,
+                    indexed % cells
+                );
+            }
         }
     }
     probes.supported_fraction = supported as f64 / probes.probes.len().max(1) as f64;
@@ -910,6 +1347,7 @@ mod review_tests {
                 id_hint: index,
                 ucs: looklab_color::ucs::Ucs::new(50.0, 0.0, 0.0),
                 covariance: [[0.0; 3]; 3],
+                prior_covariance: None,
                 sigma_de: 0.0,
                 post_ucs: looklab_color::ucs::Ucs::new(50.0, 0.0, 0.0),
                 post_covariance: [[0.0; 3]; 3],
@@ -929,10 +1367,100 @@ mod review_tests {
             })
             .collect();
         ProbeUncertainty {
+            exposure_origin_sd: None,
             probes,
             ids: ids.probes.iter().map(|probe| probe.id.clone()).collect(),
             supported_fraction: 0.0,
         }
+    }
+
+    #[test]
+    fn amplified_discrepancy_is_bounded_by_prior_plus_unit_transport() {
+        let prior = [[4.0, 1.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 0.5]];
+        let post = [[4.0, -1.0, 0.0], [-1.0, 1.0, 0.1], [0.0, 0.1, 0.2]];
+        let inverse = Mat3::diag([3.0, 1.0, 0.5]);
+        let amplified = [[36.0, -3.0, 0.0], [-3.0, 1.0, 0.05], [0.0, 0.05, 0.05]];
+        let unit = [[4.0, -1.0, 0.0], [-1.0, 1.0, 0.05], [0.0, 0.05, 0.05]];
+        let (bounded, binds) = bound_transport(inverse, post, amplified, prior);
+        assert!(binds);
+        let (difference_eigenvalues, _) =
+            symmetric_eigen(moment_sub(moment_add(prior, unit), bounded));
+        assert!(difference_eigenvalues.iter().all(|&value| value >= -1e-10));
+        let (bounded_eigenvalues, _) = symmetric_eigen(bounded);
+        assert!(bounded_eigenvalues.iter().all(|&value| value >= -1e-10));
+        assert!(moment_trace(bounded) > 2.0);
+    }
+
+    #[test]
+    fn unit_amplification_is_bit_identical_even_above_prior() {
+        let prior = identity_moment(0.1);
+        let post = [[4.0, 1.0, 0.0], [1.0, 2.0, -0.0], [0.0, -0.0, 0.5]];
+        let transported = [[4.0, 0.5, 0.0], [0.5, 0.5, -0.0], [0.0, -0.0, 0.5]];
+        let (bounded, binds) =
+            bound_transport(Mat3::diag([1.0, 0.5, 1.0]), post, transported, prior);
+        assert!(!binds);
+        assert_eq!(
+            bounded.map(|row| row.map(f64::to_bits)),
+            transported.map(|row| row.map(f64::to_bits))
+        );
+    }
+
+    #[test]
+    fn subprior_discrepancy_is_bit_identical() {
+        let prior = [[4.0, 1.0, 0.0], [1.0, 2.0, 0.0], [0.0, 0.0, 0.5]];
+        let below = [[2.0, 0.25, 0.0], [0.25, 1.0, -0.0], [0.0, -0.0, 0.25]];
+        let (bounded, binds) = bound_discrepancy(below, prior);
+        assert!(!binds);
+        assert_eq!(
+            bounded.map(|row| row.map(f64::to_bits)),
+            below.map(|row| row.map(f64::to_bits))
+        );
+    }
+
+    #[test]
+    fn prior_bound_changes_only_pre_clip_identification_and_covariance() {
+        let look = Look::colorimetric_spline().expect("look");
+        let mut field = ModelErrorField::empty();
+        field.post.fill(identity_moment(1.0));
+        field.evidence.fill(true);
+        let mut control = probes();
+        let options = FitOptions::default();
+        let apply = |estimates: &mut ProbeUncertainty| {
+            apply_model_error(
+                estimates,
+                &field,
+                &look,
+                &density(),
+                RgbSpace::Srgb,
+                &options,
+                0.03,
+                None,
+            );
+        };
+        apply(&mut control);
+        let index = control
+            .probes
+            .iter()
+            .position(|probe| probe.pre_clip_reliable && probe.sigma_de * probe.sigma_de > 3.01)
+            .expect("reliable probe");
+        let mut high_prior = probes();
+        high_prior.probes[index].prior_covariance = Some(identity_moment(1e12));
+        apply(&mut high_prior);
+        assert_eq!(
+            high_prior.probes[index].covariance,
+            control.probes[index].covariance
+        );
+        assert!(high_prior.probes[index].pre_clip_reliable);
+        let mut low_prior = probes();
+        low_prior.probes[index].prior_covariance = Some(identity_moment(1e-8));
+        apply(&mut low_prior);
+        let bounded = &low_prior.probes[index];
+        let uncapped = &control.probes[index];
+        assert!(!bounded.pre_clip_reliable);
+        assert!(bounded.sigma_de < uncapped.sigma_de);
+        assert_eq!(bounded.post_covariance, uncapped.post_covariance);
+        assert_eq!(bounded.supported, uncapped.supported);
+        assert_eq!(bounded.supported_evidence, uncapped.supported_evidence);
     }
 
     #[test]
@@ -1056,6 +1584,61 @@ mod review_tests {
     }
 
     #[test]
+    fn missing_held_out_evidence_unsupports_its_cell() {
+        let look = Look::colorimetric_spline().expect("look");
+        let options = FitOptions {
+            density_floor: 0.0,
+            ..FitOptions::default()
+        };
+        let mut field = ModelErrorField::empty();
+        field.evidence.fill(true);
+        let probe_set = looklab_model::probes::v1();
+        let input = LookInput::new(probe_set.probes[0].xyz);
+        let cell = post_index(&input, RgbSpace::Srgb);
+        field.evidence[cell] = false;
+
+        let mut estimates = probes();
+        apply_model_error(
+            &mut estimates,
+            &field,
+            &look,
+            &density(),
+            RgbSpace::Srgb,
+            &options,
+            0.03,
+            None,
+        );
+        let probe = &estimates.probes[0];
+        assert!(!probe.supported_evidence);
+        assert!(!probe.supported, "a cell without evidence is supported");
+        assert!(
+            probe.supported_sigma
+                && probe.supported_density
+                && probe.supported_clusters
+                && probe.supported_bias,
+            "the other causes should still pass"
+        );
+
+        field.evidence.fill(true);
+        let mut control = probes();
+        apply_model_error(
+            &mut control,
+            &field,
+            &look,
+            &density(),
+            RgbSpace::Srgb,
+            &options,
+            0.03,
+            None,
+        );
+        assert!(control.probes[0].supported_evidence);
+        assert!(
+            control.probes[0].supported,
+            "the same probe is supported once the cell has evidence"
+        );
+    }
+
+    #[test]
     fn large_body_variance_keeps_mean_uncertainty() {
         let body = |mean: f64| BodyRegion {
             mean: [mean, 0.0, 0.0],
@@ -1070,6 +1653,30 @@ mod review_tests {
             moment_trace(moment) > 1.0,
             "large body variance erased mean uncertainty"
         );
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn separately_prepared_uploads_are_held_out_in_the_same_fold() {
+        let mut images = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 3,
+            samples_per_image: 24,
+            ..crate::synth::SynthConfig::default()
+        })
+        .images;
+        let unit = crate::HoldoutGroupId::new([1; 32]);
+        images[0].holdout_group = Some(unit);
+        images[2].holdout_group = Some(unit);
+        images[1].holdout_group = Some(crate::HoldoutGroupId::new([2; 32]));
+        let folds = image_folds(&images);
+        assert_eq!(folds.len(), 2);
+        assert!(
+            folds
+                .iter()
+                .any(|held| held.contains(&0) && held.contains(&2) && !held.contains(&1))
+        );
+        images[1].holdout_group = Some(unit);
+        assert!(image_folds(&images).is_empty());
     }
 
     #[cfg(feature = "synth")]
@@ -1090,5 +1697,51 @@ mod review_tests {
         let field =
             estimate_model_error(&data.images, &[], None, &options, 0.03).expect("image folds");
         assert!(field.held_out_mean_rms.iter().any(|value| *value > 0.0));
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn a_failed_fold_is_not_reported_as_no_evidence() {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 4,
+            samples_per_image: 200,
+            ..crate::synth::SynthConfig::default()
+        });
+        let mut images = data.images;
+        for image in &mut images {
+            image.transform = looklab_color::linalg::Mat3([[f64::NAN; 3]; 3]);
+        }
+        let options = FitOptions {
+            max_samples_per_image: 200,
+            hessian_samples: 500,
+            max_sweeps: 64,
+            sweep_budget: 2_000_000.0,
+            ..FitOptions::default()
+        };
+        assert!(matches!(
+            estimate_model_error(&images, &[], None, &options, 0.03),
+            Err(crate::types::FitError::ModelErrorFailed)
+        ));
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn an_unconverged_refit_is_not_a_hard_failure() {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 4,
+            samples_per_image: 200,
+            ..crate::synth::SynthConfig::default()
+        });
+        let options = FitOptions {
+            max_samples_per_image: 200,
+            hessian_samples: 500,
+            max_sweeps: 1,
+            sweep_budget: 2_000_000.0,
+            ..FitOptions::default()
+        };
+        assert!(matches!(
+            estimate_model_error(&data.images, &[], None, &options, 0.03),
+            Err(crate::types::FitError::HeldOutRefitNotConverged)
+        ));
     }
 }

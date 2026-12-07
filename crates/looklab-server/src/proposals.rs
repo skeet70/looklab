@@ -18,14 +18,14 @@ use looklab_trust::Actor;
 use looklab_upload::CommunitySnapshotVersion;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
-use tokio::sync::Mutex;
+use sqlx::{Row, SqliteConnection, SqlitePool};
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::admin::{self, AdminError, ModDecision};
 use crate::blob::{BlobHash, BlobStore};
 use crate::body_schema::{Bodies, BodiesError};
 use crate::db::now_unix;
-use crate::ids::{BlobAttemptId, CredentialId, ProposalId, ProposalMessageId};
+use crate::ids::{BlobAttemptId, ContributionId, CredentialId, ProposalId, ProposalMessageId};
 use crate::state::AppState;
 
 const MAX_MESSAGE_CHARS: usize = 2000;
@@ -522,18 +522,162 @@ pub async fn submit(
         let _ = crate::store::abandon_staged(&state.db, attempt).await;
     }
     result?;
+    let experimental = if validated.has_experimental_labels() {
+        apply_experimental(state, credential, &id, &validated, &submission.payload).await?
+    } else {
+        false
+    };
     Ok(Submitted {
         view: ProposalView {
             id: id.as_str().try_into().map_err(|_| ProposalError::Corrupt)?,
             kind: submission.kind,
             summary,
             status: ProposalStatus::Pending,
+            experimental,
             evidence,
             created_at,
             import: None,
         },
         round_trip,
     })
+}
+
+#[derive(Clone, Copy)]
+struct SettingsScope<'a> {
+    body: &'a looklab_schema::BodyId,
+    mapping: Option<&'a looklab_schema::MappingProposal>,
+}
+
+impl<'a> SettingsScope<'a> {
+    fn of(payload: &'a ValidatedPayload) -> Option<Self> {
+        match payload {
+            ValidatedPayload::SchemaChange(schema) => Some(Self {
+                body: &schema.body,
+                mapping: None,
+            }),
+            ValidatedPayload::Mapping(mapping) => Some(Self {
+                body: &mapping.body,
+                mapping: Some(mapping),
+            }),
+            _ => None,
+        }
+    }
+
+    fn is_gap(self, schema: Option<&looklab_schema::ControlSchema>) -> bool {
+        match self.mapping {
+            None => schema.is_none(),
+            Some(mapping) => schema.is_some_and(|schema| {
+                schema.epochs.is_empty()
+                    || schema.epochs.iter().any(|epoch| {
+                        epoch.id == mapping.epoch
+                            && epoch.firmware.from == mapping.firmware_from
+                            && mapping
+                                .firmware_to
+                                .as_ref()
+                                .is_none_or(|to| &epoch.firmware.to == to)
+                            && !epoch.native_sims.iter().any(|sim| {
+                                sim.key == mapping.sim_key || sim.makernote == mapping.makernote
+                            })
+                    })
+            }),
+        }
+    }
+
+    async fn outside_calibration(self, conn: &mut SqliteConnection) -> Result<bool, ProposalError> {
+        Ok(
+            crate::model_store::body_calibration_lanes(conn, self.body, true)
+                .await
+                .map_err(|error| ProposalError::Storage(error.to_string()))?
+                .is_empty(),
+        )
+    }
+}
+
+async fn apply_experimental(
+    state: &AppState,
+    credential: &CredentialId,
+    proposal: &ProposalId,
+    validated: &ValidatedPayload,
+    payload: &str,
+) -> Result<bool, ProposalError> {
+    let scope = SettingsScope::of(validated).ok_or(ProposalError::Corrupt)?;
+    let _guard = lock_snapshot(state).await?;
+    let (eligible, creates_epoch) = {
+        let bodies = state.bodies.read().await;
+        let schema = bodies.get(scope.body).map(|record| &record.schema);
+        (
+            scope.is_gap(schema),
+            scope.mapping.is_some() && schema.is_some_and(|schema| schema.epochs.is_empty()),
+        )
+    };
+    if !eligible
+        || !scope
+            .outside_calibration(&mut *state.db.acquire().await?)
+            .await?
+    {
+        return Ok(false);
+    }
+    let prepared = match prepare_snapshot(
+        state,
+        SnapshotEdit::Proposal {
+            kind: validated.kind(),
+            payload,
+        },
+        &[],
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(ProposalError::InvalidPayload(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if crate::store::intake_blocked_conn(&mut tx, credential).await? {
+        return Err(ProposalError::Blocked);
+    }
+    sqlx::query(
+        "INSERT INTO experimental_proposals (proposal_id, body, epoch, sim_key, synthetic_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5 OR EXISTS (
+             SELECT 1 FROM experimental_proposals WHERE body = ?2 AND epoch = ?3 AND synthetic_epoch = 1
+         ))",
+    )
+        .bind(proposal.as_str())
+        .bind(scope.body.as_str())
+        .bind(scope.mapping.map(|mapping| i64::from(mapping.epoch)))
+        .bind(scope.mapping.map(|mapping| mapping.sim_key.as_str()))
+        .bind(creates_epoch)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE proposals SET publication = 'pending', published_version = ?, published_hash = ? WHERE id = ?")
+        .bind(i64::try_from(prepared.version).map_err(|_| ProposalError::Corrupt)?)
+        .bind(&prepared.content_hash)
+        .bind(proposal.as_str())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    publish_prepared(state, proposal, &prepared).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM experimental_proposals WHERE proposal_id = ? AND active = 1)",
+    )
+    .bind(proposal.as_str())
+    .fetch_one(&state.db)
+    .await?)
+}
+
+pub(crate) async fn experimental_for_body(
+    db: &SqlitePool,
+    body: &looklab_schema::BodyId,
+) -> Result<Vec<looklab_schema::ProposalRef>, ProposalError> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT e.proposal_id FROM experimental_proposals e JOIN proposals p ON p.id = e.proposal_id
+         WHERE e.body = ? AND e.active = 1 ORDER BY p.created_at, p.id",
+    )
+    .bind(body.as_str())
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|id| id.try_into().map_err(|_| ProposalError::Corrupt))
+    .collect()
 }
 
 struct PendingProposal<'a> {
@@ -715,14 +859,17 @@ pub async fn detail(
     db: &SqlitePool,
     proposal: &ProposalId,
 ) -> Result<looklab_schema::ProposalDetailView, ProposalError> {
-    let row: Option<(String, String, String, String, i64, String)> = sqlx::query_as(
-        "SELECT type, payload, evidence, status, created_at, human_summary
+    let row: Option<(String, String, String, String, i64, String, bool)> = sqlx::query_as(
+        "SELECT type, COALESCE(CASE WHEN publication = 'published' THEN corrected_payload END, payload),
+            evidence, status, created_at, human_summary,
+            EXISTS (SELECT 1 FROM experimental_proposals e WHERE e.proposal_id = proposals.id AND e.active = 1)
          FROM proposals WHERE id = ?",
     )
     .bind(proposal.as_str())
     .fetch_optional(db)
     .await?;
-    let Some((kind, payload, evidence, status, created_at, human_summary)) = row else {
+    let Some((kind, payload, evidence, status, created_at, human_summary, experimental)) = row
+    else {
         return Err(ProposalError::UnknownProposal);
     };
     let kind = kind
@@ -751,6 +898,7 @@ pub async fn detail(
             kind,
             summary,
             status,
+            experimental,
             evidence: serde_json::from_str(&evidence).map_err(|_| ProposalError::Corrupt)?,
             created_at,
             import,
@@ -1090,24 +1238,310 @@ impl PreparedSnapshot {
     }
 }
 
-pub async fn record_decision(
+#[derive(Serialize)]
+pub struct RegisteredBody {
+    pub proposal: ProposalId,
+    pub snapshot: SnapshotRecord,
+    pub missing: Vec<String>,
+    pub transform: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AutomaticRegistration {
+    body: looklab_schema::BodyId,
+    #[serde(deserialize_with = "deserialize_proposal_id")]
+    proposal: ProposalId,
+    manual_digest: Option<Sha256Hex>,
+    schema: String,
+    transform: Option<String>,
+    missing: Vec<String>,
+    snapshot_version: CommunitySnapshotVersion,
+}
+
+fn deserialize_proposal_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<ProposalId, D::Error> {
+    ProposalId::try_from(String::deserialize(input)?).map_err(serde::de::Error::custom)
+}
+
+/// Uses the registration path without running server startup jobs.
+pub async fn register_body_offline(
+    config: crate::Config,
+    id: &looklab_schema::BodyId,
+) -> Result<RegisteredBody, ProposalError> {
+    let state = AppState::open(config)
+        .await
+        .map_err(|error| ProposalError::Storage(error.to_string()))?;
+    register_body(&state, id).await
+}
+
+pub async fn register_body(
+    state: &AppState,
+    id: &looklab_schema::BodyId,
+) -> Result<RegisteredBody, ProposalError> {
+    let _guard = lock_snapshot(state).await?;
+    if rejected_body_proposal(&mut *state.db.acquire().await?, id)
+        .await?
+        .is_some()
+    {
+        return Err(ProposalError::Closed);
+    }
+    let camera = state
+        .manuals
+        .camera(id)
+        .ok_or_else(|| ProposalError::InvalidPayload(format!("{id}: no manual catalog record")))?;
+    let draft = crate::body_draft::derive(camera)
+        .map_err(|error| ProposalError::InvalidPayload(error.to_string()))?;
+    let pending = PendingRegistration::prepare(state, id, draft).await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    pending.record(&mut tx, None).await?;
+    tx.commit().await?;
+    pending.publish(state).await?;
+    Ok(RegisteredBody {
+        proposal: pending.registration.proposal.clone(),
+        snapshot: pending.prepared.record(),
+        missing: pending.registration.missing.clone(),
+        transform: pending.registration.transform.clone(),
+    })
+}
+
+pub(crate) async fn lock_snapshot(
+    state: &AppState,
+) -> Result<MutexGuard<'static, ()>, ProposalError> {
+    let guard = SNAPSHOT_LOCK.lock().await;
+    publish_pending_locked(state).await?;
+    Ok(guard)
+}
+
+pub(crate) struct PendingRegistration {
+    prepared: PreparedSnapshot,
+    registration: AutomaticRegistration,
+    body_yaml: String,
+}
+
+impl PendingRegistration {
+    pub(crate) async fn prepare(
+        state: &AppState,
+        id: &looklab_schema::BodyId,
+        draft: crate::body_draft::BodyDraft,
+    ) -> Result<Self, ProposalError> {
+        let prepared = prepare_snapshot(
+            state,
+            SnapshotEdit::Register {
+                body: &draft.body,
+                schema: &draft.schema,
+            },
+            &[],
+        )
+        .await?;
+        Ok(Self {
+            registration: AutomaticRegistration {
+                body: id.clone(),
+                proposal: ProposalId::new(),
+                manual_digest: draft.manual_digest,
+                schema: draft.schema,
+                transform: draft.transform,
+                missing: draft.missing,
+                snapshot_version: CommunitySnapshotVersion::new(prepared.version),
+            },
+            prepared,
+            body_yaml: draft.body,
+        })
+    }
+
+    pub(crate) fn version(&self) -> CommunitySnapshotVersion {
+        self.registration.snapshot_version
+    }
+
+    pub(crate) async fn record(
+        &self,
+        tx: &mut SqliteConnection,
+        first_upload: Option<&ContributionId>,
+    ) -> Result<(), ProposalError> {
+        let registration = &self.registration;
+        let id = &registration.body;
+        let summary = if registration.missing.is_empty() {
+            format!("Automatically registered {id}")
+        } else {
+            format!(
+                "Automatically registered {id}. Missing: {}",
+                registration.missing.join("; ")
+            )
+        };
+        sqlx::query(
+            "INSERT INTO proposals
+             (id, origin, type, payload, human_summary, status, created_at,
+              publication, published_version, published_hash)
+             VALUES (?, 'worker', 'body', ?, ?, 'pending', ?, 'pending', ?, ?)",
+        )
+        .bind(registration.proposal.as_str())
+        .bind(&self.body_yaml)
+        .bind(summary)
+        .bind(now_unix())
+        .bind(i64::try_from(self.prepared.version).map_err(|_| ProposalError::Corrupt)?)
+        .bind(&self.prepared.content_hash)
+        .execute(&mut *tx)
+        .await?;
+        let mut event = serde_json::to_value(registration).map_err(|_| ProposalError::Corrupt)?;
+        event["event"] = serde_json::json!("body_auto_registered");
+        event["actor"] = serde_json::json!("system");
+        event["snapshot_hash"] = serde_json::json!(&self.prepared.content_hash);
+        if let Some(contribution) = first_upload {
+            sqlx::query("INSERT INTO body_first_uploads (body, contribution_id) VALUES (?, ?)")
+                .bind(id.as_str())
+                .bind(contribution.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
+        crate::audit::insert(tx, crate::audit::AuditKind::BodyAutoRegistered, &event).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn publish(&self, state: &AppState) -> Result<(), ProposalError> {
+        publish_prepared(state, &self.registration.proposal, &self.prepared).await
+    }
+}
+
+pub(crate) async fn registration_version(
+    db: &SqlitePool,
+    id: &looklab_schema::BodyId,
+) -> Result<Option<CommunitySnapshotVersion>, ProposalError> {
+    let version: Option<i64> = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.snapshot_version') FROM audit_log
+         WHERE type = ? AND json_extract(payload, '$.body') = ?",
+    )
+    .bind(crate::audit::AuditKind::BodyAutoRegistered.as_str())
+    .bind(id.as_str())
+    .fetch_optional(db)
+    .await?;
+    version
+        .map(|v| u64::try_from(v).map(CommunitySnapshotVersion::new))
+        .transpose()
+        .map_err(|_| ProposalError::Corrupt)
+}
+
+pub(crate) async fn rejected_body_proposal(
+    conn: &mut SqliteConnection,
+    id: &looklab_schema::BodyId,
+) -> Result<Option<ProposalId>, ProposalError> {
+    let proposal: Option<String> = sqlx::query_scalar(
+        "SELECT p.id FROM audit_log a JOIN proposals p
+         ON p.id = json_extract(a.payload, '$.proposal')
+         WHERE a.type = ? AND json_extract(a.payload, '$.body') = ? AND p.status = 'rejected'",
+    )
+    .bind(crate::audit::AuditKind::BodyAutoRegistered.as_str())
+    .bind(id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    proposal
+        .map(ProposalId::try_from)
+        .transpose()
+        .map_err(|_| ProposalError::Corrupt)
+}
+
+async fn automatic_registration(
+    db: &SqlitePool,
+    proposal: &ProposalId,
+) -> Result<Option<AutomaticRegistration>, ProposalError> {
+    let event: Option<String> = sqlx::query_scalar(
+        "SELECT payload FROM audit_log WHERE type = ? AND json_extract(payload, '$.proposal') = ?",
+    )
+    .bind(crate::audit::AuditKind::BodyAutoRegistered.as_str())
+    .bind(proposal.as_str())
+    .fetch_optional(db)
+    .await?;
+    event
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| ProposalError::Corrupt)
+}
+
+enum SnapshotEdit<'a> {
+    Proposal {
+        kind: ProposalKind,
+        payload: &'a str,
+    },
+    Register {
+        body: &'a str,
+        schema: &'a str,
+    },
+    Reject(&'a looklab_schema::BodyId),
+    ReviewSettings {
+        scope: SettingsScope<'a>,
+        synthetic_epoch: bool,
+        correction: Option<&'a str>,
+    },
+    Unchanged,
+}
+
+impl<'a> SnapshotEdit<'a> {
+    fn pending(
+        kind: ProposalKind,
+        payload: &'a str,
+        status: ProposalStatus,
+        automatic: Option<&'a AutomaticRegistration>,
+    ) -> Self {
+        match (automatic, status) {
+            (Some(auto), ProposalStatus::Rejected) => Self::Reject(&auto.body),
+            (Some(auto), ProposalStatus::Pending | ProposalStatus::NeedsInfo) => Self::Register {
+                body: payload,
+                schema: &auto.schema,
+            },
+            _ => Self::Proposal { kind, payload },
+        }
+    }
+}
+
+pub(crate) async fn record_review(
     state: &AppState,
     actor: Actor,
     proposal: &ProposalId,
     decision: ModDecision,
     reason: &str,
+    correction: Option<&str>,
 ) -> Result<Option<SnapshotRecord>, ProposalError> {
-    let row: Option<(String, String, String)> =
-        sqlx::query_as("SELECT type, payload, evidence FROM proposals WHERE id = ?")
-            .bind(proposal.as_str())
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((kind, payload, evidence)) = row else {
+    let _guard = lock_snapshot(state).await?;
+    let row: Option<(String, String, String, Option<bool>)> = sqlx::query_as(
+        "SELECT p.type, p.payload, p.evidence, e.synthetic_epoch
+         FROM proposals p LEFT JOIN experimental_proposals e ON e.proposal_id = p.id WHERE p.id = ?",
+    )
+    .bind(proposal.as_str())
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((kind, payload, evidence, experimental_epoch)) = row else {
         return Err(ProposalError::UnknownProposal);
     };
     let kind = kind
         .parse::<ProposalKind>()
         .map_err(|_| ProposalError::Corrupt)?;
+    let experimental = experimental_epoch.is_some();
+    if let Some(correction) = correction {
+        let original = validate_proposal(kind, &payload).map_err(|_| ProposalError::Corrupt)?;
+        let replacement = validate_proposal(kind, correction)
+            .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
+        let original = SettingsScope::of(&original);
+        let replacement = SettingsScope::of(&replacement);
+        if !experimental
+            || decision != ModDecision::Approve
+            || !original
+                .zip(replacement)
+                .is_some_and(|(original, replacement)| {
+                    original.body == replacement.body
+                        && original
+                            .mapping
+                            .zip(replacement.mapping)
+                            .is_none_or(|(old, new)| {
+                                old.epoch == new.epoch || experimental_epoch == Some(true)
+                            })
+                })
+        {
+            return Err(ProposalError::InvalidPayload(
+                "a correction must approve an experimental proposal for the same settings entry"
+                    .to_owned(),
+            ));
+        }
+    }
     if decision == ModDecision::Approve && kind == ProposalKind::LutLook {
         admin::decide_recording_job(
             &state.db,
@@ -1121,7 +1555,29 @@ pub async fn record_decision(
         .await?;
         return Ok(None);
     }
-    if decision != ModDecision::Approve || !kind.contributes_document() {
+    if decision == ModDecision::Reject
+        && kind == ProposalKind::Body
+        && let Some(auto) = automatic_registration(&state.db, proposal).await?
+    {
+        let prepared = prepare_snapshot(state, SnapshotEdit::Reject(&auto.body), &[]).await?;
+        admin::decide_recording(
+            &state.db,
+            actor,
+            proposal,
+            decision,
+            reason,
+            Some(admin::Publication {
+                version: prepared.version,
+                content_hash: &prepared.content_hash,
+            }),
+        )
+        .await?;
+        publish_prepared(state, proposal, &prepared).await?;
+        return Ok(Some(prepared.record()));
+    }
+    if (!experimental || decision == ModDecision::RequestInfo)
+        && (decision != ModDecision::Approve || !kind.contributes_document())
+    {
         admin::decide(&state.db, actor, proposal, decision, reason).await?;
         if decision == ModDecision::Reject && kind == ProposalKind::LutLook {
             release_lut_upload(state, proposal, &payload).await;
@@ -1130,11 +1586,30 @@ pub async fn record_decision(
     }
     let evidence: Vec<Evidence> =
         serde_json::from_str(&evidence).map_err(|_| ProposalError::Corrupt)?;
-    let _guard = SNAPSHOT_LOCK.lock().await;
-    publish_pending_locked(state).await?;
-    let prepared = prepare_snapshot(state, kind, &payload, &evidence_donations(&evidence)).await?;
-    admin::decide_recording(
-        &state.db,
+    let validated = validate_proposal(kind, &payload).map_err(|_| ProposalError::Corrupt)?;
+    let edit = match (experimental, decision, correction) {
+        (true, ModDecision::Reject, _) | (true, ModDecision::Approve, Some(_)) => {
+            SnapshotEdit::ReviewSettings {
+                scope: SettingsScope::of(&validated).ok_or(ProposalError::Corrupt)?,
+                synthetic_epoch: experimental_epoch.ok_or(ProposalError::Corrupt)?,
+                correction,
+            }
+        }
+        (true, ModDecision::Approve, None) => SnapshotEdit::Unchanged,
+        _ => SnapshotEdit::Proposal {
+            kind,
+            payload: correction.unwrap_or(&payload),
+        },
+    };
+    let donations = if decision == ModDecision::Approve {
+        evidence_donations(&evidence)
+    } else {
+        Vec::new()
+    };
+    let prepared = prepare_snapshot(state, edit, &donations).await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    admin::decide_recording_job_in(
+        &mut tx,
         actor,
         proposal,
         decision,
@@ -1143,8 +1618,17 @@ pub async fn record_decision(
             version: prepared.version,
             content_hash: &prepared.content_hash,
         }),
+        None,
     )
     .await?;
+    if let Some(correction) = correction {
+        sqlx::query("UPDATE proposals SET corrected_payload = ? WHERE id = ?")
+            .bind(correction)
+            .bind(proposal.as_str())
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
     publish_prepared(state, proposal, &prepared).await?;
     Ok(Some(prepared.record()))
 }
@@ -1353,25 +1837,51 @@ async fn publish_pending_locked(state: &AppState) -> Result<(), ProposalError> {
         let kind = kind
             .parse::<ProposalKind>()
             .map_err(|_| ProposalError::Corrupt)?;
-        let (payload, evidence, version, hash): (String, String, i64, String) = sqlx::query_as(
-            "SELECT payload, evidence, published_version, published_hash
-             FROM proposals WHERE id = ?",
+        let row: PublicationRow = sqlx::query_as(
+            "SELECT type, payload, corrected_payload, evidence, published_version, published_hash,
+                    status, credential_id, e.synthetic_epoch
+             FROM proposals LEFT JOIN experimental_proposals e ON e.proposal_id = proposals.id WHERE id = ?",
         )
         .bind(proposal.as_str())
         .fetch_one(&state.db)
         .await?;
         let version = CommunitySnapshotVersion::new(
-            u64::try_from(version).map_err(|_| ProposalError::Corrupt)?,
+            u64::try_from(row.published_version).map_err(|_| ProposalError::Corrupt)?,
         );
-        let hash = Sha256Hex::parse(&hash).map_err(|_| ProposalError::Corrupt)?;
-        let evidence: Vec<Evidence> =
-            serde_json::from_str(&evidence).map_err(|_| ProposalError::Corrupt)?;
+        let hash = Sha256Hex::parse(&row.published_hash).map_err(|_| ProposalError::Corrupt)?;
         let active = crate::store::active_snapshot_identity(&state.db).await?;
         let prepared = match recover_prepared(state, version, hash, active.as_ref())? {
             Some(prepared) => prepared,
             None => {
-                let prepared =
-                    prepare_snapshot(state, kind, &payload, &evidence_donations(&evidence)).await?;
+                let status = ProposalStatus::parse(&row.status).ok_or(ProposalError::Corrupt)?;
+                let automatic = automatic_registration(&state.db, &proposal).await?;
+                let payload = row.corrected_payload.as_deref().unwrap_or(&row.payload);
+                let validated =
+                    validate_proposal(kind, &row.payload).map_err(|_| ProposalError::Corrupt)?;
+                let edit = match (
+                    row.synthetic_epoch,
+                    status,
+                    row.corrected_payload.as_deref(),
+                ) {
+                    (Some(synthetic_epoch), ProposalStatus::Rejected, correction)
+                    | (Some(synthetic_epoch), ProposalStatus::Approved, correction @ Some(_)) => {
+                        SnapshotEdit::ReviewSettings {
+                            scope: SettingsScope::of(&validated).ok_or(ProposalError::Corrupt)?,
+                            synthetic_epoch,
+                            correction,
+                        }
+                    }
+                    (Some(_), ProposalStatus::Approved, None) => SnapshotEdit::Unchanged,
+                    _ => SnapshotEdit::pending(kind, payload, status, automatic.as_ref()),
+                };
+                let donations = if status == ProposalStatus::Approved {
+                    let evidence: Vec<Evidence> =
+                        serde_json::from_str(&row.evidence).map_err(|_| ProposalError::Corrupt)?;
+                    evidence_donations(&evidence)
+                } else {
+                    Vec::new()
+                };
+                let prepared = prepare_snapshot(state, edit, &donations).await?;
                 if prepared.version != version.get()
                     || Sha256Hex::parse(&prepared.content_hash)
                         .map_err(|_| ProposalError::Corrupt)?
@@ -1419,20 +1929,47 @@ fn recover_prepared(
     }))
 }
 
+#[derive(sqlx::FromRow)]
+struct PublicationRow {
+    #[sqlx(rename = "type")]
+    kind: String,
+    payload: String,
+    corrected_payload: Option<String>,
+    evidence: String,
+    published_version: i64,
+    published_hash: String,
+    status: String,
+    credential_id: Option<String>,
+    synthetic_epoch: Option<bool>,
+}
+
 async fn publish_prepared(
     state: &AppState,
     proposal: &ProposalId,
     prepared: &PreparedSnapshot,
 ) -> Result<(), ProposalError> {
-    let (kind, payload): (String, String) =
-        sqlx::query_as("SELECT type, payload FROM proposals WHERE id = ?")
-            .bind(proposal.as_str())
-            .fetch_one(&state.db)
-            .await?;
-    let kind = kind
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let row: PublicationRow = sqlx::query_as(
+        "SELECT type, payload, corrected_payload, evidence, published_version, published_hash,
+                status, credential_id, e.synthetic_epoch
+         FROM proposals LEFT JOIN experimental_proposals e ON e.proposal_id = proposals.id WHERE id = ?",
+    )
+    .bind(proposal.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
+    let kind = row
+        .kind
         .parse::<ProposalKind>()
         .map_err(|_| ProposalError::Corrupt)?;
-    let validated = validate_proposal(kind, &payload).map_err(|_| ProposalError::Corrupt)?;
+    let payload = row.corrected_payload.as_deref().unwrap_or(&row.payload);
+    let validated = validate_proposal(kind, payload).map_err(|_| ProposalError::Corrupt)?;
+    let scope = SettingsScope::of(&validated);
+    let original = row
+        .corrected_payload
+        .as_ref()
+        .map(|_| validate_proposal(kind, &row.payload).map_err(|_| ProposalError::Corrupt))
+        .transpose()?;
+    let original_scope = original.as_ref().and_then(SettingsScope::of).or(scope);
     let affected_body = match &validated {
         ValidatedPayload::Body(body) => Some(&body.id),
         ValidatedPayload::SchemaChange(schema) => Some(&schema.body),
@@ -1440,6 +1977,73 @@ async fn publish_prepared(
         ValidatedPayload::InterfaceProfile(_) => None,
         _ => return Err(ProposalError::Corrupt),
     };
+    let status = ProposalStatus::parse(&row.status).ok_or(ProposalError::Corrupt)?;
+    let current: Option<(i64, String)> = sqlx::query_as(
+        "SELECT version, content_hash FROM community_snapshot_activation WHERE id = 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let experimental = row.synthetic_epoch.is_some();
+    if experimental && status.is_open() {
+        let scope = scope.ok_or(ProposalError::Corrupt)?;
+        let previous = current.as_ref().map_or(Ok(0), |(version, _)| {
+            u64::try_from(*version).map_err(|_| ProposalError::Corrupt)
+        })?;
+        let is_gap = {
+            let bodies = state.bodies.read().await;
+            if let Ok(records) = bodies.at(CommunitySnapshotVersion::new(previous)) {
+                scope.is_gap(
+                    records
+                        .get(scope.body.as_str())
+                        .map(|record| &record.schema),
+                )
+            } else {
+                let prior = Bodies::load_target(
+                    &state.config.bodies_dir,
+                    &state.config.snapshot_dir,
+                    previous,
+                )
+                .map_err(|error| ProposalError::Storage(error.to_string()))?;
+                scope.is_gap(prior.get(scope.body).map(|record| &record.schema))
+            }
+        };
+        let credential = row.credential_id.as_deref().ok_or(ProposalError::Corrupt)?;
+        let id =
+            CredentialId::try_from(credential.to_owned()).map_err(|_| ProposalError::Corrupt)?;
+        if prepared.input_version.unwrap_or(0) != previous
+            || !is_gap
+            || !validated.has_experimental_labels()
+            || !scope.outside_calibration(&mut tx).await?
+            || crate::store::intake_blocked_conn(&mut tx, &id).await?
+        {
+            sqlx::query("DELETE FROM experimental_proposals WHERE proposal_id = ?")
+                .bind(proposal.as_str())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE proposals SET publication = NULL, published_version = NULL, published_hash = NULL WHERE id = ?")
+                .bind(proposal.as_str()).execute(&mut *tx).await?;
+            if prepared.staging != prepared.target || prepared.version > previous {
+                std::fs::remove_dir_all(&prepared.staging)
+                    .map_err(|error| ProposalError::Snapshot(error.to_string()))?;
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+        admin::audit_proposal_decision(
+            &mut tx,
+            &admin::actor_text(Actor::Credential(admin::trust_id(&id)?))?,
+            proposal,
+            ModDecision::Approve,
+            "Applied experimentally before moderation",
+        )
+        .await?;
+        sqlx::query("UPDATE experimental_proposals SET active = 1 WHERE proposal_id = ?")
+            .bind(proposal.as_str())
+            .execute(&mut *tx)
+            .await?;
+    }
+    let rejection =
+        (kind == ProposalKind::Body && status == ProposalStatus::Rejected).then_some(proposal);
     if prepared.staging != prepared.target {
         std::fs::rename(&prepared.staging, &prepared.target)
             .map_err(|error| ProposalError::Snapshot(error.to_string()))?;
@@ -1465,8 +2069,90 @@ async fn publish_prepared(
         Ok(bodies) => bodies,
         Err(error) => return Err(ProposalError::Storage(error.to_string())),
     };
-    let authoritative = activate_snapshot(state, prepared, affected_body).await?;
-    if authoritative == prepared.version {
+    let review = experimental && !status.is_open();
+    let review_unchanged =
+        review && status == ProposalStatus::Approved && row.corrected_payload.is_none();
+    let mut repair = None;
+    if let Some(scope) = original_scope.filter(|_| !status.is_open() && !review_unchanged) {
+        let overlaps: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM experimental_proposals
+             WHERE body = ? AND (?2 IS NULL OR (epoch = ?2 AND sim_key = ?3)))",
+        )
+        .bind(scope.body.as_str())
+        .bind(scope.mapping.map(|mapping| i64::from(mapping.epoch)))
+        .bind(scope.mapping.map(|mapping| mapping.sim_key.as_str()))
+        .fetch_one(&mut *tx)
+        .await?;
+        repair = overlaps.then_some(scope);
+    }
+    let authoritative = activate_snapshot(
+        &mut tx,
+        prepared,
+        &proposed,
+        current,
+        affected_body,
+        rejection,
+        repair,
+    )
+    .await?;
+    let (mut tx, proposed) = if original_scope.is_some() {
+        (tx, Some(proposed))
+    } else {
+        tx.commit().await?;
+        refresh_bodies(state, proposed, authoritative).await;
+        (state.db.begin_with("BEGIN IMMEDIATE").await?, None)
+    };
+    if let Some(scope) = original_scope.filter(|_| !status.is_open()) {
+        if review_unchanged {
+            sqlx::query("DELETE FROM experimental_proposals WHERE proposal_id = ?")
+                .bind(proposal.as_str())
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM experimental_proposals WHERE body = ? AND (?2 IS NULL OR (epoch = ?2 AND sim_key = ?3))")
+                .bind(scope.body.as_str())
+                .bind(scope.mapping.map(|mapping| i64::from(mapping.epoch)))
+                .bind(scope.mapping.map(|mapping| mapping.sim_key.as_str()))
+                .execute(&mut *tx).await?;
+        }
+    } else if let Some(body) = affected_body.filter(|_| rejection.is_some()) {
+        sqlx::query("DELETE FROM experimental_proposals WHERE body = ?")
+            .bind(body.as_str())
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("UPDATE proposals SET publication = 'published' WHERE id = ?")
+        .bind(proposal.as_str())
+        .execute(&mut *tx)
+        .await?;
+    if kind == ProposalKind::Body
+        && rejection.is_none()
+        && let Some(body) = affected_body
+    {
+        let first: Option<String> = sqlx::query_scalar(
+            "SELECT c.id FROM body_first_uploads f JOIN contributions c ON c.id = f.contribution_id
+             WHERE f.body = ? AND c.schema_snapshot_version = ?
+               AND c.status = 'pending' AND c.render_class = 'colour'",
+        )
+        .bind(body.as_str())
+        .bind(i64::try_from(prepared.version).map_err(|_| ProposalError::Corrupt)?)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = first {
+            let id = ContributionId::try_from(id).map_err(|_| ProposalError::Corrupt)?;
+            crate::store::enqueue_consistency_score(&mut tx, &id).await?;
+        }
+    }
+    crate::store::request_publication(&mut tx).await?;
+    tx.commit().await?;
+    if let Some(proposed) = proposed {
+        refresh_bodies(state, proposed, authoritative).await;
+    }
+    Ok(())
+}
+
+async fn refresh_bodies(state: &AppState, proposed: Bodies, authoritative: u64) {
+    if authoritative == proposed.current_version().get() {
         *state.bodies.write().await = proposed;
     } else if let Ok(bodies) = Bodies::load_active(
         &state.config.bodies_dir,
@@ -1475,27 +2161,20 @@ async fn publish_prepared(
     ) {
         *state.bodies.write().await = bodies;
     }
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("UPDATE proposals SET publication = 'published' WHERE id = ?")
-        .bind(proposal.as_str())
-        .execute(&mut *tx)
-        .await?;
-    crate::store::request_publication(&mut tx).await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 async fn activate_snapshot(
-    state: &AppState,
+    tx: &mut SqliteConnection,
     prepared: &PreparedSnapshot,
+    proposed: &Bodies,
+    current: Option<(i64, String)>,
     affected_body: Option<&looklab_schema::BodyId>,
+    rejection: Option<&ProposalId>,
+    repair: Option<SettingsScope<'_>>,
 ) -> Result<u64, ProposalError> {
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let current: Option<(i64, String)> = sqlx::query_as(
-        "SELECT version, content_hash FROM community_snapshot_activation WHERE id = 1",
-    )
-    .fetch_optional(&mut *tx)
-    .await?;
+    let previous = current.as_ref().map_or(Ok(0), |(version, _)| {
+        u64::try_from(*version).map_err(|_| ProposalError::Corrupt)
+    })?;
     let version = i64::try_from(prepared.version).map_err(|_| ProposalError::Corrupt)?;
     let (activate, authoritative) = match current {
         None => (true, version),
@@ -1532,28 +2211,93 @@ async fn activate_snapshot(
         .execute(&mut *tx)
         .await?;
         if let Some(body) = affected_body {
-            crate::model_events::schema_reinterpreted(&mut tx, body, now_unix()).await?;
+            if let Some(proposal) = rejection {
+                reject_body_evidence(tx, body, proposal, None).await?;
+            }
+            let previous_schema = proposed
+                .at(CommunitySnapshotVersion::new(previous))
+                .ok()
+                .and_then(|records| records.get(body.as_str()))
+                .map(|record| &record.schema);
+            let new_schema = proposed.get(body).map(|record| &record.schema);
+            if rejection.is_some()
+                || previous_schema.map(|schema| &schema.epochs)
+                    != new_schema.map(|schema| &schema.epochs)
+            {
+                if let Some(repair) = repair {
+                    crate::intake::reinterpret_in(
+                        tx,
+                        proposed,
+                        body,
+                        previous_schema,
+                        repair.mapping,
+                        now_unix(),
+                    )
+                    .await?;
+                }
+                let now = now_unix();
+                crate::model_events::rebind_photo_fit_scopes(tx, body, new_schema, now).await?;
+                crate::model_events::schema_reinterpreted(tx, body, now).await?;
+            }
+            if rejection.is_none() && repair.is_none() {
+                crate::intake::resolve_waiting_in(tx, proposed, Some(body), now_unix()).await?;
+            }
         }
     }
-    tx.commit().await?;
     u64::try_from(authoritative).map_err(|_| ProposalError::Corrupt)
+}
+
+pub(crate) async fn reject_body_evidence(
+    tx: &mut SqliteConnection,
+    body: &looklab_schema::BodyId,
+    proposal: &ProposalId,
+    new_receipt: Option<&ContributionId>,
+) -> Result<(), ProposalError> {
+    let contributions: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO contribution_rejections
+         (contribution_id, moderator_credential, reason, rejected_at)
+         SELECT c.id, m.moderator_credential, m.reason, m.decided_at
+         FROM contributions c CROSS JOIN moderation_decisions m
+         WHERE c.body_id = ? AND c.status != 'withdrawn' AND m.proposal_id = ? AND m.decision = ?
+           AND (? IS NULL OR c.id = ?)
+         ON CONFLICT(contribution_id) DO NOTHING
+         RETURNING contribution_id",
+    )
+    .bind(body.as_str())
+    .bind(proposal.as_str())
+    .bind(ModDecision::Reject.as_str())
+    .bind(new_receipt.map(ContributionId::as_str))
+    .bind(new_receipt.map(ContributionId::as_str))
+    .fetch_all(&mut *tx)
+    .await?;
+    for id in contributions {
+        let id = crate::ids::ContributionId::try_from(id).map_err(|_| ProposalError::Corrupt)?;
+        sqlx::query("UPDATE contributions SET status = 'quarantined' WHERE id = ?")
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE contribution_images
+             SET status = 'quarantined', status_reason =
+                 (SELECT reason FROM contribution_rejections WHERE contribution_id = ?)
+             WHERE contribution_id = ? AND status != 'quarantined'",
+        )
+        .bind(id.as_str())
+        .bind(id.as_str())
+        .execute(&mut *tx)
+        .await?;
+        if new_receipt.is_none() {
+            crate::model_events::contribution_rejected(tx, &id, now_unix()).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn prepare_snapshot(
     state: &AppState,
-    kind: ProposalKind,
-    payload: &str,
+    edit: SnapshotEdit<'_>,
     extra: &[FixtureDonation],
 ) -> Result<PreparedSnapshot, ProposalError> {
-    let validated = validate_proposal(kind, payload)
-        .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
-    if let ValidatedPayload::Body(body) = &validated
-        && !mapping_status_supported(body, extra)
-    {
-        return Err(ProposalError::InvalidPayload(
-            "mapping_status: a fixture-backed body needs a fixture donation for it".to_owned(),
-        ));
-    }
     let dir = &state.config.snapshot_dir;
     let (previous_version, mut documents) = previous_snapshot(dir)?;
     let shipped = baseline_documents(state)?;
@@ -1567,22 +2311,122 @@ async fn prepare_snapshot(
             }
         }
     }
-    if let ValidatedPayload::SchemaChange(schema) = &validated {
-        let body_path = export_name(body_export_path(&schema.body))?;
-        if !documents.contains_key(&body_path) {
-            return Err(ProposalError::InvalidPayload(
-                "schema_change: the body entity must be registered first".to_owned(),
-            ));
-        }
-    }
     let input_hash = content_hash(
         &documents
             .iter()
             .map(|(path, bytes)| (path.clone(), bytes.clone()))
             .collect::<Vec<_>>(),
     );
+    let mut removals = None;
+    let changes = match edit {
+        SnapshotEdit::Proposal { kind, payload } => {
+            let validated = validate_proposal(kind, payload)
+                .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
+            if let ValidatedPayload::Body(body) = &validated
+                && !mapping_status_supported(body, extra)
+            {
+                return Err(ProposalError::InvalidPayload(
+                    "mapping_status: a fixture-backed body needs a fixture donation for it"
+                        .to_owned(),
+                ));
+            }
+            if let ValidatedPayload::SchemaChange(schema) = &validated
+                && !documents.contains_key(&export_name(body_export_path(&schema.body))?)
+            {
+                return Err(ProposalError::InvalidPayload(
+                    "schema_change: the body entity must be registered first".to_owned(),
+                ));
+            }
+            documents_for(state, &validated, payload, &documents)?
+        }
+        SnapshotEdit::Register { body, schema } => {
+            let body_id = looklab_schema::validate_body(body)
+                .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?
+                .id;
+            let entity = export_name(body_export_path(&body_id))?;
+            let control = export_name(schema_export_path(&body_id))?;
+            if documents.contains_key(&control) {
+                return Err(ProposalError::InvalidPayload(format!(
+                    "{body_id} already has a control schema"
+                )));
+            }
+            let mut changes = vec![(control, schema.as_bytes().to_vec())];
+            if !documents.contains_key(&entity) {
+                changes.push((entity, body.as_bytes().to_vec()));
+            }
+            changes
+        }
+        SnapshotEdit::Reject(body) => {
+            removals = Some([
+                export_name(body_export_path(body))?,
+                export_name(schema_export_path(body))?,
+            ]);
+            Vec::new()
+        }
+        SnapshotEdit::ReviewSettings {
+            scope,
+            synthetic_epoch,
+            correction,
+        } => {
+            let path = export_name(schema_export_path(scope.body))?;
+            match scope.mapping {
+                Some(mapping) => {
+                    let schema = documents.get(&path).ok_or(ProposalError::Corrupt)?;
+                    let schema = looklab_schema::validate_control_schema(
+                        std::str::from_utf8(schema).map_err(|_| ProposalError::Corrupt)?,
+                    )
+                    .map_err(|_| ProposalError::Corrupt)?;
+                    let updated = looklab_schema::remove_sim_mapping(
+                        &schema,
+                        mapping.epoch,
+                        &mapping.sim_key,
+                        synthetic_epoch,
+                    )
+                    .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
+                    let updated = if let Some(correction) = correction {
+                        let replacement = validate_proposal(ProposalKind::Mapping, correction)
+                            .map_err(|errors| {
+                                ProposalError::InvalidPayload(join_errors(&errors))
+                            })?;
+                        let replacement =
+                            SettingsScope::of(&replacement).ok_or(ProposalError::Corrupt)?;
+                        let remaining = looklab_schema::validate_control_schema(&updated).map_err(
+                            |errors| ProposalError::InvalidPayload(join_errors(&errors)),
+                        )?;
+                        if !replacement.is_gap(Some(&remaining)) {
+                            return Err(ProposalError::InvalidPayload("the correction must fit the firmware range and not overlap another mapping".to_owned()));
+                        }
+                        let mapping = replacement.mapping.ok_or(ProposalError::Corrupt)?;
+                        apply_sim_mapping(
+                            &updated,
+                            mapping.epoch,
+                            &mapping.firmware_from,
+                            mapping.firmware_to.as_ref(),
+                            &mapping.native_sim(),
+                        )
+                        .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?
+                    } else {
+                        updated
+                    };
+                    vec![(path, updated.into_bytes())]
+                }
+                None => {
+                    if let Some(correction) = correction {
+                        vec![(path, correction.as_bytes().to_vec())]
+                    } else {
+                        documents.remove(&path);
+                        Vec::new()
+                    }
+                }
+            }
+        }
+        SnapshotEdit::Unchanged => Vec::new(),
+    };
     let input_version = Some(previous_version);
-    for (path, bytes) in documents_for(state, &validated, payload, &documents)? {
+    for path in removals.into_iter().flatten() {
+        documents.remove(&path);
+    }
+    for (path, bytes) in changes {
         documents.insert(path, bytes);
     }
     let mut donations = approved_donations(&state.db).await?;

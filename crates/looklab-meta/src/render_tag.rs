@@ -107,9 +107,7 @@ tag_string!(
     /// `[0-9A-Za-z.+-]{1,24}`.
     FirmwareVersion,
     MAX_FIRMWARE_VERSION_LEN,
-    |byte: u8| {
-        byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'+' || byte == b'-'
-    },
+    |byte: u8| { byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'+' || byte == b'-' },
     BadFirmwareVersion
 );
 
@@ -131,9 +129,7 @@ tag_string!(
     /// `[0-9A-Za-z.+-]{1,31}`.
     RenderLookVersion,
     MAX_LOOK_VERSION_LEN,
-    |byte: u8| {
-        byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'+' || byte == b'-'
-    },
+    |byte: u8| { byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'+' || byte == b'-' },
     BadLookVersion
 );
 

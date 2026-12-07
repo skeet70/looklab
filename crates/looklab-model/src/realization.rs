@@ -191,6 +191,69 @@ impl LayerKind {
             Self::Chroma | Self::Hue | Self::Lightness => GRL_FEATURES,
         }
     }
+
+    /// Features a response fit estimates. Lightness feature 0 is Λ's `C = 0` plane, which
+    /// a Look owning its neutral axis does not have.
+    pub fn fitted_features(self) -> core::ops::Range<u32> {
+        match self {
+            Self::Lightness => 1..GRL_FEATURES,
+            _ => 0..self.feature_count(),
+        }
+    }
+
+    /// Exclusive bound of a stored feature index, including the anchored tone features.
+    fn feature_limit(self) -> u32 {
+        match self {
+            Self::Tone => TONE_ANCHORED.end,
+            _ => self.feature_count(),
+        }
+    }
+}
+
+/// Tone features of a control that selects an exposure mode. Feature
+/// `TONE_ANCHORED.start + k` moves `β_k` and offsets `c0` so the mid-grey lightness
+/// `T(0)` is unchanged: `ξ_{c,m}` owns the exposure offset, which moves `T(0)` by
+/// `ξ·T'(0)` (docs/02 §4.2).
+pub const TONE_ANCHORED: core::ops::Range<u32> =
+    (1 + TONE_COEFS) as u32..(1 + 2 * TONE_COEFS) as u32;
+
+/// `I_k(0)`, the tone I-spline at mid grey.
+static MID_GREY_TONE: std::sync::LazyLock<[f64; TONE_COEFS]> =
+    std::sync::LazyLock::new(|| crate::basis::ToneBasis::new().values(0.0));
+
+/// What one tone feature moves in the tone coefficients `(c0, β)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToneFeature {
+    /// Coefficient on `c0`.
+    pub c0: f64,
+    /// The `β` index moved with coefficient 1.
+    pub beta: Option<usize>,
+}
+
+pub fn tone_feature(feature: u32) -> ToneFeature {
+    let index = feature as usize;
+    if feature == 0 {
+        ToneFeature {
+            c0: 1.0,
+            beta: None,
+        }
+    } else if index <= TONE_COEFS {
+        ToneFeature {
+            c0: 0.0,
+            beta: Some(index - 1),
+        }
+    } else if TONE_ANCHORED.contains(&feature) {
+        let beta = (feature - TONE_ANCHORED.start) as usize;
+        ToneFeature {
+            c0: -MID_GREY_TONE[beta],
+            beta: Some(beta),
+        }
+    } else {
+        ToneFeature {
+            c0: 0.0,
+            beta: None,
+        }
+    }
 }
 
 /// A fitted degree of freedom of the control-response model.
@@ -292,9 +355,11 @@ impl Delta {
     }
 
     /// Additive delta over `Look::coef_vector`. A tone delta on a colorimetric
-    /// tone is dropped here and rejected by [`Delta::apply`].
+    /// tone is dropped here and rejected by [`Delta::apply`]; a Λ `C = 0` plane delta on a
+    /// Look that owns its neutral axis is dropped.
     pub fn coefficient_entries(&self, look: &Look) -> Vec<(usize, f64)> {
         let layout = look.layout();
+        let owned = look.owns_neutral_axis();
         let mut out: Vec<(usize, f64)> = Vec::new();
         for layer in &self.layers {
             let base = match layer.layer {
@@ -318,7 +383,9 @@ impl Delta {
                         }
                         _ => base + index,
                     };
-                    if *coefficient != 0.0 {
+                    if *coefficient != 0.0
+                        && !(owned && layer.layer == LayerKind::Lightness && index < S_COEFS)
+                    {
                         out.push((target, value * coefficient));
                     }
                 }
@@ -358,13 +425,23 @@ impl Delta {
     }
 }
 
-/// One coefficient of the unit-norm feature vector.
+/// One coefficient of the feature vector.
 pub fn feature_coefficient(layer: LayerKind, feature: u32, index: usize) -> f64 {
     if index >= layer.coefficient_len() {
         return 0.0;
     }
     match layer {
-        LayerKind::Tone | LayerKind::Tint => {
+        LayerKind::Tone => {
+            let tone = tone_feature(feature);
+            if index == 0 {
+                tone.c0
+            } else if tone.beta == Some(index - 1) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        LayerKind::Tint => {
             if index == feature as usize {
                 1.0
             } else {
@@ -377,11 +454,18 @@ pub fn feature_coefficient(layer: LayerKind, feature: u32, index: usize) -> f64 
     }
 }
 
-/// Unit-norm expansion of `feature` over the layer's coefficient vector.
+/// Expansion of `feature` over the layer's coefficient vector.
 pub fn layer_feature(layer: LayerKind, feature: u32) -> Vec<f64> {
     let mut out = vec![0.0_f64; layer.coefficient_len()];
     match layer {
-        LayerKind::Tone | LayerKind::Tint => {
+        LayerKind::Tone => {
+            let tone = tone_feature(feature);
+            out[0] = tone.c0;
+            if let Some(beta) = tone.beta {
+                out[beta + 1] = 1.0;
+            }
+        }
+        LayerKind::Tint => {
             if let Some(slot) = out.get_mut(feature as usize) {
                 *slot = 1.0;
             }
@@ -491,6 +575,52 @@ pub struct ExposureStep {
     pub ev_per_step: f64,
 }
 
+impl ExposureStep {
+    pub fn from_controls(
+        controls: &[Control],
+    ) -> core::result::Result<Vec<Self>, RealizationError> {
+        let mut steps = Vec::new();
+        for control in controls {
+            if control.affects.contains(&Affects::Exposure)
+                && let Some(step) = &control.step
+                && let ControlValue::Step(default) = default_value(control)?
+            {
+                steps.push(Self {
+                    key: control.key.clone(),
+                    default,
+                    ev_per_step: step.to_f64(),
+                });
+            }
+        }
+        Ok(steps)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ExposureInput<'a> {
+    Scene(&'a [ExposureStep]),
+    CapturedRaw,
+}
+
+impl ExposureInput<'_> {
+    pub fn ev(self, modes: &[ModeOffset], settings: &Settings) -> f64 {
+        let mut ev = 0.0;
+        for mode in modes {
+            if settings.get(&mode.control) == Some(&mode.value) {
+                ev += mode.ev;
+            }
+        }
+        if let Self::Scene(steps) = self {
+            for step in steps {
+                if let Some(ControlValue::Step(value)) = settings.get(&step.key) {
+                    ev += (*value - step.default) as f64 * step.ev_per_step;
+                }
+            }
+        }
+        ev
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExposureEffect {
     /// `ξ` per exposure mode, selected by an exposure-affecting enum value.
@@ -498,12 +628,29 @@ pub struct ExposureEffect {
     pub steps: Vec<ExposureStep>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    Pinned,
+    RecipeOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ControlValueEvidence {
+    pub value: ControlValue,
+    pub kind: EvidenceKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControlSupport {
     pub key: ControlKey,
     pub default: ControlValue,
-    /// Values with data, including the default.
+    /// Values images stated. The default is listed only when an image stated it; a
+    /// fixed-EV exposure step always lists it.
     pub observed: Vec<ControlValue>,
+    /// Capture evidence for each observed value; absent entries have unknown provenance.
+    #[serde(default)]
+    pub evidence: Vec<ControlValueEvidence>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -514,6 +661,21 @@ pub struct Support {
 impl Support {
     pub fn observed(&self, key: &ControlKey) -> Option<&ControlSupport> {
         self.controls.iter().find(|entry| &entry.key == key)
+    }
+
+    /// Whether an image stated the control's default. Without one the reference-settings
+    /// rendering is extrapolated through the control response for that control (docs/02 §5).
+    pub fn reference_supported(&self, key: &ControlKey) -> bool {
+        self.observed(key)
+            .is_none_or(|control| control.observed.contains(&control.default))
+    }
+
+    pub fn unsupported_at_reference(&self) -> Vec<ControlKey> {
+        self.controls
+            .iter()
+            .filter(|control| !control.observed.contains(&control.default))
+            .map(|control| control.key.clone())
+            .collect()
     }
 
     /// Variance multiplier for a setting: 1 inside the observed range, growing
@@ -533,18 +695,17 @@ impl Support {
         }
         match value {
             ControlValue::Step(step) => {
-                let default = match control.default {
-                    ControlValue::Step(default) => default,
-                    _ => return 2.0,
-                };
-                let mut low = default;
-                let mut high = default;
+                let mut range: Option<(i64, i64)> = None;
                 for observed in &control.observed {
                     if let ControlValue::Step(other) = observed {
-                        low = low.min(*other);
-                        high = high.max(*other);
+                        range = Some(range.map_or((*other, *other), |(low, high)| {
+                            (low.min(*other), high.max(*other))
+                        }));
                     }
                 }
+                let Some((low, high)) = range else {
+                    return 2.0;
+                };
                 if *step < low {
                     (low - step) as f64 + 1.0
                 } else if *step > high {
@@ -622,7 +783,6 @@ impl ControlResponseModel {
         let mut controls = Vec::new();
         let mut wb_controls = Vec::new();
         let mut modes = Vec::new();
-        let mut steps = Vec::new();
         for control in &epoch_schema.controls {
             let default = default_value(control)?;
             let affects: Vec<Affect> = control.affects.iter().copied().map(Affect::from).collect();
@@ -657,49 +817,32 @@ impl ControlResponseModel {
                         .collect(),
                 });
             }
-            if has_exposure {
-                match (&control.kind, &default) {
-                    (ControlType::Enum, ControlValue::Enum(default_name)) => {
-                        for value in &values {
-                            let ControlValue::Enum(name) = value else {
-                                continue;
-                            };
-                            if mode_keys.contains(&name.as_str())
-                                || name == default_name
-                                || !mode_keys.is_empty()
-                            {
-                                modes.push(ModeOffset {
-                                    control: control.key.clone(),
-                                    value: value.clone(),
-                                    ev: 0.0,
-                                });
-                            }
-                        }
-                        if mode_keys.contains(&default_name.as_str())
-                            && !modes
-                                .iter()
-                                .any(|mode| mode.control == control.key && mode.value == default)
-                        {
-                            modes.push(ModeOffset {
-                                control: control.key.clone(),
-                                value: default.clone(),
-                                ev: 0.0,
-                            });
-                        }
+            if has_exposure && let ControlValue::Enum(default_name) = &default {
+                for value in &values {
+                    let ControlValue::Enum(name) = value else {
+                        continue;
+                    };
+                    if mode_keys.contains(&name.as_str())
+                        || name == default_name
+                        || !mode_keys.is_empty()
+                    {
+                        modes.push(ModeOffset {
+                            control: control.key.clone(),
+                            value: value.clone(),
+                            ev: 0.0,
+                        });
                     }
-                    (ControlType::Int | ControlType::Decimal, ControlValue::Step(_)) => {
-                        if let Some(step) = &control.step {
-                            steps.push(ExposureStep {
-                                key: control.key.clone(),
-                                default: match default {
-                                    ControlValue::Step(value) => value,
-                                    _ => 0,
-                                },
-                                ev_per_step: step.to_f64(),
-                            });
-                        }
-                    }
-                    _ => {}
+                }
+                if mode_keys.contains(&default_name.as_str())
+                    && !modes
+                        .iter()
+                        .any(|mode| mode.control == control.key && mode.value == default)
+                {
+                    modes.push(ModeOffset {
+                        control: control.key.clone(),
+                        value: default.clone(),
+                        ev: 0.0,
+                    });
                 }
             }
         }
@@ -722,11 +865,29 @@ impl ControlResponseModel {
                 controls: wb_controls,
                 omega: [0.0; 2],
             },
-            exposure: ExposureEffect { modes, steps },
+            exposure: ExposureEffect {
+                modes,
+                steps: ExposureStep::from_controls(&epoch_schema.controls)?,
+            },
             support: Support::default(),
         };
         model.validate()?;
         Ok(model)
+    }
+
+    /// `ξ_{c,m}` owns such a control's exposure offset.
+    pub fn selects_exposure_mode(&self, key: &ControlKey) -> bool {
+        self.exposure.modes.iter().any(|mode| &mode.control == key)
+    }
+
+    /// Features a response fit estimates for one control's layer. A control that selects
+    /// the exposure mode uses the [`TONE_ANCHORED`] tone features.
+    pub fn fitted_features(&self, key: &ControlKey, layer: LayerKind) -> core::ops::Range<u32> {
+        if layer == LayerKind::Tone && self.selects_exposure_mode(key) {
+            TONE_ANCHORED
+        } else {
+            layer.fitted_features()
+        }
     }
 
     /// Canonical parameter order for the fit's covariance.
@@ -735,9 +896,8 @@ impl ControlResponseModel {
         for control in &self.controls {
             let layers = control.layers();
             for layer in layers {
-                let features = layer.feature_count();
                 for value in &control.values {
-                    for feature in 0..features {
+                    for feature in self.fitted_features(&control.key, layer) {
                         out.push(ResponseParamId {
                             control: control.key.clone(),
                             value: value.value.clone(),
@@ -757,6 +917,74 @@ impl ControlResponseModel {
                         component,
                         feature: 0,
                     });
+                }
+            }
+        }
+        out
+    }
+
+    /// The model with only the non-default values some `settings` state; a value no image
+    /// states is not a parameter. Exposure modes are kept.
+    pub fn restricted<'a>(&self, settings: impl IntoIterator<Item = &'a Settings>) -> Self {
+        let mut stated: Vec<(&ControlKey, &ControlValue)> = Vec::new();
+        for settings in settings {
+            for entry in settings.iter() {
+                if !stated.contains(&entry) {
+                    stated.push(entry);
+                }
+            }
+        }
+        let mut out = self.clone();
+        for control in &mut out.controls {
+            control
+                .values
+                .retain(|value| stated.contains(&(&control.key, &value.value)));
+        }
+        for control in &mut out.wb.controls {
+            control
+                .values
+                .retain(|value| stated.contains(&(&control.key, &value.value)));
+        }
+        out
+    }
+
+    /// The model with `fitted`'s response for every value both store.
+    pub fn overlaid(&self, fitted: &Self) -> Self {
+        let mut out = self.clone();
+        for control in &mut out.controls {
+            let Some(source) = fitted
+                .controls
+                .iter()
+                .find(|entry| entry.key == control.key)
+            else {
+                continue;
+            };
+            for value in &mut control.values {
+                if let Some(entry) = source
+                    .values
+                    .iter()
+                    .find(|entry| entry.value == value.value)
+                {
+                    value.delta = entry.delta.clone();
+                }
+            }
+        }
+        for control in &mut out.wb.controls {
+            let Some(source) = fitted
+                .wb
+                .controls
+                .iter()
+                .find(|entry| entry.key == control.key)
+            else {
+                continue;
+            };
+            for value in &mut control.values {
+                if let Some(entry) = source
+                    .values
+                    .iter()
+                    .find(|entry| entry.value == value.value)
+                {
+                    value.log_gain = entry.log_gain;
                 }
             }
         }
@@ -862,21 +1090,43 @@ impl ControlResponseModel {
 
     /// The additive layer delta and WB control increments (`ω` excluded).
     pub fn delta(&self, settings: &Settings) -> (Delta, [f64; 2]) {
-        let ids = self.parameter_ids();
         let mut delta = Delta::default();
         let mut wb = [0.0_f64; 2];
-        for (index, weight) in self.active_parameters(settings) {
-            let Some(id) = ids.get(index) else {
-                continue;
-            };
-            match id.component {
-                ResponseComponent::WbR => wb[0] += self.wb_gain(&id.control, &id.value)[0] * weight,
-                ResponseComponent::WbB => wb[1] += self.wb_gain(&id.control, &id.value)[1] * weight,
-                _ => {
-                    if let Some(layer) = id.component.layer() {
-                        let value = self.delta_value(&id.control, &id.value, layer, id.feature);
-                        delta.add(layer, id.feature, value * weight);
+        for control in &self.controls {
+            let weights = self.value_weights(&control.key, settings);
+            for layer in control.layers() {
+                for value in &control.values {
+                    let Some(weight) = weights
+                        .iter()
+                        .find(|(candidate, _)| candidate == &value.value)
+                        .map(|(_, weight)| *weight)
+                        .filter(|weight| *weight != 0.0)
+                    else {
+                        continue;
+                    };
+                    let Some(stored) = value.delta.layers.iter().find(|entry| entry.layer == layer)
+                    else {
+                        continue;
+                    };
+                    for (feature, coefficient) in &stored.entries {
+                        if layer.fitted_features().contains(feature)
+                            || (layer == LayerKind::Tone && TONE_ANCHORED.contains(feature))
+                        {
+                            delta.add(layer, *feature, coefficient * weight);
+                        }
                     }
+                }
+            }
+        }
+        for control in &self.wb.controls {
+            let weights = self.value_weights(&control.key, settings);
+            for value in &control.values {
+                if let Some((_, weight)) = weights
+                    .iter()
+                    .find(|(candidate, weight)| candidate == &value.value && *weight != 0.0)
+                {
+                    wb[0] += value.log_gain[0] * weight;
+                    wb[1] += value.log_gain[1] * weight;
                 }
             }
         }
@@ -892,44 +1142,6 @@ impl ControlResponseModel {
             }
         }
         (delta, wb)
-    }
-
-    fn delta_value(
-        &self,
-        control: &ControlKey,
-        value: &ControlValue,
-        layer: LayerKind,
-        feature: u32,
-    ) -> f64 {
-        self.controls
-            .iter()
-            .find(|entry| &entry.key == control)
-            .and_then(|entry| entry.values.iter().find(|entry| &entry.value == value))
-            .and_then(|entry| {
-                entry
-                    .delta
-                    .layers
-                    .iter()
-                    .find(|entry| entry.layer == layer)
-                    .and_then(|entry| {
-                        entry
-                            .entries
-                            .iter()
-                            .find(|(index, _)| *index == feature)
-                            .map(|(_, value)| *value)
-                    })
-            })
-            .unwrap_or(0.0)
-    }
-
-    fn wb_gain(&self, control: &ControlKey, value: &ControlValue) -> [f64; 2] {
-        self.wb
-            .controls
-            .iter()
-            .find(|entry| &entry.key == control)
-            .and_then(|entry| entry.values.iter().find(|entry| &entry.value == value))
-            .map(|entry| entry.log_gain)
-            .unwrap_or([0.0; 2])
     }
 
     pub fn validate(&self) -> core::result::Result<(), RealizationError> {
@@ -1003,7 +1215,7 @@ impl ControlResponseModel {
                         || layer
                             .entries
                             .iter()
-                            .any(|(feature, _)| *feature >= layer.layer.feature_count())
+                            .any(|(feature, _)| *feature >= layer.layer.feature_limit())
                         || layer.entries.iter().any(|(_, value)| !value.is_finite())
                     {
                         return Err(RealizationError::Invalid(format!(
@@ -1044,23 +1256,21 @@ impl ControlResponseModel {
 /// Realize a Look on a body at settings (docs/04 §2).
 pub fn realize(
     look: &Look,
-    model: &ControlResponseModel,
+    model: Option<&ControlResponseModel>,
     settings: &Settings,
+    exposure: ExposureInput<'_>,
 ) -> core::result::Result<Realization, RealizationError> {
+    let Some(model) = model else {
+        return Ok(Realization {
+            look: look.clone(),
+            wb_gain: [1.0; 3],
+            exposure_ev: exposure.ev(&[], settings),
+        });
+    };
     model.validate()?;
     let (delta, wb_log) = model.delta(settings);
     let realized = delta.apply(look)?;
-    let mut exposure_ev = 0.0;
-    for mode in &model.exposure.modes {
-        if settings.get(&mode.control) == Some(&mode.value) {
-            exposure_ev += mode.ev;
-        }
-    }
-    for step in &model.exposure.steps {
-        if let Some(ControlValue::Step(value)) = settings.get(&step.key) {
-            exposure_ev += (*value - step.default) as f64 * step.ev_per_step;
-        }
-    }
+    let exposure_ev = exposure.ev(&model.exposure.modes, settings);
     Ok(Realization {
         look: realized,
         wb_gain: [
@@ -1316,6 +1526,22 @@ mod tests {
     }
 
     #[test]
+    fn stated_ec_changes_fixed_scene_exposure_without_a_control_response() {
+        let key = ControlKey::new("exposure_compensation").expect("key");
+        let steps = [ExposureStep {
+            key: key.clone(),
+            default: 0,
+            ev_per_step: 1.0 / 3.0,
+        }];
+        let settings = Settings::new().with(key, ControlValue::Step(-3));
+        let look = Look::colorimetric();
+        let scene = realize(&look, None, &settings, ExposureInput::Scene(&steps)).expect("scene");
+        let capture = realize(&look, None, &settings, ExposureInput::CapturedRaw).expect("RAW");
+        assert_eq!(scene.exposure_ev, -1.0);
+        assert_eq!(capture.exposure_ev, 0.0);
+    }
+
+    #[test]
     fn wb_channels_stay_independent_and_omega_is_applied_once() {
         let model = model();
         let look = Look::colorimetric();
@@ -1324,10 +1550,17 @@ mod tests {
             ControlKey::new("wb_shift_r").expect("key"),
             ControlValue::Step(1),
         );
-        let realized = realize(&look, &model, &settings).expect("realizes");
+        let realized =
+            realize(&look, Some(&model), &settings, ExposureInput::CapturedRaw).expect("realizes");
         assert!((realized.wb_gain[0] - libm::exp(0.08)).abs() < 1e-12);
         assert!((realized.wb_gain[2] - libm::exp(-0.07)).abs() < 1e-12);
-        let neutral = realize(&look, &model, &Settings::new()).expect("realizes");
+        let neutral = realize(
+            &look,
+            Some(&model),
+            &Settings::new(),
+            ExposureInput::CapturedRaw,
+        )
+        .expect("realizes");
         assert!((neutral.wb_gain[0] - libm::exp(-0.02)).abs() < 1e-12);
         assert!((neutral.wb_gain[2] - libm::exp(0.03)).abs() < 1e-12);
     }

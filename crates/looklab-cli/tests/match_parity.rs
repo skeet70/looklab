@@ -200,7 +200,7 @@ fn run_match_cli(fixture: &Fixture, permalink: &Path) -> String {
         .arg(&fixture.transform)
         .arg("--permalink")
         .arg(permalink)
-        .args(["--seed", "7", "--realization-version", "1"])
+        .args(["--realization-version", "1"])
         .output()
         .expect("run");
     let stdout = String::from_utf8(output.stdout).expect("utf-8 stdout");
@@ -238,7 +238,7 @@ fn browser_inputs(fixture: &Fixture) -> MatchInputs {
         epoch: 1,
         input_transform_version: 1,
         realization_version: 1,
-        seed: 7,
+        seed: looklab_match::PERMALINK_SEED,
         sources: SourceNames {
             target_look: Some("target.looklab".to_owned()),
             body: Some("body.yaml".to_owned()),
@@ -250,6 +250,7 @@ fn browser_inputs(fixture: &Fixture) -> MatchInputs {
         output_encoding: Some(OutputEncoding::Srgb),
         approximated_base: None,
         destination_scope: None,
+        recipe: None,
     }
 }
 
@@ -583,7 +584,6 @@ fn run_experimental_cli(fixture: &ExperimentalFixture) -> (String, String) {
         .arg(&fixture.bundle_id)
         .arg("--publication")
         .arg(&fixture.site)
-        .args(["--seed", "7"])
         .arg("--permalink")
         .arg(&fixture.permalink)
         .output()
@@ -608,7 +608,6 @@ fn run_experimental_cli_without_selection(fixture: &ExperimentalFixture) -> std:
         .arg(&fixture.bundle)
         .arg("--publication")
         .arg(&fixture.site)
-        .args(["--seed", "7"])
         .arg("--permalink")
         .arg(fixture.temp.path().join("unselected.permalink"))
         .output()
@@ -643,7 +642,7 @@ fn experimental_inputs(fixture: &ExperimentalFixture) -> MatchInputs {
         epoch: EPOCH,
         input_transform_version: 1,
         realization_version: REALIZATION_VERSION,
-        seed: 7,
+        seed: looklab_match::PERMALINK_SEED,
         sources: SourceNames {
             target_look: Some("target.looklab".to_owned()),
             body: Some(fixture.body_source.clone()),
@@ -662,6 +661,7 @@ fn experimental_inputs(fixture: &ExperimentalFixture) -> MatchInputs {
         output_encoding: Some(OutputEncoding::Srgb),
         approximated_base: None,
         destination_scope: None,
+        recipe: None,
     }
 }
 

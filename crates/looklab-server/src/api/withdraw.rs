@@ -6,22 +6,22 @@ use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::response::{IntoResponse, Response};
-use looklab_upload::Challenge;
+use looklab_upload::{RequestDomain, SessionSignature, request_digest};
 use serde::{Deserialize, Serialize};
 
-use crate::api::consume_nonce;
+use crate::api::auth::{ActingCredential, SessionAuth};
+use crate::api::authorize_digest;
 use crate::db::now_unix;
 use crate::error::{ApiError, ApiResult, ErrorCode};
-use crate::ids::{ContributionId, RawCredentialId};
-use crate::rate_limit::{Action, RateKey};
+use crate::ids::ContributionId;
+use crate::rate_limit::Action;
 use crate::state::AppState;
 use crate::store;
-use crate::verify::{RequestDomain, SignedRequestPayload, request_digest, verify_assertion};
 
 #[derive(Deserialize)]
 pub struct WithdrawRequest {
-    #[serde(flatten)]
-    signed: SignedRequestPayload,
+    nonce: String,
+    session_signature: SessionSignature,
     contribution_ids: Vec<String>,
 }
 
@@ -39,10 +39,55 @@ pub struct WithdrawResponse {
 
 pub async fn withdraw(
     State(state): State<Arc<AppState>>,
+    session: SessionAuth,
     payload: Result<Json<WithdrawRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
+    let (actor, contribution_ids) =
+        authorize_contributions(&state, &session, payload, RequestDomain::Withdraw).await?;
+    let delete_after = now_unix() + i64::from(state.config.blob_retention_days) * 86_400;
+    let delete_after = store::withdraw(
+        &state.db,
+        &contribution_ids,
+        actor.credential(),
+        delete_after,
+        &state.manuals,
+    )
+    .await?
+    .ok_or_else(|| ApiError::new(ErrorCode::ContributionUnknown))?;
+
+    Ok(Json(WithdrawResponse {
+        status: WithdrawalState::Withdrawn,
+        delete_after,
+    })
+    .into_response())
+}
+
+pub async fn renew_settings_retention(
+    State(state): State<Arc<AppState>>,
+    session: SessionAuth,
+    payload: Result<Json<WithdrawRequest>, JsonRejection>,
+) -> ApiResult<Json<i64>> {
+    let (actor, contribution_ids) = authorize_contributions(
+        &state,
+        &session,
+        payload,
+        RequestDomain::RenewSettingsRetention,
+    )
+    .await?;
+    let keep_until =
+        store::renew_settings_retention(&state.db, &contribution_ids, actor.credential())
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::ContributionUnknown))?;
+    Ok(Json(keep_until))
+}
+
+async fn authorize_contributions(
+    state: &AppState,
+    session: &SessionAuth,
+    payload: Result<Json<WithdrawRequest>, JsonRejection>,
+    domain: RequestDomain,
+) -> ApiResult<(ActingCredential, Vec<ContributionId>)> {
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
-    let (assertion, nonce) = payload.signed.decode()?;
     let mut contribution_ids = payload
         .contribution_ids
         .into_iter()
@@ -55,16 +100,6 @@ pub async fn withdraw(
     if contribution_ids.is_empty() {
         return Err(ApiError::new(ErrorCode::MalformedEnvelope));
     }
-    let raw_id = RawCredentialId::new(assertion.credential_id.clone());
-    consume_nonce(&state, &nonce).await?;
-    if !state.rate_limiter.check(&RateKey::GlobalSigned) {
-        return Err(ApiError::new(ErrorCode::RateLimited));
-    }
-
-    let credential = store::find_credential(&state.db, raw_id.as_slice())
-        .await
-        .map_err(|_| ApiError::new(ErrorCode::Internal))?
-        .ok_or_else(|| ApiError::new(ErrorCode::CredentialUnknown))?;
     let capacity = contribution_ids
         .iter()
         .map(|id| id.as_str().len())
@@ -77,51 +112,16 @@ pub async fn withdraw(
         }
         canonical.push_str(id.as_str());
     }
-    let digest = request_digest(RequestDomain::Withdraw, canonical.as_bytes());
-    let challenge = Challenge::new(&nonce, &digest);
-    let passkey = verify_assertion(
-        &credential.passkey,
-        &assertion,
-        challenge,
-        &state.config.origin,
-        &state.config.rp_id,
+    let digest = request_digest(domain, canonical.as_bytes());
+    let actor = authorize_digest(
+        state,
+        session,
+        &payload.nonce,
+        &payload.session_signature,
+        Action::Withdraw,
+        &digest,
     )
-    .map_err(|_| ApiError::new(ErrorCode::SignatureInvalid))?;
-    if !state.rate_limiter.check(&RateKey::Assertion {
-        action: Action::Withdraw,
-        id: raw_id,
-    }) {
-        return Err(ApiError::new(ErrorCode::RateLimited));
-    }
-    match store::update_credential_passkey(
-        &state.db,
-        &credential.id,
-        &passkey,
-        &credential.revision,
-    )
-    .await
-    {
-        Ok(store::CredentialUpdate::Applied) => {}
-        Ok(store::CredentialUpdate::Stale) => {
-            return Err(ApiError::new(ErrorCode::SignatureInvalid));
-        }
-        Err(_) => return Err(ApiError::new(ErrorCode::Internal)),
-    }
+    .await?;
 
-    let delete_after = now_unix() + i64::from(state.config.blob_retention_days) * 86_400;
-    let delete_after = store::withdraw(
-        &state.db,
-        &contribution_ids,
-        &credential.id,
-        delete_after,
-        &state.manuals,
-    )
-    .await?
-    .ok_or_else(|| ApiError::new(ErrorCode::ContributionUnknown))?;
-
-    Ok(Json(WithdrawResponse {
-        status: WithdrawalState::Withdrawn,
-        delete_after,
-    })
-    .into_response())
+    Ok((actor, contribution_ids))
 }

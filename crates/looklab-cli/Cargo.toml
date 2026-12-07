@@ -26,7 +26,7 @@ base64.workspace = true
 clap.workspace = true
 looklab-color.workspace = true
 looklab-export.workspace = true
-looklab-fit = { workspace = true, features = ["synth"] }
+looklab-fit = { workspace = true, features = ["parallel", "synth"] }
 looklab-match.workspace = true
 looklab-meta.workspace = true
 looklab-model.workspace = true
@@ -41,6 +41,7 @@ looklab-server.workspace = true
 looklab-trust.workspace = true
 looklab-upload.workspace = true
 looklab-worker.workspace = true
+p256.workspace = true
 postcard.workspace = true
 same-file.workspace = true
 serde.workspace = true
@@ -58,7 +59,6 @@ assert_cmd.workspace = true
 ciborium.workspace = true
 jpeg-encoder.workspace = true
 looklab-wasm = { workspace = true, default-features = false, features = ["worker"] }
-p256.workspace = true
 tempfile.workspace = true
 
 [lints]

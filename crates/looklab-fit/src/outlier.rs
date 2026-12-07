@@ -4,6 +4,32 @@
 use crate::problem::{PassOutput, Problem};
 use crate::types::{FitOptions, ImageFitStats, OutlierReason, Verdict};
 
+impl Verdict {
+    /// An image enters quarantine above this robust z.
+    pub const QUARANTINE_ENTER_Z: f64 = 3.5;
+    /// A quarantined image leaves only at or below this robust z: the enter threshold
+    /// over the 1.1 band factor of the support σ thresholds.
+    pub const QUARANTINE_EXIT_Z: f64 = Self::QUARANTINE_ENTER_Z / 1.1;
+    const DOWN_WEIGHT_Z: f64 = 2.5;
+
+    /// The verdict for robust z-score `z`, given whether the image's stored verdict
+    /// before this scoring was a quarantine.
+    pub fn from_z(z: f64, quarantined: bool) -> Self {
+        let quarantine_above = if quarantined {
+            Self::QUARANTINE_EXIT_Z
+        } else {
+            Self::QUARANTINE_ENTER_Z
+        };
+        if z > quarantine_above {
+            Self::Quarantine
+        } else if z > Self::DOWN_WEIGHT_Z {
+            Self::DownWeight
+        } else {
+            Self::Accept
+        }
+    }
+}
+
 fn median(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
@@ -67,13 +93,7 @@ pub(crate) fn score(
     let mut out = Vec::with_capacity(count);
     for (index, value) in rms.iter().enumerate() {
         let z = (value - pool_median) / (1.4826 * mad);
-        let verdict = if z > 3.5 {
-            Verdict::Quarantine
-        } else if z > 2.5 {
-            Verdict::DownWeight
-        } else {
-            Verdict::Accept
-        };
+        let verdict = Verdict::from_z(z, false);
         let reason = if verdict == Verdict::Accept {
             None
         } else {
@@ -144,5 +164,58 @@ fn reason_for(problem: &Problem, pass: &PassOutput, image: usize) -> OutlierReas
         OutlierReason::ExposureLike
     } else {
         OutlierReason::ContentCorrelated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each scoring reads the previous scoring's verdict.
+    fn successive(zs: &[f64]) -> Vec<Verdict> {
+        let mut quarantined = false;
+        zs.iter()
+            .map(|&z| {
+                let verdict = Verdict::from_z(z, quarantined);
+                quarantined = verdict == Verdict::Quarantine;
+                verdict
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_oscillating_z_does_not_flip_a_quarantine() {
+        let verdicts = successive(&[3.6, 3.3, 3.6, 3.3, 3.6, 3.3]);
+        assert!(
+            verdicts
+                .iter()
+                .all(|verdict| *verdict == Verdict::Quarantine)
+        );
+    }
+
+    #[test]
+    fn an_image_below_the_enter_threshold_is_not_quarantined() {
+        assert_eq!(successive(&[3.3, 3.4, 3.3]), vec![Verdict::DownWeight; 3]);
+        assert_eq!(
+            successive(&[3.3, 3.6, 3.3]),
+            vec![
+                Verdict::DownWeight,
+                Verdict::Quarantine,
+                Verdict::Quarantine
+            ]
+        );
+    }
+
+    #[test]
+    fn a_quarantine_ends_below_the_exit_threshold() {
+        assert_eq!(
+            successive(&[3.6, 3.1, 3.3, 2.0]),
+            vec![
+                Verdict::Quarantine,
+                Verdict::DownWeight,
+                Verdict::DownWeight,
+                Verdict::Accept
+            ]
+        );
     }
 }

@@ -5,6 +5,15 @@ use serde::{Serialize, Serializer};
 use crate::serial::RawSerial;
 use crate::types::ImageNumber;
 
+/// Whether the sanitizer decodes this make's maker notes into look fields.
+///
+/// Only Fujifilm's maker notes feed `SanitizedMetadata::look` today. For any
+/// other make a missing `look` says nothing about whether maker notes are
+/// present.
+pub fn make_has_look_fields(make: Option<&str>) -> bool {
+    make.is_some_and(|make| make.trim().eq_ignore_ascii_case("fujifilm"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FujiTag {
@@ -713,7 +722,7 @@ fn version_string(entry: &FujiEntry) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn decode_film_mode(raw: u16) -> Option<FilmMode> {
+pub fn decode_film_mode(raw: u16) -> Option<FilmMode> {
     Some(match raw {
         0x000 => FilmMode::Provia,
         0x100 => FilmMode::StudioPortrait,
@@ -743,7 +752,7 @@ fn decode_dynamic_range(raw: u16) -> Option<DynamicRange> {
     })
 }
 
-fn decode_dynamic_range_setting(raw: u16) -> Option<DynamicRangeSetting> {
+pub fn decode_dynamic_range_setting(raw: u16) -> Option<DynamicRangeSetting> {
     Some(match raw {
         0x000 => DynamicRangeSetting::Auto,
         0x001 => DynamicRangeSetting::Manual,
@@ -806,7 +815,7 @@ fn decode_white_balance(raw: u16) -> Option<WhiteBalanceMode> {
     })
 }
 
-fn decode_sharpness(raw: u16) -> Option<Sharpness> {
+pub fn decode_sharpness(raw: u16) -> Option<Sharpness> {
     Some(match raw {
         0x00 => Sharpness::Step(-4),
         0x01 => Sharpness::Step(-3),
@@ -823,7 +832,7 @@ fn decode_sharpness(raw: u16) -> Option<Sharpness> {
     })
 }
 
-fn decode_noise_reduction(raw: u16) -> Option<NoiseReduction> {
+pub fn decode_noise_reduction(raw: u16) -> Option<NoiseReduction> {
     Some(match raw {
         0x000 => NoiseReduction::Step(0),
         0x100 => NoiseReduction::Step(2),
@@ -856,7 +865,7 @@ fn decode_tone(raw: i32) -> Option<ToneAdjustment> {
     Some(ToneAdjustment::from_raw(raw))
 }
 
-fn decode_grain_roughness(raw: i32) -> Option<GrainRoughness> {
+pub fn decode_grain_roughness(raw: i32) -> Option<GrainRoughness> {
     Some(match raw {
         0 => GrainRoughness::Off,
         16 => GrainRoughness::WeakSmall,
@@ -867,7 +876,7 @@ fn decode_grain_roughness(raw: i32) -> Option<GrainRoughness> {
     })
 }
 
-fn decode_grain_size(raw: u16) -> Option<GrainSize> {
+pub fn decode_grain_size(raw: u16) -> Option<GrainSize> {
     Some(match raw {
         0 => GrainSize::Off,
         16 => GrainSize::Small,
@@ -876,7 +885,7 @@ fn decode_grain_size(raw: u16) -> Option<GrainSize> {
     })
 }
 
-fn decode_effect_strength(raw: i32) -> Option<EffectStrength> {
+pub fn decode_effect_strength(raw: i32) -> Option<EffectStrength> {
     Some(match raw {
         0 => EffectStrength::Off,
         32 => EffectStrength::Weak,
@@ -891,4 +900,19 @@ fn decode_image_generation(raw: u16) -> Option<ImageGeneration> {
         1 => ImageGeneration::ReDevelopedFromRaw,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_has_look_fields;
+
+    #[test]
+    fn only_fujifilm_maker_notes_yield_look_fields() {
+        for make in ["Fujifilm", "FUJIFILM", " fujifilm "] {
+            assert!(make_has_look_fields(Some(make)), "{make}");
+        }
+        for make in [None, Some("Hasselblad"), Some("OM System"), Some("Sony")] {
+            assert!(!make_has_look_fields(make), "{make:?}");
+        }
+    }
 }

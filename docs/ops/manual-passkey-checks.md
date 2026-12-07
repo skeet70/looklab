@@ -4,7 +4,7 @@ P5.4 and P5.7 need a real browser prompt, a phone or a security key in a few pla
 
 ## Automated coverage
 
-`site/checks/e2e.mjs --flow contribute` drives the whole contribute flow (drop the fixture pair, prepare, review, create a profile, sign, upload, open the status feed), records a HAR of the API requests, exports the seed file and runs `verify-payload` on the recorded HAR. Chromium uses a CDP virtual authenticator; Firefox and WebKit use Playwright's context credentials. All three answer WebAuthn create and get with a discoverable, user-verified passkey.
+`site/checks/e2e.mjs --flow contribute` drives the whole contribute flow (drop the fixture pair, prepare, review, create a profile, sign in, upload, open Your contributions), records a HAR of the API requests, exports the seed file and runs `verify-payload` on the recorded HAR. Chromium uses a CDP virtual authenticator; Firefox and WebKit use Playwright's context credentials. All three answer WebAuthn create and get with a discoverable, user-verified passkey.
 
 ```sh
 # one engine at a time, with the stub site from site/scripts/dev.sh on 8081
@@ -41,7 +41,7 @@ The `/help/passkeys` guidance page renders in all three engines with the heading
 
 ### Injected variants
 
-All 40 tests in `crates/looklab-cli/tests/verify_payload.rs` pass. The prep module must be built in the same captured lane first:
+The `verify_payload` suite must pass, including the version 5 HAR cases and the one-release version 4 compatibility path, before results are recorded. The prep module must be built in the same captured lane first:
 
 ```sh
 nix develop -c tools/build.sh --lane native -- \
@@ -76,7 +76,7 @@ A documented camera page accepts a signed owner confirmation even without a publ
 - the published manual page matches the hash and size listed in the authenticated site index;
 - withdrawal removes the claim from agreement, leaves the signed audit row, and rejects a late confirmation on an existing send;
 - the HAR includes the browser's `GET /api/manual-confirmations/<make>/<model>` on camera page load and after withdrawal; `verify-payload` accepts it, rejects a query string or body, and resolves the camera in the local manual catalog;
-- an upload from a page built with the previous envelope layout is rejected with HTTP 426 `ENVELOPE_VERSION_UNSUPPORTED`, and the page asks the owner to reload and prepare again rather than retrying the same bytes.
+- an upload from a page built with the previous (version 4) envelope layout is rejected with HTTP 426 `ENVELOPE_VERSION_UNSUPPORTED`, and the page asks the owner to reload and prepare again rather than retrying the same bytes.
 
 ## What is manual
 
@@ -126,7 +126,7 @@ Keep the seed file, the HAR and the verify state under a private directory, for 
 5. Choose **Export seed file** and save it as `seeds-chrome-qr.json`.
 6. Choose **Continue to send**, then **Send contribution**. In the dialog, leave the display name empty and choose **Create a profile**.
 7. In the Chrome passkey prompt choose **Use a phone or tablet**. Scan the QR code with the phone and approve with the phone's screen lock.
-8. Expect **Thanks, your color samples are in**, then **Your contributions** listing the batch and its one image.
+8. Expect **Thanks, your color samples are in**, then **Your contributions** listing the batch and its one image. No second passkey prompt appears for the upload.
 9. Capture the HAR and run `verify-payload` as described below, with `--state state-chrome-qr.json`. Expect `PASS`.
 10. Sign out, then **Continue with passkey** and approve on the phone. Expect the account menu and `/me` without a new upload.
 
@@ -157,13 +157,13 @@ On macOS 13 or later with iCloud Keychain enabled, or iOS 16 or later:
 
 ## Capturing the HAR
 
-Start the network recording before the page load so the session requests are included.
+Start the network recording before the page load so the sign-in and session requests are included. The HAR records the session token and the signatures for its nonce-free requests, which can be replayed until the session ends; sign out on that browser, or call `DELETE /api/session`, before sharing the file. Nonce-bound actions cannot be replayed.
 
 - **Chrome or Chromium:** DevTools, Network, enable **Preserve log**. After the upload, right-click the request list and choose **Save all as HAR with content**.
 - **Firefox:** DevTools, Network, enable **Persist Logs**, then **Save All As HAR**.
 - **Safari:** Web Inspector, Network, enable **Preserve Log**, then **Export**.
 
-All three save every recorded request. Delete the entries whose URL is not `http://localhost:8081/api/...` or `http://localhost:8081/status/...`, and do not edit an API entry. Any other request left in the file is reported as a failure by `verify-payload`, so a stray static asset is easy to spot.
+All three save every recorded request. Delete the entries whose URL is not `http://localhost:8081/api/...`, and do not edit an API entry. Any other request left in the file is reported as a failure by `verify-payload`, so a stray static asset is easy to spot.
 
 ## Running verify-payload
 

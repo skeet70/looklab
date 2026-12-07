@@ -23,7 +23,9 @@ pub use fuji::{
     Clarity, ColorSaturation, DevelopmentDynamicRange, DynamicRange, DynamicRangeSetting,
     EffectStrength, FilmMode, FujiMakernote, FujiTag, GrainRoughness, GrainSize, ImageGeneration,
     LookSettings, MagentaGreen, MonochromeFilter, NoiseReduction, ParsedPair, ParsedTag, Sharpness,
-    ToneAdjustment, WarmCool, WhiteBalanceFineTune, WhiteBalanceMode,
+    ToneAdjustment, WarmCool, WhiteBalanceFineTune, WhiteBalanceMode, decode_dynamic_range_setting,
+    decode_effect_strength, decode_film_mode, decode_grain_roughness, decode_grain_size,
+    decode_noise_reduction, decode_sharpness, make_has_look_fields,
 };
 pub use render_tag::{
     CONTENT_ID_PREFIX_LEN, FirmwareId, FirmwareVersion, MAX_FIRMWARE_ID_LEN,

@@ -16,14 +16,15 @@ mod metadata;
 mod moderation;
 mod nonce;
 mod pow;
+mod request;
 mod send;
 pub mod webauthn;
 
 pub use confirmation::{ManualConfirmationRequest, ManualWithdrawalRequest};
 pub use envelope::{
     DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IMAGES, DEFAULT_MAX_MANIFEST_BYTES,
-    Envelope, EnvelopeError, EnvelopeParts, Limits, MAGIC, ManifestField, VERSION, encode_envelope,
-    parse_envelope_strict, peek_nonce,
+    Envelope, EnvelopeError, EnvelopeParts, EnvelopeV4, Limits, MAGIC, ManifestField, VERSION,
+    VERSION_V4, encode_envelope, parse_envelope_strict, parse_envelope_v4, peek_nonce,
 };
 pub use ids::{
     BodyId, CardDeclaration, CommunitySnapshotVersion, ContributionKind, ControlEntry, ControlKey,
@@ -37,8 +38,8 @@ pub use looklab_meta::{
 pub use looklab_samples::RerenderGroupId;
 pub use manifest::{
     BatchManifest, BlobKind, IntentError, ManifestImage, MonochromeAuthorization, RenderClass,
-    RenderClassError, SettingReach, SettingsSourceError, canonical_manifest_bytes, manifest_hash,
-    validate_setting_sources,
+    RenderClassError, SettingReach, SettingsSourceError, SimSelection, canonical_manifest_bytes,
+    manifest_hash, validate_setting_sources,
 };
 pub use metadata::{
     BadMonth, CaptureMonth, DynamicRange, DynamicRangeSetting, EffectStrength, FilmMode,
@@ -49,6 +50,9 @@ pub use metadata::{
 pub use moderation::ManualModeration;
 pub use nonce::{AttestationHash, Challenge, ManifestHash, Nonce, SendManifestHash};
 pub use pow::{POW_K, PowError, PowParams, PowSolutions, solve, verify};
+pub use request::{
+    RequestDomain, SESSION_SIGNATURE_LEN, SessionPublicKey, SessionSignature, bind, request_digest,
+};
 pub use send::{
     DEFAULT_MAX_ATTESTATIONS, DEFAULT_MAX_BATCHES, SEND_MANIFEST_VERSION, SendManifest,
     SendManifestError, canonical_send_manifest_bytes, send_manifest_hash,

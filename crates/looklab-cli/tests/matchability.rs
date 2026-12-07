@@ -10,7 +10,8 @@ use looklab_model::file::{
     OutputEncoding,
 };
 use looklab_model::{
-    Look, LookDocument, LookIdentity, LookKind, ProbeScalars, UncertaintyData, WbPolicy,
+    ClipSettings, Look, LookDocument, LookIdentity, LookKind, ProbeScalars, UncertaintyData,
+    WbPolicy,
 };
 
 fn looklab() -> Command {
@@ -65,11 +66,12 @@ fn display_unpinned() -> LookDocument {
         superseded_by: None,
         notes: Vec::new(),
     };
-    LookDocument::from_lut_definition(
+    LookDocument::from_composition(
         identity("display-unpinned", LookKind::LutDefined),
-        Look::colorimetric(),
         definition,
         lut,
+        None,
+        ClipSettings::default_v1(),
     )
     .expect("document")
 }

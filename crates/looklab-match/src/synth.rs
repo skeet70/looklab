@@ -3,7 +3,8 @@
 use looklab_color::ucs::{Ucs, UcsSpace, ucs_to_jmh};
 use looklab_color::{Mat3, RgbSpace, Xyz};
 use looklab_model::realization::{
-    ControlResponseModel, ControlValue, Delta, LayerDelta, LayerKind, Settings,
+    ControlResponseModel, ControlSupport, ControlValue, Delta, LayerDelta, LayerKind, Settings,
+    Support,
 };
 use looklab_model::solve::reference_model;
 use looklab_model::{Look, ProbeSet};
@@ -11,7 +12,7 @@ use looklab_samples::{
     InputSpace, OutputSpace, PrepParamsHash, PrepVersion, PriorTransformVersion, SampleFlags,
     SampleHeader, SampleSet,
 };
-use looklab_schema::{ControlSchema, OutputEncoding, SimKey};
+use looklab_schema::{ControlKey, ControlSchema, OutputEncoding, SimKey};
 use rand_chacha::ChaCha12Rng;
 use rand_chacha::rand_core::{RngCore, SeedableRng};
 
@@ -91,9 +92,27 @@ pub fn identifiable_body(seed: u64) -> Result<SyntheticBody> {
     identifiable_body_for_sim(seed, &sim)
 }
 
+/// [`body_for_sim`] with each control's responses linear in value strength, limited to
+/// [`LayerKind::fitted_features`], and evidence at every value.
 pub fn identifiable_body_for_sim(seed: u64, sim: &SimKey) -> Result<SyntheticBody> {
     let mut body = body_for_sim(seed, sim)?;
     complete_response_curves(&mut body)?;
+    for control in &mut body.model.crm.controls {
+        for value in &mut control.values {
+            for layer in &mut value.delta.layers {
+                let fitted = layer.layer.fitted_features();
+                layer
+                    .entries
+                    .retain(|(feature, _)| fitted.contains(feature));
+            }
+        }
+    }
+    let plan = plan();
+    for control in &mut body.model.crm.support.controls {
+        if let Some(&index) = plan.by_key.get(&control.key) {
+            control.observed = plan.domains[index].values.clone();
+        }
+    }
     Ok(body)
 }
 
@@ -284,9 +303,11 @@ pub fn body_for_sim(seed: u64, sim: &SimKey) -> Result<SyntheticBody> {
         );
     }
 
+    crm.support = truth_support(&crm, &settings);
     crm.validate()
         .map_err(|error| MatchError::Schema(error.to_string()))?;
     let model = MatchModel::new(
+        &schema,
         base_look,
         crm,
         transform(),
@@ -296,6 +317,47 @@ pub fn body_for_sim(seed: u64, sim: &SimKey) -> Result<SyntheticBody> {
         OutputEncoding::Srgb,
     )?;
     Ok(SyntheticBody { model, settings })
+}
+
+/// Evidence at each control's default, at the truth's value and at every value with a response.
+fn truth_support(crm: &ControlResponseModel, settings: &Settings) -> Support {
+    let mut controls = Vec::new();
+    let mut add = |key: &ControlKey, default: &ControlValue, responded: Vec<&ControlValue>| {
+        let mut observed = vec![default.clone()];
+        for value in settings.get(key).into_iter().chain(responded) {
+            if !observed.contains(value) {
+                observed.push(value.clone());
+            }
+        }
+        controls.push(ControlSupport {
+            key: key.clone(),
+            default: default.clone(),
+            observed,
+            evidence: Vec::new(),
+        });
+    };
+    for control in &crm.controls {
+        let responded = control
+            .values
+            .iter()
+            .filter(|response| !response.delta.is_empty())
+            .map(|response| &response.value)
+            .collect();
+        add(&control.key, &control.default, responded);
+    }
+    for control in &crm.wb.controls {
+        let responded = control
+            .values
+            .iter()
+            .filter(|response| response.log_gain != [0.0, 0.0])
+            .map(|response| &response.value)
+            .collect();
+        add(&control.key, &control.default, responded);
+    }
+    for step in &crm.exposure.steps {
+        add(&step.key, &ControlValue::Step(step.default), Vec::new());
+    }
+    Support { controls }
 }
 
 pub fn degraded(seed: u64, factor: f64) -> Result<SyntheticBody> {
@@ -319,16 +381,19 @@ pub fn observed(
     let mut in_rgb = Vec::new();
     let mut out_rgb = Vec::new();
     let stride = (probes.probes.len() / sample_limit.max(1)).max(1);
+    let exposure = libm::pow(2.0, model.fixed_exposure_ev(settings));
+    let realization = model.realize(settings)?;
+    let metric = crate::metric::ScoringMetric::RenderedPostClipV1;
     for probe in probes.probes.iter().step_by(stride) {
         let scene = probe.xyz;
-        let camera = model.camera_from_scene(scene);
+        let camera = model.camera_from_scene(scene).map(|value| value * exposure);
         if camera
             .iter()
             .any(|value| !value.is_finite() || *value < -0.4 || *value > 32.0)
         {
             continue;
         }
-        let prediction = model.render(settings, scene)?;
+        let prediction = model.scored_ucs(metric, &realization, scene);
         let jmh = ucs_to_jmh(prediction, UcsSpace::Ucs);
         let xyz = reference_model().jmh_to_xyz(jmh);
         let linear = RgbSpace::Srgb.xyz_to_rgb_linear(xyz);

@@ -61,6 +61,24 @@ pub enum MonochromeAuthorization {
     ModelDevelopment180Days,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimSelection<'a> {
+    Resolved(&'a SimKey),
+    Unresolved,
+}
+
+impl SimSelection<'_> {
+    pub const UNRESOLVED_WIRE: &'static str = looklab_schema::UNRESOLVED_SIM_WIRE;
+
+    pub fn from_wire(key: &SimKey) -> SimSelection<'_> {
+        if key.as_str() == Self::UNRESOLVED_WIRE {
+            SimSelection::Unresolved
+        } else {
+            SimSelection::Resolved(key)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchManifest {
     pub kind: ContributionKind,

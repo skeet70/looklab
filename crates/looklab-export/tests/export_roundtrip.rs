@@ -9,6 +9,7 @@ use looklab_export::{
     BakeIlluminant, BakeOutput, Baker, CctK, Format, Interpolation, cube_files, read_cube,
     read_cube_1d, written_bytes,
 };
+use looklab_model::Target;
 use looklab_schema::InterfaceProfile;
 
 const ACCEPTS: &str = r#"  - type: lut3d
@@ -36,7 +37,7 @@ fn baked() -> &'static (InterfaceProfile, BakeOutput) {
         let profile = profile();
         let body = common::body();
         let look = common::look();
-        let output = Baker::new(&profile, &look, &body)
+        let output = Baker::new(&profile, &Target::Layered(&look), &body)
             .bake(BakeIlluminant::Single { cct: CctK::D65 })
             .expect("bake");
         (profile, output)
@@ -55,7 +56,8 @@ fn camera_linear_bake_round_trips_at_the_bake_cct() {
     assert_eq!(output.artifacts.len(), 1);
 
     let probes = common::probes();
-    let report = looklab_export::validate(output, &look, &body, &probes, None).expect("validation");
+    let report = looklab_export::validate(output, &Target::Layered(&look), &body, &probes, None)
+        .expect("validation");
     let eligible = probes.probes.len() - report.primary.unsupported;
     assert!(
         report.primary.stats.count * 10 >= eligible * 9,
@@ -134,7 +136,7 @@ fn a_tighter_byte_limit_selects_a_smaller_grid() {
     ));
     let body = common::body();
     let look = common::look();
-    let output = Baker::new(&small, &look, &body)
+    let output = Baker::new(&small, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("bake");
     let lut = common::lut(&output);

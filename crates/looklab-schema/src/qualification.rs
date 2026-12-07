@@ -181,6 +181,7 @@ impl RootWeightingRef {
 text_id!(ContributionRef);
 text_id!(ImageRef);
 text_id!(ContributorRef);
+text_id!(CredentialRef);
 text_id!(RootAdmissionRef);
 text_id!(LegacyTarget);
 
@@ -499,6 +500,43 @@ impl fmt::Display for ModelReportId {
     }
 }
 
+/// The digest of an immutable native calibration release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CalibrationVersionId(Sha256Hex);
+
+impl CalibrationVersionId {
+    pub fn parse(value: &str) -> Result<Self, crate::proposal::Sha256Error> {
+        Sha256Hex::parse(value).map(Self)
+    }
+
+    pub const fn from_digest(digest: [u8; 32]) -> Self {
+        Self(Sha256Hex::from_bytes(digest))
+    }
+
+    pub const fn digest(self) -> Sha256Hex {
+        self.0
+    }
+
+    pub fn to_hex(self) -> String {
+        self.0.to_hex()
+    }
+}
+
+impl fmt::Display for CalibrationVersionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+closed_enum!(
+    CalibrationLane {
+        Qualified => "qualified",
+        Seed => "seed",
+        Experimental => "experimental",
+    }
+);
+
 /// An immutable content digest of a [`TargetEligibility`] snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -568,6 +606,8 @@ closed_enum!(
         RuleReinterpretation => "rule_reinterpretation",
         ModelSourceChange => "model_source_change",
         StandingReinterpretation => "standing_reinterpretation",
+        EvidenceEligibilityChanged => "evidence_eligibility_changed",
+        StandingRevocation => "standing_revocation",
         CohortReinterpretation => "cohort_reinterpretation",
         GaugeReinterpretation => "gauge_reinterpretation",
         RootWeightingChange => "root_weighting_change",
@@ -575,8 +615,35 @@ closed_enum!(
     }
 );
 
+impl InvalidationReason {
+    /// Lost evidence or rights withdraw the assertions built on them. The other reasons
+    /// reinterpret our own inputs: they fence new commits and queue recomputation while
+    /// published versions stay served.
+    pub const fn withdraws(self) -> bool {
+        match self {
+            Self::Withdrawal
+            | Self::Exclusion
+            | Self::IdentityMerge
+            | Self::RootRevocation
+            | Self::EvidenceLoss
+            | Self::StandingRevocation => true,
+            Self::TransformReinterpretation
+            | Self::ProfileReinterpretation
+            | Self::SchemaReinterpretation
+            | Self::RuleReinterpretation
+            | Self::ModelSourceChange
+            | Self::StandingReinterpretation
+            | Self::EvidenceEligibilityChanged
+            | Self::CohortReinterpretation
+            | Self::GaugeReinterpretation
+            | Self::RootWeightingChange
+            | Self::Superseded => false,
+        }
+    }
+}
+
 closed_enum!(
-    /// What a report or realization revision depends on.
+    /// What an immutable model object depends on.
     DependencyKind {
         Contribution => "contribution",
         Image => "image",
@@ -601,6 +668,10 @@ closed_enum!(
         BundleRevision => "bundle_revision",
         BodyState => "body_state",
         RootWeighting => "root_weighting",
+        CalibrationVersion => "calibration_version",
+        Credential => "credential",
+        CaptureGroup => "capture_group",
+        GaugeDesignation => "gauge_designation",
     }
 );
 
@@ -630,6 +701,8 @@ impl DependencyKind {
                 | Self::Report
                 | Self::BundleRevision
                 | Self::BodyState
+                | Self::CalibrationVersion
+                | Self::GaugeDesignation
         )
     }
 }
@@ -674,6 +747,10 @@ closed_enum!(
         AssessedCells => "assessed_cells",
         SupportedCells => "supported_cells",
         CrossBodyMedianDisagreementDe => "cross_body_median_disagreement_de",
+        CrossBodyDescriptiveMedianDe => "cross_body_descriptive_median_de",
+        CrossBodyDescriptiveP95De => "cross_body_descriptive_p95_de",
+        CrossBodyCommonSupportedProbes => "cross_body_common_supported_probes",
+        CrossBodyComparedProbes => "cross_body_compared_probes",
         RecoveryRate => "recovery_rate",
     }
 );
@@ -706,6 +783,7 @@ closed_enum!(
         RealizationParams => "realization_params",
         Release => "release",
         FitResume => "fit_resume",
+        PinnedFitInputs => "pinned_fit_inputs",
         FitDiagnostic => "fit_diagnostic",
         ImageNuisance => "image_nuisance",
         EvidenceMembership => "evidence_membership",
@@ -717,6 +795,7 @@ impl ArtifactRole {
         match self {
             Self::NativeWarmState
             | Self::FitResume
+            | Self::PinnedFitInputs
             | Self::FitDiagnostic
             | Self::ImageNuisance
             | Self::EvidenceMembership => ArtifactVisibility::Private,
@@ -882,6 +961,10 @@ impl DependencyTarget {
         Self(id.as_str().to_owned())
     }
 
+    pub fn credential(id: &CredentialRef) -> Self {
+        Self(id.as_str().to_owned())
+    }
+
     pub fn root_admission(id: &RootAdmissionRef) -> Self {
         Self(id.as_str().to_owned())
     }
@@ -952,6 +1035,10 @@ impl DependencyTarget {
 
     pub fn body_state(body: &BodyId, version: BodyStateVersion) -> Self {
         Self(format!("{body}@{}", version.get()))
+    }
+
+    pub fn calibration_version(id: CalibrationVersionId) -> Self {
+        Self(id.to_hex())
     }
 
     pub fn as_str(&self) -> &str {
@@ -1214,9 +1301,16 @@ impl SupportedMask {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Limitation(String);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Limitation {
+    CalibrationNotSeparable,
+    CrossBodyAgreementUnassessed,
+    Other(OtherLimitation),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OtherLimitation(String);
 
 impl Limitation {
     /// # Errors
@@ -1229,11 +1323,71 @@ impl Limitation {
                 value,
             });
         }
-        Ok(Self(value))
+        Ok(if value == Self::CalibrationNotSeparable.as_str() {
+            Self::CalibrationNotSeparable
+        } else if value == Self::CrossBodyAgreementUnassessed.as_str() {
+            Self::CrossBodyAgreementUnassessed
+        } else {
+            Self::Other(OtherLimitation(value))
+        })
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        match self {
+            Self::CalibrationNotSeparable => {
+                "calibration not separable from that family's rendering"
+            }
+            Self::CrossBodyAgreementUnassessed => "cross-body agreement unassessed",
+            Self::Other(value) => &value.0,
+        }
+    }
+}
+
+impl TryFrom<String> for Limitation {
+    type Error = QualificationValueError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl Serialize for Limitation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Descriptive diagnostic disagreement at reference clip k=0.005, after alignment
+/// by the shared calibration's exposure-mode offsets. ΔE is recorded to two decimals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossBodyAgreementUnassessed {
+    pub median_de_hundredths: u32,
+    pub p95_de_hundredths: u32,
+    pub common_supported_probes: u32,
+    pub compared_probes: u32,
+}
+
+impl CrossBodyAgreementUnassessed {
+    pub fn median_de(&self) -> f64 {
+        f64::from(self.median_de_hundredths) / 100.0
+    }
+
+    pub fn p95_de(&self) -> f64 {
+        f64::from(self.p95_de_hundredths) / 100.0
+    }
+
+    pub fn record_report(&self, limitations: &mut Vec<Limitation>, metrics: &mut ReportMetrics) {
+        limitations.push(Limitation::CrossBodyAgreementUnassessed);
+        metrics.insert(MetricKey::CrossBodyDescriptiveMedianDe, self.median_de());
+        metrics.insert(MetricKey::CrossBodyDescriptiveP95De, self.p95_de());
+        metrics.insert(
+            MetricKey::CrossBodyCommonSupportedProbes,
+            f64::from(self.common_supported_probes),
+        );
+        metrics.insert(
+            MetricKey::CrossBodyComparedProbes,
+            f64::from(self.compared_probes),
+        );
     }
 }
 

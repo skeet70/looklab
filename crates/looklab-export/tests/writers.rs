@@ -8,6 +8,7 @@ use looklab_export::{
     NativeDocument, cube_files, read_cube, read_cube_1d, read_haldclut, read_native_json, validate,
     write_haldclut, write_native_json, written_bytes,
 };
+use looklab_model::Target;
 
 const LUT_ACCEPTS: &str = r#"  - type: lut3d
     sizes: [17, 33]
@@ -34,7 +35,7 @@ fn bake_fixture() -> (looklab_schema::InterfaceProfile, BakeOutput) {
     ));
     let body = common::body();
     let look = common::look();
-    let output = Baker::new(&profile, &look, &body)
+    let output = Baker::new(&profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("bake");
     (profile, output)
@@ -160,12 +161,13 @@ fn the_example_interface_profile_bakes_and_validates() {
     let profile = common::profile(yaml);
     let body = common::body();
     let look = common::look();
-    let output = Baker::new(&profile, &look, &body)
+    let output = Baker::new(&profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("bake");
     assert_eq!(output.kind(), "lut3d");
     let probes = common::probes();
-    let report = validate(&output, &look, &body, &probes, None).expect("validation");
+    let report =
+        validate(&output, &Target::Layered(&look), &body, &probes, None).expect("validation");
     assert_eq!(report.primary.cct, CctK::D65);
     let eligible = probes.probes.len() - report.primary.unsupported;
     assert!(
@@ -197,7 +199,7 @@ fn a_matrix_only_profile_fits_a_matrix() {
     ));
     let body = common::body();
     let look = common::look();
-    let output = Baker::new(&profile, &look, &body)
+    let output = Baker::new(&profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("bake");
     assert!(matches!(
@@ -220,7 +222,7 @@ fn a_curve_only_profile_fits_a_curve() {
     ));
     let body = common::body();
     let look = common::look();
-    let output = Baker::new(&profile, &look, &body)
+    let output = Baker::new(&profile, &Target::Layered(&look), &body)
         .bake(BakeIlluminant::Single { cct: CctK::D65 })
         .expect("bake");
     let Some(Artifact::Curve1d(curve)) = output.primary_artifact() else {

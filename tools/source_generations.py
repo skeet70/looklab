@@ -679,6 +679,34 @@ def _is_view(path: Path) -> bool:
     return (path / GENERATION_FILE).is_file() or (path / JOURNAL_FILE).is_file()
 
 
+def _lane_lock_held(directory: Path) -> bool:
+
+    try:
+        descriptor = os.open(directory / "source.lock", os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        return False
+    finally:
+        os.close(descriptor)
+
+
+def _is_lane_root(directory: Path, known: frozenset[Path]) -> bool:
+    """A stale /tmp/source.lock must not fence unrelated sibling captures."""
+
+    if directory in known:
+        return True
+    if not (directory / "source.lock").is_file():
+        return False
+    return _lane_lock_held(directory) or _is_view(directory / "source")
+
+
 def _validate_capture_destination(
     origin: Path, destination: Path, lane_root: Path
 ) -> None:
@@ -688,7 +716,9 @@ def _validate_capture_destination(
         raise SourceGenerationError(
             f"destination {destination} is outside lane {lane}"
         )
-    for view in _protected_views(origin):
+    protected = _protected_views(origin)
+    known_lanes = frozenset(view.parent for view in protected)
+    for view in protected:
         if destination == view:
             continue
         if view in destination.parents:
@@ -700,7 +730,7 @@ def _validate_capture_destination(
                 f"{destination}: destination contains captured view {view}"
             )
     for ancestor in destination.parents:
-        if _is_view(ancestor) or (ancestor.parent / "source.lock").is_file():
+        if _is_view(ancestor) or _is_lane_root(ancestor.parent, known_lanes):
             raise SourceGenerationError(
                 f"{destination}: destination is inside captured view {ancestor}"
             )

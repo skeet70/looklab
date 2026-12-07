@@ -3,13 +3,12 @@
 use looklab_fit::{ComponentGauge, ExposureModeId, WbGaugeChange, WbModeClass, merge_gauges};
 use looklab_model::{LookInput, ProbeId, probes};
 use looklab_trust::{
-    GateInput, GatedUnion, ProbeEstimate, ProbePrediction, SupportThresholds, TrustParams,
-    VersionProbes, convert_exposure_gauge, exposure_gauge_excluded, gate_release,
+    GateInput, GatedUnion, ProbeEstimate, ProbeSupport, TrustParams, VersionProbes,
+    convert_exposure_gauge, exposure_gauge_excluded, gate_release,
 };
 
 fn probes_at(look: &looklab_model::Look, delta_xi: f64) -> VersionProbes {
     let probes = probes::v1();
-    let thresholds = SupportThresholds::default();
     let convert = convert_exposure_gauge(
         |xyz: [f64; 3]| look.eval(looklab_color::Xyz::from_array(xyz)).to_array(),
         delta_xi,
@@ -20,21 +19,24 @@ fn probes_at(look: &looklab_model::Look, delta_xi: f64) -> VersionProbes {
             .iter()
             .map(|probe| {
                 let jab = convert(probe.xyz.to_array());
-                ProbeEstimate::new(
-                    ProbePrediction {
-                        id: probe.id.clone(),
-                        pre_clip: jab,
-                        sigma_pre_clip: 0.2,
-                        post_clip: jab,
-                        sigma_post_clip: 0.2,
-                        bias_de: 0.0,
-                        density: 10.0,
-                        clusters: 5,
-                        pre_clip_identified: true,
+                ProbeEstimate {
+                    id: probe.id.clone(),
+                    pre_clip: jab,
+                    sigma_pre_clip: 0.2,
+                    post_clip: jab,
+                    sigma_post_clip: 0.2,
+                    origin_sigma_post_clip: 0.0,
+                    exposure_origin_set: None,
+                    bias_de: 0.0,
+                    support: ProbeSupport {
+                        sigma: true,
+                        density: true,
+                        clusters: true,
+                        bias: true,
+                        evidence: true,
                     },
-                    None,
-                    &thresholds,
-                )
+                    pre_clip_identified: true,
+                }
             })
             .collect(),
     }

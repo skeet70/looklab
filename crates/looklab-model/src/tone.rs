@@ -6,7 +6,7 @@ use crate::solve::neutral_j_prime;
 
 const FIT_SAMPLES: usize = 401;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Tone {
     Colorimetric,
     Spline { c0: f64, beta: [f64; TONE_COEFS] },

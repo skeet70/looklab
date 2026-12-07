@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use looklab_schema::{
-    BodyId, BodyRealizationId, CohortRole, ControlEpochId, DependencyKind, DependencyRef,
-    DependencyTarget, FamilyTargetId, ModelSubject, ModelVersionId, QualificationCapability,
-    RealizationStatus, ReportScope, SafetyCheck, SimKey, SupportedMask,
+    BodyId, BodyRealizationId, ControlEpochId, DependencyKind, DependencyRef, DependencyTarget,
+    FamilyTargetId, ModelSubject, ModelVersionId, QualificationCapability, RealizationStatus,
+    ReportScope, SimKey, SupportedMask,
 };
-use looklab_server::model_store::{self, StoredRealizationRevision};
+use looklab_server::model_store::{self, RealizationEstimator, StoredRealizationRevision};
 use sqlx::SqlitePool;
 
 use crate::assessment::{
@@ -35,16 +35,7 @@ pub(crate) async fn run(
             "cross-body admission needs a shared-family subject".to_owned(),
         ));
     }
-    let family = &target.family;
     let mut conn = pool.acquire().await?;
-    let mut members = model_store::family_cohort(&mut conn, family, CohortRole::Admitted)
-        .await?
-        .members;
-    if members.len() < 2 {
-        members = model_store::family_cohort(&mut conn, family, CohortRole::Seed)
-            .await?
-            .members;
-    }
     let revisions = model_store::realization_revisions(&mut conn, None).await?;
     let engine_version = EngineVersion::new(
         sources.fitter.clone(),
@@ -64,7 +55,7 @@ pub(crate) async fn run(
     .await?;
     drop(conn);
 
-    let selected = select_revisions(target, &members, revisions);
+    let selected = select_revisions(target, &revisions);
     let mut bodies = Vec::new();
     for (body, revision, diagnostic) in selected {
         let candidate = looklab_schema::BodyRealizationVersionId {
@@ -86,7 +77,7 @@ pub(crate) async fn run(
         };
         let groups = match &independent {
             Some(diagnostics) => diagnostics.groups.clone(),
-            None => body_groups(pool, config, &revision).await?,
+            None => body_groups(pool, config, revision).await?,
         };
         let predictions: Vec<ProbePrediction> = independent
             .as_ref()
@@ -135,6 +126,10 @@ pub(crate) async fn run(
             member_scope: None,
             member_mask: None,
             report: None,
+            held_out_refit: independent
+                .as_ref()
+                .map(|diagnostics| diagnostics.held_out_refit)
+                .unwrap_or_default(),
         });
     }
     binding.scope.assessed_bodies = bodies.iter().map(|body| body.body.clone()).collect();
@@ -166,7 +161,7 @@ pub(crate) async fn run(
                     stored.report.outcome,
                     looklab_schema::AssessmentOutcome::Pass
                 )
-                || !model_store::report_applicable(&mut conn, &stored.id).await?
+                || !model_store::report_current(&mut conn, &stored.id).await?
             {
                 continue;
             }
@@ -244,69 +239,60 @@ pub(crate) async fn run(
     Ok(assessment)
 }
 
-type SelectedRevision = (
+type SelectedRevision<'a> = (
     BodyId,
-    StoredRealizationRevision,
-    Option<StoredRealizationRevision>,
+    &'a StoredRealizationRevision,
+    Option<&'a StoredRealizationRevision>,
 );
 
-type RevisionPair = (
-    Option<StoredRealizationRevision>,
-    Option<StoredRealizationRevision>,
+type RevisionPair<'a> = (
+    Option<&'a StoredRealizationRevision>,
+    Option<&'a StoredRealizationRevision>,
 );
 
-type BodyRevisions = BTreeMap<SimKey, RevisionPair>;
-
-fn select_revisions(
+fn select_revisions<'a>(
     target: &FamilyTargetId,
-    _members: &[looklab_schema::CohortMember],
-    revisions: Vec<StoredRealizationRevision>,
-) -> Vec<SelectedRevision> {
-    let mut by_body: BTreeMap<BodyId, BodyRevisions> = BTreeMap::new();
-    for revision in revisions {
+    revisions: &'a [StoredRealizationRevision],
+) -> Vec<SelectedRevision<'a>> {
+    let mut by_realization: BTreeMap<&BodyRealizationId, RevisionPair> = BTreeMap::new();
+    for revision in model_store::preferred_realization_revisions(revisions) {
         if revision.target != *target {
             continue;
         }
-        let body = revision.subject.body.clone();
-        let sim = revision.subject.native_sim.clone();
-        let (candidate, diagnostic) = by_body.entry(body).or_default().entry(sim).or_default();
+        let (candidate, diagnostic) = by_realization.entry(&revision.subject).or_default();
         match revision.status {
-            RealizationStatus::Candidate
-                if revision.safety.numerical == SafetyCheck::Passed
-                    && revision.safety.release_gates == SafetyCheck::Passed =>
-            {
+            RealizationStatus::Candidate if revision.selectable_candidate() => {
                 keep_highest(candidate, revision);
             }
-            RealizationStatus::Diagnostic => keep_highest(diagnostic, revision),
-            RealizationStatus::Candidate => {}
-        }
-    }
-    let mut candidates: Vec<SelectedRevision> = Vec::new();
-    for (body, sims) in by_body {
-        for (_, (candidate, diagnostic)) in sims {
-            if let Some(candidate) = candidate {
-                candidates.push((body.clone(), candidate, diagnostic));
+            RealizationStatus::Diagnostic
+                if revision.estimator == RealizationEstimator::Diagnostic =>
+            {
+                keep_highest(diagnostic, revision);
             }
+            RealizationStatus::Candidate | RealizationStatus::Diagnostic => {}
         }
     }
-    let mut by_sim: BTreeMap<SimKey, Vec<SelectedRevision>> = BTreeMap::new();
-    for (body, revision, diagnostic) in candidates {
-        by_sim
-            .entry(revision.subject.native_sim.clone())
-            .or_default()
-            .push((body, revision, diagnostic));
+    let mut by_sim: BTreeMap<&SimKey, BTreeMap<&BodyId, SelectedRevision>> = BTreeMap::new();
+    for (subject, (candidate, diagnostic)) in by_realization {
+        if let Some(candidate) = candidate {
+            by_sim
+                .entry(&subject.native_sim)
+                .or_default()
+                .insert(&subject.body, (subject.body.clone(), candidate, diagnostic));
+        }
     }
     by_sim
         .into_values()
-        .filter(|entries| {
-            let bodies: BTreeSet<&BodyId> = entries.iter().map(|(body, _, _)| body).collect();
-            bodies.len() >= 2
-        })
-        .max_by_key(|entries| entries.len())
+        .filter(|entries| entries.len() >= 2)
+        .max_by_key(BTreeMap::len)
+        .map(|entries| entries.into_values().collect())
         .unwrap_or_default()
 }
 
-fn keep_highest(slot: &mut Option<StoredRealizationRevision>, revision: StoredRealizationRevision) {
+fn keep_highest<'a>(
+    slot: &mut Option<&'a StoredRealizationRevision>,
+    revision: &'a StoredRealizationRevision,
+) {
     if slot
         .as_ref()
         .is_none_or(|existing| revision.version > existing.version)
