@@ -5290,6 +5290,19 @@ async fn a_family_fit_without_progress_stops_after_one_attempt() {
         queue.numerical_blockers[0].kind,
         looklab_server::model_store::NumericalBlocker::Family
     );
+    let notice = &queue.numerical_blockers[0];
+    let failure = notice.failure.as_ref().expect("failing block certificate");
+    assert_eq!(
+        failure.block,
+        looklab_schema::NumericalBlock::Body(BodyId::new(BODY).unwrap())
+    );
+    assert_eq!(
+        failure.report.certificate,
+        looklab_schema::StationarityCertificate::Unresolved {
+            termination: looklab_schema::CertificateTermination::WorkLimit,
+        }
+    );
+    assert_eq!(notice.added_evidence.len(), 1);
 }
 
 #[tokio::test]

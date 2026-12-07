@@ -16,6 +16,7 @@ use looklab_model::realization::{ControlResponseModel, Delta, ResponseComponent}
 use looklab_model::{Look, Tone};
 use looklab_schema::{
     BodyId, BodyRealizationId, ControlEpochId, FamilyTargetId, FirmwareVersion, LookId,
+    NumericalBlock, NumericalFailure,
 };
 
 use crate::fit;
@@ -7379,6 +7380,7 @@ struct NativeRun {
     calibration_covariance: Option<scoped::CalibrationJointCovariance>,
     probe_covariance: Vec<component::ProbeCalibrationCovariance>,
     progressed: bool,
+    failure: Option<NumericalFailure>,
 }
 
 fn fit_native(
@@ -7576,6 +7578,7 @@ fn fit_native(
                     theta: theta.clone(),
                     lambdas: lambdas.ok_or(FitError::ResumeMismatch)?,
                     final_state: None,
+                    certificate: None,
                 },
             );
             look_map.insert(family_id.clone(), look);
@@ -7650,6 +7653,7 @@ fn fit_native(
     let mut outer_iterations = completed_outer;
     let mut exhausted = false;
     let mut progressed = false;
+    let mut failure = None;
     let mut last_change = f64::INFINITY;
     let mut last_body_plateau = false;
     let invocation_end = completed_outer + options.outer_iterations.max(1);
@@ -7658,6 +7662,7 @@ fn fit_native(
             outer_iterations = iteration + 1;
             let _outer = tracing::info_span!("outer", iteration).entered();
             tracing::info!("outer iteration started");
+            failure = None;
             if !mode.fixed() {
                 let trial = TrialContext {
                     input,
@@ -7750,8 +7755,18 @@ fn fit_native(
                     if outcome.status == BodyStatus::Infeasible {
                         return Err(FitError::BodyInverseDomain);
                     }
+                    if remaining <= 0.0 {
+                        failure = Some(NumericalFailure {
+                            block: NumericalBlock::Body(input.bodies[*index].id.clone()),
+                            report: unresolved_native_report(CertificateTermination::WorkLimit),
+                        });
+                    }
                     if outcome.status == BodyStatus::WorkLimit {
                         exhausted = true;
+                        failure = Some(NumericalFailure {
+                            block: NumericalBlock::Body(input.bodies[*index].id.clone()),
+                            report: unresolved_native_report(CertificateTermination::WorkLimit),
+                        });
                         break;
                     }
                     body_decrement = match (body_decrement, outcome.decrement) {
@@ -7871,6 +7886,14 @@ fn fit_native(
                 };
                 let family_id = &family.target.family;
                 evaluations += result.evaluations;
+                if let Some(report) = result.certificate
+                    && !report.certificate.is_certified_stationary()
+                {
+                    failure = Some(NumericalFailure {
+                        block: NumericalBlock::Family(family_id.clone()),
+                        report,
+                    });
+                }
                 apply_family_theta(&result.theta, &layout, &origins, &mut realization_states);
                 if let Some(state) = result.final_state {
                     family_final_state.insert(family_id.clone(), state);
@@ -7964,6 +7987,12 @@ fn fit_native(
         ) else {
             tracing::info!(bodies = members.len(), "joint refinement unavailable");
             joint_converged = false;
+            if !exhausted {
+                failure = Some(NumericalFailure {
+                    block: NumericalBlock::Joint,
+                    report: unresolved_native_report(CertificateTermination::InvalidObjective),
+                });
+            }
             continue;
         };
         if endpoint.is_some() && !problem.preserves_family_coordinates(&family_theta) {
@@ -8007,6 +8036,12 @@ fn fit_native(
             Err(_) => {
                 tracing::info!(bodies = members.len(), "joint linearization failed");
                 joint_converged = false;
+                if !exhausted {
+                    failure = Some(NumericalFailure {
+                        block: NumericalBlock::Joint,
+                        report: unresolved_native_report(CertificateTermination::InvalidObjective),
+                    });
+                }
                 continue;
             }
         };
@@ -8306,6 +8341,25 @@ fn fit_native(
                 fit::ComponentStepOutcome::Endpoint(error) => return Err(error),
             }
         };
+        if !certified && !exhausted && !progressed && mode.strict() {
+            let report = match &final_linear {
+                Some(linear) => match fit::JointSolve::new(&linear.model, 0.0) {
+                    Ok(solve) => fit::certified_bound(
+                        &linear.model,
+                        &solve,
+                        &mut cert_warm,
+                        CertificateOrigin::FinalStage,
+                    ),
+                    Err(_) => unresolved_native_report(CertificateTermination::Factorization),
+                },
+                None => unresolved_native_report(CertificateTermination::InvalidObjective),
+            };
+            tracing::info!(certificate = ?report.certificate, bounds = ?report.bounds, "uncertified joint component");
+            failure = Some(NumericalFailure {
+                block: NumericalBlock::Joint,
+                report,
+            });
+        }
         if (certified || !mode.strict())
             && let Some(linear) = final_linear
         {
@@ -8402,7 +8456,17 @@ fn fit_native(
         calibration_covariance,
         probe_covariance,
         progressed,
+        failure,
     })
+}
+
+fn unresolved_native_report(termination: CertificateTermination) -> StationarityReport {
+    StationarityReport {
+        origin: CertificateOrigin::FinalStage,
+        certificate: StationarityCertificate::Unresolved { termination },
+        work: None,
+        bounds: None,
+    }
 }
 
 #[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]

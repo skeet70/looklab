@@ -1887,6 +1887,7 @@ async fn fit_pinned_family(
                 },
                 *state,
                 progress,
+                &target_deps,
                 numerical_fingerprint,
             )
             .await?;

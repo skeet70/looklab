@@ -326,18 +326,18 @@ pub enum NativeAttempt<T> {
     Unfinished(Box<HierState>, CheckpointProgress),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CheckpointProgress {
     Advanced,
-    Stalled,
+    Stalled(NumericalFailure),
 }
 
 impl CheckpointProgress {
-    fn from_improvement(improved: bool) -> Self {
+    fn from_improvement(improved: bool, failure: impl FnOnce() -> NumericalFailure) -> Self {
         if improved {
             Self::Advanced
         } else {
-            Self::Stalled
+            Self::Stalled(failure())
         }
     }
 }
@@ -691,12 +691,18 @@ pub fn fit_calibration_release(
         post,
         calibration_covariance: covariance,
         progressed,
+        failure,
         ..
     } = fit_native(&input, &options, None, mode)?;
     if post.exhausted || !post.joint_converged {
         return Ok(NativeAttempt::Unfinished(
             Box::new(checkpoint(&input, &options, mode, post)),
-            CheckpointProgress::from_improvement(progressed),
+            CheckpointProgress::from_improvement(progressed, || {
+                failure.unwrap_or_else(|| NumericalFailure {
+                    block: NumericalBlock::Joint,
+                    report: unresolved_native_report(CertificateTermination::WorkLimit),
+                })
+            }),
         ));
     }
     let gauge = post.gauges.into_iter().next().expect("one component");
@@ -944,12 +950,18 @@ pub fn fit_family_update(
         post,
         probe_covariance,
         progressed,
+        failure,
         ..
     } = fit_native(&input, &options, None, mode)?;
     if post.exhausted || !post.joint_converged {
         return Ok(NativeAttempt::Unfinished(
             Box::new(checkpoint(&input, &options, mode, post)),
-            CheckpointProgress::from_improvement(progressed),
+            CheckpointProgress::from_improvement(progressed, || {
+                failure.unwrap_or_else(|| NumericalFailure {
+                    block: NumericalBlock::Joint,
+                    report: unresolved_native_report(CertificateTermination::WorkLimit),
+                })
+            }),
         ));
     }
     let (mut start, publication_error) = prepare_hierarchical(&input, &options, post);
@@ -1395,7 +1407,13 @@ pub fn fit_experimental_body_calibration(
     if !fit.diagnostics.converged {
         return Ok(NativeAttempt::Unfinished(
             Box::new(fit.state),
-            CheckpointProgress::from_improvement(progressed),
+            CheckpointProgress::from_improvement(progressed, || NumericalFailure {
+                block: NumericalBlock::Body(body.id.clone()),
+                report: fit
+                    .diagnostics
+                    .native_body_certificate
+                    .unwrap_or_else(|| unresolved_native_report(CertificateTermination::WorkLimit)),
+            }),
         ));
     }
     let state = BodyState::from_warm(&fit.state.bodies[0].state);

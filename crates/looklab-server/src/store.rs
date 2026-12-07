@@ -1390,12 +1390,14 @@ pub async fn status_feed(
                             source: "a usable A/D65 matrix from the pinned rawler camera database or an installed camera transform",
                         })
                         .or_else(|| {
-                            if row.body_rejected || !matches!(status, ContributionStatus::Pending | ContributionStatus::Accepted) {
+                            if row.body_rejected || !matches!(status, ContributionStatus::Accepted) {
                                 return None;
                             }
                             row.numerical_blocker.as_deref()
                                 .and_then(crate::model_store::NumericalBlocker::from_db)
-                                .map(|blocker| ContributionWait::NumericalProgress { message: blocker.message() })
+                                .map(|_| ContributionWait::NumericalProgress {
+                                    message: "Your upload is accepted and stored. The family's update is waiting on a numerical issue a moderator can see. This is not an error on your side.",
+                                })
                         })
                     },
                     images: Vec::new(),
@@ -1991,6 +1993,90 @@ mod tests {
             ),
         ];
         (report, dependencies)
+    }
+
+    #[tokio::test]
+    async fn numerical_progress_status_does_not_reveal_moderator_details() {
+        use looklab_schema::{BodyRealizationId, ControlEpochId, ModelSubject, SimKey};
+        let (_dir, db, credential_id) = database().await;
+        let contribution_id = ContributionId::new();
+        let other_upload = ContributionId::new();
+        let mut conn = db.acquire().await.unwrap();
+        sqlx::query(
+            "INSERT INTO contributions
+             (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent,
+              body_id, firmware_version, sim_key, settings, status, created_at)
+             VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5',
+                     '1.0', 'classic_chrome', '[]', 'accepted', 0)",
+        )
+        .bind(contribution_id.as_str())
+        .bind(credential_id.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let subject = ModelSubject::BodyRealization {
+            realization: BodyRealizationId {
+                body: BodyId::new("fujifilm/x-t5").unwrap(),
+                epoch: ControlEpochId::new(1),
+                native_sim: SimKey::new("classic_chrome").unwrap(),
+            },
+        };
+        crate::model_store::register_subject(&mut conn, &subject, 0)
+            .await
+            .unwrap();
+        let digest = "42".repeat(32);
+        let failure = serde_json::json!({
+            "block": "joint",
+            "report": {
+                "origin": "FinalStage",
+                "certificate": {"Unresolved": {"termination": "BoundNotDecisive"}},
+                "bounds": {"lower": 0.0005, "upper": 0.002},
+                "work": null
+            }
+        });
+        let added = serde_json::json!([
+            {"id": other_upload.as_str(), "body": "fujifilm/x-t5", "uploaded_at": 123}
+        ]);
+        sqlx::query(
+            "INSERT INTO model_numerical_blockers
+             (kind, scope, subject_key, input_digest, blocked_at, failure, added_evidence)
+             VALUES ('family', 'classic-chrome', ?, ?, 10, ?, ?)",
+        )
+        .bind(subject.key().as_str())
+        .bind(&digest)
+        .bind(failure.to_string())
+        .bind(added.to_string())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        drop(conn);
+        let feed = status_feed(&db, &credential_id).await.unwrap();
+        let contribution = feed
+            .iter()
+            .flat_map(|entry| &entry.contributions)
+            .find(|entry| entry.id == contribution_id)
+            .unwrap();
+        let Some(ContributionWait::NumericalProgress { message }) = &contribution.waiting else {
+            panic!("expected numerical progress status");
+        };
+        assert!(message.contains("accepted and stored"));
+        assert!(message.contains("moderator"));
+        assert!(message.contains("not an error on your side"));
+        let serialized = serde_json::to_string(&feed).unwrap();
+        for private in [
+            digest.as_str(),
+            other_upload.as_str(),
+            "input_digest",
+            "added_evidence",
+            "BoundNotDecisive",
+            "0.0005",
+            "0.002",
+        ] {
+            assert!(
+                !serialized.contains(private),
+                "contributor feed exposed {private}"
+            );
+        }
     }
 
     #[tokio::test]
