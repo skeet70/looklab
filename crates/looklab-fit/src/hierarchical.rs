@@ -64,6 +64,8 @@ pub const FIRMWARE_PARAMETERS: usize = 2;
 const RESPONSE_PRIOR_PRECISION: f64 = 10.0;
 // The body certificate encloses a positive quadratic model, not the nonlinear objective.
 const CONDITIONAL_POLISH_NATS: f64 = 1e-4;
+/// Absolute change in certificate upper nats over two consecutive plateaued body sweeps.
+const CONDITIONAL_PLATEAU_NATS: f64 = 1e-8;
 
 /// Globally consistent firmware identity: body, resolved control epoch and normalized version.
 #[derive(
@@ -588,7 +590,7 @@ pub enum ProbeCovarianceAbsence {
     HistoricalCertification,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum HierLimitation {
     NotConverged,
     NoFamilyCertificate,
@@ -604,6 +606,10 @@ pub enum HierLimitation {
     NominalClipForProbeUncertainty,
     /// A family's held-out model-error refit did not converge; its probes carry no held-out evidence.
     HeldOutRefitFailed,
+    /// The native body certificate is stationary but polishing stopped on a plateau.
+    PolishPlateau { upper: Nats, iteration: usize },
+    /// Native polishing froze without a stationarity certificate.
+    PlateauAboveTolerance { upper: Nats, iteration: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -1111,7 +1117,7 @@ struct BodyPass {
     hessian: Vec<f64>,
     /// Forward error bound from sample and prior accumulation.
     gradient_error: Vec<f64>,
-    /// Absolute row sum of the accumulated Hessian.
+    /// Absolute row sum used for the free-coordinate Hessian error bound.
     hessian_abs: Vec<f64>,
     /// Sequential operation count used by the Hessian error bound.
     hessian_terms: usize,
@@ -3015,25 +3021,34 @@ fn body_pass_objective<'a>(
             .zip(&lower)
             .zip(&state.coefficients)
         {
-            if *value <= *bound && pass.gradient[*slot] > 0.0 {
-                hold_body_coordinate(&mut pass, *slot, total);
-            }
+            let bound = Bound {
+                lower: *bound,
+                upper: f64::INFINITY,
+            };
+            hold_body_bound(&mut pass, *slot, *value, bound, total);
         }
         let clip = Bound {
             lower: CLIP_K_MIN,
             upper: CLIP_K_MAX,
         };
-        if clip.binds(state.clip, pass.gradient[block.layout.clip]) {
-            hold_body_coordinate(&mut pass, block.layout.clip, total);
-        }
+        hold_body_bound(&mut pass, block.layout.clip, state.clip, clip, total);
         passes.push(pass);
     }
     Ok(passes)
 }
 
+fn hold_body_bound(pass: &mut BodyPass, slot: usize, value: f64, bound: Bound, total: usize) {
+    let gradient = pass.gradient[slot];
+    if bound.binds(value, gradient) && gradient.abs() > pass.gradient_error[slot] {
+        hold_body_coordinate(pass, slot, total);
+    }
+}
+
 /// Removes a coordinate held on its bound from the body step and certificate.
 fn hold_body_coordinate(pass: &mut BodyPass, slot: usize, total: usize) {
     pass.gradient[slot] = 0.0;
+    pass.gradient_error[slot] = 0.0;
+    pass.hessian_abs[slot] = 0.0;
     for other in 0..total {
         if other != slot {
             pass.hessian[slot * total + other] = 0.0;
@@ -3787,17 +3802,7 @@ fn body_floors(
     (shared, locals)
 }
 
-fn certificate_work(
-    passes: &[BodyPass],
-    layouts: &[BodyLayout],
-    residual: &[f64],
-) -> CertificateWork {
-    let dim = layouts.first().map_or(0, BodyLayout::shared_total)
-        + layouts.iter().map(BodyLayout::local_total).sum::<usize>();
-    let gradient = passes
-        .iter()
-        .flat_map(|pass| pass.gradient.iter())
-        .fold(0.0_f64, |acc, value| acc.max(value.abs()));
+fn certificate_work(dim: usize, gradient: f64, residual: &[f64]) -> CertificateWork {
     let residual = residual
         .iter()
         .fold(0.0_f64, |acc, value| acc.max(value.abs()));
@@ -3868,21 +3873,15 @@ fn certify_body_pass(
     }
     let mut err_gradient = vec![0.0_f64; s];
     let mut gradient_norm_sq = 0.0;
+    let mut gradient_inf = 0.0_f64;
     let mut err_gradient_norm_sq = 0.0;
     for index in 0..s {
         let scale: f64 = passes.iter().map(|pass| pass.gradient[index].abs()).sum();
         let block_error: f64 = passes.iter().map(|pass| pass.gradient_error[index]).sum();
         err_gradient[index] = roundoff_gamma(passes.len()) * scale + block_error;
         gradient_norm_sq += gradient[index] * gradient[index];
+        gradient_inf = gradient_inf.max(gradient[index].abs());
         err_gradient_norm_sq += err_gradient[index] * err_gradient[index];
-    }
-    for pass in passes {
-        for value in &pass.gradient[s..] {
-            gradient_norm_sq += *value * *value;
-        }
-        for value in &pass.gradient_error[s..] {
-            err_gradient_norm_sq += *value * *value;
-        }
     }
     for index in 0..s {
         let mut curvature = 0.0;
@@ -3952,17 +3951,34 @@ fn certify_body_pass(
             }
             let err_curvature = roundoff_gamma(terms) * curvature_scale
                 + roundoff_gamma(pass.hessian_terms) * pass.hessian_abs[s + index] * delta_inf;
-            let multiplier_term: f64 = layout
+            let mut multiplier_term = 0.0;
+            let mut multiplier_scale = 0.0;
+            let mut multiplier_terms = 0;
+            for entry in layout
                 .exposure_weights
                 .iter()
                 .filter(|entry| entry.slot == s + index)
-                .map(|entry| step.multipliers[entry.mode] * entry.weight)
-                .sum();
-            let err_value = pass.gradient_error[s + index]
+            {
+                let term = step.multipliers[entry.mode] * entry.weight;
+                multiplier_term += term;
+                multiplier_scale += term.abs();
+                multiplier_terms += 1;
+            }
+            // A constraint-normal shift leaves the tangent model unchanged.
+            let raw_gradient = pass.gradient[s + index];
+            let shifted_gradient = raw_gradient + multiplier_term;
+            let shift_roundoff = roundoff_gamma(2 * multiplier_terms + 1);
+            let shift_error = shift_roundoff
+                * (raw_gradient.abs() + multiplier_scale)
+                * (1.0 + shift_roundoff);
+            let shifted_error = pass.gradient_error[s + index] + shift_error;
+            gradient_norm_sq += shifted_gradient * shifted_gradient;
+            gradient_inf = gradient_inf.max(shifted_gradient.abs());
+            err_gradient_norm_sq += shifted_error * shifted_error;
+            let err_value = shifted_error
                 + err_curvature
-                + roundoff_gamma(3)
-                    * (pass.gradient[s + index].abs() + curvature.abs() + multiplier_term.abs());
-            let value = -pass.gradient[s + index] - curvature - multiplier_term;
+                + roundoff_gamma(1) * (shifted_gradient.abs() + curvature.abs());
+            let value = -shifted_gradient - curvature;
             residual.push(value);
             let floor = floors_local[position][index] * (1.0 - 8.0 * f64::EPSILON);
             if floor <= 0.0 || !floor.is_finite() {
@@ -3989,9 +4005,10 @@ fn certify_body_pass(
     let dim = s + layouts.iter().map(BodyLayout::local_total).sum::<usize>();
     let arithmetic_error = roundoff_gamma(4 * dim.max(1)) * energy_scale;
     let gradient_error_energy = if floor_min.is_finite() && floor_min > 0.0 {
-        let norm = gradient_norm_sq.sqrt();
-        let error = err_gradient_norm_sq.sqrt();
-        (norm * error + 0.5 * error * error) / floor_min
+        let scale = 1.0 + roundoff_gamma(4 * dim.max(1));
+        let norm = gradient_norm_sq.sqrt() * scale;
+        let error = err_gradient_norm_sq.sqrt() * scale;
+        (norm * error + 0.5 * error * error) / floor_min * scale
     } else {
         f64::INFINITY
     };
@@ -4009,7 +4026,7 @@ fn certify_body_pass(
             None,
         );
     }
-    let work = Some(certificate_work(passes, layouts, &residual));
+    let work = Some(certificate_work(dim, gradient_inf, &residual));
     let bounds = match (Nats::checked(lower_enclosed), Nats::checked(upper_enclosed)) {
         (Some(lower), Some(upper)) => Some(StationarityBounds { lower, upper }),
         _ => None,
@@ -4044,13 +4061,32 @@ fn certificate_lower(report: &StationarityReport) -> f64 {
 }
 
 fn certificate_upper(report: &StationarityReport) -> Option<f64> {
-    match report.certificate {
-        StationarityCertificate::CertifiedStationary { upper } => Some(upper.get()),
-        StationarityCertificate::CertifiedNonstationary { .. } => None,
-        StationarityCertificate::Unresolved { .. } => {
-            report.bounds.map(|bounds| bounds.upper.get())
-        }
+    report
+        .bounds
+        .map(|bounds| bounds.upper.get())
+        .or(match report.certificate {
+            StationarityCertificate::CertifiedStationary { upper } => Some(upper.get()),
+            _ => None,
+        })
+}
+
+fn polish_plateau(
+    previous: &mut Option<Nats>,
+    plateau: bool,
+    report: &StationarityReport,
+    iteration: usize,
+) -> Option<HierLimitation> {
+    let upper = report.bounds.map(|bounds| bounds.upper).filter(|_| plateau);
+    let before = std::mem::replace(previous, upper)?;
+    let upper = upper?;
+    if (before.get() - upper.get()).abs() > CONDITIONAL_PLATEAU_NATS {
+        return None;
     }
+    Some(if report.certificate.is_certified_stationary() {
+        HierLimitation::PolishPlateau { upper, iteration }
+    } else {
+        HierLimitation::PlateauAboveTolerance { upper, iteration }
+    })
 }
 
 /// Complete body-block certificate over every body: additive energy bounds.
@@ -4169,10 +4205,7 @@ fn certify_bodies(
             &mut body_state,
             gauge,
             designated[body_index],
-            groups
-                .iter()
-                .find(|members| members.contains(&body_index))
-                .is_some_and(|members| members.len() > 1),
+            !fixed_body,
             options,
             include_recipe,
             fixed_body,
@@ -7143,6 +7176,8 @@ fn limitation_label(limitation: &HierLimitation) -> &'static str {
         HierLimitation::BodyCertificateUnavailable => "body-certificate-unavailable",
         HierLimitation::BodyNotStationary => "body-not-stationary",
         HierLimitation::NativeBodyNotStationary => "native-body-not-stationary",
+        HierLimitation::PolishPlateau { .. } => "polish-plateau",
+        HierLimitation::PlateauAboveTolerance { .. } => "plateau-above-tolerance",
         HierLimitation::RecipeStageInfeasible => "recipe-stage-infeasible",
         HierLimitation::NominalClipForProbeUncertainty => "nominal-clip-for-probe-uncertainty",
         HierLimitation::HeldOutRefitFailed => "held-out-refit-failed",
@@ -7284,6 +7319,14 @@ fn realization_endpoint_state(fit: &RealizationFit) -> RealizationEndpointState<
 fn realization_outcome(fit: &RealizationFit) -> &'static str {
     if fit.diagnostics.converged {
         return "certified-stationary";
+    }
+    if fit
+        .diagnostics
+        .limitations
+        .iter()
+        .any(|limitation| matches!(limitation, HierLimitation::PlateauAboveTolerance { .. }))
+    {
+        return "not-certified-plateau-above-tolerance";
     }
     let unresolved = [
         fit.diagnostics.body_certificate,
@@ -9312,18 +9355,24 @@ fn fit_realizations_native(
     let mut profiled_native = BTreeSet::new();
     let mut work_limited = false;
     let mut progressed = false;
+    let mut previous_plateau = None::<Nats>;
+    let mut polish_limitation = None;
     for sweep in 0..options.fit.max_sweeps.max(1) {
         let iteration = outer_iterations;
         outer_iterations += 1;
         let _outer = tracing::info_span!("outer", iteration).entered();
         tracing::info!("outer iteration started");
         let mut body_decrement = Some(0.0);
+        let mut all_plateau = true;
         let mut noise_rows = should_profile.then(|| vec![Vec::new(); contributors.len()]);
         for (component, members) in groups.iter().enumerate() {
             let gauge = &gauges[component];
             for index in members {
-                let delta_gauge =
-                    delta_gauge_term(&input.bodies, members, *index, &body_states, gauge);
+                let delta_gauge = if options.body_pin.fixed() {
+                    None
+                } else {
+                    delta_gauge_term(&input.bodies, members, *index, &body_states, gauge)
+                };
                 let outcome = fit_body(
                     &input.bodies[*index],
                     &state_indices[*index],
@@ -9354,6 +9403,7 @@ fn fit_realizations_native(
                 evaluations += outcome.evaluations;
                 progressed |= outcome.progressed;
                 body_decrement = larger_decrement(body_decrement, outcome.decrement);
+                all_plateau &= outcome.plateau;
                 match outcome.status {
                     BodyStatus::Infeasible => {
                         return Err(if warm && sweep == 0 {
@@ -9408,6 +9458,7 @@ fn fit_realizations_native(
         )?;
         if !noise_settled {
             native_certificate = unresolved(CertificateTermination::WorkLimit);
+            previous_plateau = None;
             continue;
         }
         native_certificate = if pinned {
@@ -9432,6 +9483,13 @@ fn fit_realizations_native(
                 }
             )
         {
+            break;
+        }
+        if let Some(limitation) =
+            polish_plateau(&mut previous_plateau, all_plateau, &native_certificate, iteration)
+        {
+            tracing::info!(?limitation, "native realization polish stopped");
+            polish_limitation = Some(limitation);
             break;
         }
     }
@@ -9534,6 +9592,9 @@ fn fit_realizations_native(
         false,
     );
     diagnostics.sample_exclusions = pinned_look_exclusions(&realization_states);
+    if let Some(limitation) = polish_limitation {
+        diagnostics.limitations.push(limitation);
+    }
     if recipe_infeasible {
         diagnostics
             .limitations
@@ -9820,6 +9881,49 @@ mod review_tests {
     }
 
     #[test]
+    fn frozen_polish_reports_the_certificate_verdict_and_bound() {
+        let report = |upper: f64| {
+            let energy = Nats::checked(upper).unwrap();
+            StationarityReport {
+                origin: CertificateOrigin::PostFitRecertification,
+                certificate: if upper <= fit::STATIONARY_DECREMENT_NATS {
+                    StationarityCertificate::CertifiedStationary { upper: energy }
+                } else {
+                    StationarityCertificate::CertifiedNonstationary { lower: energy }
+                },
+                work: None,
+                bounds: Some(StationarityBounds {
+                    lower: energy,
+                    upper: energy,
+                }),
+            }
+        };
+        let mut previous = None;
+        assert!(polish_plateau(&mut previous, true, &report(0.0003), 1).is_none());
+        assert!(polish_plateau(&mut previous, true, &report(0.0002), 2).is_none());
+        assert!(polish_plateau(&mut previous, false, &report(0.0002), 3).is_none());
+        assert!(polish_plateau(&mut previous, true, &report(0.0002), 4).is_none());
+        let upper = Nats::checked(0.0002).unwrap();
+        assert_eq!(
+            polish_plateau(&mut previous, true, &report(0.0002), 5),
+            Some(HierLimitation::PolishPlateau {
+                upper,
+                iteration: 5,
+            })
+        );
+        let mut previous = None;
+        let upper = Nats::checked(0.002).unwrap();
+        assert!(polish_plateau(&mut previous, true, &report(0.002), 1).is_none());
+        assert_eq!(
+            polish_plateau(&mut previous, true, &report(0.002), 2),
+            Some(HierLimitation::PlateauAboveTolerance {
+                upper,
+                iteration: 2,
+            })
+        );
+    }
+
+    #[test]
     fn local_steps_write_to_original_image_indices() {
         let layout = BodyLayout {
             delta: [0, 1, 2, 3, 4, 5],
@@ -9853,6 +9957,58 @@ mod review_tests {
         apply_local_step(&layout, &mut state, &step, 1.0);
         assert!((state.nuisances[1][0] - 1.0).abs() < 1e-12);
         assert_eq!(state.nuisances[0][0], 0.0);
+    }
+
+    #[test]
+    fn a_box_normal_gradient_only_leaves_the_model_when_its_sign_is_certain() {
+        let layout = BodyLayout {
+            delta: [0; 6],
+            xi: Vec::new(),
+            omega: Vec::new(),
+            mode_ids: Vec::new(),
+            wb_ids: Vec::new(),
+            fixed: true,
+            delta_free: false,
+            clip: 0,
+            image: Vec::new(),
+            active: Vec::new(),
+            capture_prior_weights: Vec::new(),
+            exposure_weights: Vec::new(),
+            response: Vec::new(),
+            response_lower: Vec::new(),
+            total: 1,
+            offset: 0,
+        };
+        let mut pass = BodyPass {
+            gradient: vec![1000.0],
+            hessian: vec![1.0],
+            gradient_error: vec![1.0],
+            hessian_abs: vec![1.0],
+            hessian_terms: 1,
+            cost: 0.0,
+            pairs: Vec::new(),
+            infeasible: false,
+        };
+        let bound = Bound {
+            lower: 0.0,
+            upper: 1.0,
+        };
+        hold_body_bound(&mut pass, 0, 0.0, bound, 1);
+        let report = certify_body_pass(
+            std::slice::from_ref(&pass),
+            std::slice::from_ref(&layout),
+            &[],
+            &[vec![1.0]],
+        );
+        assert!(report.bounds.unwrap().upper.get() <= CONDITIONAL_POLISH_NATS);
+
+        pass.gradient[0] = 0.5;
+        pass.gradient_error[0] = 1.0;
+        pass.hessian_abs[0] = 1.0;
+        hold_body_bound(&mut pass, 0, 0.0, bound, 1);
+        let report = certify_body_pass(&[pass], &[layout], &[], &[vec![1.0]]);
+        // The exact gradient may be -0.5, allowing a feasible decrement of 1/8.
+        assert!(report.bounds.unwrap().upper.get() >= 0.125);
     }
 
     #[test]
@@ -10256,6 +10412,131 @@ mod feasibility_trial_tests {
         }
     }
 
+    #[test]
+    fn normal_capture_gradients_do_not_prevent_polish_certification() {
+        let (mut input, shifted) = fixture(0, 0);
+        let body = &mut input.bodies[0];
+        let images = &mut body.realizations[0].images;
+        images.push(images[1].clone());
+        images.push(images[1].clone());
+        let pin = crate::CaptureNuisance {
+            id: crate::CaptureId::Image([1; 16]),
+            exposure: 0.0,
+            wb_log_r: 0.0,
+            wb_log_b: 0.0,
+            covariance: [[0.0; 3]; 3],
+        };
+        images[0].image.capture_id = Some(pin.id);
+        images[1].image.capture_id = Some(crate::CaptureId::Rerender {
+            credential: [2; 16],
+            group: [2; 16],
+        });
+        images[2].image.capture_id = images[1].image.capture_id;
+        images[3].image.capture_id = Some(crate::CaptureId::Image([3; 16]));
+        let mut options = options();
+        options.capture_gauges = vec![
+            crate::CaptureGauge::Exposure {
+                body: body.id.clone(),
+                mode: body.default_mode,
+            },
+            crate::CaptureGauge::Wb {
+                body: body.id.clone(),
+                mode: body.default_wb_mode,
+            },
+        ];
+        options.pinned_captures = vec![pin];
+        let mut fixture = fixture_parts_from(input, shifted);
+        let objective = build_body_objective(
+            &fixture.input.bodies[0],
+            &fixture.state_indices[0],
+            &mut fixture.realization_states,
+            &mut fixture.body_states[0],
+            &fixture.gauges[0],
+            true,
+            false,
+            &options,
+            false,
+            false,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let layout = &objective.blocks[0].layout;
+        let n = layout.total;
+        let mut pass = BodyPass {
+            gradient: vec![0.0; n],
+            hessian: vec![0.0; n * n],
+            gradient_error: vec![1e-6; n],
+            hessian_abs: vec![1.0; n],
+            hessian_terms: 1,
+            cost: 0.0,
+            pairs: Vec::new(),
+            infeasible: false,
+        };
+        for index in 0..n {
+            pass.hessian[index * n + index] = 1.0;
+        }
+        for (slots, value) in layout.image.iter().zip([1000.0, 1500.0, -500.0, 1000.0]) {
+            for &slot in slots {
+                pass.gradient[slot] = value;
+            }
+        }
+        let floors_shared = vec![1.0; layout.shared_total()];
+        let floors_local = [vec![1.0; layout.local_total()]];
+        let report = certify_body_pass(
+            std::slice::from_ref(&pass),
+            std::slice::from_ref(layout),
+            &floors_shared,
+            &floors_local,
+        );
+        let bounds = report.bounds.unwrap();
+        assert!(bounds.upper.get() <= CONDITIONAL_POLISH_NATS, "{report:?}");
+        let error = 1.0 / 1_048_576.0;
+        assert!(bounds.upper.get() >= 1.5 * error * error);
+        // The remaining tangent component is three binary-exact values of magnitude 1/8.
+        pass.gradient[layout.image[1][1]] += 0.125;
+        pass.gradient[layout.image[2][1]] += 0.125;
+        pass.gradient[layout.image[3][1]] -= 0.125;
+        let report = certify_body_pass(
+            &[pass],
+            std::slice::from_ref(layout),
+            &floors_shared,
+            &floors_local,
+        );
+        let exact_decrement = 3.0 / 128.0;
+        let bounds = report.bounds.unwrap();
+        assert!(bounds.lower.get() <= exact_decrement);
+        assert!(bounds.upper.get() >= exact_decrement);
+        let perturbed = 0.125 + error;
+        let exact_decrement = 1.5 * perturbed * perturbed;
+        assert!(bounds.upper.get() >= exact_decrement);
+
+        fixture.input.families[0].mode =
+            FamilyMode::Pinned(Box::new(Look::colorimetric_spline().unwrap()));
+        options.fit.max_sweeps = 32;
+        options.pinned_sigma = fixture
+            .contributors
+            .iter()
+            .copied()
+            .zip(fixture.sigma)
+            .collect();
+        let fit = fit_realizations(&fixture.input, &options).unwrap();
+        assert!(fit.numerically_publishable(), "{:?}", fit.diagnostics);
+        let images = &fit.realizations[0].images;
+        let values = |image: &ImageNuisances| [image.exposure, image.wb_log_r, image.wb_log_b];
+        assert!(values(&images[0]).iter().all(|value| value.abs() < 1e-10));
+        for (left, right) in values(&images[1]).into_iter().zip(values(&images[2])) {
+            assert!((left - right).abs() < 1e-10);
+        }
+        for ((left, right), other) in values(&images[1])
+            .into_iter()
+            .zip(values(&images[2]))
+            .zip(values(&images[3]))
+            .skip(1)
+        {
+            assert!((0.5 * (left + right) + other).abs() < 1e-10);
+        }
+    }
+
     fn family_pool_of<'a>(fixture: &'a Fixture, include_recipe: bool) -> FamilyPool<'a> {
         let family = &fixture.input.families[0].target.family;
         family_pool(
@@ -10459,6 +10740,61 @@ mod feasibility_trial_tests {
         assert_eq!(published(&fit, plain), [0.0; FIRMWARE_PARAMETERS]);
     }
 
+    fn displaced_single_body_certificate(pin_body: bool) -> StationarityReport {
+        let mut fixture = fixture_parts(0, 0);
+        let mut options = options();
+        options.fit.n_eff = 1e-9;
+        fixture.body_states[0].delta =
+            Delta6::new([0.08, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        fixture.realization_states[0].clip = options.fit.clip_prior.0;
+        for tag in &mut fixture.input.bodies[0].realizations[0].images {
+            tag.image.exposure_hint = 0.0;
+        }
+        if pin_body {
+            options.body_pin = BodyPin::Published(vec![BodyResume {
+                id: fixture.input.bodies[0].id.clone(),
+                state: fixture.body_states[0].to_warm(),
+            }]);
+        }
+        let looks = look_map(&fixture, Look::colorimetric_spline().unwrap());
+        let mut remaining = f64::MAX;
+        certify_bodies(
+            &fixture.input,
+            &fixture.state_indices,
+            &fixture.body_states,
+            &fixture.realization_states,
+            &looks,
+            &fixture.firmware,
+            &fixture.groups,
+            &fixture.gauges,
+            &[true],
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            false,
+            &mut remaining,
+            &BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn a_free_single_body_certificate_includes_the_delta_prior() {
+        let report = displaced_single_body_certificate(false);
+        assert!(
+            matches!(
+                report.certificate,
+                StationarityCertificate::CertifiedNonstationary { lower } if lower.get() > 63.9
+            ),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_single_body_certificate_excludes_delta() {
+        let report = displaced_single_body_certificate(true);
+        assert!(report.certificate.is_certified_stationary(), "{report:?}");
+    }
+
     #[test]
     fn a_one_body_component_certifies_with_the_soft_delta_gauge() {
         let options = options();
@@ -10468,8 +10804,16 @@ mod feasibility_trial_tests {
         fixture.body_states[0].delta =
             Delta6::new([0.01, -0.02, 0.03, -0.04, 0.05, -0.06]).expect("delta");
         apply_component_gauge(&mut fixture.body_states, &[0], &fixture.input.bodies, false);
+        let initial_delta = fixture.body_states[0].delta.params();
         let mut remaining = f64::MAX;
         for _ in 0..32 {
+            let gauge_term = delta_gauge_term(
+                &fixture.input.bodies,
+                &[0],
+                0,
+                &fixture.body_states,
+                &fixture.gauges[0],
+            );
             let outcome = fit_body(
                 &fixture.input.bodies[0],
                 &fixture.state_indices[0],
@@ -10479,14 +10823,14 @@ mod feasibility_trial_tests {
                 &fixture.firmware,
                 &fixture.gauges[0],
                 true,
-                false,
+                true,
                 &fixture.sigma,
                 &fixture.contributors,
                 &options,
                 false,
                 BodyHandoff::Project,
                 &mut remaining,
-                None,
+                gauge_term.as_ref(),
                 &BTreeMap::new(),
             )
             .expect("body fit");
@@ -10519,70 +10863,7 @@ mod feasibility_trial_tests {
             "the gauge-constrained body certificate is not stationary: {:?}",
             report.certificate
         );
-        assert!(
-            fixture.body_states[0]
-                .delta
-                .params()
-                .iter()
-                .all(|value| value.abs() < 1e-12),
-            "the one-body Delta is not at the gauge"
-        );
-
-        let precision = fixture.input.bodies[0]
-            .transform
-            .covariance()
-            .precision()
-            .expect("delta precision");
-        let mut states = fixture.realization_states.clone();
-        let mut body_state = fixture.body_states[0].clone();
-        let objective = build_body_objective(
-            &fixture.input.bodies[0],
-            &fixture.state_indices[0],
-            &mut states,
-            &mut body_state,
-            &fixture.gauges[0],
-            true,
-            true,
-            &options,
-            false,
-            false,
-            &BTreeMap::new(),
-        )
-        .expect("unconstrained body objective");
-        let passes = body_pass_objective(
-            &objective,
-            &fixture.input.bodies[0],
-            &body_state,
-            |index| &states[index],
-            &looks,
-            &fixture.firmware,
-            &fixture.sigma,
-            &fixture.contributors,
-            &options,
-            &precision,
-            false,
-            None,
-        )
-        .expect("unconstrained body pass");
-        let layouts: Vec<BodyLayout> = objective
-            .blocks
-            .iter()
-            .map(|block| block.layout.clone())
-            .collect();
-        let (floors_shared, floors_local) = body_floors(&objective, &precision, &options, None);
-        assert!(
-            !passes.iter().any(|pass| pass.infeasible),
-            "the unconstrained pass must stay feasible"
-        );
-        let unconstrained = certify_body_pass(&passes, &layouts, &floors_shared, &floors_local);
-        assert!(
-            matches!(
-                unconstrained.certificate,
-                StationarityCertificate::CertifiedNonstationary { .. }
-            ),
-            "the unconstrained certificate at the gauge state must be nonstationary: {:?}",
-            unconstrained.certificate
-        );
+        assert_ne!(fixture.body_states[0].delta.params(), initial_delta);
     }
 
     #[test]
@@ -10590,6 +10871,10 @@ mod feasibility_trial_tests {
         let mut options = options();
         options.fit.clip_prior = (0.0, 0.0005);
         let mut fixture = fixture_parts(0, 0);
+        options.body_pin = BodyPin::Native(vec![BodyResume {
+            id: fixture.input.bodies[0].id.clone(),
+            state: fixture.body_states[0].to_warm(),
+        }]);
         let looks = look_map(
             &fixture,
             Look::colorimetric_spline().expect("colorimetric spline"),

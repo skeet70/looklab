@@ -1443,6 +1443,7 @@ pub fn fit_experimental_body_calibration(
     }))
 }
 
+/// The supplied fit must be certified at the native endpoint.
 fn experimental_covariance(
     input: &HierInput,
     body: &BodyData,
