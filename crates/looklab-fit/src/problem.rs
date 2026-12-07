@@ -2276,7 +2276,9 @@ impl Problem {
                             contribution * evaluator.scratch.column_terms[column_index] + gradient;
                         block.barrier_gradient[local as usize] += gradient;
                         #[cfg(all(test, feature = "long-tests"))]
-                        for (slope, derivative) in evaluated.lightness_wall_gradient.iter().zip(axis) {
+                        for (slope, derivative) in
+                            evaluated.lightness_wall_gradient.iter().zip(axis)
+                        {
                             if *slope < 0.0 {
                                 block.toe_gradient[local as usize] += slope * derivative;
                             } else {

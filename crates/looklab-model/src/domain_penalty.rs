@@ -88,6 +88,7 @@ impl std::error::Error for DomainViolation {}
 pub struct PenaltyDerivatives {
     pub value: f64,
     pub gradient: [f64; DOMAIN_AXES],
+    /// Wall-only derivatives with respect to tone and lightness, in that order.
     pub lightness_wall_gradient: [f64; 2],
     pub hessian: [[f64; DOMAIN_AXES]; DOMAIN_AXES],
     /// Positive Gauss-Newton part of `hessian`: the `phi''` and `b''` curvature
