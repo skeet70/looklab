@@ -199,6 +199,8 @@ pub struct MatchInputs {
 pub struct RecipePin {
     pub sim: SimKey,
     pub settings: Settings,
+    #[serde(default)]
+    pub response_method: looklab_match::ResponseRankingMethod,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -616,7 +618,13 @@ impl Case {
             epoch_map_version: self.epoch_map_version(),
             probe_set: self.target.file.probe_set,
             optimizer: if self.inputs.metric.is_rendered() {
-                looklab_match::OPTIMIZER_VERSION
+                if self.inputs.recipe.as_ref().is_some_and(|pin| {
+                    pin.response_method == looklab_match::ResponseRankingMethod::Legacy
+                }) {
+                    looklab_match::PREVIOUS_OPTIMIZER_VERSION
+                } else {
+                    looklab_match::OPTIMIZER_VERSION
+                }
             } else {
                 PRE_CLIP_OPTIMIZER_VERSION
             }
@@ -680,12 +688,13 @@ pub fn run_match(message: &MatchRequest) -> Result<MatchReply, FacadeError> {
                 .ok_or_else(|| {
                     FacadeError::Input(format!("no loaded input for sim {}", pin.sim))
                 })?;
-            let suggestion = looklab_match::evaluate(
+            let suggestion = looklab_match::evaluate_with_response_method(
                 &models[index],
                 &target,
                 &plan,
                 &pin.settings,
                 &case.options,
+                pin.response_method,
             )?;
             looklab_match::MatchOutcome {
                 results: vec![suggestion],
@@ -1103,6 +1112,7 @@ mod tests {
         message.inputs.recipe = Some(RecipePin {
             sim: body.model.sim().clone(),
             settings: recorded.clone(),
+            response_method: Default::default(),
         });
         let replayed = crate::run_match(&round_trip(&message)).expect("pinned match");
         assert_eq!(replayed.results.len(), 1);

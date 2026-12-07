@@ -751,7 +751,10 @@ fn sample_match_artifacts(
                 }
                 let covariance = ControlCovariance {
                     uncertainty_method: Default::default(),
+                    calibration_covariance: Default::default(),
                     missing: Vec::new(),
+                    band_factor: Default::default(),
+                    band_covariance: None,
                     parameter_ids: units,
                     covariance,
                 }

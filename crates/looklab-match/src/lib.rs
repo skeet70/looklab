@@ -30,8 +30,8 @@ pub use calibration::Calibration;
 pub use card::{
     Confidence, ConfidenceLevel, ControlCoverage, ControlEntry, EquivalentSettings,
     ExposureCompensationUncertainty, MissedRegion, REACHABILITY_TOLERANCE_DE, Reachability,
-    ReachabilityStatus, SettingChange, SettingsCard, SettingsSupport, base_label,
-    destination_scope, equivalent_settings, settings_card, settings_card_with_support,
+    ReachabilityStatus, ResponseBandBasis, SettingChange, SettingsCard, SettingsSupport,
+    base_label, destination_scope, equivalent_settings, settings_card, settings_card_with_support,
 };
 pub use covariance::{
     ControlCovariance, CovTerm, CovarianceFile, CovarianceGroup, SparseDelta, predicted_trace,
@@ -47,8 +47,9 @@ pub use metric::{
 pub use model::MatchModel;
 pub use optimizer::{
     EQUIVALENCE_TOLERANCE_DE, MatchOptions, MatchOutcome, OPTIMIZER_VERSION,
-    PRE_CLIP_OPTIMIZER_VERSION, RunStats, SUPERSEDED_OPTIMIZER_VERSION, Suggestion, evaluate,
-    optimize, optimize_scoped,
+    PRE_CLIP_OPTIMIZER_VERSION, PREVIOUS_OPTIMIZER_VERSION, ResponseCovarianceBasis,
+    ResponseRankingMethod, RunStats, SUPERSEDED_OPTIMIZER_VERSION, Suggestion, evaluate,
+    evaluate_with_response_method, optimize, optimize_scoped,
 };
 pub use permalink::{
     CALIBRATED_PERMALINK_FORMAT, PERMALINK_FORMAT, PERMALINK_SEED, Permalink, PermalinkSources,

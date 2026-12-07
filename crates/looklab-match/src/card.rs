@@ -89,7 +89,7 @@ impl ControlCoverage {
         match self {
             Self::PriorDriven => Some("prior-driven (no coverage)"),
             Self::RecipeOnly => Some("brightness at this setting is estimated, not measured"),
-            Self::Unassessed => Some("default kept (no assessed alternative)"),
+            Self::Unassessed => Some("no non-default evidence; response uncertainty unassessed"),
             Self::Default | Self::Unfitted | Self::Observed => None,
         }
     }
@@ -103,6 +103,7 @@ pub struct ControlEntry {
     pub changed: bool,
     pub affects: Vec<String>,
     pub coverage: ControlCoverage,
+    pub response_covariance_absence: Option<looklab_model::file::ResponseCovarianceAbsence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -196,6 +197,25 @@ impl ExposureCompensationUncertainty {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseBandBasis {
+    #[default]
+    Uncorrected,
+    ClusterCorrected,
+    PriorBeforeEvidence,
+}
+
+impl ResponseBandBasis {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Uncorrected => " (no small-cluster correction)",
+            Self::ClusterCorrected => "",
+            Self::PriorBeforeEvidence => " (includes prior before evidence)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsCard {
     pub sim: SimKey,
@@ -207,7 +227,9 @@ pub struct SettingsCard {
     pub median_delta_e: f64,
     pub p95_delta_e: f64,
     pub sigma_band: Option<f64>,
+    pub response_band_basis: ResponseBandBasis,
     pub response_covariance_absence: Option<looklab_model::file::ResponseCovarianceAbsence>,
+    pub response_covariance_basis: crate::ResponseCovarianceBasis,
     pub response_uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     pub weight_basis: looklab_schema::WeightBasisCounts,
     pub joint_uncertainty: AssessmentStatus,
@@ -250,6 +272,12 @@ impl SettingsCard {
             if let Some(label) = entry.coverage.label() {
                 out.push_str(&format!(" [{label}]"));
             }
+            if let Some(absence) = entry.response_covariance_absence {
+                out.push_str(&format!(
+                    " [response uncertainty unassessed: {}]",
+                    absence.label()
+                ));
+            }
             out.push('\n');
         }
         if let Some(note) = &self.exposure_note {
@@ -257,8 +285,11 @@ impl SettingsCard {
         }
         match self.sigma_band {
             Some(band) => out.push_str(&format!(
-                "predicted ΔE: median {:.2}, p95 {:.2}, band ±{:.2}\n",
-                self.median_delta_e, self.p95_delta_e, band
+                "predicted ΔE: median {:.2}, p95 {:.2}, band ±{:.2}{}\n",
+                self.median_delta_e,
+                self.p95_delta_e,
+                band,
+                self.response_band_basis.suffix(),
             )),
             None => out.push_str(&format!(
                 "predicted ΔE: median {:.2}, p95 {:.2}, band unavailable\n",
@@ -266,6 +297,12 @@ impl SettingsCard {
             )),
         }
         out.push_str(&format!("camera discrepancy: {}\n", self.weight_basis));
+        let basis = self.response_covariance_basis;
+        out.push_str(&format!(
+            "response covariance: {} ({} assessed, {} single-cluster, {} failed, {} not computed)\n",
+            if basis.applied { "applied in ranking" } else { "not applied in ranking" },
+            basis.assessed, basis.insufficient_clusters, basis.factorization_failed, basis.not_computed,
+        ));
         out.push_str(&format!("residual: {}\n", self.residual_summary));
         let joint = match self.joint_uncertainty {
             AssessmentStatus::Assessed => "assessed",
@@ -348,6 +385,7 @@ pub fn settings_card_with_support(
     let realization = model.realize(&suggestion.settings)?;
     let mut deltas = Vec::with_capacity(target.supported.len());
     let mut traces = Vec::with_capacity(target.supported.len());
+    let mut band_sum = Some(0.0);
     let mut assessed_flags = Vec::with_capacity(target.supported.len());
     for index in &target.supported {
         let probe = &target.probes.probes[*index];
@@ -364,26 +402,24 @@ pub fn settings_card_with_support(
             prediction.b - expected.b,
         ];
         deltas.push((delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt());
-        traces.push(crate::covariance::trace_with(
+        let trace = crate::covariance::trace_with_band(
             model,
             &realization,
             &suggestion.settings,
             metric,
             probe.xyz,
-        )?);
+        )?;
+        traces.push(trace.map(|(variance, _)| variance));
+        band_sum = band_sum
+            .zip(trace)
+            .map(|(sum, (_, band))| sum + band.max(0.0).sqrt());
     }
     let mut sorted = deltas.clone();
     sorted.sort_by(f64::total_cmp);
-    let band = if traces.is_empty() || traces.iter().any(Option::is_none) {
+    let band = if traces.is_empty() {
         None
     } else {
-        Some(
-            traces
-                .iter()
-                .map(|trace| trace.unwrap_or(0.0).max(0.0).sqrt())
-                .sum::<f64>()
-                / traces.len() as f64,
-        )
+        band_sum.map(|sum| sum / traces.len() as f64)
     };
 
     let filtered = ProbeSet {
@@ -529,6 +565,7 @@ pub fn settings_card_with_support(
     };
 
     let space = SearchSpace::new(plan, model);
+    let parameter_ids = model.crm.parameter_ids();
     let entries = plan
         .controls
         .iter()
@@ -542,6 +579,21 @@ pub fn settings_card_with_support(
                 changed: value != plan.default_index(index),
                 affects: control.affects.iter().map(ToString::to_string).collect(),
                 coverage: control_coverage(model, plan, &space, index, &suggestion.settings),
+                response_covariance_absence: parameter_ids.iter().find_map(|id| {
+                    if id.control != control.key {
+                        return None;
+                    }
+                    model.covariance.as_ref().map_or(
+                        Some(looklab_model::file::ResponseCovarianceAbsence::NotComputed),
+                        |covariance| {
+                            covariance
+                                .missing
+                                .iter()
+                                .find(|entry| entry.parameter == *id)
+                                .map(|entry| entry.reason)
+                        },
+                    )
+                }),
             }
         })
         .collect();
@@ -593,7 +645,17 @@ pub fn settings_card_with_support(
             exposure_note = Some(note);
         }
     }
-    let confidence = confidence(target, plan, model, &suggestion.settings);
+    let mut confidence = confidence(target, plan, model, &suggestion.settings);
+    let basis = suggestion.response_covariance_basis;
+    if basis.applied {
+        confidence
+            .reason
+            .push_str("; response covariance applied in ranking");
+    } else if basis.not_computed + basis.factorization_failed + basis.insufficient_clusters > 0 {
+        confidence
+            .reason
+            .push_str("; response covariance omitted from the entire ranked set");
+    }
     let output = target.optional_output_context(model, &suggestion.settings)?;
     let experimental = match target.support {
         TargetSupport::Published => None,
@@ -609,7 +671,17 @@ pub fn settings_card_with_support(
         median_delta_e: quantile(&sorted, 0.5),
         p95_delta_e: quantile(&sorted, 0.95),
         sigma_band: band,
+        response_band_basis: if response_covariance_absence.is_some() {
+            ResponseBandBasis::PriorBeforeEvidence
+        } else if model.covariance.as_ref().is_some_and(|covariance| {
+            covariance.band_covariance.is_some() && covariance.band_factor.get() > 1.0
+        }) {
+            ResponseBandBasis::ClusterCorrected
+        } else {
+            ResponseBandBasis::Uncorrected
+        },
         response_covariance_absence,
+        response_covariance_basis: suggestion.response_covariance_basis,
         response_uncertainty_method,
         weight_basis: model.weight_basis_counts(target),
         joint_uncertainty: AssessmentStatus::Unassessed,
@@ -1012,6 +1084,10 @@ fn confidence(
         && extrapolated == 0
         && fraction >= 0.9
         && model.response_covariance_absence(settings).is_none()
+        && model
+            .covariance
+            .as_ref()
+            .is_none_or(|covariance| covariance.calibration_covariance.is_complete())
         && target_uncertainty
     {
         ConfidenceLevel::High
@@ -1031,7 +1107,7 @@ fn confidence(
     let reason = format!(
         "{covered} of {planned} solve-plan controls have nondefault observed responses; {extrapolated} recommended values extrapolate; {missing} controls lack nondefault support; {support}{}{}{}",
         if model.response_covariance_absence(settings).is_some() {
-            "; response covariance unassessed (declared prior used)"
+            "; response covariance unassessed (any prior band is before evidence)"
         } else {
             ""
         },
@@ -1067,6 +1143,14 @@ fn confidence(
     }
     if let Some(absence) = model.response_covariance_absence(settings) {
         reason.push_str(&format!("; response covariance {}", absence.label()));
+    }
+    if let Some(covariance) = &model.covariance
+        && !covariance.calibration_covariance.is_complete()
+    {
+        reason.push_str(&format!(
+            "; response covariance {}",
+            covariance.calibration_covariance.label()
+        ));
     }
     let reason = if target.calibration_covariance.is_complete() {
         reason

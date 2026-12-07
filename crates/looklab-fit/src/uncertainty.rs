@@ -227,6 +227,21 @@ pub fn small_cluster_factor(clusters: usize) -> f64 {
     g / (g - 1.0) * t * t / (1.644_853_626_951_472_2 * 1.644_853_626_951_472_2)
 }
 
+pub(crate) fn response_cluster_factors(
+    clusters: usize,
+    correction: bool,
+) -> (f64, looklab_model::file::BandFactor) {
+    if !correction || clusters < 2 {
+        return (1.0, Default::default());
+    }
+    let g = clusters as f64;
+    let band = student_t_95(g - 1.0) / 1.644_853_626_951_472_2;
+    (
+        g / (g - 1.0),
+        looklab_model::file::BandFactor::new(band).unwrap(),
+    )
+}
+
 /// Exact for 1-5 dof; Cornish-Fisher above (Abramowitz & Stegun 26.7.5).
 pub(crate) fn student_t_95(dof: f64) -> f64 {
     let degrees = dof.round() as u32;
@@ -1565,125 +1580,304 @@ pub(crate) fn unsupport_unreliable(probes: &mut ProbeUncertainty) {
     probes.supported_fraction = supported as f64 / probes.probes.len().max(1) as f64;
 }
 
-/// Image-clustered sandwich covariance of the control-response coefficients.
-pub(crate) fn response_covariance(
-    problem: &Problem,
-    blocks: &mut [BlockAcc],
-    penalties: &[Vec<f64>],
-    lambdas: &crate::types::StageLambdas,
-    hessian_scale: f64,
-    per_image_gradient: &[Vec<f64>],
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn joint_response_covariance(
+    ids: &[looklab_model::realization::ResponseParamId],
+    response: &[usize],
+    bread: Vec<f64>,
+    prior: &[f64],
+    held: &[bool],
+    gauge_rows: Vec<Vec<(usize, f64)>>,
+    scores: &[Vec<f64>],
+    sandwich_correction: bool,
+    sampling: Option<&mut Vec<f64>>,
 ) -> looklab_model::file::ResponseCovarianceEstimate {
-    let n = problem.layout.response.len();
-    let mut covariance = vec![0.0_f64; n * n];
     use looklab_model::file::{
         MissingResponseCovariance, ResponseCovarianceAbsence, ResponseCovarianceEstimate,
     };
-    let mut missing = vec![Some(ResponseCovarianceAbsence::NotComputed); n];
-    for (block, penalty) in blocks.iter_mut().zip(penalties.iter()) {
-        let Some(lambda) = response_lambda(lambdas, block.kind) else {
-            continue;
-        };
-        let m = block.len();
-        if m == 0 {
-            continue;
+    let r = ids.len();
+    let n = held.len();
+    let absent = |reason| ResponseCovarianceEstimate {
+        matrix: vec![0.0; r * r],
+        band_factor: Default::default(),
+        band_matrix: None,
+        missing: ids
+            .iter()
+            .cloned()
+            .map(|parameter| MissingResponseCovariance { parameter, reason })
+            .collect(),
+    };
+    if scores.len() < 2 {
+        return absent(ResponseCovarianceAbsence::InsufficientClusters);
+    }
+    let Ok(inverse) = projected_inverse(bread, held, gauge_rows) else {
+        return absent(ResponseCovarianceAbsence::FactorizationFailed);
+    };
+    let (factor, band_factor) = response_cluster_factors(scores.len(), sandwich_correction);
+    let mut covariance = vec![0.0; r * r];
+    let mut projected = vec![0.0; r];
+    for score in scores {
+        for (i, &slot) in response.iter().enumerate() {
+            projected[i] = crate::solve::dot(&inverse.values[slot * n..(slot + 1) * n], score);
         }
-        let mut h = core::mem::take(&mut block.hessian);
-        for value in &mut h {
-            *value *= hessian_scale;
-        }
-        for entry in 0..m * m {
-            h[entry] += lambda * penalty[entry];
-        }
-        for index in 0..m {
-            h[index * m + index] += 1e-9;
-        }
-        if !factor_in_place(&mut h, m) {
-            for &global in &block.params {
-                missing[global - problem.layout.response.start] =
-                    Some(ResponseCovarianceAbsence::FactorizationFailed);
-            }
-            continue;
-        }
-        for &global in &block.params {
-            missing[global - problem.layout.response.start] = None;
-        }
-        let inverse = inverse_from_factor(&h, m);
-        drop(h);
-        let mut scores = vec![vec![0.0_f64; m]; per_image_gradient.len()];
-        for (image, gradient) in per_image_gradient.iter().enumerate() {
-            for (local, global) in block.params.iter().enumerate() {
-                scores[image][local] = gradient[*global];
-            }
-        }
-        let mut middle = vec![0.0_f64; m * m];
-        for score in &scores {
-            for a in 0..m {
-                for b in 0..m {
-                    middle[a * m + b] += score[a] * score[b];
-                }
-            }
-        }
-        let mut left = vec![0.0_f64; m * m];
-        for a in 0..m {
-            for i in 0..m {
-                let value = inverse[a * m + i];
-                if value == 0.0 {
-                    continue;
-                }
-                for j in 0..m {
-                    left[a * m + j] += value * middle[i * m + j];
-                }
-            }
-        }
-        for a in 0..m {
-            for j in 0..m {
-                let global_a = block.params[a] - problem.layout.response.start;
-                for b in 0..m {
-                    let global_b = block.params[b] - problem.layout.response.start;
-                    covariance[global_a * n + global_b] += left[a * m + j] * inverse[j * m + b];
-                }
+        for i in 0..r {
+            for j in 0..=i {
+                covariance[i * r + j] += factor * projected[i] * projected[j];
             }
         }
     }
-    for index in 0..n {
-        covariance[index * n + index] += 1.0 / RESPONSE_PRIOR_PRECISION;
+    for i in 0..r {
+        for j in 0..i {
+            covariance[j * r + i] = covariance[i * r + j];
+        }
     }
+    if let Some(sampling) = sampling {
+        sampling.clone_from(&covariance);
+    }
+    let mut band_matrix = covariance.clone();
+    let band_extra = band_factor.get() * band_factor.get() - 1.0;
+    for value in &mut band_matrix {
+        *value *= band_extra;
+    }
+    let mut applied = vec![0.0; n];
+    for (i, &slot) in response.iter().enumerate() {
+        let z = &inverse.values[slot * n..(slot + 1) * n];
+        for (row, value) in prior.chunks_exact(n).zip(&mut applied) {
+            *value = crate::solve::dot(row, z);
+        }
+        for (j, &other) in response[..=i].iter().enumerate() {
+            covariance[i * r + j] +=
+                crate::solve::dot(&inverse.values[other * n..(other + 1) * n], &applied);
+            covariance[j * r + i] = covariance[i * r + j];
+        }
+    }
+    for (band, total) in band_matrix.iter_mut().zip(&covariance) {
+        *band += total;
+    }
+    if covariance
+        .iter()
+        .chain(&band_matrix)
+        .any(|value| !value.is_finite())
+    {
+        return absent(ResponseCovarianceAbsence::FactorizationFailed);
+    }
+    let missing = ids
+        .iter()
+        .zip(response)
+        .filter(|&(_, &slot)| inverse.masked(core::iter::once((slot, [1.0, 0.0, 0.0])))[0])
+        .map(|(parameter, _)| MissingResponseCovariance {
+            parameter: parameter.clone(),
+            reason: ResponseCovarianceAbsence::FactorizationFailed,
+        })
+        .collect();
     ResponseCovarianceEstimate {
         matrix: covariance,
-        missing: missing
-            .into_iter()
-            .zip(&problem.parameter_ids)
-            .filter_map(|(reason, parameter)| {
-                reason.map(|reason| MissingResponseCovariance {
-                    parameter: parameter.clone(),
-                    reason,
-                })
-            })
-            .collect(),
+        missing,
+        band_factor,
+        band_matrix: Some(band_matrix),
     }
+}
+
+pub(crate) fn clustered_scores(
+    scores: impl IntoIterator<Item = (Option<crate::types::CaptureKey>, Vec<f64>)>,
+) -> Vec<Vec<f64>> {
+    let mut groups = std::collections::BTreeMap::new();
+    let mut independent = Vec::new();
+    for (capture, score) in scores {
+        if let Some(capture) = capture {
+            let group = groups
+                .entry(capture)
+                .or_insert_with(|| vec![0.0; score.len()]);
+            for (sum, value) in group.iter_mut().zip(score) {
+                *sum += value;
+            }
+        } else {
+            independent.push(score);
+        }
+    }
+    independent.extend(groups.into_values());
+    independent
+}
+
+pub(crate) fn response_covariance(
+    problem: &Problem,
+    params: &Params,
+    block: &BlockAcc,
+    mut prior: Vec<f64>,
+    per_image_gradient: &[Vec<f64>],
+    options: &FitOptions,
+) -> looklab_model::file::ResponseCovarianceEstimate {
+    let layout = &problem.layout;
+    let n = block.len();
+    let priors = prior_diagonal(options, problem);
+    let mut bread = block.spd_hessian.clone();
+    for (local, global) in block.params.iter().enumerate() {
+        prior[local * n + local] +=
+            priors[*global] + crate::fit::look_identity_diagonal(layout, *global).0;
+    }
+    for (entry, penalty) in bread.iter_mut().zip(&prior) {
+        *entry += penalty;
+    }
+    let held: Vec<_> = block
+        .params
+        .iter()
+        .map(|&global| {
+            layout.bound(global).is_some_and(|bound| {
+                let value = params.theta[global];
+                value <= bound.lower || value >= bound.upper
+            })
+        })
+        .collect();
+    let rows = scalar_gauge_rows(problem, block)
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .filter_map(|(global, weight)| {
+                    let local = block.local[global] as usize;
+                    (local < n).then_some((local, weight))
+                })
+                .collect()
+        })
+        .collect();
+    let scores = clustered_scores(
+        problem
+            .images
+            .iter()
+            .zip(per_image_gradient)
+            .filter(|(image, _)| image.has_likelihood_mass())
+            .map(|(image, score)| {
+                (
+                    image.capture_key,
+                    block.params.iter().map(|&global| score[global]).collect(),
+                )
+            }),
+    );
+    let response: Vec<_> = layout
+        .response
+        .clone()
+        .map(|global| block.local[global] as usize)
+        .collect();
+    joint_response_covariance(
+        &problem.parameter_ids,
+        &response,
+        bread,
+        &prior,
+        &held,
+        rows,
+        &scores,
+        options.sandwich_correction,
+        None,
+    )
 }
 
 use looklab_model::file::RESPONSE_PRIOR_PRECISION;
 
-fn response_lambda(
-    lambdas: &crate::types::StageLambdas,
-    kind: crate::layout::BlockKind,
-) -> Option<f64> {
-    use crate::layout::BlockKind;
-    match kind {
-        BlockKind::ResponseTone => Some(lambdas.response_tone),
-        BlockKind::ResponseTint => Some(lambdas.response_tint),
-        BlockKind::ResponseChroma => Some(lambdas.response_chroma),
-        BlockKind::ResponseHue => Some(lambdas.response_hue),
-        BlockKind::ResponseLightness => Some(lambdas.response_lightness),
-        BlockKind::ResponseWb => Some(lambdas.response_wb),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod review_tests {
+    #[test]
+    fn joint_response_covariance_matches_replicated_capture_spread() {
+        use looklab_model::realization::{ControlValue, ResponseComponent, ResponseParamId};
+        let ids = ["highlight_tone", "shadow_tone"].map(|key| ResponseParamId {
+            control: looklab_schema::ControlKey::new(key).unwrap(),
+            value: ControlValue::Step(1),
+            component: ResponseComponent::Tone,
+            feature: 1,
+        });
+        // Two correlated settings and a fitted nuisance.
+        let rows: Vec<[f64; 3]> = (0..32)
+            .map(|i| match i {
+                0..12 => [1.0, 0.0, 0.0],
+                12..24 => [1.0, 1.0, 1.0],
+                24..28 => [1.0, 1.0, 0.0],
+                _ => [1.0, 0.0, 1.0],
+            })
+            .collect();
+        let prior = vec![0.01, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.01];
+        let mut bread = prior.clone();
+        for row in &rows {
+            for i in 0..3 {
+                for j in 0..3 {
+                    bread[i * 3 + j] += row[i] * row[j];
+                }
+            }
+        }
+        let inverse = projected_inverse(bread.clone(), &[false; 3], Vec::new()).unwrap();
+        let repeats = 512;
+        for clusters in [3, 7, 32] {
+            for correlated in [false, true] {
+                let mut mean = [0.0; 2];
+                let mut empirical = [0.0; 4];
+                let mut predicted = [0.0; 4];
+                for seed in 0..repeats {
+                    let sign = |index: usize| {
+                        if (seed & index).count_ones().is_multiple_of(2) {
+                            -1.0
+                        } else {
+                            1.0
+                        }
+                    };
+                    let observations: Vec<_> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, row)| {
+                            sign(i + 1)
+                                + if correlated {
+                                    row[1] * sign(128 + i % clusters)
+                                } else {
+                                    0.0
+                                }
+                        })
+                        .collect();
+                    let rhs: [f64; 3] = core::array::from_fn(|i| {
+                        rows.iter().zip(&observations).map(|(x, y)| x[i] * y).sum()
+                    });
+                    let fitted: [f64; 3] = core::array::from_fn(|i| {
+                        crate::solve::dot(&inverse.values[i * 3..(i + 1) * 3], &rhs)
+                    });
+                    let mut scores = vec![vec![0.0; 3]; clusters];
+                    for (i, (x, y)) in rows.iter().zip(&observations).enumerate() {
+                        let residual = y - crate::solve::dot(x, &fitted);
+                        for (slot, value) in scores[i % clusters].iter_mut().zip(x) {
+                            *slot += value * residual;
+                        }
+                    }
+                    let estimate = joint_response_covariance(
+                        &ids,
+                        &[1, 2],
+                        bread.clone(),
+                        &prior,
+                        &[false; 3],
+                        Vec::new(),
+                        &scores,
+                        true,
+                        None,
+                    );
+                    assert!(estimate.missing.is_empty());
+                    for i in 0..2 {
+                        mean[i] += fitted[i + 1];
+                        for j in 0..2 {
+                            empirical[i * 2 + j] += fitted[i + 1] * fitted[j + 1];
+                            predicted[i * 2 + j] += estimate.matrix[i * 2 + j];
+                        }
+                    }
+                }
+                for i in 0..2 {
+                    for j in i..2 {
+                        let observed = empirical[i * 2 + j] / repeats as f64
+                            - mean[i] * mean[j] / (repeats * repeats) as f64;
+                        let stated = predicted[i * 2 + j] / repeats as f64;
+                        eprintln!(
+                            "{clusters} clusters correlated={correlated} covariance ({i},{j}) stated/empirical {:.6}",
+                            stated / observed
+                        );
+                        let bounds = if i == j { 0.85..=1.15 } else { 0.8..=1.2 };
+                        assert!(bounds.contains(&(stated / observed)));
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

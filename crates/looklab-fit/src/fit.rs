@@ -3242,14 +3242,7 @@ fn run_inner_impl(
     let mut blocks: Vec<BlockAcc> = STAGES[4]
         .blocks
         .iter()
-        .map(|kind| {
-            let banks = if want_native_response_covariance && is_response_kind(*kind) {
-                HessianBanks::Step
-            } else {
-                HessianBanks::None
-            };
-            make_block_with_banks(&problem, *kind, ActiveColumns::ALL, banks)
-        })
+        .map(|kind| make_block_with_banks(&problem, *kind, ActiveColumns::ALL, HessianBanks::None))
         .collect();
     for block in &mut blocks {
         block.reset();
@@ -3263,7 +3256,7 @@ fn run_inner_impl(
         ActiveColumns::ALL,
         &mut blocks,
         !reference_mode,
-        want_native_response_covariance,
+        false,
         false,
         IntentFilter::All,
     );
@@ -3354,51 +3347,30 @@ fn run_inner_impl(
     let image_stats = if reference_mode {
         Vec::new()
     } else if let Some((recipe_problem, recipe_params, report)) = &recipe_result {
-        let mut response_blocks: Vec<_> =
-            if want_uncertainty && report.certificate.is_certified_stationary() {
-                RECIPE_STAGE
-                    .blocks
-                    .iter()
-                    .copied()
-                    .filter(|kind| is_response_kind(*kind))
-                    .map(|kind| {
-                        make_block_with_banks(
-                            recipe_problem,
-                            kind,
-                            RECIPE_STAGE.active,
-                            HessianBanks::Step,
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let response_uncertainty = !response_blocks.is_empty();
+        let response_uncertainty = want_uncertainty
+            && report.certificate.is_certified_stationary()
+            && !recipe_problem.parameter_ids.is_empty();
+        let mut response_blocks = Vec::new();
+        if response_uncertainty {
+            recipe_covariance = Some(response_uncertainty_at(
+                recipe_problem,
+                recipe_params,
+                RECIPE_STAGE.active,
+                &lambdas,
+                options,
+            )?);
+            evaluations += 1;
+        }
         let pass = recipe_problem.pass_summary(
             recipe_params,
             RECIPE_STAGE.active,
             &mut response_blocks,
             true,
-            response_uncertainty,
+            false,
             false,
             RECIPE_STAGE.intents,
         );
         evaluations += 1;
-        if !response_blocks.is_empty() {
-            let penalties: Vec<_> = response_blocks
-                .iter()
-                .map(|block| block_penalty(recipe_problem, block))
-                .collect();
-            let scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
-            recipe_covariance = Some(uncertainty::response_covariance(
-                recipe_problem,
-                &mut response_blocks,
-                &penalties,
-                &lambdas,
-                scale,
-                &pass.per_image_gradient,
-            ));
-        }
         outlier::score(recipe_problem, &pass, options)
     } else {
         outlier::score(&problem, &final_pass, options)
@@ -3429,6 +3401,21 @@ fn run_inner_impl(
                         grl_precision_ratio.push(data / prior.max(1e-12));
                     }
                 }
+                let covariance = if want_native_response_covariance
+                    && uncertainty_columns.response
+                    && !problem.parameter_ids.is_empty()
+                {
+                    Some(uncertainty::response_covariance(
+                        &problem,
+                        &params,
+                        &uncertainty_blocks[0],
+                        uncertainty_penalty.clone(),
+                        &uncertainty_pass.per_image_gradient,
+                        options,
+                    ))
+                } else {
+                    None
+                };
                 let probes = uncertainty::probe_uncertainty(
                     &problem,
                     &params,
@@ -3446,20 +3433,6 @@ fn run_inner_impl(
                     None,
                     None,
                 )?;
-                let hessian_scale =
-                    final_pass.active_samples.max(1) as f64 / final_pass.hessian_rows.max(1) as f64;
-                let covariance = if want_native_response_covariance {
-                    Some(uncertainty::response_covariance(
-                        &problem,
-                        &mut blocks,
-                        &penalties,
-                        &lambdas,
-                        hessian_scale,
-                        &final_pass.per_image_gradient,
-                    ))
-                } else {
-                    None
-                };
                 (probes, covariance)
             }
             _ => (
@@ -6286,40 +6259,7 @@ pub(crate) fn run_responses(
         update_sigma(&problem, &mut params, &pass, options);
         damping = (damping * 0.3).max(1e-6);
     }
-    let mut blocks: Vec<BlockAcc> = kinds
-        .iter()
-        .map(|kind| {
-            let banks = if is_response_kind(*kind) {
-                HessianBanks::Step
-            } else {
-                HessianBanks::None
-            };
-            make_block_with_banks(&problem, *kind, active, banks)
-        })
-        .collect();
-    let penalties: Vec<Vec<f64>> = blocks
-        .iter()
-        .map(|block| block_penalty(&problem, block))
-        .collect();
-    let final_pass = problem.pass(
-        &params,
-        active,
-        &mut blocks,
-        false,
-        true,
-        false,
-        IntentFilter::All,
-    );
-    let hessian_scale =
-        final_pass.active_samples.max(1) as f64 / final_pass.hessian_rows.max(1) as f64;
-    let covariance = uncertainty::response_covariance(
-        &problem,
-        &mut blocks,
-        &penalties,
-        &lambdas,
-        hessian_scale,
-        &final_pass.per_image_gradient,
-    );
+    let covariance = response_uncertainty_at(&problem, &params, active, &lambdas, options)?;
     Ok(build_control_response(
         template,
         &problem,
@@ -6549,7 +6489,7 @@ pub(crate) fn build_control_response(
         model,
         parameter_ids,
         covariance,
-        uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::ConditionalRidge,
+        uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::Joint,
     }
 }
 
@@ -6999,6 +6939,43 @@ fn joint_uncertainty_pass(
         return Err(FitError::UncertaintySolve);
     }
     Ok(pass)
+}
+
+fn response_uncertainty_at(
+    problem: &Problem,
+    params: &Params,
+    active: ActiveColumns,
+    lambdas: &StageLambdas,
+    options: &FitOptions,
+) -> Result<looklab_model::file::ResponseCovarianceEstimate> {
+    let layout = &problem.layout;
+    let columns = look_columns(layout, active)
+        .into_iter()
+        .filter(|&global| global >= layout.residual.end)
+        .collect();
+    let mut blocks = [BlockAcc::with_banks(
+        BlockKind::ResponseTone,
+        columns,
+        layout.total,
+        HessianBanks::Uncertainty,
+    )];
+    let pass = joint_uncertainty_pass(problem, params, active, &mut blocks)?;
+    let block = &blocks[0];
+    let n = block.len();
+    let mut penalty = vec![0.0; n * n];
+    for (i, j, value) in response_penalty_entries(problem, lambdas) {
+        let a = block.local[layout.response.start + i] as usize;
+        let b = block.local[layout.response.start + j] as usize;
+        penalty[a * n + b] = value;
+    }
+    Ok(uncertainty::response_covariance(
+        problem,
+        params,
+        block,
+        penalty,
+        &pass.per_image_gradient,
+        options,
+    ))
 }
 
 fn make_joint_uncertainty_block(

@@ -1625,6 +1625,147 @@ impl ComponentProblem {
         linear.model.uncertainty_inverse(&held)
     }
 
+    pub(super) fn response_covariances(
+        &self,
+        linear: &ComponentLinearization,
+        inverse: &crate::uncertainty::ProjectedInverse,
+    ) -> crate::Result<Vec<(usize, looklab_model::file::ResponseCovarianceEstimate)>> {
+        use looklab_model::file::{
+            MissingResponseCovariance, ResponseCovarianceAbsence, ResponseCovarianceEstimate,
+        };
+        if self
+            .realizations
+            .iter()
+            .all(|block| block.response.is_empty())
+        {
+            return Ok(Vec::new());
+        }
+        let n = self.dim;
+        let images: Vec<_> = self
+            .realizations
+            .iter()
+            .flat_map(|block| &block.problem.images)
+            .collect();
+        let mut scores = vec![vec![0.0; n]; images.len()];
+        let mut active = vec![false; images.len()];
+        self.definition
+            .visit_native(
+                &self.theta,
+                &self.sigma,
+                0..self.samples(),
+                false,
+                &mut |mapped, _, row| {
+                    active[row.cluster] |= row.sample_weight > 0.0;
+                    for &(column, _, term, _) in mapped {
+                        scores[row.cluster][column as usize] += row.weight * term;
+                    }
+                    Some(())
+                },
+            )
+            .ok_or(crate::FitError::UncertaintySolve)?;
+        let scores =
+            crate::uncertainty::clustered_scores(
+                images.into_iter().zip(scores).zip(active).filter_map(
+                    |((image, score), active)| active.then_some((image.capture_key, score)),
+                ),
+            );
+        let (factor, band_factor) = crate::uncertainty::response_cluster_factors(
+            scores.len(),
+            self.options.fit.sandwich_correction,
+        );
+        let mut output = Vec::new();
+        let mut applied = vec![0.0; n];
+        for block in &self.realizations {
+            let r = block.response.len();
+            if r == 0 {
+                continue;
+            }
+            let ids = &block.problem.parameter_ids;
+            let mut covariance = vec![0.0; r * r];
+            let mut band_matrix = None;
+            let mut missing = Vec::new();
+            let local_clusters = crate::uncertainty::clustered_scores(
+                block
+                    .problem
+                    .images
+                    .iter()
+                    .filter(|image| image.has_likelihood_mass())
+                    .map(|image| (image.capture_key, Vec::new())),
+            )
+            .len();
+            if local_clusters < 2 {
+                missing.extend(
+                    ids.iter()
+                        .cloned()
+                        .map(|parameter| MissingResponseCovariance {
+                            parameter,
+                            reason: ResponseCovarianceAbsence::InsufficientClusters,
+                        }),
+                );
+            } else {
+                let columns: Vec<Vec<f64>> = block
+                    .response
+                    .iter()
+                    .zip(&block.response_beta)
+                    .zip(ids)
+                    .map(|((&slot, &beta), id)| {
+                        let entries = core::iter::once((slot, [1.0, 0.0, 0.0]))
+                            .chain(beta.map(|beta| (beta, [-1.0, 0.0, 0.0])));
+                        if inverse.masked(entries)[0] {
+                            missing.push(MissingResponseCovariance {
+                                parameter: id.clone(),
+                                reason: ResponseCovarianceAbsence::FactorizationFailed,
+                            });
+                        }
+                        (0..n)
+                            .map(|i| {
+                                inverse[i * n + slot]
+                                    - beta.map_or(0.0, |beta| inverse[i * n + beta])
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut projected = vec![0.0; r];
+                for score in &scores {
+                    for (value, column) in projected.iter_mut().zip(&columns) {
+                        *value = crate::solve::dot(score, column);
+                    }
+                    for i in 0..r {
+                        for j in 0..=i {
+                            covariance[i * r + j] += factor * projected[i] * projected[j];
+                        }
+                    }
+                }
+                let band_extra = band_factor.get() * band_factor.get() - 1.0;
+                let mut band: Vec<_> = covariance.iter().map(|value| value * band_extra).collect();
+                for (i, column) in columns.iter().enumerate() {
+                    linear.model.uncertainty_prior_action(column, &mut applied);
+                    for (j, other) in columns[..=i].iter().enumerate() {
+                        covariance[i * r + j] += crate::solve::dot(other, &applied);
+                        covariance[j * r + i] = covariance[i * r + j];
+                        band[i * r + j] += covariance[i * r + j];
+                        band[j * r + i] = band[i * r + j];
+                    }
+                }
+                band_matrix = Some(band);
+            }
+            output.push((
+                block.state_index,
+                ResponseCovarianceEstimate {
+                    matrix: covariance,
+                    missing,
+                    band_factor: if local_clusters < 2 {
+                        Default::default()
+                    } else {
+                        band_factor
+                    },
+                    band_matrix,
+                },
+            ));
+        }
+        Ok(output)
+    }
+
     pub(super) fn probe_moments(
         &self,
         linear: &ComponentLinearization,

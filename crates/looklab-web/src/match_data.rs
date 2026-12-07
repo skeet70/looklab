@@ -641,6 +641,11 @@ fn recorded_recipe(permalink: &Permalink) -> Result<Option<looklab_wasm::RecipeP
     Ok(Some(looklab_wasm::RecipePin {
         sim,
         settings: settings.clone(),
+        response_method: if permalink.optimizer == looklab_match::OPTIMIZER_VERSION {
+            looklab_match::ResponseRankingMethod::Joint
+        } else {
+            looklab_match::ResponseRankingMethod::Legacy
+        },
     }))
 }
 

@@ -96,8 +96,14 @@ pub struct CovarianceFile {
     pub covariance: Vec<f64>,
     #[serde(default)]
     pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    #[serde(default)]
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<MissingResponseCovariance>,
+    #[serde(default)]
+    pub band_factor: looklab_model::file::BandFactor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band_covariance: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,7 +111,10 @@ pub struct ControlCovariance {
     pub parameter_ids: Vec<ResponseParamId>,
     pub covariance: Vec<f64>,
     pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     pub missing: Vec<MissingResponseCovariance>,
+    pub band_factor: looklab_model::file::BandFactor,
+    pub band_covariance: Option<Vec<f64>>,
 }
 
 impl ControlCovariance {
@@ -119,7 +128,10 @@ impl ControlCovariance {
             parameter_ids: file.parameter_ids,
             covariance: file.covariance,
             uncertainty_method: file.uncertainty_method,
+            calibration_covariance: file.calibration_covariance,
             missing: file.missing,
+            band_factor: file.band_factor,
+            band_covariance: file.band_covariance,
         };
         covariance.validate()?;
         Ok(covariance)
@@ -132,7 +144,10 @@ impl ControlCovariance {
             parameter_ids: self.parameter_ids.clone(),
             covariance: self.covariance.clone(),
             uncertainty_method: self.uncertainty_method,
+            calibration_covariance: self.calibration_covariance,
             missing: self.missing.clone(),
+            band_factor: self.band_factor,
+            band_covariance: self.band_covariance.clone(),
         };
         serde_json::to_vec_pretty(&file).map_err(|error| MatchError::Schema(error.to_string()))
     }
@@ -147,6 +162,16 @@ impl ControlCovariance {
         }
         if self.covariance.iter().any(|value| !value.is_finite()) {
             return Err(MatchError::Schema("non-finite covariance".to_string()));
+        }
+        if let Some(band) = &self.band_covariance {
+            if band.len() != self.covariance.len() {
+                return Err(MatchError::Dimension(
+                    "band covariance dimensions differ from covariance".to_owned(),
+                ));
+            }
+            if band.iter().any(|value| !value.is_finite()) {
+                return Err(MatchError::Schema("non-finite band covariance".to_owned()));
+            }
         }
         if self
             .missing
@@ -215,7 +240,16 @@ impl ControlCovariance {
             parameter_ids: fit.parameter_ids,
             covariance: estimate.matrix,
             uncertainty_method: fit.uncertainty_method,
+            calibration_covariance: if fit.uncertainty_method
+                == looklab_model::file::ProbeUncertaintyMethod::Joint
+            {
+                looklab_model::file::CalibrationCovarianceState::Absent
+            } else {
+                Default::default()
+            },
             missing: estimate.missing,
+            band_factor: estimate.band_factor,
+            band_covariance: estimate.band_matrix,
         })
     }
 }
@@ -385,6 +419,118 @@ pub fn realized_trace(
     trace_with(model, realization, settings, metric, xyz)
 }
 
+fn joint_trace(
+    model: &MatchModel,
+    covariance: &ControlCovariance,
+    realization: &realization::Realization,
+    settings: &Settings,
+    metric: ScoringMetric,
+    xyz: Xyz,
+    include_band: bool,
+) -> Option<(f64, f64)> {
+    if covariance.absence(&model.crm, settings).is_some() {
+        return None;
+    }
+    if !covariance
+        .parameter_ids
+        .iter()
+        .any(|id| value_weight(&model.crm, settings, &id.control, &id.value) != 0.0)
+    {
+        return Some((0.0, 0.0));
+    }
+    let input = LookInput::new(model.input_xyz(realization, xyz));
+    let jacobian = realization.look.coef_jacobian(&input);
+    let render = match metric {
+        ScoringMetric::LegacyPreClipV1 => None,
+        ScoringMetric::RenderedPostClipV1 => {
+            let pre = model.pre_clip_ucs(realization, xyz, [0.0, 0.0], 0.0);
+            Some(model.output_pin(realization).render_jacobian(pre)?)
+        }
+    };
+    let mut active = Vec::new();
+    let mut wb = None;
+    for (index, id) in covariance.parameter_ids.iter().enumerate() {
+        let weight = value_weight(&model.crm, settings, &id.control, &id.value);
+        if weight == 0.0 {
+            continue;
+        }
+        let mut vector = match id.component {
+            ResponseComponent::WbR | ResponseComponent::WbB => {
+                if wb.is_none() {
+                    wb = Some(wb_derivatives(model, realization, metric, xyz)?);
+                }
+                let (r, b, _) = wb?;
+                if id.component == ResponseComponent::WbR {
+                    r
+                } else {
+                    b
+                }
+            }
+            component => {
+                let delta = looklab_model::realization::Delta {
+                    layers: vec![LayerDelta {
+                        layer: component.layer()?,
+                        entries: vec![(id.feature, 1.0)],
+                    }],
+                };
+                let vector =
+                    SparseDelta::from_entries(delta.coefficient_entries(&realization.look))
+                        .project_checked(&jacobian)?;
+                render
+                    .as_ref()
+                    .map_or(vector, |matrix| matrix.mul_vec(vector))
+            }
+        };
+        for value in &mut vector {
+            *value *= weight;
+        }
+        active.push((index, vector));
+    }
+    let n = covariance.parameter_ids.len();
+    let mut trace = 0.0;
+    let band_covariance = include_band
+        .then_some(covariance.band_covariance.as_deref())
+        .flatten();
+    let mut band_trace = 0.0;
+    for &(i, left) in &active {
+        for &(j, right) in &active {
+            let dot = left.iter().zip(right).map(|(a, b)| a * b).sum::<f64>();
+            trace += covariance.covariance[i * n + j] * dot;
+            if let Some(band) = band_covariance {
+                band_trace += band[i * n + j] * dot;
+            }
+        }
+    }
+    let inflation = model.crm.support.inflation(settings);
+    Some((
+        trace.max(0.0) * inflation,
+        band_covariance.map_or(trace, |_| band_trace).max(0.0) * inflation,
+    ))
+}
+
+pub(crate) fn trace_with_band(
+    model: &MatchModel,
+    realization: &realization::Realization,
+    settings: &Settings,
+    metric: ScoringMetric,
+    xyz: Xyz,
+) -> Result<Option<(f64, f64)>> {
+    if let Some(covariance) = &model.covariance
+        && covariance.uncertainty_method == looklab_model::file::ProbeUncertaintyMethod::Joint
+    {
+        return Ok(joint_trace(
+            model,
+            covariance,
+            realization,
+            settings,
+            metric,
+            xyz,
+            true,
+        ));
+    }
+    Ok(trace_with(model, realization, settings, metric, xyz)?.map(|trace| (trace, trace)))
+}
+
 pub(crate) fn trace_with(
     model: &MatchModel,
     realization: &realization::Realization,
@@ -392,6 +538,14 @@ pub(crate) fn trace_with(
     metric: ScoringMetric,
     xyz: Xyz,
 ) -> Result<Option<f64>> {
+    if let Some(covariance) = &model.covariance
+        && covariance.uncertainty_method == looklab_model::file::ProbeUncertaintyMethod::Joint
+    {
+        return Ok(
+            joint_trace(model, covariance, realization, settings, metric, xyz, false)
+                .map(|(trace, _)| trace),
+        );
+    }
     if model.groups.is_empty() {
         return Ok(Some(0.0));
     }

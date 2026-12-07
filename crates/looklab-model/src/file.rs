@@ -987,6 +987,7 @@ pub const RESPONSE_PRIOR_PRECISION: f64 = 10.0;
 pub enum ResponseCovarianceAbsence {
     NotComputed,
     FactorizationFailed,
+    InsufficientClusters,
 }
 
 impl ResponseCovarianceAbsence {
@@ -994,6 +995,7 @@ impl ResponseCovarianceAbsence {
         match self {
             Self::NotComputed => "not computed",
             Self::FactorizationFailed => "factorization failed",
+            Self::InsufficientClusters => "fewer than two independent captures",
         }
     }
 }
@@ -1004,10 +1006,44 @@ pub struct MissingResponseCovariance {
     pub reason: ResponseCovarianceAbsence,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResponseCovarianceEstimate {
     pub matrix: Vec<f64>,
     pub missing: Vec<MissingResponseCovariance>,
+    #[serde(default)]
+    pub band_factor: BandFactor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub band_matrix: Option<Vec<f64>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct BandFactor(f64);
+
+impl BandFactor {
+    pub fn new(value: f64) -> Option<Self> {
+        (value.is_finite() && value >= 1.0).then_some(Self(value))
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl Default for BandFactor {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for BandFactor {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Self, D::Error> {
+        Self::new(f64::deserialize(deserializer)?).ok_or_else(|| {
+            serde::de::Error::custom("expected a finite band factor of at least one")
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

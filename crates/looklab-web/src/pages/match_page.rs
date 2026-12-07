@@ -1152,8 +1152,11 @@ fn recipe_text(
     ));
     match card.sigma_band {
         Some(band) => text.push_str(&format!(
-            "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band ±{:.2}.\n",
-            card.median_delta_e, card.p95_delta_e, band
+            "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band ±{:.2}{}.\n",
+            card.median_delta_e,
+            card.p95_delta_e,
+            band,
+            card.response_band_basis.suffix()
         )),
         None => text.push_str(&format!(
             "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band unavailable.\n",
@@ -1178,6 +1181,12 @@ fn recipe_text(
         ));
         if let Some(label) = entry.coverage.label() {
             text.push_str(&format!(", {label}"));
+        }
+        if let Some(absence) = entry.response_covariance_absence {
+            text.push_str(&format!(
+                ", response uncertainty unassessed: {}",
+                absence.label()
+            ));
         }
         text.push('\n');
     }
@@ -1267,8 +1276,11 @@ pub fn Card(
     let metric = card.metric.identity();
     let band_text = match card.sigma_band {
         Some(band) => format!(
-            "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band ±{:.2}.",
-            card.median_delta_e, card.p95_delta_e, band
+            "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band ±{:.2}{}.",
+            card.median_delta_e,
+            card.p95_delta_e,
+            band,
+            card.response_band_basis.suffix()
         ),
         None => format!(
             "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band unavailable.",
@@ -1337,7 +1349,7 @@ pub fn Card(
                         });
                         view! {
                             <dt>{menu_name(entry.key.as_str())}</dt>
-                            <dd>{value}{entry.coverage.label().map(|label| view! { " " <span class="badge muted">{label}</span> })}</dd>
+                            <dd>{value}{entry.coverage.label().map(|label| view! { " " <span class="badge muted">{label}</span> })}{entry.response_covariance_absence.map(|absence| view! { " " <span class="badge muted">{format!("response uncertainty unassessed: {}", absence.label())}</span> })}</dd>
                         }
                     }).collect_view()
                 }}
@@ -1577,7 +1589,7 @@ fn InlineVerification(inputs: MatchInputs) -> impl IntoView {
             };
             let metric = reply.first_measured.metric.identity();
             let prediction_band = match reply.first.sigma_band {
-                Some(band) => format!("mean-model marginal ±{band:.2}"),
+                Some(band) => format!("mean-model marginal ±{band:.2}{}", if reply.first.response_covariance_absence.is_some() { " (includes prior before evidence)" } else { "" }),
                 None => "mean-model marginal unavailable".to_owned(),
             };
             let output = match reply.first.output {
@@ -2053,6 +2065,7 @@ mod tests {
             max_delta_e: 0.0,
             sigma_band: None,
             response_covariance_absence: None,
+            response_covariance_basis: Default::default(),
             weight_basis: Default::default(),
             metric: target.metric(),
             output: None,

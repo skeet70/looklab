@@ -13,7 +13,8 @@ use crate::search_space::SearchSpace;
 use crate::settings::Plan;
 use crate::target::PreparedTarget;
 
-pub const OPTIMIZER_VERSION: &str = "looklab-match/3";
+pub const OPTIMIZER_VERSION: &str = "looklab-match/4";
+pub const PREVIOUS_OPTIMIZER_VERSION: &str = "looklab-match/3";
 
 /// The rendered-metric search before [`OPTIMIZER_VERSION`]. Its links still decode and rerun
 /// under the current search.
@@ -59,9 +60,60 @@ pub struct Suggestion {
     pub max_delta_e: f64,
     pub sigma_band: Option<f64>,
     pub response_covariance_absence: Option<looklab_model::file::ResponseCovarianceAbsence>,
+    pub response_covariance_basis: ResponseCovarianceBasis,
     pub weight_basis: looklab_schema::WeightBasisCounts,
     pub metric: ScoringMetric,
     pub output: Option<OutputContext>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResponseCovarianceBasis {
+    pub assessed: usize,
+    pub insufficient_clusters: usize,
+    pub factorization_failed: usize,
+    pub not_computed: usize,
+    pub applied: bool,
+}
+
+impl ResponseCovarianceBasis {
+    fn count(
+        &mut self,
+        model: &MatchModel,
+        used: impl Fn(&looklab_model::realization::ResponseParamId) -> bool,
+    ) {
+        use looklab_model::file::ResponseCovarianceAbsence;
+        for id in model.crm.parameter_ids().iter().filter(|id| used(id)) {
+            let absence = model.covariance.as_ref().map_or(
+                Some(ResponseCovarianceAbsence::NotComputed),
+                |covariance| {
+                    covariance
+                        .missing
+                        .iter()
+                        .find(|entry| &entry.parameter == id)
+                        .map(|entry| entry.reason)
+                },
+            );
+            match absence {
+                None => self.assessed += 1,
+                Some(ResponseCovarianceAbsence::NotComputed) => self.not_computed += 1,
+                Some(ResponseCovarianceAbsence::FactorizationFailed) => {
+                    self.factorization_failed += 1
+                }
+                Some(ResponseCovarianceAbsence::InsufficientClusters) => {
+                    self.insufficient_clusters += 1
+                }
+            }
+        }
+    }
+
+    fn beta(&mut self, requested: f64) -> f64 {
+        self.applied = self.assessed > 0
+            && self.not_computed == 0
+            && self.factorization_failed == 0
+            && self.insufficient_clusters == 0
+            && requested != 0.0;
+        if self.applied { requested } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -135,6 +187,22 @@ pub fn optimize(
         .iter()
         .map(|model| SearchSpace::new(plan, model))
         .collect();
+    let mut basis = ResponseCovarianceBasis::default();
+    for (model, space) in models.iter().zip(&spaces) {
+        basis.count(model, |id| {
+            plan.by_key.get(&id.control).is_some_and(|&control| {
+                space.values(control).iter().any(|&value| {
+                    let settings = Settings::new().with(
+                        id.control.clone(),
+                        plan.domains[control].values[value].clone(),
+                    );
+                    crate::covariance::value_weight(&model.crm, &settings, &id.control, &id.value)
+                        != 0.0
+                })
+            })
+        });
+    }
+    let beta = basis.beta(options.beta);
 
     let mut pruned: Vec<(f64, usize)> = Vec::with_capacity(models.len());
     for (index, model) in models.iter().enumerate() {
@@ -166,7 +234,7 @@ pub fn optimize(
             target,
             &plan.default,
             &subset,
-            options.beta,
+            beta,
             space,
         )?;
         let mut linearization = 0;
@@ -218,7 +286,7 @@ pub fn optimize(
             continue;
         };
         let settings = settings_at(plan, &values);
-        let exact = exact_score(cache, target, plan, &full, &settings, options.beta)?;
+        let exact = exact_score(cache, target, plan, &full, &settings, beta)?;
         stats.exact_evaluations += 1;
         if !exact.rankable {
             continue;
@@ -227,12 +295,13 @@ pub fn optimize(
         scored.push(Suggestion {
             sim: models[sim].sim().clone(),
             response_covariance_absence: models[sim].response_covariance_absence(&settings),
+            response_covariance_basis: basis,
+            sigma_band: exact.band(),
             settings,
             objective: exact.objective,
             median_delta_e: quantile(&exact.deltas, 0.5),
             p95_delta_e: quantile(&exact.deltas, 0.95),
             max_delta_e: exact.deltas.last().copied().unwrap_or(0.0),
-            sigma_band: exact.band(),
             weight_basis: models[sim].weight_basis_counts(target),
             metric: target.metric(),
             output,
@@ -277,15 +346,51 @@ pub fn evaluate(
     settings: &Settings,
     options: &MatchOptions,
 ) -> Result<Suggestion> {
+    evaluate_with_response_method(
+        model,
+        target,
+        plan,
+        settings,
+        options,
+        ResponseRankingMethod::Joint,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseRankingMethod {
+    Legacy,
+    #[default]
+    Joint,
+}
+
+pub fn evaluate_with_response_method(
+    model: &MatchModel,
+    target: &PreparedTarget<'_>,
+    plan: &Plan,
+    settings: &Settings,
+    options: &MatchOptions,
+    method: ResponseRankingMethod,
+) -> Result<Suggestion> {
     let full = target.full_subset();
-    let cache = LinearCache::new(model, plan, target, &plan.default, &full, options.beta)?;
-    let exact = exact_score(&cache, target, plan, &full, settings, options.beta)?;
+    let mut basis = ResponseCovarianceBasis::default();
+    basis.count(model, |id| {
+        crate::covariance::value_weight(&model.crm, settings, &id.control, &id.value) != 0.0
+    });
+    let beta = if method == ResponseRankingMethod::Legacy {
+        options.beta
+    } else {
+        basis.beta(options.beta)
+    };
+    let cache = LinearCache::new(model, plan, target, &plan.default, &full, beta)?;
+    let exact = exact_score(&cache, target, plan, &full, settings, beta)?;
     if !exact.rankable {
         return Err(MatchError::NoRankableCandidate);
     }
     Ok(Suggestion {
         sim: model.sim().clone(),
         response_covariance_absence: model.response_covariance_absence(settings),
+        response_covariance_basis: basis,
         settings: settings.clone(),
         objective: exact.objective,
         median_delta_e: quantile(&exact.deltas, 0.5),
@@ -499,6 +604,14 @@ impl GroupDescent<'_> {
             for (left, right, table) in &pairs {
                 total += table[positions[*left] * candidates[*right].len() + positions[*right]];
             }
+            trace += cache.joint_trace(|control| {
+                group
+                    .iter()
+                    .position(|&member| member == control)
+                    .map_or(values[control], |member| {
+                        candidates[member][positions[member]]
+                    })
+            });
             total + cache.beta * inflation * trace
         };
 
@@ -649,7 +762,7 @@ fn exact_objective(
     scratch: &mut crate::linear::RealizationScratch,
 ) -> Result<Option<f64>> {
     let settings = settings_at(plan, values);
-    if cache.model.objective_groups().is_empty() {
+    if cache.beta == 0.0 || cache.model.objective_groups().is_empty() {
         let (gains, exposure) = cache.realize_into(plan, &settings, scratch)?;
         let mut total = 0.0_f64;
         for (slot, index) in subset.indices.iter().enumerate() {
@@ -735,6 +848,18 @@ pub fn optimize_scoped(
         });
     }
     let subset = target.full_subset();
+    let mut basis = ResponseCovarianceBasis::default();
+    for model in models {
+        if let Some(domain) = domains.get(model.sim()) {
+            basis.count(model, |id| {
+                domain.combinations().iter().any(|settings| {
+                    crate::covariance::value_weight(&model.crm, settings, &id.control, &id.value)
+                        != 0.0
+                })
+            });
+        }
+    }
+    let beta = basis.beta(options.beta);
     let mut stats = RunStats {
         sims_considered: models.len(),
         supported_probes: target.supported.len(),
@@ -748,10 +873,10 @@ pub fn optimize_scoped(
             continue;
         };
         stats.sims_kept += 1;
-        let cache = LinearCache::new(model, plan, target, &plan.default, &subset, options.beta)?;
+        let cache = LinearCache::new(model, plan, target, &plan.default, &subset, beta)?;
         let weight_basis = model.weight_basis_counts(target);
         for settings in domain.combinations() {
-            let exact = exact_score(&cache, target, plan, &subset, settings, options.beta)?;
+            let exact = exact_score(&cache, target, plan, &subset, settings, beta)?;
             if !exact.rankable {
                 continue;
             }
@@ -759,6 +884,7 @@ pub fn optimize_scoped(
             scored.push(Suggestion {
                 sim: model.sim().clone(),
                 response_covariance_absence: model.response_covariance_absence(settings),
+                response_covariance_basis: basis,
                 settings: settings.clone(),
                 objective: exact.objective,
                 median_delta_e: quantile(&exact.deltas, 0.5),
@@ -892,7 +1018,7 @@ fn exact_score(
     let mut objective = 0.0_f64;
     let mut deltas = Vec::with_capacity(subset.indices.len());
     let mut traces = Vec::with_capacity(subset.indices.len());
-    let use_scratch = cache.model.objective_groups().is_empty();
+    let use_scratch = beta == 0.0 || cache.model.objective_groups().is_empty();
     let realization = if use_scratch {
         None
     } else {
@@ -926,9 +1052,9 @@ fn exact_score(
         ];
         let delta_e = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
         let trace = if use_scratch {
-            Some(0.0)
+            Some((0.0, 0.0))
         } else {
-            crate::covariance::trace_with(
+            crate::covariance::trace_with_band(
                 &cache.model,
                 realization.as_ref().expect("realization"),
                 settings,
@@ -937,24 +1063,25 @@ fn exact_score(
             )?
         };
         objective += subset.weights[slot] * delta_e * delta_e;
-        if let Some(trace) = trace {
+        if let Some((trace, _)) = trace {
             objective += beta * subset.covariance_weights[slot] * trace;
         }
         deltas.push(delta_e);
-        traces.push(trace);
+        traces.push(trace.map(|(_, band)| band));
     }
     deltas.sort_by(f64::total_cmp);
-    let rankable = traces.iter().all(Option::is_some);
-    if cache.model.covariance.is_none() && !cache.model.groups.is_empty() {
+    let rankable = beta == 0.0 || traces.iter().all(Option::is_some);
+    if use_scratch && !cache.model.groups.is_empty() {
         let realization = cache.realization(plan, settings)?;
         for (trace, index) in traces.iter_mut().zip(&subset.indices) {
-            *trace = crate::covariance::trace_with(
+            *trace = crate::covariance::trace_with_band(
                 &cache.model,
                 &realization,
                 settings,
                 cache.metric,
                 target.probes.probes[*index].xyz,
-            )?;
+            )?
+            .map(|(_, band)| band);
         }
     }
     Ok(ExactScore {

@@ -370,6 +370,7 @@ pub struct RecipeModeOffset {
 #[derive(Clone, Debug)]
 pub struct RecipeRealizationFit {
     pub parameters: RealizationParameters,
+    pub response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     pub local_modes: Option<RecipeModeOffset>,
     pub certificate: Option<StationarityReport>,
     pub hold: Option<RecipeHold>,
@@ -1139,6 +1140,7 @@ pub fn fit_family_recipe(
             {
                 realizations.push(RecipeRealizationFit {
                     parameters: native_params(),
+                    response_covariance: None,
                     local_modes: None,
                     certificate: None,
                     hold: None,
@@ -1157,6 +1159,7 @@ pub fn fit_family_recipe(
             let mut candidate_body = body_state.clone();
             let mut candidate_states = [states[slot].clone()];
             let mut certificate = None;
+            let mut response_covariance = None;
             let mut hold = RecipeHold::NotStationary;
             for _ in 0..options.fit.max_sweeps.max(1) {
                 let outcome = fit_body_with_modes(
@@ -1278,6 +1281,18 @@ pub fn fit_family_recipe(
                 let report = certify_body_pass(&passes, &layouts, &shared, &local);
                 certificate = Some(report);
                 if report.certificate.is_certified_stationary() {
+                    response_covariance = recipe_response_covariance(
+                        &objective,
+                        &local_body,
+                        &candidate_body,
+                        &candidate_states[0],
+                        &start.look_map,
+                        &start.firmware,
+                        &sigma,
+                        &contributors,
+                        &options,
+                        None,
+                    )?;
                     break;
                 }
             }
@@ -1320,6 +1335,7 @@ pub fn fit_family_recipe(
                         }
                         parameters
                     },
+                    response_covariance,
                     local_modes: Some(RecipeModeOffset { exposure, wb }),
                     certificate,
                     hold: None,
@@ -1327,6 +1343,7 @@ pub fn fit_family_recipe(
             } else {
                 realizations.push(RecipeRealizationFit {
                     parameters: native_params(),
+                    response_covariance: None,
                     local_modes: None,
                     certificate,
                     hold: Some(hold),

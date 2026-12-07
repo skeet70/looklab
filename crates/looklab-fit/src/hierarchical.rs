@@ -526,6 +526,7 @@ pub struct RealizationParameters {
     pub images: Vec<ImageNuisances>,
     pub captures: Vec<RealizationCaptureNuisance>,
     pub model: Option<ControlResponseModel>,
+    pub response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     pub recipe_fitted: bool,
     /// LM damping at the returned state, for subject-bound resume.
     pub damping: f64,
@@ -971,6 +972,7 @@ struct RealizationState {
     clip: f64,
     nuisances: Vec<[f64; 3]>,
     response: Option<ControlResponseModel>,
+    response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     coefficients: Vec<f64>,
     damping: f64,
 }
@@ -983,6 +985,7 @@ impl RealizationState {
                 clip,
                 nuisances: vec![[0.0; 3]; realization.images.len()],
                 response: evidence_response(realization, None, &native_images(realization)),
+                response_covariance: None,
                 coefficients: Vec::new(),
                 damping: 1e-3,
             },
@@ -1007,6 +1010,7 @@ impl RealizationState {
                 warm.response.as_ref(),
                 &native_images(realization),
             ),
+            response_covariance: None,
             coefficients: warm.coefficients.clone(),
             damping: warm.damping,
         }
@@ -1076,6 +1080,11 @@ impl BodyLayout {
     fn local_total(&self) -> usize {
         self.total - self.shared_total()
     }
+}
+
+struct BodyUncertainty {
+    bread: Vec<f64>,
+    scores: Vec<Vec<f64>>,
 }
 
 struct BodyPass {
@@ -1360,6 +1369,7 @@ fn body_pass(
     include_body_terms: bool,
     gauge: Option<&DeltaGaugeTerm>,
     response_penalty: &[(usize, usize, f64)],
+    mut uncertainty: Option<&mut BodyUncertainty>,
 ) -> Result<BodyPass> {
     let total = layout.total;
     let mut gradient = vec![0.0_f64; total];
@@ -1505,6 +1515,7 @@ fn body_pass(
         );
         let contributor = active.contributor;
         let profile_noise = active.profile_noise;
+        let mut observed = crate::observation::PositiveObserved::IDENTITY;
         let slab_row = match sample.observation.slab() {
             Some(slab) if evaluated.violation.is_none() => {
                 let row = crate::observation::apply(
@@ -1514,7 +1525,7 @@ fn body_pass(
                     options.fit.nu,
                     &mut evaluated,
                     &mut jac,
-                    None,
+                    uncertainty.is_some().then_some(&mut observed),
                 );
                 if row.is_none() {
                     infeasible = true;
@@ -1571,6 +1582,9 @@ fn body_pass(
             None => {
                 let variance = libm::exp(2.0 * sigma[contributor]);
                 let nu = options.fit.nu;
+                if uncertainty.is_some() {
+                    observed = crate::observation::PositiveObserved::point(residual, nu * variance);
+                }
                 let ratio = squared / (nu * variance);
                 let alpha = (nu + 3.0) / (nu * variance + squared);
                 cost += weight
@@ -1622,6 +1636,28 @@ fn body_pass(
             weight,
             penalty,
         );
+        if let Some(uncertainty) = &mut uncertainty {
+            let score = &mut uncertainty.scores[position];
+            for (a, (left, derivative, axis)) in buffer.iter().enumerate() {
+                let left = *left as usize;
+                score[left] += contribution * crate::solve::dot(derivative, &residual);
+                let transformed = observed.transform(*derivative);
+                for (right, right_derivative, right_axis) in buffer.iter().skip(a) {
+                    let right = *right as usize;
+                    let mut value = contribution
+                        * crate::solve::dot(&transformed, &observed.transform(*right_derivative));
+                    for (i, &coefficient) in axis.iter().enumerate() {
+                        for (j, &other) in right_axis.iter().enumerate() {
+                            value += weight * coefficient * penalty.gn_hessian[i][j] * other;
+                        }
+                    }
+                    uncertainty.bread[left * total + right] += value;
+                    if left != right {
+                        uncertainty.bread[right * total + left] += value;
+                    }
+                }
+            }
+        }
     }
 
     let exposure_sd = options.fit.exposure_prior_sd;
@@ -1788,6 +1824,107 @@ fn body_pass(
         pairs,
         infeasible,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recipe_response_covariance(
+    objective: &BodyObjective,
+    body: &BodyData,
+    body_state: &BodyState,
+    state: &RealizationState,
+    looks: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    sigma: &[f64],
+    contributors: &[ContributorId],
+    options: &HierOptions,
+    sampling: Option<&mut Vec<f64>>,
+) -> Result<Option<looklab_model::file::ResponseCovarianceEstimate>> {
+    let block = &objective.blocks[0];
+    if block.problem.parameter_ids.is_empty() {
+        return Ok(None);
+    }
+    let layout = &block.layout;
+    let n = layout.total;
+    let realization = &body.realizations[block.realization_index];
+    let mut uncertainty = BodyUncertainty {
+        bread: vec![0.0; n * n],
+        scores: vec![vec![0.0; n]; block.active.len()],
+    };
+    let precision = [[0.0; 6]; 6];
+    let pass = body_pass(
+        body,
+        realization,
+        &block.active,
+        &block.problem.samples,
+        &block.problem.layout,
+        &block.spaces,
+        &block.problem.terms,
+        looks,
+        firmware,
+        layout,
+        body_state,
+        state,
+        sigma,
+        contributors,
+        options,
+        &precision,
+        true,
+        None,
+        &block.response_penalty,
+        Some(&mut uncertainty),
+    )?;
+    let (shared, locals) = body_floors(objective, &precision, options, None);
+    let mut prior = vec![0.0; n * n];
+    for (slot, value) in shared
+        .into_iter()
+        .chain(locals.into_iter().flatten())
+        .enumerate()
+    {
+        prior[slot * n + slot] = value;
+    }
+    for &(i, j, value) in &block.response_penalty {
+        prior[layout.response[i] * n + layout.response[j]] += value;
+    }
+    for (value, penalty) in uncertainty.bread.iter_mut().zip(&prior) {
+        *value += penalty;
+    }
+    let mut held = vec![false; n];
+    held[layout.clip] = state.clip <= CLIP_K_MIN || state.clip >= CLIP_K_MAX;
+    for ((&slot, lower), value) in layout
+        .response
+        .iter()
+        .zip(response_lower(block, body, looks))
+        .zip(&state.coefficients)
+    {
+        held[slot] = *value <= lower;
+    }
+    let mut rows = BTreeMap::<usize, Vec<(usize, f64)>>::new();
+    for entry in &layout.exposure_weights {
+        rows.entry(entry.mode)
+            .or_default()
+            .push((entry.slot, entry.weight));
+    }
+    let scores = crate::uncertainty::clustered_scores(
+        block
+            .active
+            .iter()
+            .zip(uncertainty.scores)
+            .map(|(&image, score)| (realization.images[image].image.capture_key(), score)),
+    );
+    if pass.infeasible {
+        uncertainty.bread.fill(f64::NAN);
+    }
+    Ok(Some(crate::uncertainty::joint_response_covariance(
+        &block.problem.parameter_ids,
+        &layout.response,
+        uncertainty.bread,
+        &prior,
+        &held,
+        rows.into_values().collect(),
+        &scores,
+        options.fit.sandwich_correction,
+        sampling,
+    )))
 }
 
 fn local_indices(layout: &BodyLayout) -> Vec<usize> {
@@ -2735,6 +2872,7 @@ fn body_pass_objective<'a>(
             index == 0 && !fixed_body,
             gauge,
             &block.response_penalty,
+            None,
         )?;
         let lower = response_lower(block, body, looks);
         let total = block.layout.total;
@@ -5948,6 +6086,11 @@ fn realization_parameters(
         images,
         captures: captures.into_values().collect(),
         model,
+        response_covariance: if recipe_fitted {
+            None
+        } else {
+            state.response_covariance.clone()
+        },
         recipe_fitted,
         damping: state.damping,
     }
@@ -7467,6 +7610,7 @@ fn fit_native(
     let mut calibration_covariance = None;
     let mut probe_covariance = Vec::new();
     let mut joint_probe_moments = BTreeMap::new();
+    let mut joint_response_covariances = BTreeMap::new();
     let mut probe_covariance_absences = BTreeMap::new();
     let mut capture_records = Vec::new();
     let mut estimated_noise = BTreeSet::new();
@@ -7576,6 +7720,7 @@ fn fit_native(
                 return Ok(());
             }
             let inverse = problem.uncertainty_inverse(linear)?;
+            joint_response_covariances.extend(problem.response_covariances(linear, &inverse)?);
             joint_probe_moments.extend(problem.probe_moments(
                 linear,
                 &inverse,
@@ -7896,6 +8041,9 @@ fn fit_native(
                 }
             }
         }
+    }
+    for (slot, covariance) in joint_response_covariances {
+        realization_states[slot].response_covariance = Some(covariance);
     }
     let post_joint = PostJoint {
         state_indices,
@@ -9299,6 +9447,7 @@ mod review_tests {
             clip: 0.03,
             nuisances: vec![[0.0; 3]; 2],
             response: None,
+            response_covariance: None,
             coefficients: Vec::new(),
             damping: 1e-3,
         };

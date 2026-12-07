@@ -14,7 +14,8 @@ use crate::emphasis::Emphasis;
 use crate::error::{MatchError, Result};
 use crate::metric::{OutputContext, ScoringMetric};
 use crate::optimizer::{
-    OPTIMIZER_VERSION, PRE_CLIP_OPTIMIZER_VERSION, SUPERSEDED_OPTIMIZER_VERSION,
+    OPTIMIZER_VERSION, PRE_CLIP_OPTIMIZER_VERSION, PREVIOUS_OPTIMIZER_VERSION,
+    SUPERSEDED_OPTIMIZER_VERSION,
 };
 
 pub const PERMALINK_FORMAT: &str = "looklab-match/1";
@@ -521,13 +522,17 @@ impl Permalink {
             ScoringMetric::RenderedPostClipV1 => {
                 if self.optimizer != OPTIMIZER_VERSION
                     && self.optimizer != SUPERSEDED_OPTIMIZER_VERSION
+                    && self.optimizer != PREVIOUS_OPTIMIZER_VERSION
                 {
                     return Err(MatchError::Permalink(format!(
                         "the rendered metric requires optimizer {OPTIMIZER_VERSION} or {SUPERSEDED_OPTIMIZER_VERSION}, got {:?}",
                         self.optimizer
                     )));
                 }
-                if self.recipe.is_some() && self.optimizer != OPTIMIZER_VERSION {
+                if self.recipe.is_some()
+                    && self.optimizer != OPTIMIZER_VERSION
+                    && self.optimizer != PREVIOUS_OPTIMIZER_VERSION
+                {
                     return Err(MatchError::Permalink(format!(
                         "a recorded recipe requires optimizer {OPTIMIZER_VERSION}"
                     )));

@@ -238,7 +238,10 @@ fn an_unassessed_value_is_never_recommended() {
             .find(|entry| entry.key == color)
             .expect("color entry");
         assert_eq!(entry.coverage, ControlCoverage::Unassessed);
-        assert!(card.render_text().contains("default kept"));
+        assert!(
+            card.render_text()
+                .contains("no non-default evidence; response uncertainty unassessed")
+        );
         checked += 1;
     }
     assert!(checked > 0);

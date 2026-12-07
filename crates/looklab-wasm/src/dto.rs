@@ -18,6 +18,8 @@ pub struct CardEntryDto {
     pub changed: bool,
     pub affects: Vec<String>,
     pub coverage: ControlCoverage,
+    #[serde(default)]
+    pub response_covariance_absence: Option<looklab_model::file::ResponseCovarianceAbsence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,7 +54,11 @@ pub struct CardDto {
     pub p95_delta_e: f64,
     pub sigma_band: Option<f64>,
     #[serde(default)]
+    pub response_band_basis: looklab_match::ResponseBandBasis,
+    #[serde(default)]
     pub response_covariance_absence: Option<looklab_model::file::ResponseCovarianceAbsence>,
+    #[serde(default)]
+    pub response_covariance_basis: looklab_match::ResponseCovarianceBasis,
     #[serde(default)]
     pub response_uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     pub weight_basis: looklab_schema::WeightBasisCounts,
@@ -110,13 +116,16 @@ impl CardDto {
                     changed: entry.changed,
                     affects: entry.affects.clone(),
                     coverage: entry.coverage,
+                    response_covariance_absence: entry.response_covariance_absence,
                 })
                 .collect(),
             exposure_note: card.exposure_note.clone(),
             median_delta_e: card.median_delta_e,
             p95_delta_e: card.p95_delta_e,
             sigma_band: card.sigma_band,
+            response_band_basis: card.response_band_basis,
             response_covariance_absence: card.response_covariance_absence,
+            response_covariance_basis: card.response_covariance_basis,
             response_uncertainty_method: card.response_uncertainty_method,
             weight_basis: card.weight_basis,
             residual_summary: card.residual_summary.clone(),
@@ -177,6 +186,8 @@ pub struct SuggestionDto {
     pub sigma_band: Option<f64>,
     #[serde(default)]
     pub response_covariance_absence: Option<looklab_model::file::ResponseCovarianceAbsence>,
+    #[serde(default)]
+    pub response_covariance_basis: looklab_match::ResponseCovarianceBasis,
     pub weight_basis: looklab_schema::WeightBasisCounts,
     pub metric: ScoringMetric,
     pub output: Option<OutputContext>,
@@ -193,6 +204,7 @@ impl SuggestionDto {
             max_delta_e: suggestion.max_delta_e,
             sigma_band: suggestion.sigma_band,
             response_covariance_absence: suggestion.response_covariance_absence,
+            response_covariance_basis: suggestion.response_covariance_basis,
             weight_basis: suggestion.weight_basis,
             metric: suggestion.metric,
             output: suggestion.output,
