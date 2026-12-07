@@ -14,7 +14,8 @@ use looklab_color::ucs::{Ucs, UcsSpace, delta_e_ucs, ucs_to_jmh};
 use looklab_color::{Illuminant, Xyz};
 use looklab_model::domain_penalty::check_published_paths;
 use looklab_model::file::{
-    CalibrationCovarianceState, ExposureOriginSd, ExposureOriginSetId, ProbeUncertaintyMethod,
+    CalibrationCovarianceState, ExposureOriginSd, ExposureOriginSetId, FitCovarianceState,
+    ProbeUncertaintyMethod,
 };
 use looklab_model::probes::{Probe, ProbeGroup, ProbeId, ProbeSet};
 use looklab_model::{LayerValues, Look, LookInput, Target};
@@ -111,6 +112,29 @@ impl Covariance3 {
     pub fn sigma(self) -> f64 {
         self.trace().max(0.0).sqrt()
     }
+
+    pub fn with_sampling_band(
+        self,
+        band: looklab_model::file::BandFactor,
+        sampling: [[f64; 3]; 3],
+    ) -> Self {
+        let matrix = band.covariance(
+            [
+                [self.jj, self.ja, self.jb],
+                [self.ja, self.aa, self.ab],
+                [self.jb, self.ab, self.bb],
+            ],
+            sampling,
+        );
+        Self {
+            jj: matrix[0][0],
+            ja: matrix[0][1],
+            jb: matrix[0][2],
+            aa: matrix[1][1],
+            ab: matrix[1][2],
+            bb: matrix[2][2],
+        }
+    }
 }
 
 /// Predictive variances at an input, in each quantity's units squared: `j`,
@@ -142,6 +166,10 @@ pub trait LookFunction {
         None
     }
 
+    fn band_covariance(&self, probe: &Probe) -> Option<Covariance3> {
+        self.covariance(probe)
+    }
+
     fn exposure_origin_sd(&self) -> Option<ExposureOriginSd> {
         None
     }
@@ -155,6 +183,10 @@ pub trait LookFunction {
     }
 
     fn calibration_covariance_state(&self) -> Option<CalibrationCovarianceState> {
+        None
+    }
+
+    fn fit_covariance_state(&self) -> Option<FitCovarianceState> {
         None
     }
 
@@ -436,6 +468,7 @@ pub struct LookDiagnostics {
     pub exposure_origin_sd: Option<ExposureOriginSd>,
     pub probe_uncertainty_method: Option<ProbeUncertaintyMethod>,
     pub calibration_covariance: Option<CalibrationCovarianceState>,
+    pub fit_covariance: Option<FitCovarianceState>,
     pub tone: ToneCurve,
     pub tint: TintCurve,
     pub grl: Option<GrlPlot>,
@@ -528,6 +561,7 @@ pub struct Comparison {
     pub probe_uncertainty_methods: [Option<ProbeUncertaintyMethod>; 2],
     pub mixed_uncertainty_methods: bool,
     pub calibration_covariance: [Option<CalibrationCovarianceState>; 2],
+    pub fit_covariance: [Option<FitCovarianceState>; 2],
     pub summary: String,
     pub tone: ToneComparison,
     pub tint: TintComparison,
@@ -600,6 +634,10 @@ pub fn compare(input: &ComparisonInput<'_>) -> Comparison {
             input.a.calibration_covariance_state(),
             input.b.calibration_covariance_state(),
         ],
+        fit_covariance: [
+            input.a.fit_covariance_state(),
+            input.b.fit_covariance_state(),
+        ],
         tone,
         tint,
         grl,
@@ -616,6 +654,7 @@ pub fn look_diagnostics(function: &dyn LookFunction, probes: &ProbeSet) -> LookD
         exposure_origin_sd: function.exposure_origin_sd(),
         probe_uncertainty_method: function.probe_uncertainty_method(),
         calibration_covariance: function.calibration_covariance_state(),
+        fit_covariance: function.fit_covariance_state(),
         tone: ToneCurve {
             points: curve_s_values()
                 .into_iter()
@@ -661,7 +700,9 @@ fn tone_point(function: &dyn LookFunction, s: f64, probes: &ProbeSet) -> TonePoi
                             .abs()
                             .total_cmp(&libm::log(b.xyz.y / input.xyz.y).abs())
                     })?;
-                function.covariance(probe).map(|c| c.jj.max(0.0).sqrt())
+                function
+                    .band_covariance(probe)
+                    .map(|c| c.jj.max(0.0).sqrt())
             }),
     }
 }
@@ -697,6 +738,17 @@ fn origin_variance(function: &dyn LookFunction, xyz: Xyz) -> Option<[f64; 3]> {
 
 fn comparison_trace(function: &dyn LookFunction, probe: &Probe, shared: bool) -> f64 {
     let conditional = function.covariance(probe).map_or(0.0, Covariance3::trace);
+    if shared {
+        conditional
+    } else {
+        conditional + origin_variance(function, probe.xyz).map_or(0.0, |v| v.iter().sum())
+    }
+}
+
+fn comparison_band_trace(function: &dyn LookFunction, probe: &Probe, shared: bool) -> f64 {
+    let conditional = function
+        .band_covariance(probe)
+        .map_or(0.0, Covariance3::trace);
     if shared {
         conditional
     } else {
@@ -927,8 +979,8 @@ fn region_map(
             {
                 continue;
             }
-            let trace_a = comparison_trace(a, probe, shared);
-            let trace_b = comparison_trace(b, probe, shared);
+            let trace_a = comparison_band_trace(a, probe, shared);
+            let trace_b = comparison_band_trace(b, probe, shared);
             cell[row] = RegionCell {
                 delta_e: Some(delta_e_ucs(a.predict(probe.xyz), b.predict(probe.xyz))),
                 sigma: (trace_a + trace_b).max(0.0).sqrt(),
@@ -977,7 +1029,10 @@ fn distribution(
         let trace_a = comparison_trace(a, probe, shared);
         let trace_b = comparison_trace(b, probe, shared);
         let weight = 1.0 / (1.0 + trace_a + trace_b);
-        let sigma = (trace_a + trace_b).max(0.0).sqrt();
+        let sigma = (comparison_band_trace(a, probe, shared)
+            + comparison_band_trace(b, probe, shared))
+        .max(0.0)
+        .sqrt();
         values.push(delta);
         weights.push(weight);
         sigmas.push(sigma);

@@ -92,7 +92,7 @@ fn supported_coverage(
             result.output_space,
             result.realization.clip_k,
         );
-        if delta_e_ucs(predicted, truth) <= 2.0 * estimate.post_sigma_de {
+        if delta_e_ucs(predicted, truth) <= 2.0 * estimate.post_band_sigma() {
             inside += 1;
         }
     }
@@ -510,23 +510,23 @@ fn sandwich_covers_the_true_probe_error() {
         };
         // docs/02 §5 adds the rank-one origin covariance in external comparisons.
         let origin_sigma = origin_sd * delta_e_ucs(evaluate(step), evaluate(-step)) / (2.0 * step);
-        let external_sigma = libm::hypot(estimate.post_sigma_de, origin_sigma);
+        let external_sigma = libm::hypot(estimate.post_band_sigma(), origin_sigma);
         let external_truth = looklab_fit::post_clip(&data.truth, probe.xyz, space, data.clip_k);
         if delta_e_ucs(predicted, external_truth) <= 2.0 * external_sigma {
             external_inside += 1;
         }
-        if error > 2.0 * estimate.post_sigma_de && missed < 12 {
+        if error > 2.0 * estimate.post_band_sigma() && missed < 12 {
             println!(
                 "  miss {} error {:.3} sigma {:.3} density {:.2} floor {:.2}",
                 probe.id.as_str(),
                 error,
-                estimate.post_sigma_de,
+                estimate.post_band_sigma(),
                 estimate.density,
                 result.density.floor
             );
             missed += 1;
         }
-        if error <= 2.0 * estimate.post_sigma_de {
+        if error <= 2.0 * estimate.post_band_sigma() {
             inside += 1;
         }
     }

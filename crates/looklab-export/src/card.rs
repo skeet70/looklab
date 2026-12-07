@@ -1078,7 +1078,8 @@ fn fit_records(document: &LookDocument, target: &Target<'_>) -> Vec<FitRecord> {
     // experimental path: the σ and density predicates choose the FIT records
     // instead (docs/02 §5).
     let experimental = document.file.look.kind == LookKind::NativeFamily
-        && support.is_some_and(|mask| mask.values.iter().all(|value| *value <= 0.5));
+        && (support.is_some_and(|mask| mask.values.iter().all(|value| *value <= 0.5))
+            || !document.file.uncertainty.fit_covariance.is_complete());
     let mut records = Vec::with_capacity(probes.probes.len());
     for (index, probe) in probes.probes.iter().enumerate() {
         let input = RgbSpace::Rec2020.xyz_to_rgb_linear(probe.xyz);
@@ -1091,15 +1092,26 @@ fn fit_records(document: &LookDocument, target: &Target<'_>) -> Vec<FitRecord> {
                 .as_ref()
                 .and_then(|density| density.values.get(index).copied())
                 .unwrap_or(f64::INFINITY);
-            f64::from(post_sigma(document, index)) <= EXPERIMENTAL_SIGMA
-                && density >= EXPERIMENTAL_DENSITY_FLOOR
+            let sigma = post_sigma(document, index);
+            let band_sigma = document
+                .uncertainty
+                .probe_sampling_covariance
+                .get(index)
+                .map_or(sigma, |sampling| {
+                    document
+                        .file
+                        .uncertainty
+                        .band_factor
+                        .sigma(sigma, &sampling.post)
+                });
+            band_sigma <= EXPERIMENTAL_SIGMA && density >= EXPERIMENTAL_DENSITY_FLOOR
         } else {
             support
                 .and_then(|mask| mask.values.get(index))
                 .is_some_and(|value| *value == 1.0)
         };
         let sigma = if supported {
-            post_sigma(document, index)
+            sigma_value(post_sigma(document, index))
         } else {
             f32::INFINITY
         };
@@ -1128,21 +1140,21 @@ fn fit_records(document: &LookDocument, target: &Target<'_>) -> Vec<FitRecord> {
     records
 }
 
-fn post_sigma(document: &LookDocument, index: usize) -> f32 {
+fn post_sigma(document: &LookDocument, index: usize) -> f64 {
     let uncertainty = &document.uncertainty;
     if let Some(scalars) = &uncertainty.probe_sigma_post
         && let Some(value) = scalars.values.get(index)
     {
-        return sigma_value(*value);
+        return *value;
     }
     let Some(covariance) = &uncertainty.probe_cov_post else {
-        return f32::INFINITY;
+        return f64::INFINITY;
     };
     let start = index * 9;
     let Some(values) = covariance.values.get(start..start + 9) else {
-        return f32::INFINITY;
+        return f64::INFINITY;
     };
-    sigma_value((values[0] + values[4] + values[8]).max(0.0).sqrt())
+    (values[0] + values[4] + values[8]).max(0.0).sqrt()
 }
 
 fn sigma_value(value: f64) -> f32 {

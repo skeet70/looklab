@@ -39,6 +39,9 @@ fn probe(id: usize, jab: [f64; 3], sigma: f64) -> ProbeEstimate {
     ProbeEstimate {
         uncertainty_method: Default::default(),
         calibration_covariance: Default::default(),
+        fit_covariance: Default::default(),
+        band_factor: Default::default(),
+        sampling_covariance: Default::default(),
         post_covariance_state: Default::default(),
         id: ProbeId::new(format!("p{id}")),
         pre_clip: jab,
@@ -281,6 +284,65 @@ fn incomplete_calibration_is_a_lower_bound_not_a_sigma_gate() {
             reference: CalibrationCovarianceState::Complete,
         }
     ));
+}
+
+#[test]
+fn single_cluster_lower_bound_never_establishes_support_or_sigma_drift() {
+    use looklab_model::file::FitCovarianceState;
+    use looklab_trust::gates::SigmaBoundSkip;
+    let indices: Vec<_> = (20..100).collect();
+    let mut input = with_shift(baseline(), &indices, 1.2);
+    for probe in &mut input.candidate.probes {
+        probe.fit_covariance = FitCovarianceState::SingleCluster;
+    }
+    assert!(!input.candidate.probes[50].supported());
+    let report = gate_release(&gate_params(), &input);
+    assert!(report.passed);
+    assert!(report.supported_regressions.is_empty());
+    assert!(report.drift_previous.sigma_bound_skips.contains(
+        &SigmaBoundSkip::IncompleteFitCovariance {
+            probe: ProbeId::new("p50"),
+            candidate: FitCovarianceState::SingleCluster,
+            reference: FitCovarianceState::Estimated,
+        }
+    ));
+}
+
+#[test]
+fn sampling_only_band_preserves_drift_bound() {
+    use looklab_model::file::{BandFactor, ProbeSamplingCovariance};
+    let mut input = with_shift(baseline(), &[50], 1.2);
+    let mut old = input.clone();
+    for (probe, old, factor, sample, prior) in [
+        (
+            &mut input.candidate.probes[50],
+            &mut old.candidate.probes[50],
+            2.0_f64,
+            0.0225_f64,
+            0.04_f64,
+        ),
+        (
+            &mut input.previous.probes[50],
+            &mut old.previous.probes[50],
+            3.0_f64,
+            0.01_f64,
+            0.04_f64,
+        ),
+    ] {
+        probe.sigma_post_clip = (sample + prior).sqrt();
+        probe.band_factor = BandFactor::new(factor).unwrap();
+        probe.sampling_covariance = ProbeSamplingCovariance {
+            post: [[sample, 0.0, 0.0], [0.0; 3], [0.0; 3]],
+            ..Default::default()
+        };
+        old.sigma_post_clip = (sample * factor * factor + prior).sqrt();
+    }
+    let corrected = gate_release(&gate_params(), &input);
+    let folded = gate_release(&gate_params(), &old);
+    let a = &corrected.drift_previous.over_bound[0];
+    let b = &folded.drift_previous.over_bound[0];
+    assert_eq!(a.probe, b.probe);
+    assert!((a.bound - b.bound).abs() < 1e-12);
 }
 
 #[test]

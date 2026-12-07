@@ -225,6 +225,22 @@ fn build_document(
             .iter()
             .map(|probe| probe.post_covariance_state)
             .collect(),
+        probe_sampling_covariance: result
+            .probes
+            .probes
+            .iter()
+            .map(|probe| probe.sampling_covariance)
+            .collect(),
+        fit_covariance: result
+            .probes
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.fit_covariance),
+        band_factor: result
+            .probes
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.band_factor),
         probe_bias: Some(ProbeScalars::new(bias)?),
         probe_sigma: Some(ProbeScalars::new(sigma)?),
         probe_sigma_post: Some(ProbeScalars::new(sigma_post)?),

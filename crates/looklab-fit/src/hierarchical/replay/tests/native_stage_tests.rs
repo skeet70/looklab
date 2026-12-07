@@ -261,6 +261,7 @@ fn native_stage_digest_covers_solver_inputs() {
     support.families[0].previous_support = Some(crate::types::PreviousSupport {
         uncertainty_method: Default::default(),
         calibration_covariance: Default::default(),
+        fit_covariance: Default::default(),
         sigma: vec![true],
         bias: vec![false],
     });

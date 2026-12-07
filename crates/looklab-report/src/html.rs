@@ -324,6 +324,12 @@ pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> St
     {
         body.push_str(&format!("<p>{}</p>\n", state.label()));
     }
+    if let Some(state) = diagnostics
+        .fit_covariance
+        .filter(|state| !state.is_complete())
+    {
+        body.push_str(&format!("<p>{}</p>\n", state.label()));
+    }
     body.push_str(&tone_section(&diagnostics.tone));
     body.push_str(&tint_section(&diagnostics.tint));
     body.push_str(&grl_section(diagnostics.grl.as_ref()));
@@ -387,6 +393,18 @@ pub fn comparison_page(
     for (name, state) in [&comparison.a, &comparison.b]
         .into_iter()
         .zip(comparison.calibration_covariance)
+    {
+        if let Some(state) = state.filter(|state| !state.is_complete()) {
+            body.push_str(&format!(
+                "<p>{}: {}</p>\n",
+                escape(&name.to_string()),
+                state.label()
+            ));
+        }
+    }
+    for (name, state) in [&comparison.a, &comparison.b]
+        .into_iter()
+        .zip(comparison.fit_covariance)
     {
         if let Some(state) = state.filter(|state| !state.is_complete()) {
             body.push_str(&format!(

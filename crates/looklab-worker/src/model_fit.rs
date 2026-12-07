@@ -7560,6 +7560,22 @@ fn look_document(
             .iter()
             .map(|probe| probe.post_covariance_state)
             .collect(),
+        probe_sampling_covariance: family
+            .probes
+            .probes
+            .iter()
+            .map(|probe| probe.sampling_covariance)
+            .collect(),
+        fit_covariance: family
+            .probes
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.fit_covariance),
+        band_factor: family
+            .probes
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.band_factor),
         probe_bias: Some(ProbeScalars::new(bias)?),
         probe_sigma: Some(ProbeScalars::new(sigma)?),
         probe_sigma_post: Some(ProbeScalars::new(sigma_post)?),
@@ -7632,6 +7648,9 @@ fn stored_probes(look: &Look, probes: &ProbeUncertainty) -> Vec<StoredProbe> {
                 id: id.clone(),
                 uncertainty_method: probe.uncertainty_method,
                 calibration_covariance: probe.calibration_covariance,
+                fit_covariance: probe.fit_covariance,
+                band_factor: probe.band_factor,
+                sampling_covariance: probe.sampling_covariance,
                 post_covariance_state: probe.post_covariance_state,
                 sigma: if feasible { probe.sigma_de } else { f64::MAX },
                 sigma_post: if feasible {
@@ -7678,6 +7697,9 @@ fn candidate_estimates(
                     id: id.clone(),
                     uncertainty_method: probe.uncertainty_method,
                     calibration_covariance: probe.calibration_covariance,
+                    fit_covariance: probe.fit_covariance,
+                    band_factor: probe.band_factor,
+                    sampling_covariance: probe.sampling_covariance,
                     post_covariance_state: probe.post_covariance_state,
                     pre_clip: if feasible {
                         probe.ucs.to_array()
@@ -7806,6 +7828,9 @@ fn stored_estimates(
             id: probe.id,
             uncertainty_method: stored.uncertainty_method,
             calibration_covariance: stored.calibration_covariance,
+            fit_covariance: stored.fit_covariance,
+            band_factor: stored.band_factor,
+            sampling_covariance: stored.sampling_covariance,
             post_covariance_state: stored.post_covariance_state,
             pre_clip: if feasible {
                 look.eval(input).to_array()
@@ -7885,6 +7910,10 @@ fn previous_support(record: &ReleaseRecord) -> PreviousSupport {
             .probes
             .first()
             .map_or_else(Default::default, |probe| probe.calibration_covariance),
+        fit_covariance: record
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.fit_covariance),
         sigma: record
             .probes
             .iter()
@@ -10304,6 +10333,9 @@ mod tests {
                     id_hint: index,
                     uncertainty_method: Default::default(),
                     calibration_covariance: Default::default(),
+                    fit_covariance: Default::default(),
+                    band_factor: Default::default(),
+                    sampling_covariance: Default::default(),
                     post_covariance_state: Default::default(),
                     ucs: look.eval(probe.xyz),
                     covariance: [[0.0; 3]; 3],
@@ -10962,6 +10994,9 @@ epochs:
                 id: probe.id.clone(),
                 uncertainty_method: Default::default(),
                 calibration_covariance: Default::default(),
+                fit_covariance: Default::default(),
+                band_factor: Default::default(),
+                sampling_covariance: Default::default(),
                 post_covariance_state: Default::default(),
                 sigma: 0.5,
                 sigma_post: 0.5,
@@ -13386,6 +13421,9 @@ camera_to_xyz:
             id: looklab_model::probes::v1().probes[0].id.clone(),
             uncertainty_method: Default::default(),
             calibration_covariance: Default::default(),
+            fit_covariance: Default::default(),
+            band_factor: Default::default(),
+            sampling_covariance: Default::default(),
             post_covariance_state: Default::default(),
             sigma: 0.5,
             sigma_post: 0.5,
@@ -13996,6 +14034,9 @@ epochs:
                 id: probe.id,
                 uncertainty_method: Default::default(),
                 calibration_covariance: Default::default(),
+                fit_covariance: Default::default(),
+                band_factor: Default::default(),
+                sampling_covariance: Default::default(),
                 post_covariance_state: Default::default(),
                 sigma: 0.2,
                 sigma_post: 0.2,

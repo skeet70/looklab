@@ -1033,7 +1033,7 @@ fn add_calibration_covariance(
         probe.sigma_de = sigma(&probe.covariance);
         probe.post_sigma_de = sigma(&probe.post_covariance);
         let flags = crate::uncertainty::mark_support(
-            probe.post_sigma_de,
+            probe.post_band_sigma(),
             probe.bias_de,
             probe.density,
             probe.clusters,
@@ -1042,6 +1042,7 @@ fn add_calibration_covariance(
                 .filter(|support| {
                     support.uncertainty_method == probe.uncertainty_method
                         && support.calibration_covariance.is_complete()
+                        && support.fit_covariance.is_complete()
                 })
                 .and_then(|support| support.sigma.get(index).copied())
                 .unwrap_or(false),

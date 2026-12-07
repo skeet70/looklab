@@ -131,6 +131,12 @@ pub fn import_lut_look(
     let calibration_covariance = base.as_ref().map_or_else(Default::default, |base| {
         base.file.uncertainty.calibration_covariance
     });
+    let fit_covariance = base.as_ref().map_or_else(Default::default, |base| {
+        base.file.uncertainty.fit_covariance
+    });
+    let band_factor = base
+        .as_ref()
+        .map_or_else(Default::default, |base| base.file.uncertainty.band_factor);
     let clip = ClipSettings {
         function: ClipFunction::TanhSoftV1,
         k: options.clip_k,
@@ -147,6 +153,8 @@ pub fn import_lut_look(
     };
     document.file.uncertainty.probe_uncertainty_method = method;
     document.file.uncertainty.calibration_covariance = calibration_covariance;
+    document.file.uncertainty.fit_covariance = fit_covariance;
+    document.file.uncertainty.band_factor = band_factor;
     let supported = document.uncertainty.support.as_ref().map_or(0, |mask| {
         mask.values.iter().filter(|value| **value > 0.5).count()
     });
@@ -349,6 +357,8 @@ fn composed_uncertainty(
     let mut covariance = Vec::with_capacity(count * 9);
     let mut sigma_post = Vec::with_capacity(count);
     let mut post_covariance_states = Vec::with_capacity(count);
+    let mut probe_sampling_covariance = Vec::with_capacity(count);
+    let band_factor = base.map_or_else(Default::default, |base| base.file.uncertainty.band_factor);
     let mut support = Vec::with_capacity(count);
     let mut density = Vec::with_capacity(count);
     for (index, probe) in probe_set.probes.iter().enumerate() {
@@ -376,16 +386,32 @@ fn composed_uncertainty(
                                 checked_appearance(layers, probe.xyz).ok()?.appearance();
                             encoded_jacobian(Some(layers), appearance)?
                         };
-                        let encoded_covariance = sandwich(encoded, values)?;
                         let center = base_target.encoded(probe.xyz).ok()?;
-                        sandwich(lut_jacobian(composition, center)?, encoded_covariance)
+                        let jacobian = lut_jacobian(composition, center)?;
+                        let transform = |values| sandwich(jacobian, sandwich(encoded, values)?);
+                        let sampling = base
+                            .uncertainty
+                            .probe_sampling_covariance
+                            .get(index)
+                            .copied()
+                            .unwrap_or_default();
+                        let sampling = if post_clip {
+                            sampling.post
+                        } else {
+                            sampling.pre
+                        };
+                        Some((transform(values)?, transform(sampling)?))
                     })
                 }
-                _ => render_feasible.then_some([[0.0_f64; 3]; 3]),
+                _ => render_feasible.then_some(([[0.0_f64; 3]; 3], [[0.0_f64; 3]; 3])),
             }
         };
         let known = total.is_some();
-        let total = total.unwrap_or_else(unknown_covariance);
+        let (total, sampling) = total.unwrap_or_else(|| (unknown_covariance(), [[0.0; 3]; 3]));
+        probe_sampling_covariance.push(looklab_model::file::ProbeSamplingCovariance {
+            pre: [[0.0; 3]; 3],
+            post: sampling,
+        });
         let sigma = sigma_of(&total).unwrap_or(f64::MAX);
         let base_supported = base.is_none_or(|base| {
             base.uncertainty
@@ -394,11 +420,14 @@ fn composed_uncertainty(
                 .and_then(|mask| mask.values.get(index))
                 .is_none_or(|value| *value > 0.5)
         });
+        let fit_complete =
+            base.is_none_or(|base| base.file.uncertainty.fit_covariance.is_complete());
         let accepted = render_feasible
             && known
             && density_supported
             && base_supported
-            && sigma <= SUPPORT_SIGMA;
+            && fit_complete
+            && band_factor.sigma(sigma, &sampling) <= SUPPORT_SIGMA;
         support.push(if accepted { 1.0 } else { 0.0 });
         sigma_post.push(sigma);
         density.push(
@@ -422,6 +451,11 @@ fn composed_uncertainty(
     Ok(UncertaintyData {
         probe_cov_post: Some(ProbeCovariance::new(count, covariance)?),
         post_covariance_states,
+        probe_sampling_covariance,
+        fit_covariance: base.map_or_else(Default::default, |base| {
+            base.file.uncertainty.fit_covariance
+        }),
+        band_factor,
         probe_sigma_post: Some(ProbeScalars::new(sigma_post)?),
         support: Some(ProbeScalars::new(support)?),
         density: Some(Density::new(density)?),

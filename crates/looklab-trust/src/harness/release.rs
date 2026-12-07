@@ -190,6 +190,8 @@ pub struct ProbeShift {
     pub method_reference: looklab_model::file::ProbeUncertaintyMethod,
     pub calibration_new: looklab_model::file::CalibrationCovarianceState,
     pub calibration_reference: looklab_model::file::CalibrationCovarianceState,
+    pub fit_new: looklab_model::file::FitCovarianceState,
+    pub fit_reference: looklab_model::file::FitCovarianceState,
 }
 
 impl ProbeShift {
@@ -198,6 +200,8 @@ impl ProbeShift {
         if self.method_new != self.method_reference
             || !self.calibration_new.is_complete()
             || !self.calibration_reference.is_complete()
+            || !self.fit_new.is_complete()
+            || !self.fit_reference.is_complete()
         {
             return None;
         }
@@ -511,12 +515,14 @@ impl Sim {
                 reference_probes.get(id).map(|b| ProbeShift {
                     probe: id.clone(),
                     delta: distance(&a.post_clip, &b.post_clip),
-                    sigma_new: a.sigma_post_clip,
-                    sigma_reference: b.sigma_post_clip,
+                    sigma_new: a.post_band_sigma(),
+                    sigma_reference: b.post_band_sigma(),
                     method_new: a.uncertainty_method,
                     method_reference: b.uncertainty_method,
                     calibration_new: a.calibration_covariance,
                     calibration_reference: b.calibration_covariance,
+                    fit_new: a.fit_covariance,
+                    fit_reference: b.fit_covariance,
                 })
             })
             .collect()
@@ -555,6 +561,9 @@ impl Sim {
                 id: probe.id.clone(),
                 uncertainty_method: estimate.uncertainty_method,
                 calibration_covariance: estimate.calibration_covariance,
+                fit_covariance: estimate.fit_covariance,
+                band_factor: estimate.band_factor,
+                sampling_covariance: estimate.sampling_covariance,
                 post_covariance_state: estimate.post_covariance_state,
                 pre_clip: if feasible {
                     estimate.ucs.to_array()
@@ -846,6 +855,9 @@ impl Sim {
                     id: probe.id.clone(),
                     uncertainty_method: stored.uncertainty_method,
                     calibration_covariance: stored.calibration_covariance,
+                    fit_covariance: stored.fit_covariance,
+                    band_factor: stored.band_factor,
+                    sampling_covariance: stored.sampling_covariance,
                     post_covariance_state: stored.post_covariance_state,
                     pre_clip: version.look.eval(xyz).to_array(),
                     sigma_pre_clip: stored.sigma_pre_clip,
@@ -1050,6 +1062,10 @@ impl Sim {
                 .probes
                 .first()
                 .map_or_else(Default::default, |probe| probe.calibration_covariance),
+            fit_covariance: version
+                .probes
+                .first()
+                .map_or_else(Default::default, |probe| probe.fit_covariance),
             sigma: version
                 .probes
                 .iter()

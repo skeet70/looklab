@@ -620,6 +620,10 @@ fn synthetic_looks(bodies: &[BodyPage]) -> Result<Vec<LookPage>, Box<dyn Error>>
         )?;
         let uncertainty = uncertainty(&result)?;
         document = document.with_uncertainty(uncertainty)?;
+        if let Some(probe) = result.probes.probes.first() {
+            document.file.uncertainty.probe_uncertainty_method = probe.uncertainty_method;
+            document.file.uncertainty.calibration_covariance = probe.calibration_covariance;
+        }
         document.file.provenance = provenance(&data, &result)?;
         let look_bytes = document.encode()?;
         let lut = bake_preview_lut(&document)?;
@@ -873,7 +877,7 @@ fn report_recovery(
         if let Some(estimate) = result.probes.probes.get(index)
             && estimate.supported
         {
-            supported.push((errors[covered_index], estimate.post_sigma_de));
+            supported.push((errors[covered_index], estimate.post_band_sigma()));
         }
         covered_index += 1;
     }
@@ -1067,6 +1071,22 @@ fn uncertainty(result: &looklab_fit::FitResult) -> Result<UncertaintyData, Box<d
             .iter()
             .map(|probe| probe.post_covariance_state)
             .collect(),
+        probe_sampling_covariance: result
+            .probes
+            .probes
+            .iter()
+            .map(|probe| probe.sampling_covariance)
+            .collect(),
+        fit_covariance: result
+            .probes
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.fit_covariance),
+        band_factor: result
+            .probes
+            .probes
+            .first()
+            .map_or_else(Default::default, |probe| probe.band_factor),
         probe_bias: Some(ProbeScalars::new(bias)?),
         probe_sigma: Some(ProbeScalars::new(sigma)?),
         probe_sigma_post: Some(ProbeScalars::new(sigma_post)?),

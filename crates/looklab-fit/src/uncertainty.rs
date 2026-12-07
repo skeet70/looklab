@@ -98,6 +98,7 @@ pub(crate) const UNKNOWN_POST_COVARIANCE: [[f64; 3]; 3] = [
 pub(crate) fn mark_partly_clipped(probe: &mut ProbeEstimate) {
     probe.post_covariance_state = looklab_model::file::PostCovarianceState::PartlyClipped;
     probe.post_covariance = UNKNOWN_POST_COVARIANCE;
+    probe.sampling_covariance.post = [[0.0; 3]; 3];
     probe.post_sigma_de = (3.0 * UNKNOWN_VARIANCE).sqrt();
     probe.supported_sigma = false;
     probe.supported = false;
@@ -216,15 +217,31 @@ fn probe_cluster_count(
     count
 }
 
-/// Small-cluster scaling of the sandwich covariance (`G/(G−1)` times the
-/// `t_{0.95,G−1}/z` band factor squared; 1 when `G < 2`).
+/// Finite-sample correction on the sampling meat.
 pub fn small_cluster_factor(clusters: usize) -> f64 {
     if clusters < 2 {
-        return 1.0;
+        return 0.0;
     }
     let g = clusters as f64;
-    let t = student_t_95(g - 1.0);
-    g / (g - 1.0) * t * t / (1.644_853_626_951_472_2 * 1.644_853_626_951_472_2)
+    g / (g - 1.0)
+}
+
+pub fn small_cluster_band_factor(clusters: usize) -> looklab_model::file::BandFactor {
+    if clusters < 2 {
+        return Default::default();
+    }
+    looklab_model::file::BandFactor::new(
+        student_t_95(clusters as f64 - 1.0) / 1.644_853_626_951_472_2,
+    )
+    .expect("Student t quantile is at least the normal quantile")
+}
+
+pub(crate) fn fit_covariance_state(clusters: usize) -> looklab_model::file::FitCovarianceState {
+    if clusters < 2 {
+        looklab_model::file::FitCovarianceState::SingleCluster
+    } else {
+        looklab_model::file::FitCovarianceState::Estimated
+    }
 }
 
 /// Exact for 1-5 dof; Cornish-Fisher above (Abramowitz & Stegun 26.7.5).
@@ -504,6 +521,12 @@ pub(crate) fn projected_inverse(
 
 #[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct JointProbeMoment {
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub(crate) fit_covariance: looklab_model::file::FitCovarianceState,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub(crate) band_factor: looklab_model::file::BandFactor,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub(crate) sampling: [[f64; 4]; 4],
     pub(crate) covariance: [[f64; 3]; 3],
     pub(crate) clip_cross: [f64; 3],
     pub(crate) clip_variance: f64,
@@ -511,6 +534,26 @@ pub(crate) struct JointProbeMoment {
     pub(crate) clip_bias: f64,
     pub(crate) masked: [bool; 3],
     pub(crate) clip_unknown: bool,
+}
+
+fn transport_sampling(
+    sampling: [[f64; 4]; 4],
+    chain: looklab_color::Mat3,
+    dk: [f64; 3],
+) -> [[f64; 3]; 3] {
+    let derivatives: [[f64; 4]; 3] =
+        core::array::from_fn(|a| [chain.0[a][0], chain.0[a][1], chain.0[a][2], dk[a]]);
+    core::array::from_fn(|a| {
+        core::array::from_fn(|b| {
+            let mut value = 0.0;
+            for i in 0..4 {
+                for j in 0..4 {
+                    value += derivatives[a][i] * sampling[i][j] * derivatives[b][j];
+                }
+            }
+            value
+        })
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -547,6 +590,7 @@ pub(crate) fn publish_joint_probes(
     let previous = previous.filter(|state| {
         state.uncertainty_method == looklab_model::file::ProbeUncertaintyMethod::Joint
             && state.calibration_covariance.is_complete()
+            && state.fit_covariance.is_complete()
     });
     let samples = cluster_samples(problem, params);
     let origin = origin_override.unwrap_or_else(|| {
@@ -621,6 +665,10 @@ pub(crate) fn publish_joint_probes(
         let dk = crate::predict::clip_k_gradient(pre, space, clip_k);
         let mut covariance = moment.covariance;
         let mut post_covariance = [[0.0; 3]; 3];
+        let mut sampling_covariance = looklab_model::file::ProbeSamplingCovariance {
+            pre: core::array::from_fn(|a| core::array::from_fn(|b| moment.sampling[a][b])),
+            post: transport_sampling(moment.sampling, chain, dk),
+        };
         let mut bias = chain.mul_vec(moment.bias);
         for a in 0..3 {
             bias[a] += dk[a] * moment.clip_bias;
@@ -653,12 +701,14 @@ pub(crate) fn publish_joint_probes(
             .all(|value| value.is_finite())
         {
             post_covariance = covariance;
+            sampling_covariance.post = sampling_covariance.pre;
             bias = moment.bias;
             withheld = true;
         }
         let partly_clipped = crate::predict::partly_clipped(pre, space, clip_k);
         if partly_clipped {
             post_covariance = UNKNOWN_POST_COVARIANCE;
+            sampling_covariance.post = [[0.0; 3]; 3];
             withheld = true;
         }
         let sigma = |covariance: [[f64; 3]; 3]| {
@@ -676,7 +726,9 @@ pub(crate) fn publish_joint_probes(
         let local_density = density.at(input.s, input.h_in, input.c_in);
         let clusters = probe_cluster_count(&samples, probe.xyz, problem.images.len(), index);
         let mut flags = mark_support(
-            post_sigma_de,
+            moment
+                .band_factor
+                .sigma(post_sigma_de, &sampling_covariance.post),
             bias_de,
             local_density,
             clusters,
@@ -691,7 +743,7 @@ pub(crate) fn publish_joint_probes(
                 .unwrap_or(false),
             options,
         );
-        flags.sigma &= !withheld;
+        flags.sigma &= !withheld && moment.fit_covariance.is_complete();
         if !pre
             .to_array()
             .iter()
@@ -707,6 +759,9 @@ pub(crate) fn publish_joint_probes(
         estimates.push(ProbeEstimate {
             uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::Joint,
             calibration_covariance: looklab_model::file::CalibrationCovarianceState::Complete,
+            fit_covariance: moment.fit_covariance,
+            band_factor: moment.band_factor,
+            sampling_covariance,
             post_covariance_state: if partly_clipped {
                 looklab_model::file::PostCovarianceState::PartlyClipped
             } else {
@@ -1199,11 +1254,23 @@ pub(crate) fn probe_uncertainty(
                 }
             }
         }
-        let factor = if options.sandwich_correction {
+        let fit_covariance = fit_covariance_state(problem.active_images);
+        let factor = if options.sandwich_correction || !fit_covariance.is_complete() {
             small_cluster_factor(problem.active_images)
         } else {
             1.0
         };
+        let band_factor = if options.sandwich_correction {
+            small_cluster_band_factor(problem.active_images)
+        } else {
+            Default::default()
+        };
+        let mut sampling = [[0.0; 4]; 4];
+        for a in 0..3 {
+            for b in 0..3 {
+                sampling[a][b] = factor * meat[a][b];
+            }
+        }
 
         // `H^-1 (factor * M + L_prior) H^-1`: the meat uses z, the prior term is z' L z.
         let mut prior_cov = [[0.0_f64; 3]; 3];
@@ -1264,6 +1331,11 @@ pub(crate) fn probe_uncertainty(
                     cross[channel] += factor * score * ks[image];
                 }
             }
+            sampling[3][3] = kk;
+            for a in 0..3 {
+                sampling[a][3] = cross[a];
+                sampling[3][a] = cross[a];
+            }
             for (local, global) in block.params.iter().enumerate() {
                 k_bias += column[*global] * bias_gradient[local];
             }
@@ -1281,6 +1353,10 @@ pub(crate) fn probe_uncertainty(
         let dk = crate::predict::clip_k_gradient(pre, space, params.clip_k());
         let mut post_covariance = [[0.0_f64; 3]; 3];
         let mut bias_post = [0.0_f64; 3];
+        let mut sampling_covariance = looklab_model::file::ProbeSamplingCovariance {
+            pre: core::array::from_fn(|a| core::array::from_fn(|b| sampling[a][b])),
+            post: transport_sampling(sampling, chain, dk),
+        };
         for c in 0..3 {
             for d in 0..3 {
                 let mut sum = 0.0;
@@ -1405,6 +1481,7 @@ pub(crate) fn probe_uncertainty(
         {
             post_covariance = covariance;
             post_sigma_de = sigma_de;
+            sampling_covariance.post = sampling_covariance.pre;
             bias_de =
                 (bias_pre[0] * bias_pre[0] + bias_pre[1] * bias_pre[1] + bias_pre[2] * bias_pre[2])
                     .max(0.0)
@@ -1415,6 +1492,7 @@ pub(crate) fn probe_uncertainty(
         if partly_clipped {
             post_covariance = UNKNOWN_POST_COVARIANCE;
             post_sigma_de = (3.0 * UNKNOWN_VARIANCE).sqrt();
+            sampling_covariance.post = [[0.0; 3]; 3];
         }
         let post_ucs = crate::predict::post_clip(look, probe.xyz, space, params.clip_k());
         let post_ucs = if post_ucs.to_array().iter().all(|value| value.is_finite()) {
@@ -1464,6 +1542,7 @@ pub(crate) fn probe_uncertainty(
         let previous = previous.filter(|state| {
             state.uncertainty_method == looklab_model::file::ProbeUncertaintyMethod::Joint
                 && state.calibration_covariance.is_complete()
+                && state.fit_covariance.is_complete()
         });
         let previous_sigma = previous
             .and_then(|state| state.sigma.get(estimates.len()).copied())
@@ -1472,7 +1551,7 @@ pub(crate) fn probe_uncertainty(
             .and_then(|state| state.bias.get(estimates.len()).copied())
             .unwrap_or(false);
         let mut flags = mark_support(
-            post_sigma_de,
+            band_factor.sigma(post_sigma_de, &sampling_covariance.post),
             bias_de,
             local_density,
             clusters,
@@ -1482,7 +1561,7 @@ pub(crate) fn probe_uncertainty(
             options,
         );
         let withheld = degraded || clip_fallback || partly_clipped;
-        if withheld {
+        if withheld || !fit_covariance.is_complete() {
             flags.sigma = false;
         }
         if !pre.to_array().iter().all(|value| value.is_finite())
@@ -1505,6 +1584,9 @@ pub(crate) fn probe_uncertainty(
         estimates.push(ProbeEstimate {
             uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::Joint,
             calibration_covariance: looklab_model::file::CalibrationCovarianceState::Complete,
+            fit_covariance,
+            band_factor,
+            sampling_covariance,
             post_covariance_state: if partly_clipped {
                 looklab_model::file::PostCovarianceState::PartlyClipped
             } else {
@@ -1854,16 +1936,123 @@ mod review_tests {
 
     #[test]
     fn small_cluster_factor_uses_one_sided_95_percent() {
-        assert_eq!(small_cluster_factor(1), 1.0);
+        assert_eq!(small_cluster_factor(1), 0.0);
+        assert_eq!(small_cluster_factor(2), 2.0);
+        assert_eq!(small_cluster_factor(3), 1.5);
         let ratio = 6.313_751_514_7 / 1.644_853_626_951_472_2;
-        let expected = 2.0 * ratio * ratio;
-        assert!((small_cluster_factor(2) - expected).abs() < 1e-9);
+        assert!((small_cluster_band_factor(2).get() - ratio).abs() < 1e-9);
         for clusters in 2..100 {
             assert!(small_cluster_factor(clusters) > small_cluster_factor(clusters + 1));
+            assert!(
+                small_cluster_band_factor(clusters).get()
+                    > small_cluster_band_factor(clusters + 1).get()
+            );
         }
         assert!((student_t_95(6.0) - 1.943_180_280_5).abs() < 0.002);
         assert!(student_t_95(5.0) - student_t_95(6.0) < 0.075);
         assert!((small_cluster_factor(1_000_000) - 1.0).abs() < 1e-5);
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn sandwich_meat_and_interval_are_separate() {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 3,
+            samples_per_image: 64,
+            ..crate::synth::SynthConfig::default()
+        });
+        let options = FitOptions::default();
+        let problem =
+            crate::problem::Problem::new_with(&data.images, None, &options).expect("problem");
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let params = crate::fit::params_from_look(&problem, &look);
+        let publish = |options| {
+            crate::fit::look_only_probes(
+                &problem,
+                &params,
+                &crate::types::StageLambdas::default(),
+                None,
+                options,
+                None,
+                None,
+            )
+            .expect("probe uncertainty")
+            .0
+        };
+        let corrected = publish(&options);
+        let raw_options = FitOptions {
+            sandwich_correction: false,
+            ..options
+        };
+        let raw = publish(&raw_options);
+        let meat_only = publish(&FitOptions {
+            prior_floor: false,
+            ..raw_options
+        });
+        let band = 2.919_985_580_4 / 1.644_853_626_951_472_2;
+        let mut observed_nonzero = false;
+        for ((probe, raw), meat_only) in corrected
+            .probes
+            .iter()
+            .zip(&raw.probes)
+            .zip(&meat_only.probes)
+        {
+            if probe.support_withheld {
+                continue;
+            }
+            for a in 0..3 {
+                for b in 0..3 {
+                    let meat = meat_only.post_covariance[a][b];
+                    let expected = raw.post_covariance[a][b] + 0.5 * meat;
+                    observed_nonzero |= meat.abs() > 1e-10;
+                    assert!(
+                        (probe.post_covariance[a][b] - expected).abs()
+                            <= 1e-8 * expected.abs().max(1.0)
+                    );
+                }
+            }
+            let trace: f64 = (0..3)
+                .map(|a| {
+                    raw.post_covariance[a][a]
+                        + (1.5 * band * band - 1.0) * meat_only.post_covariance[a][a]
+                })
+                .sum();
+            assert!((probe.post_band_sigma() - trace.sqrt()).abs() <= 1e-8 * trace.sqrt().max(1.0));
+        }
+        assert!(observed_nonzero);
+    }
+
+    #[cfg(feature = "synth")]
+    #[test]
+    fn single_cluster_has_no_sampling_covariance_or_support() {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            images: 1,
+            samples_per_image: 64,
+            ..crate::synth::SynthConfig::default()
+        });
+        let options = FitOptions::default();
+        let problem =
+            crate::problem::Problem::new_with(&data.images, None, &options).expect("problem");
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let params = crate::fit::params_from_look(&problem, &look);
+        let (probes, _, _) = crate::fit::look_only_probes(
+            &problem,
+            &params,
+            &crate::types::StageLambdas::default(),
+            None,
+            &options,
+            None,
+            None,
+        )
+        .expect("probe uncertainty");
+        for probe in probes.probes {
+            assert_eq!(
+                probe.fit_covariance,
+                looklab_model::file::FitCovarianceState::SingleCluster
+            );
+            assert_eq!(probe.sampling_covariance, Default::default());
+            assert!(!probe.supported);
+        }
     }
 
     #[cfg(feature = "synth")]
@@ -1931,7 +2120,7 @@ mod review_tests {
             } else {
                 chart += 1;
                 let expected = mark_support(
-                    probe.post_sigma_de,
+                    probe.post_band_sigma(),
                     probe.bias_de,
                     probe.density,
                     probe.clusters,

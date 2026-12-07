@@ -1482,10 +1482,12 @@ pub fn apply_model_error(
         }
         probe.pre_clip_reliable = pre_clip_reliable && !probe.support_withheld;
         probe.gamut_edge = probes_v1.probes[index].id.as_str().split('-').nth(2) == Some("80");
-        let complete = probe.calibration_covariance.is_complete();
+        let complete =
+            probe.calibration_covariance.is_complete() && probe.fit_covariance.is_complete();
         let previous = previous.filter(|state| {
             complete
                 && state.calibration_covariance.is_complete()
+                && state.fit_covariance.is_complete()
                 && state.uncertainty_method == probe.uncertainty_method
         });
         let previous_sigma = previous
@@ -1495,7 +1497,7 @@ pub fn apply_model_error(
             .and_then(|state| state.bias.get(index).copied())
             .unwrap_or(false);
         let flags = crate::uncertainty::mark_support(
-            probe.post_sigma_de,
+            probe.post_band_sigma(),
             probe.bias_de,
             probe.density,
             probe.clusters,
@@ -1583,6 +1585,9 @@ mod review_tests {
             .map(|(index, _)| ProbeEstimate {
                 uncertainty_method: Default::default(),
                 calibration_covariance: Default::default(),
+                fit_covariance: Default::default(),
+                band_factor: Default::default(),
+                sampling_covariance: Default::default(),
                 post_covariance_state: Default::default(),
                 id_hint: index,
                 ucs: looklab_color::ucs::Ucs::new(50.0, 0.0, 0.0),

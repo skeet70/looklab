@@ -437,6 +437,9 @@ async fn rebase_one(
             id: probe.id.clone(),
             uncertainty_method: probe.uncertainty_method,
             calibration_covariance: probe.calibration_covariance,
+            fit_covariance: probe.fit_covariance,
+            band_factor: probe.band_factor,
+            sampling_covariance: probe.sampling_covariance,
             post_covariance_state: probe.post_covariance_state,
             sigma: probe.sigma_pre_clip,
             sigma_post: probe.sigma_post_clip,
@@ -728,6 +731,9 @@ async fn rebase_source_only(
                     id: probe.id.clone(),
                     uncertainty_method: probe.uncertainty_method,
                     calibration_covariance: probe.calibration_covariance,
+                    fit_covariance: probe.fit_covariance,
+                    band_factor: probe.band_factor,
+                    sampling_covariance: probe.sampling_covariance,
                     post_covariance_state: probe.post_covariance_state,
                     sigma: probe.sigma_pre_clip,
                     sigma_post: probe.sigma_post_clip,
@@ -1681,6 +1687,13 @@ pub(crate) fn document_probes(document: &LookDocument) -> VersionProbes {
                 id: probe.id,
                 uncertainty_method: document.file.uncertainty.probe_uncertainty_method,
                 calibration_covariance: document.file.uncertainty.calibration_covariance,
+                fit_covariance: document.file.uncertainty.fit_covariance,
+                band_factor: document.file.uncertainty.band_factor,
+                sampling_covariance: uncertainty
+                    .probe_sampling_covariance
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default(),
                 post_covariance_state: uncertainty
                     .post_covariance_states
                     .get(index)

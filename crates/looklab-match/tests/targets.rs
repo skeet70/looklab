@@ -276,6 +276,49 @@ fn experimental_selection_falls_back_to_the_sigma_and_density_rule() {
 }
 
 #[test]
+fn fallback_support_uses_bands_but_matching_weights_use_variance() {
+    use looklab_model::file::{BandFactor, ProbeSamplingCovariance};
+    let body = synth::body(3).expect("synthetic body");
+    let probes = synth::probes();
+    let count = probes.probes.len();
+    let mut uncertainty = probe_uncertainty(count, vec![0.0; count]);
+    uncertainty.support = None;
+    let function = body.target();
+    let baseline = PreparedTarget::new(spec(&body, &probes, &uncertainty, &function)).unwrap();
+    let excluded = baseline.supported[0];
+    let retained = baseline.supported[1];
+    let weight = baseline.weight[retained];
+    uncertainty.band_factor = BandFactor::new(10.0).unwrap();
+    uncertainty.probe_sampling_covariance = vec![ProbeSamplingCovariance::default(); count];
+    uncertainty.probe_sampling_covariance[excluded].post =
+        [[0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]];
+    uncertainty.probe_sampling_covariance[retained].post[0][0] = 0.0001;
+    let target = PreparedTarget::new(spec(&body, &probes, &uncertainty, &function)).unwrap();
+    assert!(!target.supported.contains(&excluded));
+    assert!(target.supported.contains(&retained));
+    assert_eq!(target.weight[retained], weight);
+}
+
+#[test]
+fn single_cluster_only_allows_experimental_matching() {
+    use looklab_model::file::FitCovarianceState;
+    let body = synth::body(3).expect("synthetic body");
+    let probes = synth::probes();
+    let function = body.target();
+    let mut uncertainty = probe_uncertainty(probes.probes.len(), vec![1.0; probes.probes.len()]);
+    uncertainty.fit_covariance = FitCovarianceState::SingleCluster;
+    assert!(matches!(
+        PreparedTarget::new(spec(&body, &probes, &uncertainty, &function)),
+        Err(looklab_match::MatchError::NoSupportedProbes)
+    ));
+    let images = ImageCount::new(1);
+    let target =
+        PreparedTarget::experimental(spec(&body, &probes, &uncertainty, &function), images)
+            .unwrap();
+    assert_eq!(target.support, TargetSupport::Experimental(images));
+}
+
+#[test]
 fn partly_clipped_probe_has_no_matching_weight() {
     use looklab_model::file::PostCovarianceState;
     let body = synth::body(3).expect("synthetic body");

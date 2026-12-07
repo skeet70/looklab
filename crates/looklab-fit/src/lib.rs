@@ -82,7 +82,7 @@ pub use types::{
     SampleEvaluations, StageImageWeights, StageLambdas, StationarityBounds,
     StationarityCertificate, StationarityReport, Verdict, WarmStartBlock,
 };
-pub use uncertainty::small_cluster_factor;
+pub use uncertainty::{small_cluster_band_factor, small_cluster_factor};
 
 /// Fit one body's single Look at the reference control setting.
 pub fn fit(images: &[FitImage], options: &FitOptions) -> Result<FitResult> {

@@ -1035,6 +1035,88 @@ impl CalibrationCovarianceState {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FitCovarianceState {
+    #[default]
+    Estimated,
+    SingleCluster,
+}
+
+impl FitCovarianceState {
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Estimated)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Estimated => "Estimated",
+            Self::SingleCluster => "Lower bound (single independent cluster)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct BandFactor(f64);
+
+impl BandFactor {
+    pub fn new(value: f64) -> Option<Self> {
+        (value.is_finite() && value >= 1.0).then_some(Self(value))
+    }
+
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl Default for BandFactor {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for BandFactor {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Self, D::Error> {
+        Self::new(f64::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("expected finite band factor ≥ 1"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProbeSamplingCovariance {
+    pub pre: [[f64; 3]; 3],
+    pub post: [[f64; 3]; 3],
+}
+
+impl BandFactor {
+    pub fn sigma(self, sigma: f64, sampling: &[[f64; 3]; 3]) -> f64 {
+        if self == Self::default() {
+            return sigma;
+        }
+        let trace = sampling[0][0] + sampling[1][1] + sampling[2][2];
+        libm::hypot(
+            sigma,
+            libm::sqrt(((self.0 * self.0 - 1.0) * trace).max(0.0)),
+        )
+    }
+
+    pub fn covariance(
+        self,
+        mut covariance: [[f64; 3]; 3],
+        sampling: [[f64; 3]; 3],
+    ) -> [[f64; 3]; 3] {
+        let scale = self.0 * self.0 - 1.0;
+        for (row, meat) in covariance.iter_mut().zip(sampling) {
+            for (value, term) in row.iter_mut().zip(meat) {
+                *value += scale * term;
+            }
+        }
+        covariance
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PostCovarianceState {
     #[default]
     Estimated,
@@ -1083,6 +1165,12 @@ pub struct UncertaintyRecord {
     pub probe_uncertainty_method: ProbeUncertaintyMethod,
     #[serde(default)]
     pub calibration_covariance: CalibrationCovarianceState,
+    #[serde(default)]
+    pub fit_covariance: FitCovarianceState,
+    #[serde(default)]
+    pub band_factor: BandFactor,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_sampling_covariance: Vec<ProbeSamplingCovariance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_covariance_states: Vec<PostCovarianceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1448,6 +1536,9 @@ pub struct UncertaintyData {
     pub probe_cov: Option<ProbeCovariance>,
     pub probe_cov_post: Option<ProbeCovariance>,
     pub post_covariance_states: Vec<PostCovarianceState>,
+    pub probe_sampling_covariance: Vec<ProbeSamplingCovariance>,
+    pub fit_covariance: FitCovarianceState,
+    pub band_factor: BandFactor,
     pub probe_bias: Option<ProbeScalars>,
     pub probe_sigma: Option<ProbeScalars>,
     pub probe_sigma_post: Option<ProbeScalars>,
@@ -1486,6 +1577,12 @@ impl UncertaintyData {
         }
         if !self.post_covariance_states.is_empty() {
             counts.push(("post_covariance_states", self.post_covariance_states.len()));
+        }
+        if !self.probe_sampling_covariance.is_empty() {
+            counts.push((
+                "probe_sampling_covariance",
+                self.probe_sampling_covariance.len(),
+            ));
         }
         if let Some(density) = &self.density {
             counts.push(("kde", density.values.len()));
@@ -1542,6 +1639,16 @@ impl UncertaintyData {
                     .map(|index| self.post_covariance_states[*index])
                     .collect()
             },
+            probe_sampling_covariance: if self.probe_sampling_covariance.is_empty() {
+                Vec::new()
+            } else {
+                indices
+                    .iter()
+                    .map(|index| self.probe_sampling_covariance[*index])
+                    .collect()
+            },
+            fit_covariance: self.fit_covariance,
+            band_factor: self.band_factor,
             probe_bias: scalars(&self.probe_bias)?,
             probe_sigma: scalars(&self.probe_sigma)?,
             probe_sigma_post: scalars(&self.probe_sigma_post)?,
@@ -1555,6 +1662,20 @@ impl UncertaintyData {
         if !self.post_covariance_states.is_empty() && self.post_covariance_states.len() != probes {
             return Err(ModelError::Invalid(
                 "post_covariance_states dimensions".to_string(),
+            ));
+        }
+        if (!self.probe_sampling_covariance.is_empty() || self.band_factor != BandFactor::default())
+            && (self.probe_sampling_covariance.len() != probes
+                || self.probe_sampling_covariance.iter().any(|cov| {
+                    cov.pre
+                        .iter()
+                        .chain(&cov.post)
+                        .flatten()
+                        .any(|v| !v.is_finite())
+                }))
+        {
+            return Err(ModelError::Invalid(
+                "invalid probe sampling covariance".into(),
             ));
         }
         for (name, covariance) in [
@@ -1760,6 +1881,9 @@ impl LookDocument {
             None => Some(MatchRefusal::NotNativeFamily),
         };
         encoding.or_else(|| {
+            if !self.file.uncertainty.fit_covariance.is_complete() {
+                return Some(MatchRefusal::Unsupported);
+            }
             self.uncertainty
                 .support
                 .as_ref()
@@ -1779,6 +1903,10 @@ impl LookDocument {
     pub fn with_uncertainty(mut self, uncertainty: UncertaintyData) -> Result<Self> {
         uncertainty.validate(self.file.probe_set.probe_count())?;
         self.file.uncertainty.post_covariance_states = uncertainty.post_covariance_states.clone();
+        self.file.uncertainty.probe_sampling_covariance =
+            uncertainty.probe_sampling_covariance.clone();
+        self.file.uncertainty.fit_covariance = uncertainty.fit_covariance;
+        self.file.uncertainty.band_factor = uncertainty.band_factor;
         self.file.uncertainty.probe_cov_ref = uncertainty
             .probe_cov
             .as_ref()
@@ -2287,6 +2415,9 @@ fn uncertainty_from_arrays(
         probe_cov,
         probe_cov_post,
         post_covariance_states: file.uncertainty.post_covariance_states.clone(),
+        probe_sampling_covariance: file.uncertainty.probe_sampling_covariance.clone(),
+        fit_covariance: file.uncertainty.fit_covariance,
+        band_factor: file.uncertainty.band_factor,
         probe_bias,
         probe_sigma,
         probe_sigma_post,

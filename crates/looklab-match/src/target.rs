@@ -114,6 +114,7 @@ pub struct PreparedTarget<'a> {
     pub exposure_origin_sd: Option<ExposureOriginSd>,
     pub exposure_origin_set: Option<looklab_model::file::ExposureOriginSetId>,
     pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
+    pub fit_covariance: looklab_model::file::FitCovarianceState,
     pub probe_uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     pub supported: Vec<usize>,
     pub sigma2: Vec<f64>,
@@ -144,7 +145,6 @@ fn select_probes(
         covariance_weight: vec![0.0_f64; sigma2.len()],
     };
     for (index, probe) in spec.probes.probes.iter().enumerate() {
-        let sigma = sigma2[index].max(0.0).sqrt();
         let dense = spec
             .uncertainty
             .and_then(|data| data.density.as_ref())
@@ -163,7 +163,22 @@ fn select_probes(
         let accepted = render_feasible
             && !partly_clipped
             && mask.map_or_else(
-                || sigma <= spec.support_sigma && dense >= density_floor,
+                || {
+                    let sigma = sigma2[index].max(0.0).sqrt();
+                    let band_sigma = spec.uncertainty.map_or(sigma, |data| {
+                        let Some(sampling) = data.probe_sampling_covariance.get(index) else {
+                            return sigma;
+                        };
+                        if data.probe_cov_post.is_some() {
+                            data.band_factor.sigma(sigma, &sampling.post)
+                        } else if spec.appearance.metric().is_legacy() && data.probe_cov.is_some() {
+                            data.band_factor.sigma(sigma, &sampling.pre)
+                        } else {
+                            sigma
+                        }
+                    });
+                    band_sigma <= spec.support_sigma && dense >= density_floor
+                },
                 |values| values[index] > 0.5,
             );
         if accepted {
@@ -235,14 +250,23 @@ impl<'a> PreparedTarget<'a> {
             .map(|probe| spec.function.rendered(probe.xyz, spec.appearance))
             .collect();
 
-        let mut support = TargetSupport::Published;
-        let mut selection = select_probes(&spec, &sigma2, mask, density_floor);
-        let mask_supports_nothing =
-            mask.is_some_and(|values| values.iter().all(|value| *value <= 0.5));
-        if mask_supports_nothing && let Some(images) = fallback {
-            selection = select_probes(&spec, &sigma2, None, fallback_floor);
-            support = TargetSupport::Experimental(images);
-        }
+        let mask_supports_nothing = mask
+            .is_some_and(|values| values.iter().all(|value| *value <= 0.5))
+            || spec
+                .uncertainty
+                .is_some_and(|data| !data.fit_covariance.is_complete());
+        let (selection, support) = if mask_supports_nothing {
+            let images = fallback.ok_or(MatchError::NoSupportedProbes)?;
+            (
+                select_probes(&spec, &sigma2, None, fallback_floor),
+                TargetSupport::Experimental(images),
+            )
+        } else {
+            (
+                select_probes(&spec, &sigma2, mask, density_floor),
+                TargetSupport::Published,
+            )
+        };
         if selection.supported.is_empty() {
             return Err(MatchError::NoSupportedProbes);
         }
@@ -258,6 +282,9 @@ impl<'a> PreparedTarget<'a> {
             exposure_origin_sd: None,
             exposure_origin_set: None,
             calibration_covariance: Default::default(),
+            fit_covariance: spec
+                .uncertainty
+                .map_or_else(Default::default, |data| data.fit_covariance),
             probe_uncertainty_method: Default::default(),
             supported: selection.supported,
             sigma2,
@@ -287,6 +314,7 @@ impl<'a> PreparedTarget<'a> {
         uncertainty: &looklab_model::file::UncertaintyRecord,
     ) -> Self {
         self.calibration_covariance = uncertainty.calibration_covariance;
+        self.fit_covariance = uncertainty.fit_covariance;
         self.probe_uncertainty_method = uncertainty.probe_uncertainty_method;
         self
     }
