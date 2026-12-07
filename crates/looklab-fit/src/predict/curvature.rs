@@ -3553,7 +3553,7 @@ mod tests {
     #[test]
     fn clipped_crossing_uses_positive_data_gn_and_returned_curvature() {
         let (layout, params, columns, rgb, target, _) =
-            crate::predict::tests::fitter_crossing(RgbSpace::Srgb, 0.05, 8.0);
+            crate::predict::tests::fitter_crossing(RgbSpace::Srgb, 0.05, 0.5);
         let look = params.look();
         let context = context(&params, &layout, &[]);
         let evaluate = || {

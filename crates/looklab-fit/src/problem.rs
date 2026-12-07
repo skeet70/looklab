@@ -3142,6 +3142,7 @@ mod tests {
                     }
                 });
         let global = layout.residual.start + barrier_index;
+        let step = 8.0 * step;
         let mut plus = params.clone();
         let mut minus = params.clone();
         plus.theta[global] += step;
