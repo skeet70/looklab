@@ -1428,13 +1428,11 @@ pub fn apply_model_error(
                 probe.post_covariance[a][b] += model_post[a][b];
             }
         }
-        let mut uncapped_pre = probe.covariance;
         let mut pre_clip_reliable = crate::predict::pre_clip_identified(prediction, space, clip_k);
         if pre_clip_reliable {
             if let Some(inverse) = chain.inverse() {
                 let transported = transport_moment(inverse, model_post);
                 if transported.iter().flatten().all(|value| value.is_finite()) {
-                    uncapped_pre = moment_add(uncapped_pre, transported);
                     let (transported, bound) = probe
                         .prior_covariance
                         .map_or((transported, false), |prior| {
@@ -1464,7 +1462,6 @@ pub fn apply_model_error(
         probe.sigma_de = (probe.covariance[0][0] + probe.covariance[1][1] + probe.covariance[2][2])
             .max(0.0)
             .sqrt();
-        crate::uncertainty::floor_post_covariance(&uncapped_pre, &mut probe.post_covariance);
         probe.post_sigma_de = (probe.post_covariance[0][0]
             + probe.post_covariance[1][1]
             + probe.post_covariance[2][2])

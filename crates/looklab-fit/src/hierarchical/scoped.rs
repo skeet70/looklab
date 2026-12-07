@@ -1020,7 +1020,6 @@ fn add_calibration_covariance(
                 probe.post_covariance[i][j] += moment.post[i][j];
             }
         }
-        crate::uncertainty::floor_post_covariance(&probe.covariance, &mut probe.post_covariance);
         let sigma = |covariance: &[[f64; 3]; 3]| {
             (0..3)
                 .map(|i| covariance[i][i])

@@ -3969,7 +3969,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn saturated_neutral_clip_chain_is_finite_and_floored() {
+    fn saturated_neutral_clip_chain_is_finite() {
         let pre = Ucs::new(116.0, 0.0, 0.0);
         let clip_k = 0.03;
         let channels = output_channels(pre, RgbSpace::Srgb);
@@ -3992,14 +3992,9 @@ pub(crate) mod tests {
                 .all(|value| value.is_finite())
         );
         let pre_covariance = [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]];
-        let mut post = chain.mul(&Mat3(pre_covariance)).mul(&chain.transpose()).0;
-        crate::uncertainty::floor_post_covariance(&pre_covariance, &mut post);
+        let post = chain.mul(&Mat3(pre_covariance)).mul(&chain.transpose()).0;
         let trace = post[0][0] + post[1][1] + post[2][2];
-        let floor = 0.0625 * 12.0;
-        assert!(
-            (trace - floor).abs() < 1e-9,
-            "post trace {trace} does not reach the documented floor {floor}"
-        );
+        assert!(trace < 1e-8, "saturated post-clip trace {trace}");
         let flags = crate::uncertainty::mark_support(
             trace.sqrt(),
             0.0,
@@ -4010,6 +4005,6 @@ pub(crate) mod tests {
             false,
             &crate::types::FitOptions::default(),
         );
-        assert!(flags.sigma, "the floored probe was forced unsupported");
+        assert!(flags.sigma);
     }
 }

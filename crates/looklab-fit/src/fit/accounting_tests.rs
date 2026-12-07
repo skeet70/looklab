@@ -12,9 +12,8 @@ const FROZEN: ActiveColumns = ActiveColumns {
     response: false,
 };
 
-/// Per-probe `|b_p|` with the domain barrier's gradient weighted by `barrier_weight`; the data
-/// rows, priors and curvature are the same for every weight.
-fn probe_bias(barrier_weight: f64) -> Vec<f64> {
+/// Vary the domain barrier's gradient while keeping data rows, priors and curvature fixed.
+fn probe_moments(barrier_weight: f64) -> ProbeUncertainty {
     let data = dataset(&SynthConfig {
         images: 2,
         samples_per_image: 64,
@@ -48,7 +47,7 @@ fn probe_bias(barrier_weight: f64) -> Vec<f64> {
     }
     let penalty = joint_uncertainty_penalty(&problem, &lambdas, &blocks[0], false);
     let density = crate::density::build(&problem, &params, options.density_floor);
-    let probes = uncertainty::probe_uncertainty(
+    uncertainty::probe_uncertainty(
         &problem,
         &params,
         &params.look(),
@@ -64,13 +63,18 @@ fn probe_bias(barrier_weight: f64) -> Vec<f64> {
         None,
         None,
     )
-    .expect("probe uncertainty");
-    probes.probes.iter().map(|probe| probe.bias_de).collect()
+    .expect("probe uncertainty")
 }
 
 #[test]
 fn prior_bias_carries_the_domain_barrier() {
-    let biases: Vec<Vec<f64>> = [0.0, 1.0, 2.0, 3.0].map(probe_bias).into();
+    let biases = [0.0, 1.0, 2.0, 3.0].map(|weight| {
+        probe_moments(weight)
+            .probes
+            .into_iter()
+            .map(|probe| probe.bias_de)
+            .collect::<Vec<_>>()
+    });
     let moved = biases[0]
         .iter()
         .zip(&biases[1])
@@ -92,8 +96,26 @@ fn prior_bias_carries_the_domain_barrier() {
     }
 }
 
+#[test]
+fn saturated_white_probe_has_negligible_post_clip_sigma() {
+    let probes = looklab_model::probes::v1();
+    let white = probes
+        .probes
+        .iter()
+        .position(|probe| probe.id.as_str() == "gray-s+5.00")
+        .expect("white probe");
+    let moments = probe_moments(1.0);
+    let estimate = &moments.probes[white];
+    assert!(estimate.sigma_de > 1.0 && estimate.sigma_de < 1e14);
+    assert!(
+        estimate.post_sigma_de < 1e-3,
+        "saturated white post-clip sigma {}",
+        estimate.post_sigma_de
+    );
+}
+
 #[cfg(feature = "long-tests")]
-#[derive(Clone, Copy, serde::Serialize)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct GrayReplicateReading {
     error_j: f64,
     sigma_j: f64,
@@ -111,6 +133,56 @@ struct GrayReplicateArtifact<'a> {
     max_barrier_de: f64,
     gray: &'a std::collections::BTreeMap<looklab_model::probes::ProbeId, GrayReplicateReading>,
     measured: &'a [([f64; 3], [f64; 2])],
+    former_floor_active: &'a [bool],
+}
+
+#[cfg(feature = "long-tests")]
+#[derive(serde::Deserialize)]
+struct ReplicateEndpoint {
+    noise_seed: u64,
+    generation: FitStateGeneration,
+    theta: Vec<f64>,
+    lambdas: StageLambdas,
+    output_space: looklab_color::RgbSpace,
+}
+
+#[cfg(feature = "long-tests")]
+#[derive(serde::Deserialize)]
+struct ReplicateReport {
+    noise_seed: u64,
+    generation: FitStateGeneration,
+    theta: Vec<f64>,
+    output_space: looklab_color::RgbSpace,
+    max_barrier_de: f64,
+    gray: std::collections::BTreeMap<looklab_model::probes::ProbeId, GrayReplicateReading>,
+    measured: Vec<([f64; 3], [f64; 2])>,
+    former_floor_active: Vec<bool>,
+}
+
+#[cfg(feature = "long-tests")]
+fn read_replicate_artifact<T: serde::de::DeserializeOwned>(dir: &std::path::Path, seed: u64) -> T {
+    #[allow(clippy::disallowed_methods)]
+    let bytes = std::fs::read(dir.join(format!("seed-{seed}.json"))).expect("saved artifact");
+    serde_json::from_slice(&bytes).expect("saved artifact")
+}
+
+#[cfg(feature = "long-tests")]
+fn count_shoulder_channels(
+    counts: &mut [[usize; 4]],
+    probes: &looklab_model::probes::ProbeSet,
+    params: &Params,
+    look: &looklab_model::Look,
+    space: looklab_color::RgbSpace,
+) {
+    let clip_k = params.clip_k();
+    for (count, probe) in counts.iter_mut().zip(&probes.probes) {
+        let channels = crate::predict::output_channels(look.eval(probe.xyz), space);
+        let shoulder = channels
+            .into_iter()
+            .filter(|&x| looklab_model::clip::soft_clip_derivative(x, clip_k) < 0.25)
+            .count();
+        count[shoulder] += 1;
+    }
 }
 
 #[test]
@@ -156,13 +228,24 @@ fn joint_probe_curvature_is_positive_on_noisy_rows() {
 /// Neutral fixture rows span −4 to +2 EV; −5 and −6 probe the extrapolated toe.
 #[test]
 fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate_spread() {
-    const SEEDS: usize = 8;
     const EXPOSURES: [f64; 9] = [-6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0];
-    const PROBE_T_LIMIT: f64 = 3.946_683_866_320_812;
+    let seeds = std::env::var("LOOKLAB_REPLICATE_SEEDS")
+        .ok()
+        .map_or(8, |value| value.parse::<usize>().expect("replicate count"));
+    // Student-t quantile at 1 - 0.05/(2*EXPOSURES.len()), with seeds-1 degrees of freedom.
+    let probe_t_limit = match seeds {
+        8 => 3.946_683_866_320_812,
+        30 => 2.995_912_281_724_532,
+        _ => panic!("replicate count must be 8 or 30"),
+    };
     use looklab_model::probes::{ProbeGroup, ProbeId, v1};
     use std::collections::BTreeMap;
-    let artifact_dir = std::env::var_os("LOOKLAB_GRAY_AXIS_ARTIFACT_DIR")
-        .map(std::path::PathBuf::from)
+    let report_dir = std::env::var_os("LOOKLAB_REPLICATE_REPORT_DIR").map(std::path::PathBuf::from);
+    let artifact_dir = report_dir
+        .clone()
+        .or_else(|| {
+            std::env::var_os("LOOKLAB_GRAY_AXIS_ARTIFACT_DIR").map(std::path::PathBuf::from)
+        })
         .unwrap_or_else(|| {
             tempfile::Builder::new()
                 .prefix("looklab-gray-axis-")
@@ -188,56 +271,102 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
     let mut max_bias = 0.0_f64;
     let probes = v1();
     let mut replicates = Vec::new();
+    let mut former_floor_active = vec![0_usize; probes.probes.len()];
+    let mut shoulder_channels = vec![[0_usize; 4]; probes.probes.len()];
+    let replay_dir = std::env::var_os("LOOKLAB_REPLICATE_REPLAY_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &replay_dir {
+        assert_ne!(
+            std::fs::canonicalize(dir).expect("saved directory"),
+            std::fs::canonicalize(&artifact_dir).expect("artifact directory"),
+            "replay must not overwrite saved endpoints"
+        );
+    }
     let only_seed = std::env::var("LOOKLAB_REPLICATE_NOISE_SEED")
         .ok()
         .map(|value| value.parse::<u64>().expect("noise seed"));
-    assert!(only_seed.is_none_or(|seed| (51..51 + SEEDS as u64).contains(&seed)));
-    for seed in 51..51 + SEEDS as u64 {
+    assert!(report_dir.is_none() || (replay_dir.is_none() && only_seed.is_none()));
+    assert!(only_seed.is_none_or(|seed| (51..51 + seeds as u64).contains(&seed)));
+    for seed in 51..51 + seeds as u64 {
         if only_seed.is_some_and(|selected| selected != seed) {
             continue;
         }
         let data = crate::synth::dataset_with_noise_seed(&config, seed);
-        let (result, _) = run_inner(
-            &data.images,
-            &options,
-            None,
-            Vec::new(),
-            Some(&data.truth),
-            false,
-            None,
-            None,
-            FitMode::Main,
-            None,
-        )
-        .expect("fit");
-        assert!(
-            result.diagnostics.converged,
-            "seed {seed}: {:?}",
-            result.diagnostics.stationarity
-        );
         let problem = Problem::new_with(&data.images, None, &options).expect("problem");
         let mut params = initial_params(&problem, &options);
-        apply_look(&problem, &mut params, &result.look);
-        for (i, image) in result.images.iter().enumerate() {
-            params.theta[problem.layout.image(i)].copy_from_slice(&[
-                image.exposure,
-                image.wb_log_r,
-                image.wb_log_b,
-            ]);
+        if let Some(dir) = &report_dir {
+            let report: ReplicateReport = read_replicate_artifact(dir, seed);
+            assert_eq!(report.noise_seed, seed);
+            assert_eq!(report.generation, FitStateGeneration::CURRENT);
+            assert_eq!(report.measured.len(), probes.probes.len());
+            assert_eq!(report.former_floor_active.len(), probes.probes.len());
+            params.theta.copy_from_slice(&report.theta);
+            count_shoulder_channels(
+                &mut shoulder_channels,
+                &probes,
+                &params,
+                &params.look(),
+                report.output_space,
+            );
+            for (count, active) in former_floor_active.iter_mut().zip(report.former_floor_active) {
+                *count += usize::from(active);
+            }
+            for (id, reading) in report.gray {
+                readings.entry(id).or_default().push(reading);
+            }
+            max_bias = max_bias.max(report.max_barrier_de);
+            replicates.push(report.measured);
+            continue;
         }
-        for (i, (_, sigma)) in result.diagnostics.sigma_v.iter().enumerate() {
-            params.theta[problem.layout.sigma_of(i)] = libm::log(*sigma);
-        }
-        for (i, mode) in problem.modes.iter().enumerate() {
-            params.theta[problem.layout.mode_of(i)] = result
-                .realization
-                .exposure_offsets
-                .iter()
-                .find(|offset| offset.mode == *mode)
-                .expect("mode offset")
-                .offset;
-        }
-        params.theta[problem.layout.clip] = clip_coordinate(result.realization.clip_k);
+        let (lambdas, output_space) = if let Some(dir) = &replay_dir {
+            let saved: ReplicateEndpoint = read_replicate_artifact(dir, seed);
+            assert_eq!(saved.noise_seed, seed);
+            assert_eq!(saved.generation, FitStateGeneration::CURRENT);
+            params.theta.copy_from_slice(&saved.theta);
+            (saved.lambdas, saved.output_space)
+        } else {
+            let (result, _) = run_inner(
+                &data.images,
+                &options,
+                None,
+                Vec::new(),
+                Some(&data.truth),
+                false,
+                None,
+                None,
+                FitMode::Main,
+                None,
+            )
+            .expect("fit");
+            assert!(
+                result.diagnostics.converged,
+                "seed {seed}: {:?}",
+                result.diagnostics.stationarity
+            );
+            apply_look(&problem, &mut params, &result.look);
+            for (i, image) in result.images.iter().enumerate() {
+                params.theta[problem.layout.image(i)].copy_from_slice(&[
+                    image.exposure,
+                    image.wb_log_r,
+                    image.wb_log_b,
+                ]);
+            }
+            for (i, (_, sigma)) in result.diagnostics.sigma_v.iter().enumerate() {
+                params.theta[problem.layout.sigma_of(i)] = libm::log(*sigma);
+            }
+            for (i, mode) in problem.modes.iter().enumerate() {
+                params.theta[problem.layout.mode_of(i)] = result
+                    .realization
+                    .exposure_offsets
+                    .iter()
+                    .find(|offset| offset.mode == *mode)
+                    .expect("mode offset")
+                    .offset;
+            }
+            params.theta[problem.layout.clip] = clip_coordinate(result.realization.clip_k);
+            (result.lambdas, result.output_space)
+        };
+        let look = params.look();
+        count_shoulder_channels(&mut shoulder_channels, &probes, &params, &look, output_space);
         let active = ActiveColumns {
             response: false,
             ..ActiveColumns::ALL
@@ -254,24 +383,24 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             !pass.infeasible,
             "seed {seed}: fitted endpoint is infeasible"
         );
-        let penalty = joint_uncertainty_penalty(&problem, &result.lambdas, &blocks[0], false);
+        let penalty = joint_uncertainty_penalty(&problem, &lambdas, &blocks[0], false);
         let density = density::build(&problem, &params, options.density_floor);
         let (probe_uncertainty, bias) = uncertainty::measure_prior_bias(|| {
             uncertainty::probe_uncertainty(
                 &problem,
                 &params,
-                &result.look,
+                &look,
                 uncertainty::scalar_gauge_rows(&problem, &blocks[0]),
                 &mut blocks[0],
                 &penalty,
                 1.0,
-                &result.lambdas,
+                &lambdas,
                 &pass.per_image_gradient,
                 &density,
                 &options,
                 None,
                 None,
-                Some(result.output_space),
+                Some(output_space),
             )
             .expect("joint probe uncertainty")
         });
@@ -286,12 +415,17 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
         );
         let mut gray = BTreeMap::new();
         let mut measured = Vec::new();
+        let mut seed_floor_active = Vec::new();
         assert_eq!(probe_uncertainty.probes.len(), probes.probes.len());
-        for (probe, estimate) in probes.probes.iter().zip(&probe_uncertainty.probes) {
+        for (i, (probe, estimate)) in probes.probes.iter().zip(&probe_uncertainty.probes).enumerate() {
+            let active = estimate.sigma_de < 1e14
+                && estimate.post_sigma_de < 0.25 * estimate.sigma_de;
+            former_floor_active[i] += usize::from(active);
+            seed_floor_active.push(active);
             let actual = crate::post_clip(
                 &data.truth,
                 probe.xyz.scale(shift),
-                result.output_space,
+                output_space,
                 data.clip_k,
             );
             let error: [f64; 3] =
@@ -320,11 +454,12 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 noise_seed: seed,
                 generation: FitStateGeneration::CURRENT,
                 theta: &params.theta,
-                lambdas: result.lambdas,
-                output_space: result.output_space,
+                lambdas,
+                output_space,
                 max_barrier_de: bias.max_barrier_de,
                 gray: &gray,
                 measured: &measured,
+                former_floor_active: &seed_floor_active,
             },
         )
         .expect("serialize fitted replicate");
@@ -337,20 +472,68 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
         replicates.push(measured);
     }
     if only_seed.is_some() {
-        assert!(
-            max_bias <= 0.05,
-            "maximum canonical probe barrier shift {max_bias}"
-        );
+        if seeds == 8 {
+            assert!(
+                max_bias <= 0.05,
+                "maximum canonical probe barrier shift {max_bias}"
+            );
+        }
         return;
+    }
+    println!("knee probe | former-floor seeds | seeds with 0/1/2/3 channels c'<.25 | RMS spread ΔE | RMS sigma ΔE | 2sigma coverage");
+    let knee = core::array::from_fn::<_, 9, _>(|i| {
+        ProbeId::new(format!("gray-s{:+.2}", 1.0 + i as f64 / 4.0))
+    });
+    for (i, probe) in probes.probes.iter().enumerate() {
+        let knee_gray = knee.contains(&probe.id);
+        if !knee_gray && (probe.group == ProbeGroup::GrayRamp || former_floor_active[i] == 0) {
+            continue;
+        }
+        if replicates.iter().any(|seed| seed[i].1[1] >= 1e14) {
+            println!(
+                "{} | {} | {:?} | unknown",
+                probe.id.as_str(),
+                former_floor_active[i],
+                shoulder_channels[i]
+            );
+            continue;
+        }
+        let mean: [f64; 3] = core::array::from_fn(|a| {
+            replicates.iter().map(|seed| seed[i].0[a]).sum::<f64>() / seeds as f64
+        });
+        let mut variance = 0.0;
+        let mut sigma_sq = 0.0;
+        let mut covered = 0;
+        for seed in &replicates {
+            let (error, sigma) = seed[i];
+            variance += (0..3)
+                .map(|a| {
+                    let centered = error[a] - mean[a];
+                    centered * centered
+                })
+                .sum::<f64>();
+            sigma_sq += sigma[1] * sigma[1];
+            covered += usize::from(
+                libm::sqrt(error.iter().map(|e| e * e).sum::<f64>()) <= 2.0 * sigma[1],
+            );
+        }
+        let spread = libm::sqrt(variance / (seeds - 1) as f64);
+        let sigma = libm::sqrt(sigma_sq / seeds as f64);
+        println!(
+            "{} | {} | {:?} | {spread:.6e} | {sigma:.6e} | {covered}/{seeds}",
+            probe.id.as_str(),
+            former_floor_active[i],
+            shoulder_channels[i]
+        );
     }
     let required = EXPOSURES.map(|s| ProbeId::new(format!("gray-s{s:+.2}")));
     assert!(required.iter().all(|id| readings.contains_key(id)));
-    let mut axis_errors = [0.0; SEEDS];
+    let mut axis_errors = vec![0.0; seeds];
     let mut probes_unbiased = true;
     for (probe, values) in &readings {
-        assert_eq!(values.len(), SEEDS);
+        assert_eq!(values.len(), seeds);
         let mean =
-            |f: fn(&GrayReplicateReading) -> f64| values.iter().map(f).sum::<f64>() / SEEDS as f64;
+            |f: fn(&GrayReplicateReading) -> f64| values.iter().map(f).sum::<f64>() / seeds as f64;
         let error = mean(|v| v.error_j);
         let spread = libm::sqrt(
             values
@@ -360,9 +543,9 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                     deviation * deviation
                 })
                 .sum::<f64>()
-                / (SEEDS - 1) as f64,
+                / (seeds - 1) as f64,
         );
-        let se = spread / libm::sqrt(SEEDS as f64);
+        let se = spread / libm::sqrt(seeds as f64);
         let sigma = mean(|v| v.sigma_j);
         let coverage = mean(|v| f64::from(v.error_j.abs() <= 2.0 * v.sigma_j));
         let correction = uncertainty::GrayPriorShift {
@@ -379,19 +562,19 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             probe.as_str()
         );
         if required.contains(probe) {
-            probes_unbiased &= error.abs() <= PROBE_T_LIMIT * se;
+            probes_unbiased &= error.abs() <= probe_t_limit * se;
             for (axis_error, value) in axis_errors.iter_mut().zip(values) {
                 *axis_error += value.error_j / EXPOSURES.len() as f64;
             }
         }
     }
-    let axis_mean = axis_errors.iter().sum::<f64>() / SEEDS as f64;
+    let axis_mean = axis_errors.iter().sum::<f64>() / seeds as f64;
     let axis_se = libm::sqrt(
         axis_errors
             .iter()
             .map(|error| (error - axis_mean) * (error - axis_mean))
             .sum::<f64>()
-            / ((SEEDS - 1) * SEEDS) as f64,
+            / ((seeds - 1) * seeds) as f64,
     );
     println!("gray-axis coherent mean {axis_mean} SE {axis_se}");
     for gray in [true, false] {
@@ -401,6 +584,7 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             let mut spread_sum = 0.0;
             let mut sigma_sum = 0.0;
             let mut ratio_sum = 0.0;
+            let mut ratio_count = 0;
             let mut covered = 0;
             for (i, probe) in probes.probes.iter().enumerate() {
                 if probe.id.as_str().starts_with("gray-") != gray {
@@ -414,7 +598,7 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 let mut mean = [0.0; 3];
                 for seed in &replicates {
                     for a in 0..channels {
-                        mean[a] += seed[i].0[a] / SEEDS as f64;
+                        mean[a] += seed[i].0[a] / seeds as f64;
                     }
                 }
                 let mut variance = 0.0;
@@ -424,15 +608,18 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                     let mut squared = 0.0;
                     for a in 0..channels {
                         let centered = error[a] - mean[a];
-                        variance += centered * centered / (SEEDS - 1) as f64;
+                        variance += centered * centered / (seeds - 1) as f64;
                         squared += error[a] * error[a];
                     }
                     covered += usize::from(libm::sqrt(squared) <= 2.0 * sigma[metric]);
-                    probe_sigma_sq += sigma[metric] * sigma[metric] / SEEDS as f64;
+                    probe_sigma_sq += sigma[metric] * sigma[metric] / seeds as f64;
                 }
                 spread_sum += variance;
                 sigma_sum += probe_sigma_sq;
-                ratio_sum += libm::sqrt(variance / probe_sigma_sq);
+                if probe_sigma_sq > 0.0 || variance > 0.0 {
+                    ratio_sum += libm::sqrt(variance / probe_sigma_sq);
+                    ratio_count += 1;
+                }
                 count += 1;
             }
             let class = if gray { "gray" } else { "off-axis" };
@@ -443,14 +630,14 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 continue;
             }
             let spread = libm::sqrt(spread_sum / count as f64);
-            let sampling_error = spread / libm::sqrt(2.0 * (SEEDS - 1) as f64);
+            let sampling_error = spread / libm::sqrt(2.0 * (seeds - 1) as f64);
             let sigma = libm::sqrt(sigma_sum / count as f64);
-            let mean_ratio = ratio_sum / count as f64;
-            let coverage = covered as f64 / (count * SEEDS) as f64;
+            let mean_ratio = ratio_sum / ratio_count as f64;
+            let coverage = covered as f64 / (count * seeds) as f64;
             println!(
                 "{class} {metric}: RMS sigma {sigma:.4}, RMS spread {spread:.4} +/- {sampling_error:.4}, arithmetic mean SD/sigma {mean_ratio:.4}, coverage {coverage:.4}, probes {count}, unknown {unknown}"
             );
-            if !gray {
+            if !gray && seeds == 8 {
                 assert!(
                     (sigma - spread).abs() <= sampling_error,
                     "{class} {metric}: stated sigma {sigma} differs from spread {spread} by more than {sampling_error}"
@@ -461,6 +648,12 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
                 );
             }
         }
+    }
+    println!(
+        "replicate bias: max barrier shift {max_bias}, integer probes within t={probe_t_limit}: {probes_unbiased}"
+    );
+    if seeds == 30 {
+        return;
     }
     assert!(
         max_bias <= 0.05,
