@@ -5,12 +5,13 @@ use looklab_color::RgbSpace;
 use looklab_color::linalg::Mat3;
 use looklab_color::ucs::{Ucs, delta_e_ucs};
 use looklab_model::basis::C_MAX;
-use looklab_model::realization::ControlResponseModel;
+use looklab_model::realization::{ControlResponseModel, ControlValue};
 use looklab_model::{Look, LookInput};
+use looklab_schema::ControlKey;
 
 use crate::hierarchical::BodyGroup;
 use crate::problem::Problem;
-use crate::types::{FitImage, FitOptions, ProbeUncertainty, Result};
+use crate::types::{FitImage, FitOptions, ImageIntent, ProbeUncertainty, Result};
 use crate::uncertainty::student_t_95;
 
 pub const MODEL_HUE_BINS: usize = 12;
@@ -196,6 +197,8 @@ pub struct ModelErrorField {
     pub bodies: Vec<usize>,
     /// Independent image units contributing to each encoding/cell.
     pub repeats: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_exclusions: Vec<FoldControlExclusion>,
 }
 
 impl ModelErrorField {
@@ -207,6 +210,7 @@ impl ModelErrorField {
             held_out_mean_rms: vec![0.0; entries],
             bodies: vec![0; entries],
             repeats: vec![0; entries],
+            control_exclusions: Vec::new(),
         }
     }
 
@@ -221,6 +225,22 @@ impl ModelErrorField {
     pub fn radial(&self, input: &LookInput, space: RgbSpace) -> f64 {
         moment_trace(self.post[post_index(input, space)])
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoldControlExclusionReason {
+    NoReferenceCapture,
+    NoCaptureAtValue(ControlValue),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FoldControlExclusion {
+    pub fold: usize,
+    pub control: ControlKey,
+    pub reason: FoldControlExclusionReason,
+    /// Held-out captures with at least one excluded render.
+    pub excluded_captures: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -662,6 +682,125 @@ fn image_folds(images: &[FitImage]) -> Vec<Vec<usize>> {
     folds
 }
 
+fn fold_control_model(
+    model: &ControlResponseModel,
+    kept: &[FitImage],
+    held: &mut Vec<FitImage>,
+    fold: usize,
+    exclusions: &mut Vec<FoldControlExclusion>,
+) -> Option<ControlResponseModel> {
+    let training: Vec<_> = kept
+        .iter()
+        .filter(|image| {
+            image.intent == ImageIntent::Native
+                && image.trust_weight > 0.0
+                && image
+                    .sample_trust
+                    .as_ref()
+                    .is_none_or(|weights| weights.iter().any(|weight| *weight > 0.0))
+        })
+        .collect();
+    let controls: std::collections::BTreeMap<_, _> = model
+        .controls
+        .iter()
+        .map(|control| (&control.key, &control.default))
+        .chain(
+            model
+                .wb
+                .controls
+                .iter()
+                .map(|control| (&control.key, &control.default)),
+        )
+        .collect();
+    let units = image_units(held, FitImage::capture_key);
+    let mut missing_reference = false;
+    for (&key, &default) in &controls {
+        if !training
+            .iter()
+            .any(|image| image.settings.get(key).unwrap_or(default) == default)
+        {
+            missing_reference = true;
+            exclusions.push(FoldControlExclusion {
+                fold,
+                control: key.clone(),
+                reason: FoldControlExclusionReason::NoReferenceCapture,
+                excluded_captures: units.len(),
+            });
+        }
+    }
+    if missing_reference {
+        held.clear();
+        return None;
+    }
+
+    let mut supported = std::collections::BTreeMap::new();
+    let mut discard = vec![false; held.len()];
+    for (key, default) in controls {
+        let fitted: std::collections::HashSet<_> = training
+            .iter()
+            .flat_map(|image| model.value_weights(key, &image.settings))
+            .filter(|(_, weight)| *weight != 0.0)
+            .map(|(value, _)| value)
+            .collect();
+        let mut missing_values = std::collections::BTreeMap::new();
+        for (index, image) in held.iter().enumerate() {
+            let value = image.settings.get(key).unwrap_or(default);
+            if value == default {
+                continue;
+            }
+            let weights = model.value_weights(key, &image.settings);
+            if weights.is_empty()
+                || weights
+                    .iter()
+                    .any(|(value, weight)| *weight != 0.0 && !fitted.contains(value))
+            {
+                discard[index] = true;
+                missing_values
+                    .entry(value.clone())
+                    .or_insert_with(Vec::new)
+                    .push(index);
+            }
+        }
+        for (value, affected) in missing_values {
+            exclusions.push(FoldControlExclusion {
+                fold,
+                control: key.clone(),
+                reason: FoldControlExclusionReason::NoCaptureAtValue(value),
+                excluded_captures: units
+                    .iter()
+                    .filter(|unit| unit.iter().any(|index| affected.contains(index)))
+                    .count(),
+            });
+        }
+        supported.insert(key, fitted);
+    }
+    let mut index = 0;
+    held.retain(|_| {
+        let keep = !discard[index];
+        index += 1;
+        keep
+    });
+    if held.is_empty() {
+        return None;
+    }
+    let mut restricted = model.clone();
+    for control in &mut restricted.controls {
+        control.values.retain(|value| {
+            supported
+                .get(&control.key)
+                .is_some_and(|values| values.contains(&value.value))
+        });
+    }
+    for control in &mut restricted.wb.controls {
+        control.values.retain(|value| {
+            supported
+                .get(&control.key)
+                .is_some_and(|values| values.contains(&value.value))
+        });
+    }
+    Some(restricted)
+}
+
 /// Normal-body-mean delta method: `(B-1)S²/σ² ~ χ²_{B-1}`, `Var(S²)≈2σ⁴/(B-1)`;
 /// the Student-t multiplier is finite-B inflation, approximate for heavy tails.
 fn variance_upper_factor(count: f64) -> f64 {
@@ -760,6 +899,7 @@ fn cohort_cell_estimate(bodies: &[BodyRegion]) -> CellClass {
 #[derive(Clone, Copy)]
 enum DiscrepancyTerm {
     Legacy,
+    LegacyWithControlExclusions,
     Cohort,
     Transfer,
 }
@@ -1116,10 +1256,10 @@ fn estimate_model_error_impl(
     }
     let mut per_cell: Vec<Vec<BodyRegion>> = vec![Vec::new(); MODEL_ENCODINGS * cells];
     let mut single_body_units = (!body_holdouts).then(|| vec![Vec::new(); MODEL_ENCODINGS * cells]);
-    let mut evidence = false;
     let mut failed = false;
     let mut not_converged = false;
     let mut workspace = crate::fit::FoldWorkspace::default();
+    let mut control_exclusions = Vec::new();
     for (fold_index, held) in folds.iter().enumerate() {
         let _fold = tracing::info_span!("model_error_fold", fold = fold_index).entered();
         let kept_indices: Vec<_> = (0..images.len())
@@ -1149,6 +1289,21 @@ fn estimate_model_error_impl(
             failed = true;
             continue;
         }
+        let (mut held_images, held_rows) = fold_images(images, held, realization_rows);
+        let restricted = model.and_then(|model| {
+            fold_control_model(
+                model,
+                &kept,
+                &mut held_images,
+                fold_index,
+                &mut control_exclusions,
+            )
+        });
+        if held_images.is_empty() {
+            tracing::info!(outcome = "held-empty", "held-out fold finished");
+            continue;
+        }
+        let model = restricted.as_ref();
         let result = if let Some(rows) = kept_rows.as_deref() {
             let mut remaining = options.sweep_budget;
             crate::fit::run_look_only_rows(
@@ -1207,11 +1362,6 @@ fn estimate_model_error_impl(
             continue;
         }
         let learned = response.as_ref().map(|fit| &fit.model).or(model);
-        let (held_images, held_rows) = fold_images(images, held, realization_rows);
-        if held_images.is_empty() {
-            tracing::info!(outcome = "held-empty", "held-out fold finished");
-            continue;
-        }
         let unit_regions = match score_held_images(
             &held_images,
             held_rows.as_deref(),
@@ -1237,7 +1387,6 @@ fn estimate_model_error_impl(
                 all_units[indexed].extend(unit_regions);
             } else if let Some(body) = BodyRegion::from_units(&unit_regions) {
                 per_cell[indexed].push(body);
-                evidence = true;
             }
         }
         tracing::info!(outcome = "complete", "held-out fold finished");
@@ -1252,15 +1401,20 @@ fn estimate_model_error_impl(
         for (indexed, units) in units_by_cell.iter().enumerate() {
             if let Some(body) = BodyRegion::from_units(units) {
                 per_cell[indexed].push(body);
-                evidence = true;
             }
         }
     }
-    if !evidence {
-        return Err(crate::types::FitError::NoModelErrorEvidence);
+    let term = if control_exclusions.is_empty() {
+        DiscrepancyTerm::Legacy
+    } else {
+        DiscrepancyTerm::LegacyWithControlExclusions
+    };
+    let mut field = finalize_field(&per_cell, term)?;
+    for exclusion in &control_exclusions {
+        tracing::info!(fold = exclusion.fold, control = %exclusion.control.as_str(), reason = ?exclusion.reason, excluded_captures = exclusion.excluded_captures, "held-out control response unassessed");
     }
-
-    finalize_field(&per_cell, DiscrepancyTerm::Legacy)
+    field.control_exclusions = control_exclusions;
+    Ok(field)
 }
 
 fn finalize_field(per_cell: &[Vec<BodyRegion>], term: DiscrepancyTerm) -> Result<ModelErrorField> {
@@ -1290,7 +1444,9 @@ fn finalize_field(per_cell: &[Vec<BodyRegion>], term: DiscrepancyTerm) -> Result
         repeats[indexed] = bodies.iter().map(|body| body.repeats).sum();
         held_rms[indexed] = body_point(bodies).max(0.0).sqrt();
         let estimate = match term {
-            DiscrepancyTerm::Legacy => cell_estimate(bodies),
+            DiscrepancyTerm::Legacy | DiscrepancyTerm::LegacyWithControlExclusions => {
+                cell_estimate(bodies)
+            }
             DiscrepancyTerm::Cohort => cohort_cell_estimate(bodies),
             DiscrepancyTerm::Transfer if bodies.len() < 2 => {
                 CellClass::Local(outer_moment(bodies[0].mean))
@@ -1414,12 +1570,18 @@ pub fn apply_model_error(
     let mut supported = 0usize;
     let mut trace = model_error_diag().then(|| vec![(0usize, 0usize, 0.0); field.post.len()]);
     let mut bound_counts = [0usize; 2];
+    let unassessed =
+        !field.control_exclusions.is_empty() && !field.evidence.iter().any(|value| *value);
     for (index, probe) in probes.probes.iter_mut().enumerate() {
         let input = looklab_model::LookInput::new(probes_v1.probes[index].xyz);
         let has_evidence = field.evidence_at(&input, space);
         let prediction = look.eval(probes_v1.probes[index].xyz);
         let chain = crate::predict::clip_jacobian(prediction, space, clip_k);
-        let model_post = field.at(&input, space);
+        let model_post = if unassessed {
+            zero_moment()
+        } else {
+            field.at(&input, space)
+        };
         if let Some(trace) = &mut trace {
             trace[post_index(&input, space)].0 += 1;
         }
@@ -1924,6 +2086,55 @@ mod review_tests {
             control.probes[0].supported,
             "the same probe is supported once the cell has evidence"
         );
+    }
+
+    #[test]
+    fn unassessed_control_field_does_not_add_discrepancy_covariance() {
+        let mut field = ModelErrorField::empty();
+        field.post.fill(identity_moment(10.0));
+        field.control_exclusions.push(FoldControlExclusion {
+            fold: 0,
+            control: ControlKey::new("color_chrome_fx_blue").expect("control"),
+            reason: FoldControlExclusionReason::NoReferenceCapture,
+            excluded_captures: 2,
+        });
+        let mut estimates = probes();
+        for probe in &mut estimates.probes {
+            probe.covariance = identity_moment(0.1);
+            probe.post_covariance = identity_moment(0.2);
+            probe.supported_evidence = true;
+            probe.supported = true;
+        }
+        estimates.supported_fraction = 1.0;
+        let look = Look::colorimetric_spline().expect("look");
+        let mut baseline = estimates.clone();
+        apply_model_error(
+            &mut baseline,
+            &ModelErrorField::empty(),
+            &look,
+            &density(),
+            RgbSpace::Srgb,
+            &FitOptions::default(),
+            0.03,
+            None,
+        );
+        apply_model_error(
+            &mut estimates,
+            &field,
+            &look,
+            &density(),
+            RgbSpace::Srgb,
+            &FitOptions::default(),
+            0.03,
+            None,
+        );
+        assert_eq!(estimates.supported_fraction, 0.0);
+        for (probe, baseline) in estimates.probes.iter().zip(&baseline.probes) {
+            assert!(!probe.supported_evidence);
+            assert!(!probe.supported);
+            assert_eq!(probe.covariance, baseline.covariance);
+            assert_eq!(probe.post_covariance, baseline.post_covariance);
+        }
     }
 
     #[test]
