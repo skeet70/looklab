@@ -22,6 +22,7 @@ fn probes_at(look: &looklab_model::Look, delta_xi: f64) -> VersionProbes {
                 ProbeEstimate {
                     uncertainty_method: Default::default(),
                     calibration_covariance: Default::default(),
+                    post_covariance_state: Default::default(),
                     id: probe.id.clone(),
                     pre_clip: jab,
                     sigma_pre_clip: 0.2,
@@ -124,6 +125,7 @@ fn merging_components_converts_the_exposure_gauge() {
                         ProbeEstimate {
                             uncertainty_method: Default::default(),
                             calibration_covariance: Default::default(),
+                            post_covariance_state: Default::default(),
                             pre_clip: jab,
                             post_clip: jab,
                             ..probe.clone()

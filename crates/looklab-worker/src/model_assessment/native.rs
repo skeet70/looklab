@@ -183,6 +183,7 @@ fn probe_uncertainty(loaded: &LoadedRealization) -> Result<ProbeUncertainty, Str
             id_hint: index,
             uncertainty_method: stored.uncertainty_method,
             calibration_covariance: stored.calibration_covariance,
+            post_covariance_state: stored.post_covariance_state,
             ucs: loaded.model.look().eval(probe.xyz),
             covariance: [[0.0; 3]; 3],
             prior_covariance: None,

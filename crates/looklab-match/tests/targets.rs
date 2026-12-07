@@ -276,6 +276,26 @@ fn experimental_selection_falls_back_to_the_sigma_and_density_rule() {
 }
 
 #[test]
+fn partly_clipped_probe_has_no_matching_weight() {
+    use looklab_model::file::PostCovarianceState;
+    let body = synth::body(3).expect("synthetic body");
+    let probes = synth::probes();
+    let count = probes.probes.len();
+    let mut uncertainty = probe_uncertainty(count, vec![1.0; count]);
+    let function = body.target();
+    let baseline =
+        PreparedTarget::new(spec(&body, &probes, &uncertainty, &function)).expect("baseline");
+    let index = baseline.supported[0];
+    assert!(baseline.weight[index] > 0.0);
+    uncertainty.post_covariance_states = vec![PostCovarianceState::Estimated; count];
+    uncertainty.post_covariance_states[index] = PostCovarianceState::PartlyClipped;
+    let target =
+        PreparedTarget::new(spec(&body, &probes, &uncertainty, &function)).expect("target");
+    assert!(!target.supported.contains(&index));
+    assert_eq!(target.weight[index], 0.0);
+}
+
+#[test]
 fn experimental_selection_applies_the_density_floor() {
     let body = synth::body(3).expect("synthetic body");
     let probes = synth::probes();

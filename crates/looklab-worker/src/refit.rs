@@ -22,6 +22,8 @@ pub struct StoredProbe {
     pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     #[serde(default)]
     pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
+    #[serde(default)]
+    pub post_covariance_state: looklab_model::file::PostCovarianceState,
     /// Pre-clip `σ_ΔE`.
     pub sigma: f64,
     /// Post-clip `σ_ΔE`.

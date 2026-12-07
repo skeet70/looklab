@@ -468,6 +468,8 @@ pub struct ProbeEstimate {
     pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     #[serde(default)]
     pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
+    #[serde(default)]
+    pub post_covariance_state: looklab_model::file::PostCovarianceState,
     /// Pre-clip `J'a'b'` the Look defines.
     pub ucs: Ucs,
     /// Pre-clip covariance, UCS units squared.

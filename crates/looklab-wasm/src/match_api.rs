@@ -1415,6 +1415,7 @@ mod tests {
             probe_cov_post: Some(
                 ProbeCovariance::new(count, vec![0.0; count * 9]).expect("covariance"),
             ),
+            post_covariance_states: Vec::new(),
             probe_bias: Some(ProbeScalars::new(vec![0.0; count]).expect("scalars")),
             probe_sigma: Some(ProbeScalars::new(vec![0.0; count]).expect("scalars")),
             probe_sigma_post: Some(ProbeScalars::new(vec![0.0; count]).expect("scalars")),

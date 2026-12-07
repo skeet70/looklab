@@ -157,6 +157,7 @@ A candidate target or realization is eligible for publication only if its requir
    Historical fitted pools with 2–6 clusters used two-sided 95% Student-t quantiles in the small-cluster covariance factor, giving a looser drift bound than the one-sided 95% quantiles specified in [02 §5](02-color-pipeline.md#5-uncertainty).
    A comparison between different uncertainty methods skips the σ-scaled bound, including its floor, and records `different_uncertainty_methods` for each affected probe. The fixed post-clip and identified pre-clip ceilings and root non-regression allowances still apply.
    A comparison involving a lower-bound estimate also skips the σ-scaled bound and records `incomplete_calibration_covariance`. The fixed ceilings and root allowances remain in force.
+   A partly clipped probe has no assessed post-clip variance ([02 §5](02-color-pipeline.md#5-uncertainty)). A comparison uses only the version with an assessed σ, if there is one, and records which version supplied it. If neither version has an assessed σ, the σ-scaled bound is skipped. The fixed ceilings and root allowances remain in force.
    Pass only if, for each comparison:
    - **no** probe present in both versions exceeds the post-clip ceiling C (absolute; no allowance, and it applies outside the gated union too);
    - ≤ 2% of gated probes exceed their b_p (these may only land between b_p and C);
@@ -165,6 +166,7 @@ A candidate target or realization is eligible for publication only if its requir
    - **no** probe that was supported leaves support because its σ rose: the candidate fails the σ test at the exit threshold (`σ_cand > 1.65`) and `σ_cand > (1 + 0.1)·σ_ref`, where σ_ref is the post-clip σ in the version that supported it. Conflicting uploads raise σ well past that margin; honest boundary jitter does not. Since b_p sits at its ceiling for such a probe, only C bounds it. Such probes count as violations and go to moderation.
 
    A support loss for any other cause (density floor, cluster count, bias, held-out evidence, or σ within the margin) is a **coverage change**: it is reported in the gate report and stays in the gated union. Neither kind of loss removes a probe from drift gating.
+   A partly clipped probe leaves support as a coverage change with the reason `partly_clipped`, not a σ regression.
 
    The floor keeps well-measured regions tight. The ceiling keeps the gate meaningful in uncertain, provisional regions, which is where a nudging attacker would aim.
 

@@ -1467,6 +1467,9 @@ pub fn apply_model_error(
             + probe.post_covariance[2][2])
             .max(0.0)
             .sqrt();
+        if crate::predict::partly_clipped(prediction, space, clip_k) {
+            crate::uncertainty::mark_partly_clipped(probe);
+        }
         probe.post_ucs =
             crate::predict::post_clip(look, probes_v1.probes[index].xyz, space, clip_k);
         if !probe
@@ -1580,6 +1583,7 @@ mod review_tests {
             .map(|(index, _)| ProbeEstimate {
                 uncertainty_method: Default::default(),
                 calibration_covariance: Default::default(),
+                post_covariance_state: Default::default(),
                 id_hint: index,
                 ucs: looklab_color::ucs::Ucs::new(50.0, 0.0, 0.0),
                 covariance: [[0.0; 3]; 3],
@@ -1722,6 +1726,49 @@ mod review_tests {
         let post = estimates.probes[0].post_covariance;
         assert!(post[0][0] >= 4.0 - 1e-12);
         assert!(estimates.probes[0].post_sigma_de >= 2.0 - 1e-12);
+    }
+
+    #[test]
+    fn partly_clipped_publication_withholds_post_covariance() {
+        let mut look = Look::colorimetric_spline().expect("look");
+        look.color.g.plane.fill(0.5);
+        look.color.g.volume.fill(0.5);
+        let mut field = ModelErrorField::empty();
+        let moment = [[0.04, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        field.post.fill(moment);
+        let mut estimates = probes();
+        apply_model_error(
+            &mut estimates,
+            &field,
+            &look,
+            &density(),
+            RgbSpace::Srgb,
+            &FitOptions::default(),
+            0.03,
+            None,
+        );
+        let mut partly = 0;
+        for (probe, input) in estimates
+            .probes
+            .iter()
+            .zip(looklab_model::probes::v1().probes)
+        {
+            if crate::predict::partly_clipped(look.eval(input.xyz), RgbSpace::Srgb, 0.03) {
+                partly += 1;
+                assert_eq!(
+                    probe.post_covariance_state,
+                    looklab_model::file::PostCovarianceState::PartlyClipped
+                );
+                assert_eq!(
+                    probe.post_covariance,
+                    crate::uncertainty::UNKNOWN_POST_COVARIANCE
+                );
+                assert!(!probe.supported);
+            } else {
+                assert_eq!(probe.post_covariance, moment);
+            }
+        }
+        assert!(partly > 0);
     }
 
     #[test]

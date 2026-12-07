@@ -39,6 +39,7 @@ fn probe(id: usize, jab: [f64; 3], sigma: f64) -> ProbeEstimate {
     ProbeEstimate {
         uncertainty_method: Default::default(),
         calibration_covariance: Default::default(),
+        post_covariance_state: Default::default(),
         id: ProbeId::new(format!("p{id}")),
         pre_clip: jab,
         sigma_pre_clip: sigma,
@@ -163,6 +164,81 @@ fn different_methods_skip_sigma_bounds_but_not_the_ceiling() {
     ));
     let input = with_shift(input, &[50], 2.5);
     assert!(!gate_release(&gate_params(), &input).passed);
+}
+
+#[test]
+fn partly_clipped_probe_uses_the_available_sigma_and_retains_the_ceiling() {
+    use looklab_model::file::{
+        CalibrationCovarianceState, PostCovarianceState, ProbeUncertaintyMethod,
+    };
+    use looklab_trust::gates::{SigmaBoundSkip, SingleVersionSigmaBound, SingleVersionSigmaSource};
+
+    let mut input = with_shift(baseline(), &[50], 1.2);
+    let id = ProbeId::new("p50");
+    input.candidate.probes[50].post_covariance_state = PostCovarianceState::PartlyClipped;
+    input.candidate.probes[50].sigma_post_clip = 1e15;
+    input.candidate.probes[50].support.sigma = false;
+    let report = gate_release(&gate_params(), &input);
+    assert!(report.drift_previous.sigma_bound_skips.contains(
+        &SigmaBoundSkip::LegacySingleVersionSigma {
+            probe: id.clone(),
+            method: ProbeUncertaintyMethod::ConditionalRidge,
+        }
+    ));
+    for version in [&mut input.candidate, &mut input.previous, &mut input.anchor] {
+        version.probes[50].uncertainty_method = ProbeUncertaintyMethod::Joint;
+    }
+    assert!(!input.candidate.probes[50].supported());
+    input.gated_since_anchor = GatedUnion::at_anchor(&input.anchor);
+    let report = gate_release(&gate_params(), &input);
+    assert_eq!(report.drift_previous.over_bound[0].probe, id);
+    assert!(report.supported_regressions.is_empty());
+    assert!(report.partly_clipped_coverage_changes.contains(&id));
+    assert!(
+        report
+            .drift_previous
+            .single_version_sigma_bounds
+            .contains(&SingleVersionSigmaBound {
+                probe: id.clone(),
+                source: SingleVersionSigmaSource::Reference,
+            })
+    );
+
+    input.previous.probes[50].post_covariance_state = PostCovarianceState::PartlyClipped;
+    input.previous.probes[50].sigma_post_clip = 1e15;
+    let report = gate_release(&gate_params(), &input);
+    assert!(report.drift_previous.over_bound.is_empty());
+    assert!(
+        report
+            .drift_previous
+            .sigma_bound_skips
+            .contains(&SigmaBoundSkip::PartlyClipped {
+                probe: id.clone(),
+                candidate: PostCovarianceState::PartlyClipped,
+                reference: PostCovarianceState::PartlyClipped,
+            })
+    );
+    let report = gate_release(&gate_params(), &with_shift(input.clone(), &[50], 2.5));
+    assert!(!report.drift_previous.over_ceiling.is_empty());
+
+    input.candidate.probes[50].post_covariance_state = PostCovarianceState::Estimated;
+    input.candidate.probes[50].sigma_post_clip = 0.2;
+    input.candidate.probes[50].support.sigma = true;
+    let report = gate_release(&gate_params(), &input);
+    assert!(
+        report
+            .drift_previous
+            .single_version_sigma_bounds
+            .contains(&SingleVersionSigmaBound {
+                probe: id.clone(),
+                source: SingleVersionSigmaSource::Candidate,
+            })
+    );
+    assert_eq!(report.drift_previous.over_bound[0].probe, id);
+    input.previous.probes[50].calibration_covariance = CalibrationCovarianceState::PartialDelta;
+    let report = gate_release(&gate_params(), &input);
+    assert!(report.drift_previous.single_version_sigma_bounds.is_empty());
+    assert!(report.drift_previous.over_bound.is_empty());
 }
 
 #[test]

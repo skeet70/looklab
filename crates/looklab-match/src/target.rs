@@ -156,7 +156,12 @@ fn select_probes(
                 let values = look.layer_values(&input);
                 check_published_paths(&look.chroma_paths(&input, &values)).is_ok()
             });
+        let partly_clipped = spec
+            .uncertainty
+            .and_then(|data| data.post_covariance_states.get(index))
+            .is_some_and(|state| *state == looklab_model::file::PostCovarianceState::PartlyClipped);
         let accepted = render_feasible
+            && !partly_clipped
             && mask.map_or_else(
                 || sigma <= spec.support_sigma && dense >= density_floor,
                 |values| values[index] > 0.5,

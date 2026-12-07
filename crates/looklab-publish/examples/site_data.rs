@@ -1061,6 +1061,12 @@ fn uncertainty(result: &looklab_fit::FitResult) -> Result<UncertaintyData, Box<d
     Ok(UncertaintyData {
         probe_cov: Some(ProbeCovariance::new(probes, covariance)?),
         probe_cov_post: Some(ProbeCovariance::new(probes, covariance_post)?),
+        post_covariance_states: result
+            .probes
+            .probes
+            .iter()
+            .map(|probe| probe.post_covariance_state)
+            .collect(),
         probe_bias: Some(ProbeScalars::new(bias)?),
         probe_sigma: Some(ProbeScalars::new(sigma)?),
         probe_sigma_post: Some(ProbeScalars::new(sigma_post)?),

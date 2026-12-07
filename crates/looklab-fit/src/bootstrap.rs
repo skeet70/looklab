@@ -249,6 +249,7 @@ pub fn published_uncertainty(
                 .probes
                 .get(index)
                 .map_or_else(Default::default, |probe| probe.calibration_covariance),
+            post_covariance_state: Default::default(),
             ucs: prediction,
             covariance,
             prior_covariance: sandwich

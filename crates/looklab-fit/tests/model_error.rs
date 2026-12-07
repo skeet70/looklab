@@ -124,6 +124,7 @@ fn neutral_probes() -> ProbeUncertainty {
         .map(|(index, _)| ProbeEstimate {
             uncertainty_method: Default::default(),
             calibration_covariance: Default::default(),
+            post_covariance_state: Default::default(),
             id_hint: index,
             ucs: Ucs::new(50.0, 0.0, 0.0),
             covariance: [[0.0; 3]; 3],
