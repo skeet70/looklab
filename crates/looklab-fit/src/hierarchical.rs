@@ -32,7 +32,7 @@ use crate::types::{
     StageLambdas, StationarityBounds, StationarityCertificate, StationarityReport, WarmStartBlock,
 };
 
-mod component;
+pub(crate) mod component;
 mod concurrency;
 #[cfg(all(test, feature = "synth"))]
 mod control_response_tests;
@@ -349,8 +349,8 @@ fn resolved_firmware_references(
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Interior-neutral lightness walls.
-    pub const CURRENT: Self = Self(11);
+    /// Shared capture nuisance constraints.
+    pub const CURRENT: Self = Self(12);
     /// Whether a fit can resume from a state of this generation.
     pub fn resumable(self) -> bool {
         self == Self::CURRENT
@@ -5402,7 +5402,7 @@ impl<'a> FamilyStage<'a> {
         let layout = problem.layout.clone();
         drop(problem);
         let mut deferred = None;
-        let result = fit::run_look_only_rows(
+        let result = fit::run_look_only_rows_with_capture_coordinates(
             &pool.images,
             &self.options.fit,
             initial,
@@ -5414,6 +5414,10 @@ impl<'a> FamilyStage<'a> {
             lambdas,
             radius,
             theta.is_none(),
+            Some(fit::CaptureCoordinates {
+                exposure_offsets: pool.origins.iter().map(|origin| origin.2).collect(),
+                pins: self.options.pinned_captures.clone(),
+            }),
             &scales,
             remaining,
             fit::ProbeRequest::Defer(&mut deferred),
@@ -6715,16 +6719,16 @@ fn resume_states(
             }
         }
     }
-    // Legacy certification endpoints use pre-bounded Look coordinates and trust metrics.
-    let legacy = state.generation != HierStateGeneration::CURRENT;
+    // Generation 7 introduced bounded Look coordinates.
+    let upgrade_look = state.generation.0 < 7;
     for resume in &state.families {
         let mut theta = resume.theta.clone();
-        if legacy {
+        if upgrade_look {
             Layout::upgrade_legacy_look(&mut theta);
         }
         family_theta.insert(resume.target.family.clone(), theta);
         family_lambdas.insert(resume.target.family.clone(), resume.lambdas);
-        if !legacy && let Some(final_state) = resume.final_state {
+        if state.generation.resumable() && let Some(final_state) = resume.final_state {
             family_final_state.insert(resume.target.family.clone(), final_state);
         }
     }
@@ -7394,6 +7398,9 @@ fn fit_native(
                 &scales,
             )?;
             let look = params.look();
+            if mode.fixed() {
+                problem.report_lightness(&params, &look)?;
+            }
             let clip = endpoint
                 .family_clips
                 .iter()
@@ -9784,6 +9791,10 @@ mod review_tests {
         assert_eq!(theta[layout.tone_beta.start + 1], 0.0);
         assert!(!final_state);
 
+        let (theta, final_state) = restore(HierStateGeneration(11));
+        assert_eq!(theta, saved);
+        assert!(!final_state);
+
         let (theta, final_state) = restore(HierStateGeneration::CURRENT);
         assert_eq!(theta, saved);
         assert!(final_state);
@@ -10067,6 +10078,137 @@ mod feasibility_trial_tests {
             sigma: &fixture.sigma,
             stage: FitStage::Native,
             options,
+        }
+    }
+
+    #[test]
+    fn pinned_family_capture_coordinates_survive_the_body_handoff() {
+        let (mut input, shifted) = fixture(0, 0);
+        let pin = crate::CaptureNuisance {
+            id: crate::CaptureId::Image([1; 16]),
+            exposure: 0.07,
+            wb_log_r: 0.02,
+            wb_log_b: -0.01,
+            covariance: [[0.0; 3]; 3],
+        };
+        let images = &mut input.bodies[0].realizations[0].images;
+        let mut unpinned = images[1].clone();
+        unpinned.image.capture_id = Some(crate::CaptureId::Image([2; 16]));
+        images.push(unpinned);
+        images[0].image.capture_id = Some(pin.id);
+        images[1].image.capture_id = Some(pin.id);
+        images[1].image.exposure_mode = ExposureModeId(1);
+        let mut fixture = fixture_parts_from(input, shifted);
+        fixture.body_states[0].xi = vec![(ExposureModeId(0), 0.08), (ExposureModeId(1), -0.06)];
+        fixture.body_states[0].omega = vec![(WbModeClass(0), [0.01, -0.02])];
+        for nuisance in &mut fixture.realization_states[0].nuisances[..2] {
+            *nuisance = [pin.exposure, pin.wb_log_r, pin.wb_log_b];
+        }
+        let mut options = options();
+        options.fit.max_sweeps = 1;
+        options.pinned_captures = vec![pin];
+        options.body_pin = BodyPin::Native(vec![BodyResume {
+            id: fixture.input.bodies[0].id.clone(),
+            state: fixture.body_states[0].to_warm(),
+        }]);
+        let stage = FamilyStage {
+            input: &fixture.input,
+            state_indices: &fixture.state_indices,
+            groups: &fixture.groups,
+            gauges: &fixture.gauges,
+            body_states: &fixture.body_states,
+            realization_states: &fixture.realization_states,
+            firmware: &fixture.firmware,
+            contributors: &fixture.contributors,
+            sigma: &fixture.sigma,
+            options: &options,
+        };
+        let family = &fixture.input.families[0];
+        let mut remaining = options.fit.sweep_budget;
+        let solve = stage
+            .solve_look(family, None, None, None, None, &mut remaining)
+            .expect("family Look solve")
+            .expect("native sample pool");
+        let FamilySolve {
+            result,
+            layout,
+            origins,
+            deferred,
+        } = solve;
+        drop(deferred);
+        apply_family_theta(
+            &result.theta,
+            &layout,
+            &origins,
+            &mut fixture.realization_states,
+        );
+        for (index, offset) in [0.08, -0.06].into_iter().enumerate() {
+            let range = layout.image(index);
+            let expected = [pin.exposure + offset, pin.wb_log_r, pin.wb_log_b];
+            for (actual, expected) in result.theta[range].iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-12);
+            }
+        }
+        let predictions = |fixture: &Fixture| {
+            let pool = family_pool_of(fixture, false);
+            let problem = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit).unwrap();
+            let params = fit::seed_look_only_params(
+                &problem,
+                &options.fit,
+                Some(&result.look),
+                CLIP_K,
+                &pool.rows,
+                Some(&result.theta),
+                Some(&pool_nuisances(&pool, &fixture.realization_states)),
+                &sigma_pairs(&fixture.contributors, &fixture.sigma),
+            )
+            .unwrap();
+            problem
+                .samples
+                .iter()
+                .map(|sample| {
+                    let context = problem.image_ctx(&params, sample.image as usize);
+                    let (prediction, _, _) = crate::predict::predict_only(
+                        &result.look,
+                        &context,
+                        sample.rgb,
+                        CLIP_K,
+                        &sample.target,
+                    )
+                    .expect("feasible handoff");
+                    [prediction.j, prediction.a, prediction.b]
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = predictions(&fixture);
+        let looks = look_map(&fixture, result.look.clone());
+        let outcome = fit_body(
+            &fixture.input.bodies[0],
+            &fixture.state_indices[0],
+            &mut fixture.realization_states,
+            &mut fixture.body_states[0],
+            &looks,
+            &fixture.firmware,
+            &fixture.gauges[0],
+            true,
+            false,
+            &fixture.sigma,
+            &fixture.contributors,
+            &options,
+            false,
+            &mut 0.0,
+            None,
+            &BTreeMap::new(),
+        )
+        .expect("body handoff");
+        assert_eq!(outcome.status, BodyStatus::WorkLimit);
+        let after = predictions(&fixture);
+        assert!(!before.is_empty());
+        assert_eq!(before.len(), after.len());
+        for (before, after) in before.iter().zip(after) {
+            for (before, after) in before.iter().zip(after) {
+                assert!((before - after).abs() < 1e-10, "{before} vs {after}");
+            }
         }
     }
 

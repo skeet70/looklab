@@ -1072,6 +1072,43 @@ pub(crate) fn run_look_only_rows(
     remaining: &mut f64,
     probes: ProbeRequest<'_>,
 ) -> Result<LookOnlyResult> {
+    run_look_only_rows_with_capture_coordinates(
+        images,
+        options,
+        initial,
+        clip_k,
+        rows,
+        previous,
+        initial_theta,
+        initial_nuisances,
+        initial_lambdas,
+        initial_final_state,
+        free_nuisances,
+        None,
+        sigma,
+        remaining,
+        probes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_look_only_rows_with_capture_coordinates(
+    images: &[FitImage],
+    options: &FitOptions,
+    initial: Option<&looklab_model::Look>,
+    clip_k: f64,
+    rows: &[RowModel<'_>],
+    previous: Option<&PreviousSupport>,
+    initial_theta: Option<&[f64]>,
+    initial_nuisances: Option<&[[f64; 3]]>,
+    initial_lambdas: Option<StageLambdas>,
+    initial_final_state: Option<FinalStageState>,
+    free_nuisances: bool,
+    capture_coordinates: Option<CaptureCoordinates>,
+    sigma: &[(ContributorId, f64)],
+    remaining: &mut f64,
+    probes: ProbeRequest<'_>,
+) -> Result<LookOnlyResult> {
     let owner = endpoint::open_from_env()?;
     let result = run_look_only_rows_impl(
         images,
@@ -1085,6 +1122,7 @@ pub(crate) fn run_look_only_rows(
         initial_lambdas,
         initial_final_state,
         free_nuisances,
+        capture_coordinates,
         sigma,
         remaining,
         probes,
@@ -1114,11 +1152,16 @@ fn run_look_only_rows_impl(
     initial_lambdas: Option<StageLambdas>,
     initial_final_state: Option<FinalStageState>,
     free_nuisances: bool,
+    capture_coordinates: Option<CaptureCoordinates>,
     sigma: &[(ContributorId, f64)],
     remaining: &mut f64,
     probes: ProbeRequest<'_>,
 ) -> Result<LookOnlyResult> {
     let problem = Problem::new_with_rows(images, rows, options)?;
+    let problem = match capture_coordinates {
+        Some(coordinates) => problem.with_capture_coordinates(coordinates),
+        None => problem,
+    };
     let layout = problem.layout.clone();
     let mut params = seed_look_only_params(
         &problem,
@@ -1494,6 +1537,9 @@ fn run_look_only_rows_impl(
         );
     }
     let look = params.look();
+    if problem.capture_coordinates.is_some() {
+        problem.report_lightness(&params, &look)?;
+    }
     let theta = params.theta.clone();
     let (probes, density) = match probes {
         ProbeRequest::Compute => {
@@ -3201,6 +3247,7 @@ fn run_inner_impl(
             .with_cache_budget_of(&problem);
         let mut all_params =
             carry_params(&problem, &params, &all_problem, &native_positions, images);
+        seed_exposure_gauge(&all_problem, &mut all_params, false, false)?;
         let report =
             if certificate.is_some_and(|report| report.certificate.is_certified_stationary()) {
                 let excluded = all_problem.screen_pinned_look(&all_params, options)?;
@@ -6099,9 +6146,19 @@ fn carry_params(
                 native_params.theta[native.layout.mode_of(position)];
         }
     }
+    let native_by_capture: std::collections::BTreeMap<_, _> = native
+        .images
+        .iter()
+        .enumerate()
+        .filter(|(_, image)| image.has_likelihood_mass())
+        .filter_map(|(index, image)| image.capture_key.map(|key| (key, index)))
+        .collect();
     for (index, image) in images.iter().enumerate() {
         let target = all.layout.image(index);
-        match positions[index] {
+        let source_position = positions[index].or_else(|| {
+            image.capture_key().and_then(|key| native_by_capture.get(&key).copied())
+        });
+        match source_position {
             Some(position) => {
                 let source = native.layout.image(position);
                 params.theta[target.start..target.end]
@@ -6203,15 +6260,14 @@ pub(crate) fn run_responses(
             .all(|image| image.intent == ImageIntent::Native),
         ..ActiveColumns::ALL
     };
-    if active.mode {
-        seed_exposure_gauge(&problem, &mut params, false, true)?;
-    } else {
+    if !active.mode {
         for (index, mode) in problem.modes.iter().enumerate() {
             if let Some(pinned) = model.exposure.modes.get(mode.0 as usize) {
                 params.theta[layout.mode_of(index)] = pinned.ev;
             }
         }
     }
+    seed_exposure_gauge(&problem, &mut params, false, active.mode)?;
     let excluded = problem.screen_pinned_look(&params, options)?;
     let kinds = [
         BlockKind::Nuisance,
@@ -9030,64 +9086,104 @@ impl ExposureGauge {
     }
 }
 
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct CaptureCoordinates {
+    pub(crate) exposure_offsets: Vec<f64>,
+    pub(crate) pins: Vec<crate::CaptureNuisance>,
+}
+
+fn capture_rows(
+    problem: &Problem,
+    free_look: bool,
+    free_mode: impl Fn(usize) -> bool,
+) -> Vec<crate::hierarchical::component::ExposureConstraint> {
+    use crate::hierarchical::component::{
+        CaptureAlias, CaptureBlock, CaptureObservation, capture_constraints,
+    };
+    let coordinates = problem.capture_coordinates.as_ref();
+    let offset = |index: usize| coordinates.map_or(0.0, |c| c.exposure_offsets[index]);
+    let mut captures = Vec::<CaptureBlock>::new();
+    let mut observations = Vec::new();
+    let mut by_key = std::collections::BTreeMap::new();
+    let images = problem.images.iter().enumerate();
+    for (index, image) in images
+        .clone()
+        .filter(|(_, image)| image.intent == ImageIntent::Native)
+        .chain(images.filter(|(_, image)| image.intent != ImageIntent::Native))
+    {
+        if !image.has_capture_mass() {
+            continue;
+        }
+        let slots = std::array::from_fn(|channel| problem.layout.image(index).start + channel);
+        let key = image.capture_key;
+        let capture = if let Some(capture) = key.and_then(|key| by_key.get(&key).copied()) {
+            let first: &mut CaptureBlock = &mut captures[capture];
+            first.aliases.push(CaptureAlias {
+                slots,
+                exposure_offset: offset(index),
+            });
+            capture
+        } else {
+            let capture = captures.len();
+            let pin = coordinates.and_then(|c| {
+                c.pins
+                    .iter()
+                    .find(|pin| key == Some(crate::types::CaptureKey::Stored(pin.id)))
+                    .copied()
+            });
+            captures.push(CaptureBlock {
+                id: pin.map(|pin| pin.id),
+                slots,
+                hint: image.exposure_hint - offset(index),
+                pin,
+                exposure_offset: offset(index),
+                aliases: Vec::new(),
+            });
+            if let Some(key) = key {
+                by_key.insert(key, capture);
+            }
+            capture
+        };
+        if image.intent == ImageIntent::Native {
+            observations.push(CaptureObservation {
+                capture,
+                family: 0,
+                body: [
+                    image.mode
+                        .filter(|&mode| free_mode(mode))
+                        .map(|mode| (0, mode as u32)),
+                    None,
+                    None,
+                ],
+            });
+        }
+    }
+    capture_constraints(
+        &observations,
+        1,
+        &captures,
+        coordinates.is_some() || free_look || problem.family_exposure_pinned,
+    )
+}
+
 pub(crate) fn exposure_rows(
     problem: &Problem,
     free_look: bool,
     free_mode: impl Fn(usize) -> bool,
 ) -> Vec<Vec<(usize, f64)>> {
-    let mut rows = Vec::new();
-    let mut add = |mut indices: Vec<usize>| {
-        indices.retain(|&index| problem.images[index].has_likelihood_mass());
-        if !indices.is_empty() {
-            let weights = capture_weights(
-                indices
-                    .iter()
-                    .map(|&index| problem.images[index].capture_key),
-            );
-            rows.push(
-                indices
-                    .into_iter()
-                    .zip(weights)
-                    .map(|(index, weight)| (problem.layout.image(index).start, weight))
-                    .collect(),
-            );
-        }
-    };
-    if free_look || problem.family_exposure_pinned {
-        add(problem
-            .images
-            .iter()
-            .enumerate()
-            .filter(|(_, image)| image.intent == ImageIntent::Native)
-            .map(|(index, _)| index)
-            .collect());
-    }
-    for mode in 0..problem.modes.len() {
-        if free_mode(mode) {
-            add(problem
-                .images
-                .iter()
-                .enumerate()
-                .filter(|(_, image)| {
-                    image.intent == ImageIntent::Native && image.mode == Some(mode)
-                })
-                .map(|(index, _)| index)
-                .collect());
-        }
-    }
-    rows
+    capture_rows(problem, free_look, free_mode)
+        .into_iter()
+        .map(|constraint| constraint.row)
+        .collect()
 }
 
-fn exposure_feasible(problem: &Problem, params: &Params, rows: &[Vec<(usize, f64)>]) -> bool {
+fn exposure_feasible(
+    params: &Params,
+    rows: &[crate::hierarchical::component::ExposureConstraint],
+) -> bool {
     rows.iter().all(|row| {
-        let mut sum = 0.0;
-        let mut weight = 0.0;
-        for &(global, w) in row {
-            let image = (global - problem.layout.images.start) / NUISANCE_PER_IMAGE;
-            sum += w * (params.theta[global] - problem.images[image].exposure_hint);
-            weight += w;
-        }
-        sum.abs() <= 1e-10 * weight
+        (ExposureGauge::dot(&row.row, &params.theta) - row.target).abs()
+            <= 1e-10 * row.total_weight
     })
 }
 
@@ -9097,18 +9193,45 @@ fn seed_exposure_gauge(
     free_look: bool,
     free_modes: bool,
 ) -> Result<()> {
-    let rows = exposure_rows(problem, free_look, |_| free_modes);
-    if exposure_feasible(problem, params, &rows) {
+    let rows = capture_rows(problem, free_look, |_| free_modes);
+    if rows
+        .iter()
+        .all(|row| ExposureGauge::dot(&row.row, &params.theta) == row.target)
+    {
         return Ok(());
     }
-    let gauge = ExposureGauge::new(rows, problem.layout.total)
-        .map_err(|error| FitError::RowContext(error.label().to_string()))?;
-    for (index, image) in problem.images.iter().enumerate() {
-        params.theta[problem.layout.image(index).start] -= image.exposure_hint;
+    let mut gauge = ExposureGauge::default();
+    let mut direction = vec![0.0; problem.layout.total];
+    for row in &rows {
+        direction.fill(0.0);
+        for &(global, weight) in &row.row {
+            direction[global] += weight;
+        }
+        let norm = crate::solve::dot(&direction, &direction);
+        gauge.project(&mut direction);
+        gauge.project(&mut direction);
+        let length = libm::sqrt(crate::solve::dot(&direction, &direction));
+        if length <= 1e-12 * libm::sqrt(norm) {
+            continue;
+        }
+        let correction = (row.target - ExposureGauge::dot(&row.row, &params.theta))
+            / (length * length);
+        for (value, &delta) in params.theta.iter_mut().zip(&direction) {
+            *value += correction * delta;
+        }
+        gauge.rows.push(
+            direction
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| **value != 0.0)
+                .map(|(index, value)| (index, value / length))
+                .collect(),
+        );
     }
-    gauge.project(&mut params.theta);
-    for (index, image) in problem.images.iter().enumerate() {
-        params.theta[problem.layout.image(index).start] += image.exposure_hint;
+    if !exposure_feasible(params, &rows) {
+        return Err(FitError::RowContext(
+            "capture constraints are infeasible at initialization".into(),
+        ));
     }
     Ok(())
 }
@@ -9514,17 +9637,17 @@ impl<'a> JointModel<'a> {
 
         let mut exposure_feasible = true;
         let gauge_rows = if matches!(tone_basis, ToneBasis::Realized) {
-            let rows = exposure_rows(
+            let rows = capture_rows(
                 problem,
                 blocks.iter().any(|block| block.kind == BlockKind::Tone),
                 |mode| seen[layout.mode_of(mode)],
             );
-            if rows.iter().flatten().any(|(global, _)| seen[*global]) {
-                exposure_feasible = self::exposure_feasible(problem, params, &rows);
+            if rows.iter().flat_map(|row| &row.row).any(|(global, _)| seen[*global]) {
+                exposure_feasible = self::exposure_feasible(params, &rows);
             }
             rows.into_iter()
                 .map(|row| {
-                    row.into_iter()
+                    row.row.into_iter()
                         .filter_map(|(index, weight)| {
                             let joint = joint_of[index];
                             (joint != u32::MAX).then_some((joint as usize, weight))

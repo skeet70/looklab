@@ -694,8 +694,8 @@ impl PlateauHistory {
 pub struct FitStateGeneration(pub u32);
 
 impl FitStateGeneration {
-    /// Interior-neutral lightness walls.
-    pub const CURRENT: Self = Self(13);
+    /// Shared capture nuisance constraints.
+    pub const CURRENT: Self = Self(14);
 }
 
 /// Everything needed to continue a fit that exhausted its budget.

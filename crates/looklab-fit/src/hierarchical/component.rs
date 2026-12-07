@@ -177,17 +177,25 @@ pub(super) struct ComponentDefinition {
     captures: Vec<CaptureBlock>,
 }
 
-struct ExposureConstraint {
-    row: Vec<(usize, f64)>,
-    target: f64,
-    total_weight: f64,
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct ExposureConstraint {
+    pub(crate) row: Vec<(usize, f64)>,
+    pub(crate) target: f64,
+    pub(crate) total_weight: f64,
 }
 
-struct CaptureBlock {
-    id: Option<crate::CaptureId>,
-    slots: [usize; 3],
-    hint: f64,
-    pin: Option<crate::CaptureNuisance>,
+pub(crate) struct CaptureBlock {
+    pub(crate) id: Option<crate::CaptureId>,
+    pub(crate) slots: [usize; 3],
+    pub(crate) hint: f64,
+    pub(crate) pin: Option<crate::CaptureNuisance>,
+    pub(crate) exposure_offset: f64,
+    pub(crate) aliases: Vec<CaptureAlias>,
+}
+
+pub(crate) struct CaptureAlias {
+    pub(crate) slots: [usize; 3],
+    pub(crate) exposure_offset: f64,
 }
 
 pub(super) struct ComponentProblem {
@@ -1355,6 +1363,8 @@ impl ComponentProblem {
                             slots,
                             hint: tag.image.exposure_hint.clamp(-8.0, 8.0),
                             pin,
+                            exposure_offset: 0.0,
+                            aliases: Vec::new(),
                         });
                         if let Some(key) = key {
                             by_id.insert(key, slot);
@@ -3271,10 +3281,10 @@ impl ComponentProblem {
 }
 
 #[derive(Clone, Copy)]
-struct CaptureObservation {
-    capture: usize,
-    family: usize,
-    body: Option<[(usize, u32); 3]>,
+pub(crate) struct CaptureObservation {
+    pub(crate) capture: usize,
+    pub(crate) family: usize,
+    pub(crate) body: [Option<(usize, u32)>; 3],
 }
 
 fn exposure_constraints(
@@ -3292,12 +3302,12 @@ fn exposure_constraints(
                 .zip(&block.tags)
                 .map(move |(&capture, tag)| {
                     let body = match &bodies[block.body] {
-                        BodyBlock::Fixed(_) => None,
-                        BodyBlock::Free(_) => Some([
-                            (block.body, tag.image.exposure_mode.0),
-                            (block.body, tag.wb_mode.0),
-                            (block.body, tag.wb_mode.0),
-                        ]),
+                        BodyBlock::Fixed(_) => [None; 3],
+                        BodyBlock::Free(_) => [
+                            Some((block.body, tag.image.exposure_mode.0)),
+                            Some((block.body, tag.wb_mode.0)),
+                            Some((block.body, tag.wb_mode.0)),
+                        ],
                     };
                     CaptureObservation {
                         capture,
@@ -3307,13 +3317,14 @@ fn exposure_constraints(
                 })
         })
         .collect();
-    capture_constraints(&observations, family_count, captures)
+    capture_constraints(&observations, family_count, captures, true)
 }
 
-fn capture_constraints(
+pub(crate) fn capture_constraints(
     observations: &[CaptureObservation],
     family_count: usize,
     captures: &[CaptureBlock],
+    free_origin: bool,
 ) -> Vec<ExposureConstraint> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut parents: Vec<usize> = (0..family_count).collect();
@@ -3344,8 +3355,8 @@ fn capture_constraints(
                 continue;
             }
             sets[set].insert(slot);
-            if let Some(body) = observation.body {
-                modes.entry(body[channel]).or_default().insert(slot);
+            if let Some(mode) = observation.body[channel] {
+                modes.entry(mode).or_default().insert(slot);
             }
         }
         let mut incidence = vec![0usize; captures.len()];
@@ -3361,7 +3372,7 @@ fn capture_constraints(
                 .collect::<Vec<_>>()
         });
         let origins = sets.into_iter().zip(pinned).filter_map(|(set, pinned)| {
-            (!pinned).then(|| set.into_iter().map(|i| (i, 1.0)).collect::<Vec<_>>())
+            (free_origin && !pinned).then(|| set.into_iter().map(|i| (i, 1.0)).collect::<Vec<_>>())
         });
         let mut basis = Vec::<Vec<f64>>::new();
         for group in mode_rows.chain(origins) {
@@ -3392,7 +3403,7 @@ fn capture_constraints(
             let target = if channel == 0 {
                 group
                     .iter()
-                    .map(|&(i, weight)| weight * captures[i].hint)
+                    .map(|&(i, weight)| weight * (captures[i].hint + captures[i].exposure_offset))
                     .sum()
             } else {
                 0.0
@@ -3411,8 +3422,23 @@ fn capture_constraints(
             if let Some(pin) = capture.pin {
                 constraints.push(ExposureConstraint {
                     row: vec![(capture.slots[channel], 1.0)],
-                    target: [pin.exposure, pin.wb_log_r, pin.wb_log_b][channel],
+                    target: [
+                        pin.exposure + capture.exposure_offset,
+                        pin.wb_log_r,
+                        pin.wb_log_b,
+                    ][channel],
                     total_weight: 1.0,
+                });
+            }
+            for alias in &capture.aliases {
+                constraints.push(ExposureConstraint {
+                    row: vec![(alias.slots[channel], 1.0), (capture.slots[channel], -1.0)],
+                    target: if channel == 0 {
+                        alias.exposure_offset - capture.exposure_offset
+                    } else {
+                        0.0
+                    },
+                    total_weight: 2.0,
                 });
             }
         }
@@ -3811,11 +3837,13 @@ mod tests {
                 slots: [3 + 3 * i, 4 + 3 * i, 5 + 3 * i],
                 hint: 0.0,
                 pin: None,
+                exposure_offset: 0.0,
+                aliases: Vec::new(),
             })
             .collect();
-        let reference = Some([(0, 0); 3]);
-        let free = Some([(1, 0); 3]);
-        let split_reference = Some([(2, 0); 3]);
+        let reference = [Some((0, 0)); 3];
+        let free = [Some((1, 0)); 3];
+        let split_reference = [Some((2, 0)); 3];
         let base = [
             CaptureObservation {
                 capture: 0,
@@ -3860,7 +3888,7 @@ mod tests {
             body: free,
         });
         for observations in [base.to_vec(), two_sets_share_reference, split, overlapping] {
-            let constraints = capture_constraints(&observations, 3, &captures);
+            let constraints = capture_constraints(&observations, 3, &captures, true);
             for channel in 0..3 {
                 let rows: Vec<Vec<f64>> = constraints
                     .iter()
@@ -3927,41 +3955,59 @@ mod tests {
                 slots: [0, 1, 2],
                 hint: 0.0,
                 pin: Some(pin),
+                exposure_offset: 0.3,
+                aliases: vec![CaptureAlias {
+                    slots: [6, 7, 8],
+                    exposure_offset: -0.2,
+                }],
             },
             CaptureBlock {
                 id: None,
                 slots: [3, 4, 5],
                 hint: 0.0,
                 pin: None,
+                exposure_offset: 0.0,
+                aliases: Vec::new(),
             },
         ];
         let observations = [
             CaptureObservation {
                 capture: 0,
                 family: 0,
-                body: None,
+                body: [None; 3],
             },
             CaptureObservation {
                 capture: 0,
                 family: 0,
-                body: None,
+                body: [None; 3],
             },
             CaptureObservation {
                 capture: 1,
                 family: 0,
-                body: None,
+                body: [None; 3],
             },
         ];
-        let constraints = capture_constraints(&observations, 1, &captures);
+        let constraints = capture_constraints(&observations, 1, &captures, true);
         let projector =
-            fit::ExposureGauge::new(constraints.iter().map(|c| c.row.clone()).collect(), 6)
+            fit::ExposureGauge::new(constraints.iter().map(|c| c.row.clone()).collect(), 9)
                 .unwrap();
-        let mut direction = [1.0; 6];
+        let mut direction = [1.0; 9];
         projector.project(&mut direction);
-        assert_eq!(direction, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
-        let pin_values = [pin.exposure, pin.wb_log_r, pin.wb_log_b];
+        for &value in &direction[..3] {
+            assert!(value.abs() < 1e-14);
+        }
+        assert_eq!(&direction[3..6], &[1.0; 3]);
+        for &value in &direction[6..] {
+            assert!(value.abs() < 1e-14);
+        }
+        let state = [
+            pin.exposure + 0.3, pin.wb_log_r, pin.wb_log_b,
+            1.2, -0.1, 0.05,
+            pin.exposure - 0.2, pin.wb_log_r, pin.wb_log_b,
+        ];
         for constraint in constraints {
-            assert_eq!(constraint.target, pin_values[constraint.row[0].0]);
+            let value: f64 = constraint.row.iter().map(|&(i, w)| w * state[i]).sum();
+            assert!((value - constraint.target).abs() < 1e-14);
         }
     }
 

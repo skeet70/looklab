@@ -136,7 +136,7 @@ static TOE_ANCHOR: LazyLock<f64> = LazyLock::new(|| {
         .0
 });
 
-fn toe_anchor() -> f64 {
+pub fn toe_anchor() -> f64 {
     *TOE_ANCHOR
 }
 

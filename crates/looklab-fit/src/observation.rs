@@ -63,6 +63,14 @@ pub(crate) enum Observation {
     Slab(Box<Slab>),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ObservationKind {
+    Point,
+    Interval,
+    CensoredBlack,
+    CensoredOther,
+}
+
 impl Observation {
     /// Builds the observation of `out` (linear `space` RGB).
     /// `reference_sigma` decides when a quantization interval differs from a point.
@@ -87,6 +95,17 @@ impl Observation {
     /// At least one channel is censored at an encoding bound.
     pub(crate) fn censored(&self) -> bool {
         self.slab().is_some_and(|slab| slab.upper == f64::INFINITY)
+    }
+
+    pub(crate) fn kind(&self) -> ObservationKind {
+        match self {
+            Self::Point => ObservationKind::Point,
+            Self::Slab(slab) if slab.upper.is_finite() => ObservationKind::Interval,
+            Self::Slab(slab) if slab.observed_dims == 0 && slab.u == [-1.0, 0.0, 0.0] => {
+                ObservationKind::CensoredBlack
+            }
+            Self::Slab(_) => ObservationKind::CensoredOther,
+        }
     }
 }
 
