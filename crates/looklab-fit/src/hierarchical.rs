@@ -9282,8 +9282,7 @@ mod feasibility_trial_tests {
         let mut fixture = fixture_parts(0, 0);
         let mut options = options();
         options.fit.n_eff = 1e-9;
-        fixture.body_states[0].delta =
-            Delta6::new([0.08, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        fixture.body_states[0].delta = Delta6::new([0.08, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
         fixture.realization_states[0].clip = options.fit.clip_prior.0;
         for tag in &mut fixture.input.bodies[0].realizations[0].images {
             tag.image.exposure_hint = 0.0;
