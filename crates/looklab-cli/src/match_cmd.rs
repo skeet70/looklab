@@ -467,7 +467,9 @@ fn prepared_target<'a>(
     } else {
         PreparedTarget::new(spec)?
     };
-    Ok(target.with_declared_points(declared_points)?)
+    Ok(target
+        .with_exposure_origin_sd(document.file.uncertainty.exposure_origin_sd)
+        .with_declared_points(declared_points)?)
 }
 
 fn selection_context(
@@ -707,7 +709,8 @@ fn load_match_inputs(
                 input_transform_version,
                 realization_version,
                 output_encoding,
-            )?;
+            )?
+            .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd);
             sims.push(LoadedSim {
                 base_document,
                 model,
@@ -790,7 +793,8 @@ fn load_match_inputs(
         input_transform_version,
         realization_version,
         output_encoding,
-    )?;
+    )?
+    .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd);
     if let Some(params) = params {
         model = model.with_params(params)?;
     }
@@ -1033,6 +1037,7 @@ fn load_camera_bundle(
             entry.realization_params_version,
             output_encoding,
         )?
+        .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
         .with_params(params.clone())?
         .with_modes(wb_mode.clone(), firmware.clone());
         if let Some(realization) = realization_params {
@@ -1965,6 +1970,7 @@ fn load_bundle_context(
             permalink.realization_params_version,
             output_encoding,
         )?
+        .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
         .with_modes(
             permalink
                 .selection
@@ -2189,7 +2195,8 @@ fn load_single_context(
         permalink.input_transform_version,
         permalink.realization_params_version,
         output_encoding,
-    )?;
+    )?
+    .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd);
     if let Some(params) = params {
         model = model.with_params(params)?;
     }

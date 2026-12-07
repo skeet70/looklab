@@ -105,6 +105,17 @@ impl ProposalKind {
         }
     }
 
+    pub const fn publicly_submittable(self) -> bool {
+        matches!(
+            self,
+            Self::Body
+                | Self::SchemaChange
+                | Self::Mapping
+                | Self::InterfaceProfile
+                | Self::LutLook
+        )
+    }
+
     /// Whether an approval adds a document to the community data snapshot.
     pub const fn contributes_document(self) -> bool {
         matches!(
@@ -182,9 +193,94 @@ impl ValidatedPayload {
         }
     }
 
+    pub fn has_experimental_labels(&self) -> bool {
+        match self {
+            Self::Mapping(mapping) => {
+                experimental_label(mapping.sim_key.as_str())
+                    && experimental_label(mapping.look.as_str())
+                    && experimental_label(mapping.makernote.tag.as_str())
+                    && experimental_label(mapping.firmware_from.as_str())
+                    && mapping
+                        .firmware_to
+                        .as_ref()
+                        .is_none_or(|version| experimental_label(version.as_str()))
+            }
+            Self::SchemaChange(schema) => schema.epochs.iter().all(|epoch| {
+                experimental_label(epoch.firmware.from.as_str())
+                    && experimental_label(epoch.firmware.to.as_str())
+                    && epoch.native_sims.iter().all(|sim| {
+                        experimental_label(sim.key.as_str())
+                            && experimental_label(sim.look.as_str())
+                            && experimental_label(sim.makernote.tag.as_str())
+                    })
+                    && epoch
+                        .exposure_modes
+                        .iter()
+                        .all(|mode| experimental_label(mode.key.as_str()))
+                    && epoch
+                        .solve_plan
+                        .iter()
+                        .all(|step| experimental_label(step.stage.as_str()))
+                    && epoch.monochrome.iter().all(|mono| {
+                        mono.families
+                            .iter()
+                            .chain(&mono.filter)
+                            .chain(&mono.toning)
+                            .all(|look| experimental_label(look.as_str()))
+                    })
+                    && epoch.controls.iter().all(|control| {
+                        experimental_label(control.key.as_str())
+                            && control
+                                .values
+                                .iter()
+                                .flatten()
+                                .all(|value| experimental_label(value.as_str()))
+                            && control.constraints.iter().all(|constraints| {
+                                constraints
+                                    .min_iso
+                                    .keys()
+                                    .all(|value| experimental_label(value.as_str()))
+                            })
+                            && match &control.tolerated {
+                                Some(crate::Tolerated::Values(values)) => {
+                                    values.iter().all(|value| match value {
+                                        crate::ScalarValue::Text(label) => {
+                                            experimental_label(label)
+                                        }
+                                        crate::ScalarValue::Number(_)
+                                        | crate::ScalarValue::Bool(_) => true,
+                                    })
+                                }
+                                Some(crate::Tolerated::Any) | None => true,
+                            }
+                            && match &control.scope {
+                                crate::ControlScope::All => true,
+                                crate::ControlScope::Families(looks) => {
+                                    looks.iter().all(|look| experimental_label(look.as_str()))
+                                }
+                            }
+                    })
+            }),
+            _ => false,
+        }
+    }
+
     pub fn summary(&self) -> ProposalSummary {
         summarize(self)
     }
+}
+
+fn experimental_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 40
+        && !value.contains("://")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" ._+-/".contains(&byte))
+        && !value
+            .as_bytes()
+            .windows(4)
+            .any(|bytes| bytes.eq_ignore_ascii_case(b"www."))
 }
 
 /// Validates a payload; the browser form and CI both call this.
@@ -269,6 +365,12 @@ impl MappingProposal {
         let mut errors = Vec::new();
         if self.epoch == 0 {
             errors.extend(invalid("epoch", "an epoch ordinal of at least 1"));
+        }
+        if self.sim_key.as_str() == crate::UNRESOLVED_SIM_WIRE {
+            errors.extend(invalid(
+                "sim_key",
+                "a simulation key other than the reserved unresolved upload value",
+            ));
         }
         if let Some(to) = &self.firmware_to
             && *to < self.firmware_from
@@ -1482,6 +1584,8 @@ pub struct ProposalView {
     pub kind: ProposalKind,
     pub summary: ProposalSummary,
     pub status: ProposalStatus,
+    #[serde(default)]
+    pub experimental: bool,
     #[serde(default)]
     pub evidence: Vec<Evidence>,
     pub created_at: i64,

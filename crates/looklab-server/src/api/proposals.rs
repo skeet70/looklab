@@ -92,6 +92,12 @@ pub async fn submit(
         &digest,
     )
     .await?;
+    if !kind.publicly_submittable() {
+        if kind != ProposalKind::GateOverride {
+            return Err(ApiError::new(ErrorCode::Forbidden));
+        }
+        auth::require_moderator(&state, &actor).await?;
+    }
     let credential = actor.credential().clone();
     let challenge = Challenge::new(&decode_nonce(&payload.nonce)?, &digest);
     verify_pow(&state, &credential, challenge, &payload.pow).await?;
@@ -107,6 +113,15 @@ pub async fn submit(
     )
     .await?;
     Ok((axum::http::StatusCode::CREATED, Json(submitted)).into_response())
+}
+
+pub async fn experimental_for_body(
+    State(state): State<Arc<AppState>>,
+    Path((make, model)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let body = looklab_schema::BodyId::new(&format!("{make}/{model}"))
+        .map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    Ok(Json(crate::proposals::experimental_for_body(&state.db, &body).await?).into_response())
 }
 
 pub async fn submit_lut(
@@ -542,14 +557,16 @@ pub async fn decide(
     proposal: &ProposalId,
     decision: crate::admin::ModDecision,
     reason: &str,
+    correction: Option<&str>,
 ) -> ApiResult<Response> {
     let actor = crate::admin::trust_id(moderator)?;
-    let snapshot = crate::proposals::record_decision(
+    let snapshot = crate::proposals::record_review(
         state,
         looklab_trust::Actor::Credential(actor),
         proposal,
         decision,
         reason,
+        correction,
     )
     .await?;
     Ok(Json(DecisionResponse {

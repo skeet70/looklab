@@ -69,6 +69,8 @@ fn probe_bias(barrier_weight: f64) -> Vec<f64> {
         ResidualSamples::Slice(&pass.residual_samples),
         &options,
         None,
+        None,
+        None,
     )
     .expect("probe uncertainty");
     probes.probes.iter().map(|probe| probe.bias_de).collect()

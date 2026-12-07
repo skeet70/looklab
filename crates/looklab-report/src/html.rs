@@ -179,9 +179,8 @@ fn split_note(split: PriorDrivenSplit) -> String {
 
 fn tone_section(curve: &ToneCurve) -> String {
     format!(
-        "<section>\n<h2>Tone: complete neutral response</h2>\n{}\n{}</section>\n",
+        "<section>\n<h2>Tone: complete neutral response</h2>\n{}\n</section>\n",
         svg::tone_curve_svg(curve),
-        split_note(PriorDrivenSplit::ExposureTone)
     )
 }
 
@@ -236,7 +235,7 @@ fn worst_table(dist: &DeltaEDistribution) -> String {
 
 fn distribution_section(dist: &DeltaEDistribution) -> String {
     format!(
-        "<section>\n<h2>{}</h2>\n{}\n<div class=\"columns\">\n<div>\n<h3>Statistics</h3>\n{}</div>\n<div>\n<h3>Worst probes</h3>\n{}</div>\n</div>\n<p class=\"muted\">ΔE in {}; σ is the combined prediction uncertainty in CAM16-UCS units and is not transformed by the metric.</p>\n</section>\n",
+        "<section>\n<h2>{}</h2>\n{}\n<div class=\"columns\">\n<div>\n<h3>Statistics</h3>\n{}</div>\n<div>\n<h3>Worst probes</h3>\n{}</div>\n</div>\n<p class=\"muted\">ΔE in {}; σ combines the available conditional prediction and exposure reference uncertainties in CAM16-UCS units and is not transformed by the metric.</p>\n</section>\n",
         escape(dist.metric.label()),
         svg::delta_e_histogram_svg(dist),
         stats_table(dist),
@@ -291,6 +290,11 @@ fn has_uncertainty(comparison: &Comparison) -> bool {
         .worst
         .iter()
         .any(|probe| probe.sigma > 0.0)
+        || comparison
+            .tone
+            .points
+            .iter()
+            .any(|point| point.sigma.iter().any(Option::is_some))
 }
 
 pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> String {
@@ -304,6 +308,10 @@ pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> St
         "<header><h1>{}</h1><p class=\"muted\">Look diagnostics, docs/02 §7.</p></header>\n",
         escape(&title)
     ));
+    body.push_str(&format!(
+        "<p>{}</p>\n",
+        crate::compare::exposure_reference_label(diagnostics.exposure_origin_sd)
+    ));
     body.push_str(&tone_section(&diagnostics.tone));
     body.push_str(&tint_section(&diagnostics.tint));
     body.push_str(&grl_section(diagnostics.grl.as_ref()));
@@ -313,9 +321,8 @@ pub fn look_page(source: &ReportSource<'_>, diagnostics: &LookDiagnostics) -> St
 
 fn tone_comparison_section(plot: &ToneComparison) -> String {
     format!(
-        "<section>\n<h2>Tone: complete neutral response</h2>\n{}\n{}</section>\n",
+        "<section>\n<h2>Tone: complete neutral response</h2>\n{}\n</section>\n",
         svg::tone_comparison_svg(plot),
-        split_note(PriorDrivenSplit::ExposureTone)
     )
 }
 
@@ -339,6 +346,19 @@ pub fn comparison_page(
         "<section class=\"summary\"><p>{}</p></section>\n",
         escape(&comparison.summary)
     ));
+    for (name, sd) in [&comparison.a, &comparison.b]
+        .into_iter()
+        .zip(comparison.exposure_origin_sd)
+    {
+        body.push_str(&format!(
+            "<p>{}: {}</p>\n",
+            escape(&name.to_string()),
+            crate::compare::exposure_reference_label(sd)
+        ));
+    }
+    if comparison.shared_exposure_origin {
+        body.push_str("<p>The shared exposure reference cancels in tone differences.</p>\n");
+    }
     body.push_str(&tone_comparison_section(&comparison.tone));
     body.push_str(&tint_comparison_section(&comparison.tint));
     body.push_str(&grl_section(comparison.grl.as_ref()));

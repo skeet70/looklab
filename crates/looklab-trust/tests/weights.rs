@@ -14,6 +14,155 @@ use looklab_trust::{
 };
 use looklab_upload::{ContributionKind, Intent};
 
+#[test]
+fn shared_caps_do_not_give_merged_credentials_more_weight() {
+    use looklab_schema::{BodyRealizationId, ControlEpochId, SimKey};
+    use looklab_trust::weight::shared::{SharedWeightImage, SharedWeightStage, weight_shared};
+    use looklab_upload::{BodyId, LookSlug};
+
+    let subjects = ["astia", "velvia", "provia"].map(|sim| BodyRealizationId {
+        body: BodyId::new("fujifilm/x-t4").unwrap(),
+        epoch: ControlEpochId::new(1),
+        native_sim: SimKey::new(sim).unwrap(),
+    });
+    let families = subjects
+        .each_ref()
+        .map(|subject| LookSlug::new(subject.native_sim.as_str()).unwrap());
+    let params = params();
+    let mut rows: Vec<_> = [(1, 1.0), (2, 0.1), (3, 0.1)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (credential, evidence))| {
+            let image = ImageBuilder::new(families[index].as_str(), credential)
+                .standing(Standing::Seeder)
+                .evidence(evidence)
+                .build();
+            SharedWeightImage {
+                image,
+                subject: &subjects[index],
+                family: &families[index],
+                shared_contributor: contributor(credential),
+                capture: None,
+                shadow_evidence: evidence,
+            }
+        })
+        .collect();
+    let weighed = |rows: &[SharedWeightImage<'_>]| {
+        weight_shared(&params, rows, &BTreeMap::new(), SharedWeightStage::Native)
+            .expect("feasible caps")
+            .into_iter()
+            .map(|entry| (entry.weight.id, entry.weight.total))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let separate = weighed(&rows);
+    assert!(separate[&rows[0].image.id] > 0.0);
+    assert!(separate[&rows[0].image.id] < rows[0].image.raw_weight(&params));
+    rows[1].shared_contributor = rows[0].shared_contributor;
+    let merged = weighed(&rows);
+    for row in &rows[..2] {
+        assert!(merged[&row.image.id] <= separate[&row.image.id] + 1e-12);
+    }
+    assert_eq!(merged[&rows[2].image.id], separate[&rows[2].image.id]);
+}
+
+#[test]
+fn family_raw_cap_binds_inside_the_body_raw_cap() {
+    use looklab_schema::{BodyRealizationId, ControlEpochId, SimKey};
+    use looklab_trust::weight::shared::{
+        SharedCapture, SharedWeightImage, SharedWeightStage, weight_shared,
+    };
+    use looklab_upload::{BodyId, LookSlug};
+
+    let subjects = [(1, "astia"), (2, "astia"), (1, "velvia"), (3, "astia")].map(|(epoch, sim)| {
+        BodyRealizationId {
+            body: BodyId::new("fujifilm/x-t4").unwrap(),
+            epoch: ControlEpochId::new(epoch),
+            native_sim: SimKey::new(sim).unwrap(),
+        }
+    });
+    let astia = LookSlug::new("astia").unwrap();
+    let velvia = LookSlug::new("velvia").unwrap();
+    let rows: Vec<_> = [
+        (
+            "raw-epoch-one",
+            &astia,
+            ContributionKind::Library,
+            Some(SharedCapture([1; 16])),
+        ),
+        (
+            "raw-epoch-two",
+            &astia,
+            ContributionKind::Library,
+            Some(SharedCapture([1; 16])),
+        ),
+        (
+            "raw-velvia",
+            &velvia,
+            ContributionKind::Chart,
+            Some(SharedCapture([1; 16])),
+        ),
+        ("independent", &astia, ContributionKind::Library, None),
+    ]
+    .into_iter()
+    .zip(&subjects)
+    .map(
+        |((name, family, kind, capture), subject)| SharedWeightImage {
+            image: ImageBuilder::new(name, 1)
+                .standing(Standing::Seeder)
+                .kind(kind)
+                .build(),
+            subject,
+            family,
+            shared_contributor: contributor(1),
+            capture,
+            shadow_evidence: 1.0,
+        },
+    )
+    .collect();
+    let params = params();
+    let native = weight_shared(&params, &rows, &BTreeMap::new(), SharedWeightStage::Native)
+        .expect("native caps");
+    let published = weight_shared(
+        &params,
+        &rows,
+        &BTreeMap::new(),
+        SharedWeightStage::Published,
+    )
+    .expect("published caps");
+    let by_id = |report: &[looklab_trust::weight::shared::SharedImageWeight]| {
+        report
+            .iter()
+            .map(|row| (row.weight.id.clone(), (row.weight.total, row.pooled_cap)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let native = by_id(&native);
+    let published = by_id(&published);
+    let family_repeats = |weights: &BTreeMap<_, _>| {
+        rows[..2]
+            .iter()
+            .map(|row| weights[&row.image.id])
+            .collect::<Vec<_>>()
+    };
+    let native_repeats = family_repeats(&native);
+    assert!(
+        native_repeats
+            .iter()
+            .all(|(total, cap)| *total > 0.0 && *cap)
+    );
+    let one_capture = rows[0].image.raw_weight(&params);
+    assert!(
+        (native_repeats.iter().map(|(total, _)| total).sum::<f64>() - one_capture).abs() < 1e-12
+    );
+    assert!(
+        family_repeats(&published)
+            .iter()
+            .map(|(total, _)| total)
+            .sum::<f64>()
+            > one_capture
+    );
+    assert_eq!(native[&rows[3].image.id], (one_capture, false));
+}
+
 fn has_reason(report: &looklab_trust::CapReport, reason: CapReason) -> bool {
     report
         .reductions

@@ -326,6 +326,29 @@ pub struct ManifestMetadata {
 }
 
 impl ManifestMetadata {
+    pub fn firmware_for_unmapped(&self) -> &str {
+        self.firmware
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("unknown")
+    }
+
+    pub fn makernote_reports_monochrome(&self) -> bool {
+        self.look
+            .as_ref()
+            .and_then(|look| look.saturation.as_ref())
+            .and_then(|tag| u16::try_from(tag.raw).ok())
+            .and_then(looklab_meta::ColorSaturation::from_raw)
+            .is_some_and(|value| {
+                matches!(
+                    value,
+                    looklab_meta::ColorSaturation::Monochrome(_)
+                        | looklab_meta::ColorSaturation::Acros(_)
+                )
+            })
+    }
+
     pub fn validate(&self) -> Result<(), MetadataError> {
         if let Some(value) = self.focal_length_mm {
             check_positive(value, MetadataField::FocalLength)?;

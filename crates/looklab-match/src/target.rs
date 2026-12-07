@@ -3,7 +3,7 @@
 use looklab_color::Xyz;
 use looklab_color::ucs::Ucs;
 use looklab_model::domain_penalty::check_published_paths;
-use looklab_model::file::{LookDocument, UncertaintyData};
+use looklab_model::file::{ExposureOriginSd, LookDocument, UncertaintyData};
 use looklab_model::{Look, LookInput, ProbeGroup, ProbeSet, Target};
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +111,7 @@ pub struct PreparedTarget<'a> {
     /// The requested assessment point count before any qualified probe filtering.
     pub declared_points: usize,
     pub target_uncertainty: AssessmentStatus,
+    pub exposure_origin_sd: Option<ExposureOriginSd>,
     pub supported: Vec<usize>,
     pub sigma2: Vec<f64>,
     /// `probe.weight × emphasis × c_p`; zero for unsupported probes.
@@ -246,6 +247,7 @@ impl<'a> PreparedTarget<'a> {
             appearance: spec.appearance,
             declared_points: spec.probes.probes.len(),
             target_uncertainty,
+            exposure_origin_sd: None,
             supported: selection.supported,
             sigma2,
             weight: selection.weight,
@@ -254,6 +256,11 @@ impl<'a> PreparedTarget<'a> {
             density_floor,
             support,
         })
+    }
+
+    pub fn with_exposure_origin_sd(mut self, sd: Option<ExposureOriginSd>) -> Self {
+        self.exposure_origin_sd = sd;
+        self
     }
 
     pub const fn metric(&self) -> ScoringMetric {

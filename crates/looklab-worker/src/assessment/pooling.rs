@@ -245,6 +245,12 @@ pub fn assess_cross_body(input: CrossBodyAssessmentInput) -> ProtocolAssessment 
     let mut by_probe: BTreeMap<&looklab_model::ProbeId, BTreeMap<&BodyId, (Ucs, bool)>> =
         BTreeMap::new();
     for body in &bodies {
+        if body.held_out_refit == HeldOutRefit::Conditional {
+            limitations.push(limitation(format!(
+                "body {}: K-fold probe support is conditional on the pinned calibration",
+                body.body
+            )));
+        }
         for prediction in &body.predictions {
             if !finite_ucs(prediction.ucs) {
                 execution = true;

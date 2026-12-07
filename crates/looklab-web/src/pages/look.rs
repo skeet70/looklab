@@ -358,6 +358,14 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                             <crate::pages::ExperimentalEvidence detail=evidence.get()/>
                         })}
                         {version_blockers.get().into_iter().map(|blocker| view! { <p class="notice">{blocker}</p> }).collect_view()}
+                        {loaded.manifest.provenance.cross_body_agreement_unassessed.as_ref().map(|limitation| view! {
+                            <p class="notice">{format!("{} at publication: {} common supported probes. Across {} probes, the descriptive disagreement of the diagnostic Looks at reference clip k=0.005 after shared-calibration exposure alignment was {:.2} median and {:.2} p95 ΔE.",
+                                looklab_schema::Limitation::CrossBodyAgreementUnassessed.as_str(),
+                                limitation.common_supported_probes,
+                                limitation.compared_probes,
+                                limitation.median_de(),
+                                limitation.p95_de())}</p>
+                        })}
                         <p class="lede">{character}</p>
                         <ul class="character-tags">{tags.into_iter().map(|tag|view! { <li>{tag}</li> }).collect_view()}</ul>
                     }.into_any()
@@ -771,7 +779,8 @@ fn Measurements(loaded: Arc<LoadedVersion>) -> impl IntoView {
             view! {
                 <section aria-labelledby="diagnostics">
                     <h2 id="diagnostics">"Measurements"</h2>
-                    <ui::Plot title="Tone: complete neutral response against scene exposure".to_owned() svg=tone split=PriorDrivenSplit::ExposureTone/>
+                    <p>{layered.exposure_reference_label()}</p>
+                    <ui::Plot title="Tone: complete neutral response against scene exposure".to_owned() svg=tone/>
                     <ui::Plot title="Neutral tint: complete neutral response in a′b′".to_owned() svg=tint split=PriorDrivenSplit::WbTint/>
                     {grl.map(|svg| view! { <ui::Plot title="Chroma, hue and lightness layers by hue".to_owned() svg=svg/> })}
                 </section>
@@ -937,5 +946,29 @@ fn Charts(loaded: Arc<LoadedVersion>, index: SceneIndex) -> impl IntoView {
     });
     view! { <div class="chart-picker">{charts.into_iter().map(|chart| { let name=chart.name.to_string(); view! { <button type="button" on:click=move |_|selected.set(name.clone())>{chart.title}</button> } }).collect_view()}</div>
         {move ||match scene.get() { Load::Ready(scene)=>view! { <ui::Viewer lut_a=Signal::stored(loaded.lut.clone()) scene=Signal::stored(scene) label_a="Test chart".to_owned()/> }.into_any(),Load::Failed(error)=>ui::failure(&error).into_any(),_=>ui::loading().into_any() }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use looklab_model::file::ExposureOriginSd;
+
+    #[test]
+    fn layered_version_shows_its_exposure_reference() {
+        let bytes = include_bytes!("../../../../data/card/conformance-v1/valid/look.looklab");
+        let mut document = looklab_model::LookDocument::decode(bytes).expect("document");
+        document.file.uncertainty.exposure_origin_sd = ExposureOriginSd::checked(0.24);
+        let probes = looklab_model::probes::v1();
+        let adapter = crate::diagnostics::DocumentLook::new(&document, &probes).expect("look");
+        let diagnostics = looklab_report::look_diagnostics(&adapter, &probes);
+        let version = data::LayeredVersion {
+            document,
+            diagnostics,
+        };
+        assert_eq!(
+            version.exposure_reference_label(),
+            "Exposure reference ± 0.24 EV"
+        );
     }
 }

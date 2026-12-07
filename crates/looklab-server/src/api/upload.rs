@@ -5,25 +5,28 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt as _;
-use looklab_upload::{Challenge, Envelope, parse_envelope_strict, peek_nonce};
+use looklab_schema::BodyId;
+use looklab_upload::{Challenge, Envelope, SimSelection, parse_envelope_strict, peek_nonce};
 use serde::Serialize;
 use tokio::task;
 
 use crate::api::auth::SessionAuth;
 use crate::blob::{BlobHash, BlobStore};
+use crate::body_draft::{BodyDraft, DraftError};
 use crate::body_schema::{
-    RenderClassProblem, RenderDeclaration, SettingsProblem, SnapshotVersionError, classify_renders,
-    mono_filter_setting, validate_settings,
+    BodyRecord, RenderClassProblem, RenderDeclaration, SettingsProblem, SnapshotVersionError,
+    classify_renders, mono_filter_setting, validate_settings,
 };
 use crate::db::now_unix;
 use crate::error::{ApiError, ApiResult, ErrorCode};
 use crate::ids::{BlobAttemptId, ContributionId, CredentialId};
 use crate::intake::Disposition;
 use crate::preparse::{EnvelopeHeader, parse_header};
+use crate::proposals::{self, PendingRegistration, ProposalError};
 use crate::rate_limit::{Action, RateKey};
 use crate::state::{AppState, BatchAdmissionError, PromotionError};
 use crate::store::{
@@ -33,11 +36,60 @@ use crate::store::{
 
 const NONCE_END: usize = 40;
 
-const DEFERRED_RETENTION_DAYS: i64 = 180;
-
 #[derive(Serialize)]
 pub struct UploadResponse {
     contribution_id: ContributionId,
+}
+
+pub(super) fn snapshot_refresh_error(error: crate::state::StateError) -> ApiError {
+    tracing::error!(%error, "camera settings snapshot refresh failed");
+    ApiError::new(ErrorCode::Internal)
+}
+
+pub async fn body_draft(
+    State(state): State<Arc<AppState>>,
+    Path((make, model)): Path<(String, String)>,
+) -> ApiResult<Json<String>> {
+    let id =
+        BodyId::new(&format!("{make}/{model}")).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    state
+        .refresh_body_snapshot()
+        .await
+        .map_err(snapshot_refresh_error)?;
+    let bodies = state.bodies.read().await;
+    if let Some(body) = bodies.get(&id) {
+        return Ok(Json(body.schema.source().to_owned()));
+    }
+    drop(bodies);
+    if !looklab_meta::make_has_look_fields(Some(id.make())) {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
+    let schema = draft(&state, &id, id.make(), id.model())?.schema;
+    Ok(Json(schema))
+}
+
+fn draft(state: &AppState, id: &BodyId, make: &str, model: &str) -> ApiResult<BodyDraft> {
+    let result = state.manuals.camera(id).map(crate::body_draft::derive);
+    match result {
+        Some(Ok(draft)) => Ok(draft),
+        Some(Err(error @ DraftError::Decoder(_))) => Err(draft_error(error)),
+        Some(Err(error @ (DraftError::Document(_) | DraftError::Yaml(_)))) => {
+            Err(draft_error(error))
+        }
+        None | Some(Err(DraftError::Missing(..))) => {
+            crate::body_draft::unmapped(id, make, model).map_err(draft_error)
+        }
+    }
+}
+
+fn draft_error(error: DraftError) -> ApiError {
+    tracing::error!(%error, "body draft failed");
+    ApiError::new(ErrorCode::Internal)
+}
+
+fn registration_error(error: ProposalError) -> ApiError {
+    tracing::error!(%error, "body registration failed");
+    ApiError::new(ErrorCode::Internal)
 }
 
 pub async fn upload(
@@ -221,16 +273,113 @@ pub async fn upload(
         return Err(ApiError::new(ErrorCode::MalformedEnvelope));
     }
 
-    let bodies = state.bodies.read().await;
-    let records = bodies
-        .at(envelope.manifest.community_snapshot_version)
+    state
+        .refresh_body_snapshot()
+        .await
+        .map_err(snapshot_refresh_error)?;
+    let id = &envelope.manifest.body;
+    let selection = SimSelection::from_wire(&envelope.manifest.sim_key);
+    let awaiting_settings = selection == SimSelection::Unresolved;
+    let reported_identity = envelope
+        .manifest
+        .images
+        .first()
+        .and_then(|image| image.meta.make.as_deref().zip(image.meta.model.as_deref()));
+    if awaiting_settings
+        && (!looklab_meta::make_has_look_fields(Some(id.make()))
+            || !envelope.manifest.images.iter().all(|image| {
+                image
+                    .meta
+                    .make
+                    .as_deref()
+                    .zip(image.meta.model.as_deref())
+                    .is_some_and(|(make, model)| {
+                        looklab_schema::body_id_from_name(make, model).as_ref() == Ok(id)
+                    })
+            }))
+    {
+        return Err(ApiError::new(ErrorCode::BodyUnknown));
+    }
+    if awaiting_settings {
+        let manifest = &envelope.manifest;
+        if !manifest.settings.is_empty()
+            || manifest.images.iter().any(|image| {
+                image.meta.firmware_for_unmapped() != manifest.firmware_version.as_str()
+            })
+        {
+            return Err(ApiError::new(ErrorCode::SchemaInvalid));
+        }
+    }
+    let mut version = envelope.manifest.community_snapshot_version;
+    let mut bodies = Some(state.bodies.read().await);
+    let known = bodies
+        .as_ref()
+        .expect("snapshot read guard")
+        .at(version)
         .map_err(|error| match error {
             SnapshotVersionError::Unknown { .. } => ApiError::new(ErrorCode::SnapshotUnknown),
             SnapshotVersionError::TooOld { .. } => ApiError::new(ErrorCode::SnapshotTooOld),
-        })?;
-    let body_record = records
-        .get(envelope.manifest.body.as_str())
-        .ok_or_else(|| ApiError::new(ErrorCode::BodyUnknown))?;
+        })?
+        .contains_key(id.as_str());
+    let mut registration_draft = None;
+    let mut registration_guard = None;
+    let derived = if known {
+        None
+    } else {
+        drop(bodies.take());
+        if !looklab_meta::make_has_look_fields(Some(id.make()))
+            || (state.manuals.camera(id).is_none() && !awaiting_settings)
+        {
+            return Err(ApiError::new(ErrorCode::BodyUnknown));
+        }
+        registration_guard = Some(
+            proposals::lock_snapshot(&state)
+                .await
+                .map_err(registration_error)?,
+        );
+        let existing = proposals::registration_version(&state.db, id)
+            .await
+            .map_err(registration_error)?;
+        if let Some(registered) = existing {
+            version = if awaiting_settings {
+                registered
+            } else {
+                let current = state.bodies.read().await;
+                current
+                    .get(id)
+                    .map_or(registered, |_| current.current_version())
+            };
+            bodies = Some(state.bodies.read().await);
+            None
+        } else {
+            let (make, model) = if let Some(camera) = state.manuals.camera(id) {
+                (camera.make.as_str(), camera.model.as_str())
+            } else {
+                reported_identity.ok_or_else(|| ApiError::new(ErrorCode::BodyUnknown))?
+            };
+            let draft = draft(&state, id, make, model)?;
+            let record = BodyRecord {
+                make: make.to_owned(),
+                model: model.to_owned(),
+                exif_aliases: Vec::new(),
+                schema: looklab_schema::validate_control_schema(&draft.schema)
+                    .map_err(|_| ApiError::new(ErrorCode::Internal))?,
+            };
+            registration_draft = Some(draft);
+            Some(record)
+        }
+    };
+    let body_record = match &derived {
+        Some(record) => record,
+        None => bodies
+            .as_ref()
+            .and_then(|bodies| bodies.at(version).ok())
+            .and_then(|records| records.get(id.as_str()))
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?,
+    };
+    if awaiting_settings != body_record.schema.needs_mapping() {
+        return Err(ApiError::new(ErrorCode::SchemaInvalid));
+    }
     let card = matches!(envelope.manifest.intent, looklab_upload::Intent::Card(_));
     let card_family = match &envelope.manifest.intent {
         looklab_upload::Intent::Card(looklab_upload::CardDeclaration::Tagged(tag)) => {
@@ -242,20 +391,43 @@ pub async fn upload(
         .manifest
         .images
         .iter()
-        .map(|image| Disposition::of(&image.meta))
+        .map(|image| (!awaiting_settings).then(|| Disposition::of(&image.meta)))
         .collect::<Vec<_>>();
     let camera_images = dispositions
         .iter()
-        .filter(|disposition| **disposition == Disposition::Camera)
+        .filter(|disposition| **disposition == Some(Disposition::Camera))
         .count();
+    if registration_draft.is_some()
+        && !awaiting_settings
+        && (camera_images == 0
+            || envelope
+                .manifest
+                .images
+                .iter()
+                .zip(&dispositions)
+                .any(|(image, disposition)| {
+                    *disposition == Some(Disposition::Camera)
+                        && !image
+                            .meta
+                            .make
+                            .as_deref()
+                            .zip(image.meta.model.as_deref())
+                            .is_some_and(|(make, model)| {
+                                make.trim().eq_ignore_ascii_case(&body_record.make)
+                                    && model.trim().eq_ignore_ascii_case(&body_record.model)
+                            })
+                }))
+    {
+        return Err(ApiError::new(ErrorCode::BodyUnknown));
+    }
     let classified = if camera_images == 0 {
         Vec::new()
-    } else {
+    } else if let SimSelection::Resolved(sim_key) = selection {
         classify_renders(
             body_record,
             RenderDeclaration {
                 firmware: envelope.manifest.firmware_version.as_str(),
-                sim_key: &envelope.manifest.sim_key,
+                sim_key,
                 signed_class: envelope.manifest.render_class,
                 card,
                 card_family: card_family.as_ref(),
@@ -270,16 +442,20 @@ pub async fn upload(
                 .images
                 .iter()
                 .zip(&dispositions)
-                .filter(|(_, disposition)| **disposition == Disposition::Camera)
+                .filter(|(_, disposition)| **disposition == Some(Disposition::Camera))
                 .map(|(image, _)| &image.meta),
         )
         .map_err(render_class_error)?
+    } else {
+        return Err(ApiError::new(ErrorCode::Internal));
     };
-    if camera_images > 0 {
+    if let SimSelection::Resolved(sim_key) = selection
+        && camera_images > 0
+    {
         validate_settings(
             body_record,
             envelope.manifest.firmware_version.as_str(),
-            &envelope.manifest.sim_key,
+            sim_key,
             card_family.as_ref(),
             &envelope.manifest.settings,
             card,
@@ -324,7 +500,18 @@ pub async fn upload(
         None => None,
     };
     drop(bodies);
+    let registration = match registration_draft {
+        Some(draft) => {
+            let pending = PendingRegistration::prepare(&state, id, draft)
+                .await
+                .map_err(registration_error)?;
+            version = pending.version();
+            Some(pending)
+        }
+        None => None,
+    };
 
+    let waiting_body = awaiting_settings.then(|| id.clone());
     let Envelope {
         manifest, blobs, ..
     } = envelope;
@@ -345,7 +532,7 @@ pub async fn upload(
         .zip(counts)
         .zip(dispositions)
         .map(|((image, n_samples), disposition)| -> ApiResult<NewImage> {
-            let excluded = disposition.excluded();
+            let excluded = disposition.is_none_or(Disposition::excluded);
             let classification = if excluded {
                 None
             } else {
@@ -377,7 +564,7 @@ pub async fn upload(
                 } else {
                     ImageStatus::Pending
                 },
-                status_reason: disposition.reason(),
+                status_reason: disposition.and_then(Disposition::reason),
             })
         })
         .collect::<ApiResult<Vec<_>>>()?;
@@ -401,12 +588,9 @@ pub async fn upload(
         }
     };
 
-    let deferred_until = match manifest.render_class {
-        looklab_upload::RenderClass::Colour => None,
-        looklab_upload::RenderClass::Monochrome => {
-            Some(now_unix() + DEFERRED_RETENTION_DAYS * 86_400)
-        }
-    };
+    let deferred_until = (awaiting_settings
+        || manifest.render_class == looklab_upload::RenderClass::Monochrome)
+        .then(|| now_unix() + store::DEFERRED_RETENTION_SECONDS);
     let contribution_id = ContributionId::new();
     let staged = StagedUpload::new(
         images.iter().map(|image| image.samples_hash).collect(),
@@ -441,6 +625,8 @@ pub async fn upload(
                 .map_err(|_| ApiError::new(ErrorCode::Internal))?,
             normalized_settings: manifest.settings.clone(),
             community_snapshot_version: manifest.community_snapshot_version,
+            schema_snapshot_version: (version != manifest.community_snapshot_version)
+                .then_some(version),
             render_class: manifest.render_class,
             monochrome_authorization: manifest.monochrome_authorization,
             deferred_until,
@@ -449,6 +635,8 @@ pub async fn upload(
         },
         &staged,
         model_scope,
+        registration.as_ref(),
+        awaiting_settings,
     )
     .await;
     if let Err(error) = completion {
@@ -462,6 +650,18 @@ pub async fn upload(
         return Err(error);
     }
     attempt.succeed();
+    if let Some(registration) = registration
+        && let Err(error) = registration.publish(&state).await
+    {
+        tracing::error!(%error, "body snapshot publication remains pending");
+    }
+    drop(registration_guard);
+    if let Some(body) = waiting_body.as_ref() {
+        let bodies = state.bodies.read().await;
+        if let Err(error) = crate::intake::resolve_waiting(&state.db, &bodies, Some(body)).await {
+            tracing::error!(%error, "waiting camera settings resolution failed");
+        }
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -512,9 +712,11 @@ struct ModelEvidenceScope {
 
 async fn complete(
     state: &AppState,
-    contribution: NewContribution,
+    mut contribution: NewContribution,
     staged: &StagedUpload,
     model_scope: Option<ModelEvidenceScope>,
+    registration: Option<&PendingRegistration>,
+    awaiting_settings: bool,
 ) -> ApiResult<()> {
     let tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let mut tx = staged.acquire(tx).await?;
@@ -524,27 +726,59 @@ async fn complete(
     {
         return Err(ApiError::new(ErrorCode::CredentialBlocked));
     }
-    store::insert_contribution(&mut tx, &contribution).await?;
-    if let Some(scope) = model_scope {
-        let subject = looklab_schema::ModelSubject::BodyRealization {
-            realization: scope.realization,
-        }
-        .key();
-        crate::model_store::note_evidence_arrival(&mut tx, &subject, now_unix())
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-        if let Some(family) = scope.native_family {
-            crate::model_store::note_evidence_arrival(
-                &mut tx,
-                &looklab_schema::SubjectKey::for_family(&family),
-                now_unix(),
-            )
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-        }
+    let body =
+        BodyId::new(&contribution.body_id).map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let rejected = proposals::rejected_body_proposal(&mut tx, &body)
+        .await
+        .map_err(registration_error)?;
+    if rejected.is_some() {
+        contribution.serial_hmac = None;
     }
-    if let Ok(camera_id) = looklab_schema::BodyId::new(&contribution.body_id)
-        && let Some(camera) = state.manuals.camera(&camera_id)
+    let held_serial = if awaiting_settings {
+        contribution.serial_hmac.take()
+    } else {
+        None
+    };
+    store::insert_contribution(&mut tx, &contribution).await?;
+    if awaiting_settings {
+        sqlx::query(
+            "INSERT INTO unmapped_contributions (contribution_id, serial_hmac, checked_snapshot_version)
+             VALUES (?, ?, ?)",
+        )
+        .bind(contribution.id.as_str())
+        .bind(held_serial.as_ref().map(|hmac| hmac.as_slice()))
+        .bind(i64::try_from(contribution.schema_snapshot_version
+            .unwrap_or(contribution.community_snapshot_version).get()).unwrap_or(i64::MAX))
+        .execute(&mut *tx)
+        .await?;
+    }
+    if let Some(registration) = registration {
+        registration
+            .record(&mut tx, Some(&contribution.id))
+            .await
+            .map_err(registration_error)?;
+    }
+    if let Some(proposal) = &rejected {
+        proposals::reject_body_evidence(&mut tx, &body, proposal, Some(&contribution.id))
+            .await
+            .map_err(registration_error)?;
+    }
+    if rejected.is_none()
+        && let Some(scope) = model_scope
+    {
+        crate::model_events::record_photo_fit_scope(
+            &mut tx,
+            &contribution.id,
+            &scope.realization,
+            scope.native_family.as_ref(),
+            now_unix(),
+        )
+        .await
+        .map_err(database_error)?;
+    }
+    if !awaiting_settings
+        && rejected.is_none()
+        && let Some(camera) = state.manuals.camera(&body)
     {
         let summary = crate::manual_confirm::summary_with(&mut tx, camera)
             .await
@@ -575,7 +809,9 @@ async fn complete(
         return Err(ApiError::new(ErrorCode::BatchReplayed));
     }
     store::increment_send_received(&mut tx, &contribution.send_nonce).await?;
-    if contribution.status == ContributionStatus::Pending
+    if rejected.is_none()
+        && registration.is_none()
+        && contribution.status == ContributionStatus::Pending
         && contribution.render_class == looklab_upload::RenderClass::Colour
     {
         store::enqueue_consistency_score(&mut tx, &contribution.id).await?;
@@ -820,6 +1056,7 @@ mod tests {
             settings_json: "{}".to_owned(),
             normalized_settings: ControlSettings::new(Vec::new()).expect("settings"),
             community_snapshot_version: CommunitySnapshotVersion::new(0),
+            schema_snapshot_version: None,
             render_class: RenderClass::Colour,
             monochrome_authorization: None,
             deferred_until: None,
@@ -865,7 +1102,7 @@ mod tests {
         };
         let contribution = contribution(&credential);
         let id = contribution.id.clone();
-        let error = complete(&state, contribution, &staged, None)
+        let error = complete(&state, contribution, &staged, None, None, false)
             .await
             .expect_err("blocked completion");
         let response = error.into_response();

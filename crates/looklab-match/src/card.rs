@@ -5,7 +5,7 @@ use core::fmt;
 use looklab_color::Xyz;
 use looklab_color::ucs::{Ucs, delta_e_ucs};
 use looklab_model::file::BaseReference;
-use looklab_model::realization::{Realization, Settings};
+use looklab_model::realization::{EvidenceKind, Realization, Settings};
 use looklab_model::{LayerValues, Look, LookInput, ProbeSet};
 use looklab_report::compare::LookFunction;
 use looklab_report::summary::{HueRegion, summary_line};
@@ -78,6 +78,8 @@ pub enum ControlCoverage {
     Unfitted,
     /// The realization's support records data at this value.
     Observed,
+    /// All captures evidencing this value have realization-local nuisance parameters.
+    RecipeOnly,
     /// No data at this value; the response penalty and priors set its coefficients.
     PriorDriven,
 }
@@ -86,6 +88,7 @@ impl ControlCoverage {
     pub fn label(self) -> Option<&'static str> {
         match self {
             Self::PriorDriven => Some("prior-driven (no coverage)"),
+            Self::RecipeOnly => Some("brightness at this setting is estimated, not measured"),
             Self::Unassessed => Some("default kept (no assessed alternative)"),
             Self::Default | Self::Unfitted | Self::Observed => None,
         }
@@ -181,6 +184,18 @@ pub struct Confidence {
     pub reason: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExposureCompensationUncertainty {
+    sd_ev: f64,
+    pub assessment: AssessmentStatus,
+}
+
+impl ExposureCompensationUncertainty {
+    pub fn sd_ev(self) -> f64 {
+        self.sd_ev
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsCard {
     pub sim: SimKey,
@@ -188,6 +203,7 @@ pub struct SettingsCard {
     pub output: Option<OutputContext>,
     pub entries: Vec<ControlEntry>,
     pub exposure_note: Option<String>,
+    pub exposure_compensation_uncertainty: Option<ExposureCompensationUncertainty>,
     pub median_delta_e: f64,
     pub p95_delta_e: f64,
     pub sigma_band: Option<f64>,
@@ -527,7 +543,33 @@ pub fn settings_card_with_support(
         })
         .collect();
 
-    let exposure_note = exposure_note(plan, &suggestion.settings);
+    let recommends_exposure = plan
+        .controls
+        .iter()
+        .any(|control| model.has_fixed_exposure(&control.key));
+    let exposure_compensation_uncertainty = recommends_exposure
+        .then(|| exposure_compensation_uncertainty(target, model, &realization, &traces))
+        .flatten();
+    let mut exposure_note = exposure_note(plan, &suggestion.settings);
+    if recommends_exposure {
+        let note = match exposure_compensation_uncertainty {
+            Some(uncertainty) if uncertainty.assessment == AssessmentStatus::Assessed => format!(
+                "Exposure compensation uncertainty: ± {:.2} EV (estimated one sigma).",
+                uncertainty.sd_ev()
+            ),
+            Some(uncertainty) => format!(
+                "Exposure compensation uncertainty: ± {:.2} EV from available terms; other terms unknown.",
+                uncertainty.sd_ev()
+            ),
+            None => "Exposure compensation uncertainty unknown.".to_owned(),
+        };
+        if let Some(existing) = &mut exposure_note {
+            existing.push(' ');
+            existing.push_str(&note);
+        } else {
+            exposure_note = Some(note);
+        }
+    }
     let confidence = confidence(target, plan, model, &suggestion.settings);
     let output = target.optional_output_context(model, &suggestion.settings)?;
     let experimental = match target.support {
@@ -540,6 +582,7 @@ pub fn settings_card_with_support(
         output,
         entries,
         exposure_note,
+        exposure_compensation_uncertainty,
         median_delta_e: quantile(&sorted, 0.5),
         p95_delta_e: quantile(&sorted, 0.95),
         sigma_band: band,
@@ -731,6 +774,69 @@ fn adjective(region: HueRegion) -> &'static str {
     }
 }
 
+fn exposure_compensation_uncertainty(
+    target: &PreparedTarget<'_>,
+    model: &MatchModel,
+    realization: &Realization,
+    traces: &[Option<f64>],
+) -> Option<ExposureCompensationUncertainty> {
+    let mut variance = 0.0;
+    let mut known = 0;
+    for origin in [target.exposure_origin_sd, model.exposure_origin_sd]
+        .into_iter()
+        .flatten()
+    {
+        variance += origin.get() * origin.get();
+        known += 1;
+    }
+    let conditional_known = target.target_uncertainty == AssessmentStatus::Assessed
+        || model.covariance.is_some() && traces.iter().any(Option::is_some);
+    if conditional_known {
+        // The per-probe marginals do not identify cross-probe covariance.
+        let mut numerator = 0.0;
+        let mut denominator = 0.0;
+        let step = 0.001;
+        for (&index, trace) in target.supported.iter().zip(traces) {
+            let xyz = target.probes.probes[index].xyz;
+            let lo = model.scored_ucs(target.metric(), realization, xyz.scale(libm::exp2(-step)));
+            let hi = model.scored_ucs(target.metric(), realization, xyz.scale(libm::exp2(step)));
+            let slope = delta_e_ucs(lo, hi) / (2.0 * step);
+            let weight = target.weight[index];
+            let conditional = if target.target_uncertainty == AssessmentStatus::Assessed {
+                target.sigma2[index]
+            } else {
+                0.0
+            } + if model.covariance.is_some() {
+                trace.unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            numerator += weight * slope * conditional.max(0.0).sqrt();
+            denominator += weight * slope * slope;
+        }
+        if denominator > 0.0 {
+            let sd = numerator / denominator;
+            variance += sd * sd;
+            known += 1;
+        }
+    }
+    if known == 0 {
+        return None;
+    }
+    let complete = known == 3
+        && target.target_uncertainty == AssessmentStatus::Assessed
+        && model.covariance.is_some()
+        && traces.iter().all(Option::is_some);
+    Some(ExposureCompensationUncertainty {
+        sd_ev: variance.sqrt(),
+        assessment: if complete {
+            AssessmentStatus::Assessed
+        } else {
+            AssessmentStatus::Partial
+        },
+    })
+}
+
 fn exposure_note(plan: &Plan, settings: &looklab_model::realization::Settings) -> Option<String> {
     let mut parts = Vec::new();
     for index in 0..plan.domains.len() {
@@ -786,7 +892,17 @@ fn control_coverage(
     }
     let value = plan.value(index, settings);
     match crm.support.observed(key) {
-        Some(support) if support.observed.contains(&value) => ControlCoverage::Observed,
+        Some(support) if support.observed.contains(&value) => {
+            if support
+                .evidence
+                .iter()
+                .any(|entry| entry.value == value && entry.kind == EvidenceKind::RecipeOnly)
+            {
+                ControlCoverage::RecipeOnly
+            } else {
+                ControlCoverage::Observed
+            }
+        }
         _ => ControlCoverage::PriorDriven,
     }
 }

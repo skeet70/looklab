@@ -170,8 +170,11 @@ fn ProposalViewDetail(
     view! {
         <h1>{summary.headline.clone()}</h1>
         <p class="muted">
-            {format!("{} · {} · proposed {created}", proposal_form::kind_label(kind), status_label(status))}
+            {format!("{} · {} · proposed {created}", proposal_form::kind_label(kind), if proposal.experimental { "experimental" } else { status_label(status) })}
         </p>
+        {proposal.experimental.then(|| view! {
+            <p>"This change is in use as experimental camera data. A moderator can still approve, correct or reject it."</p>
+        })}
         {move || match (kind, status, import.clone()) {
             (_, _, Some(state)) => {
                 let (class, heading, detail) = match &state {

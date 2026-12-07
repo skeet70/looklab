@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde::Deserialize;
 
-use crate::data::Load;
+use crate::data::{ContributionWait, Load};
 use crate::ui;
 
 #[derive(Clone, Debug)]
@@ -81,8 +81,13 @@ struct ContributionView {
     body_id: String,
     intent: IntentView,
     target_look: Option<String>,
-    sim_key: String,
+    sim_key: Option<looklab_upload::SimKey>,
     images: Vec<ImageFeedView>,
+    #[serde(default)]
+    new_camera: bool,
+    #[serde(default)]
+    body_rejected: bool,
+    waiting: Option<ContributionWait>,
     #[serde(default)]
     uses: Vec<ScopedUseView>,
 }
@@ -138,7 +143,7 @@ impl From<String> for ContributionStatus {
 impl ContributionStatus {
     const fn as_str(self) -> &'static str {
         match self {
-            Self::Pending => "Waiting for review",
+            Self::Pending => "Received",
             Self::Accepted => "Counted",
             Self::Quarantined => "Set aside",
             Self::Withdrawn => "Withdrawn",
@@ -156,6 +161,7 @@ struct ApplicabilityView {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ScopedUseView {
+    fit: Option<looklab_schema::FamilyTargetId>,
     capability: String,
     outcome: String,
     #[serde(default)]
@@ -182,8 +188,12 @@ impl ScopedUseView {
                     .unwrap_or(self.applicability.state.as_str())
             )
         };
+        let fit = self
+            .fit
+            .as_ref()
+            .map_or_else(String::new, |fit| format!(" for {}", fit.to_key()));
         format!(
-            "{scope} {}{}{applicability}",
+            "{scope} {}{}{fit}{applicability}",
             self.capability.replace('_', " "),
             self.outcome_suffix()
         )
@@ -344,33 +354,41 @@ fn activity_panel(activity: ActivityView) -> impl IntoView {
     };
     let heading = format_day(activity.created_at);
     let meta = summary.meta_line();
-    let (label, detail) = summary.status_line();
-    let reasons = summary.reasons.clone();
     let deferred_until = summary.deferred_until;
     let withdrawn =
         summary.contributions > 0 && summary.withdrawn_contributions == summary.contributions;
     let contribution_ids = activity
         .contributions
         .iter()
+        .filter(|contribution| contribution.status != ContributionStatus::Withdrawn)
         .map(|contribution| contribution.id.clone())
+        .collect::<Vec<_>>();
+    let renewals = activity
+        .contributions
+        .iter()
+        .filter(|contribution| {
+            matches!(
+                contribution.waiting,
+                Some(ContributionWait::SettingsMapping)
+            )
+        })
+        .filter_map(|contribution| Some((contribution.id.clone(), contribution.deferred_until?)))
         .collect::<Vec<_>>();
     let technical = activity.contributions;
     view! {
         <section class="panel contribution-activity">
             <h2>{heading}</h2>
             <p class="activity-meta muted">{format!("{kind} · {meta}")}</p>
-            <p class="activity-status"><strong>{label}</strong> " · " {detail}</p>
-            {(!reasons.is_empty()).then(move || view! {
-                <ul class="activity-reasons">
-                    {reasons.into_iter().map(|reason| view! { <li>{reason}</li> }).collect_view()}
-                </ul>
-            })}
+            {activity_status(summary.into_feedback())}
             {deferred_until.map(|until| view! {
                 <p class="muted">{format!(
                     "Kept until {} for monochrome model development, then deleted unless the measurements enter monochrome analysis first. No published Look is promised.",
                     format_day(until)
                 )}</p>
             })}
+            {renewals.into_iter().map(|(id, until)| view! {
+                <RetentionRenewal id until/>
+            }).collect_view()}
             {(!withdrawn).then(move || view! {
                 <div class="field-row"><Withdrawal contribution_ids=contribution_ids/></div>
             })}
@@ -379,6 +397,28 @@ fn activity_panel(activity: ActivityView) -> impl IntoView {
             </ui::Disclosure>
         </section>
     }
+}
+
+fn activity_status(feedback: ActivityFeedback) -> impl IntoView {
+    let ActivityFeedback {
+        label,
+        detail,
+        reasons,
+    } = feedback;
+    view! {
+        <p class="activity-status"><strong>{label}</strong> " · " {detail}</p>
+        {(!reasons.is_empty()).then(move || view! {
+            <ul class="activity-reasons">
+                {reasons.into_iter().map(|reason| view! { <li>{reason}</li> }).collect_view()}
+            </ul>
+        })}
+    }
+}
+
+struct ActivityFeedback {
+    label: String,
+    detail: String,
+    reasons: Vec<String>,
 }
 
 #[derive(Default)]
@@ -396,30 +436,88 @@ struct ActivitySummary {
     withdrawn: usize,
     deferred: usize,
     deferred_until: Option<i64>,
+    body_rejected: usize,
+    waiting: usize,
+    waiting_settings: usize,
+    waiting_for_fit: usize,
+    used_fits: Vec<String>,
     measured_uses: usize,
     experimental_uses: usize,
     reasons: Vec<String>,
 }
 
 impl ActivitySummary {
+    fn into_feedback(self) -> ActivityFeedback {
+        let (label, detail) = self.status_line();
+        ActivityFeedback {
+            label,
+            detail,
+            reasons: self.reasons,
+        }
+    }
+
     fn of(activity: &ActivityView) -> Self {
         let mut summary = Self::default();
         for contribution in &activity.contributions {
             summary.contributions += 1;
             summary.photos += contribution.images.len();
             push_unique(&mut summary.cameras, camera_label(&contribution.body_id));
-            push_unique(&mut summary.looks, look_label(contribution));
+            if !matches!(
+                contribution.waiting,
+                Some(ContributionWait::SettingsMapping)
+            ) {
+                push_unique(&mut summary.looks, look_label(contribution));
+            }
             if contribution.status == ContributionStatus::Withdrawn {
                 summary.withdrawn_contributions += 1;
                 summary.withdrawn += contribution.images.len();
                 continue;
             }
-            for use_ in &contribution.uses {
-                match (use_.selection.as_deref(), use_.outcome.as_str()) {
-                    (Some("qualified"), "pass") => summary.measured_uses += 1,
-                    (Some("experimental"), "pass") => summary.experimental_uses += 1,
-                    _ => {}
+            if matches!(
+                contribution.waiting,
+                Some(ContributionWait::SettingsMapping)
+            ) {
+                summary.waiting_settings += contribution.images.len();
+                continue;
+            }
+            if contribution.new_camera && !contribution.body_rejected {
+                push_unique(
+                    &mut summary.reasons,
+                    format!(
+                        "{} is new here. Your photos are in. Its looks will be marked experimental.",
+                        camera_label(&contribution.body_id)
+                    ),
+                );
+            }
+            if contribution.body_rejected {
+                summary.body_rejected += contribution.images.len();
+                for image in &contribution.images {
+                    if let Some(reason) = &image.reason {
+                        push_unique(&mut summary.reasons, reason.clone());
+                    }
                 }
+                continue;
+            }
+            if let Some(ContributionWait::InputTransform { source }) = &contribution.waiting {
+                summary.waiting += contribution.images.len();
+                push_unique(
+                    &mut summary.reasons,
+                    format!(
+                        "Waiting for {source} for {}.",
+                        camera_label(&contribution.body_id)
+                    ),
+                );
+            }
+            let waiting_for_fit = match &contribution.waiting {
+                Some(ContributionWait::NumericalProgress { message }) => {
+                    summary.waiting_for_fit += contribution.images.len();
+                    push_unique(&mut summary.reasons, message.clone());
+                    true
+                }
+                _ => false,
+            };
+            for use_ in &contribution.uses {
+                summary.note_use(use_);
             }
             if contribution.deferred() {
                 summary.deferred += contribution.images.len();
@@ -428,11 +526,7 @@ impl ActivitySummary {
             }
             for image in &contribution.images {
                 for use_ in &image.uses {
-                    match (use_.selection.as_deref(), use_.outcome.as_str()) {
-                        (Some("qualified"), "pass") => summary.measured_uses += 1,
-                        (Some("experimental"), "pass") => summary.experimental_uses += 1,
-                        _ => {}
-                    }
+                    summary.note_use(use_);
                 }
                 match image.status {
                     ImageStatus::Accepted => summary.accepted += 1,
@@ -441,7 +535,7 @@ impl ActivitySummary {
                     ImageStatus::Pending => {
                         if contribution.status == ContributionStatus::Quarantined {
                             summary.quarantined += 1;
-                        } else {
+                        } else if !waiting_for_fit {
                             summary.pending += 1;
                         }
                     }
@@ -459,6 +553,17 @@ impl ActivitySummary {
             }
         }
         summary
+    }
+
+    fn note_use(&mut self, use_: &ScopedUseView) {
+        match (use_.selection.as_deref(), use_.outcome.as_str()) {
+            (Some("qualified"), "pass") => self.measured_uses += 1,
+            (Some("experimental"), "pass") => self.experimental_uses += 1,
+            _ => return,
+        }
+        if let Some(fit) = &use_.fit {
+            push_unique(&mut self.used_fits, fit.to_key());
+        }
     }
 
     fn meta_line(&self) -> String {
@@ -497,8 +602,30 @@ impl ActivitySummary {
         if self.quarantined > 0 {
             counts.push(format!("{} set aside", self.quarantined));
         }
-        if self.pending > 0 {
-            counts.push(format!("{} awaiting a fit", self.pending));
+        if self.body_rejected > 0 {
+            counts.push(format!(
+                "{} received but unused: camera registration rejected",
+                self.body_rejected
+            ));
+        }
+        if self.waiting > 0 {
+            counts.push(format!("{} waiting for an input transform", self.waiting));
+        }
+        if self.waiting_settings > 0 {
+            counts.push(format!(
+                "{} not checked yet, waiting for a camera settings mapping",
+                self.waiting_settings
+            ));
+        }
+        if self.waiting_for_fit > 0 {
+            counts.push(format!(
+                "{} waiting for the model fit",
+                self.waiting_for_fit
+            ));
+        }
+        let pending = self.pending.saturating_sub(self.waiting);
+        if pending > 0 {
+            counts.push(format!("{pending} awaiting a fit"));
         }
         if self.unknown > 0 {
             counts.push(format!("{} awaiting an update", self.unknown));
@@ -515,7 +642,12 @@ impl ActivitySummary {
             "Used to check an experimental model"
         } else if self.accepted > 0 || self.down_weighted > 0 {
             "Checked"
-        } else if self.pending > 0 || self.deferred > 0 {
+        } else if self.pending > 0
+            || self.deferred > 0
+            || self.body_rejected > 0
+            || self.waiting_settings > 0
+            || self.waiting_for_fit > 0
+        {
             "Received"
         } else if self.quarantined > 0 {
             "Set aside"
@@ -540,6 +672,11 @@ impl ActivitySummary {
             "Waiting for status.".to_owned()
         } else {
             counts.join(" · ")
+        };
+        let detail = if self.used_fits.is_empty() {
+            detail
+        } else {
+            format!("Used in {}. {detail}", self.used_fits.join(", "))
         };
         (label.to_owned(), detail)
     }
@@ -568,7 +705,10 @@ fn camera_label(body_id: &str) -> String {
 
 fn look_label(contribution: &ContributionView) -> String {
     match contribution.intent {
-        IntentView::Native => format!("Built-in {}", title_words(&contribution.sim_key)),
+        IntentView::Native => contribution.sim_key.as_ref().map_or_else(
+            || "Camera look not determined".to_owned(),
+            |key| format!("Built-in {}", title_words(key.as_str())),
+        ),
         IntentView::Recipe => contribution
             .target_look
             .as_deref()
@@ -624,18 +764,33 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                         let id = contribution.id.to_string();
                         let received = format_date(contribution.created_at);
                         let deferred = contribution.deferred();
-                        let status = if deferred {
+                        let waiting_settings = matches!(contribution.waiting, Some(ContributionWait::SettingsMapping));
+                        let status = if contribution.status == ContributionStatus::Withdrawn {
+                            contribution.status.as_str().to_owned()
+                        } else if contribution.body_rejected {
+                            "Received, unused: camera registration rejected".to_owned()
+                        } else if waiting_settings {
+                            "Received, not checked yet: waiting for camera settings".to_owned()
+                        } else if let Some(ContributionWait::InputTransform { source }) = &contribution.waiting {
+                            format!("Received, waiting for {source}")
+                        } else if let Some(ContributionWait::NumericalProgress { message }) = &contribution.waiting {
+                            format!("{}: waiting for the model fit. {message}", contribution.status.as_str())
+                        } else if deferred {
                             "received, awaiting monochrome analysis".to_owned()
                         } else {
                             contribution.status.as_str().to_owned()
                         };
-                        let render = match contribution.render_class {
-                            RenderClass::Colour => "Colour",
-                            RenderClass::Monochrome => "B&W",
-                            RenderClass::Unknown => "Unknown",
+                        let render = if waiting_settings {
+                            "Not checked"
+                        } else {
+                            match contribution.render_class {
+                                RenderClass::Colour => "Colour",
+                                RenderClass::Monochrome => "B&W",
+                                RenderClass::Unknown => "Unknown",
+                            }
                         };
                         let contribution_uses = contribution.uses.clone();
-                        let kept = if deferred {
+                        let kept = if deferred || waiting_settings {
                             contribution
                                 .deferred_until
                                 .map(format_date)
@@ -662,7 +817,9 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                                 .images
                                 .into_iter()
                                 .map(|image| {
-                                    let image_status = if deferred {
+                                    let image_status = if waiting_settings {
+                                        "Not checked yet".to_owned()
+                                    } else if deferred {
                                         "received, awaiting monochrome analysis".to_owned()
                                     } else {
                                         image.status.as_str().to_owned()
@@ -709,6 +866,76 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
 }
 
 #[component]
+fn RetentionRenewal(id: ContributionId, until: i64) -> impl IntoView {
+    let deadline = RwSignal::new(until);
+    let busy = RwSignal::new(false);
+    let failed = RwSignal::new(false);
+    view! {
+        <p class="muted">{move || format!("Unchecked photos are kept until {} unless checked or renewed. You can withdraw them at any time.", format_day(deadline.get()))}</p>
+        <button type="button" disabled=move || busy.get() on:click=move |_| {
+            let id = id.clone();
+            busy.set(true);
+            failed.set(false);
+            spawn_local(async move {
+                let result = async {
+                    contribution_action(&[id], looklab_upload::RequestDomain::RenewSettingsRetention, "/api/contributions/renew")
+                        .await?
+                        .json::<i64>().await.map_err(|error| error.to_string())
+                }.await;
+                match result {
+                    Ok(until) => deadline.set(until),
+                    Err(_) => failed.set(true),
+                }
+                busy.set(false);
+            });
+        }>"Keep these photos for another 180 days"</button>
+        {move || failed.get().then(|| view! {
+            <p role="status">"The retention date was not extended. Refresh to see whether these photos are still waiting."</p>
+        })}
+    }
+}
+
+async fn contribution_action(
+    ids: &[ContributionId],
+    domain: looklab_upload::RequestDomain,
+    path: &str,
+) -> Result<gloo_net::http::Response, String> {
+    let capacity = ids.iter().map(|id| id.0.len()).sum::<usize>() + ids.len().saturating_sub(1);
+    let mut canonical = String::with_capacity(capacity);
+    for id in ids {
+        if !canonical.is_empty() {
+            canonical.push('\n');
+        }
+        canonical.push_str(&id.0);
+    }
+    let signed = crate::webauthn::authorized_json(domain, canonical.as_bytes()).await?;
+    #[derive(serde::Serialize)]
+    struct RequestBody<'a> {
+        nonce: &'a str,
+        session_signature: looklab_upload::SessionSignature,
+        contribution_ids: &'a [ContributionId],
+    }
+    let body = RequestBody {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        contribution_ids: ids,
+    };
+    let response = signed
+        .post(&crate::base::api_url(path), &body)
+        .await?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(format!(
+            "Contribution action returned HTTP {}",
+            response.status()
+        ));
+    }
+    Ok(response)
+}
+
+#[component]
 fn Withdrawal(contribution_ids: Vec<ContributionId>) -> impl IntoView {
     let busy = RwSignal::new(false);
     let message = RwSignal::new(None::<String>);
@@ -720,45 +947,9 @@ fn Withdrawal(contribution_ids: Vec<ContributionId>) -> impl IntoView {
             spawn_local(async move {
                 ids.sort();
                 ids.dedup();
-                let capacity = ids.iter().map(|id| id.0.len()).sum::<usize>()
-                    + ids.len().saturating_sub(1);
-                let mut canonical = String::with_capacity(capacity);
-                for id in &ids {
-                    if !canonical.is_empty() {
-                        canonical.push('\n');
-                    }
-                    canonical.push_str(&id.0);
-                }
-                let result = async {
-                    let signed = crate::webauthn::authorized_json(
-                        looklab_upload::RequestDomain::Withdraw,
-                        canonical.as_bytes(),
-                    )
-                    .await?;
-                    #[derive(serde::Serialize)]
-                    struct RequestBody<'a> {
-                        nonce: &'a str,
-                        session_signature: looklab_upload::SessionSignature,
-                        contribution_ids: &'a [ContributionId],
-                    }
-                    let body = RequestBody {
-                        nonce: &signed.nonce,
-                        session_signature: signed.session_signature,
-                        contribution_ids: ids.as_slice(),
-                    };
-                    let response = signed
-                        .post(&crate::base::api_url("/api/withdraw"), &body)
-                        .await?
-                        .send()
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if !response.ok() {
-                        return Err("Withdrawal did not finish. Try again with the profile that shared these photos.".to_owned());
-                    }
-                    Ok(())
-                }.await;
+                let result = contribution_action(&ids, looklab_upload::RequestDomain::Withdraw, "/api/withdraw").await;
                 match result {
-                    Ok(()) => { done.set(true); message.set(Some("Withdrawn. These photos no longer count toward new models.".to_owned())); }
+                    Ok(_) => { done.set(true); message.set(Some("Withdrawn. These photos no longer count toward new models.".to_owned())); }
                     Err(_) => message.set(Some("Withdrawal did not finish. Try again with the profile that shared these photos.".to_owned())),
                 }
                 busy.set(false);
@@ -788,5 +979,53 @@ fn format_day(seconds: i64) -> String {
         format_date(seconds)
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn received_photos_show_the_model_wait_and_its_reason() {
+        let activity: ActivityView = serde_json::from_str(
+            r#"{"source":"send","created_at":1700000000,"contributions":[
+                {"id":"sample","status":"pending","render_class":"colour","created_at":1700000000,
+                 "body_id":"fujifilm/x-t5","intent":"native",
+                 "waiting":{"reason":"numerical_progress","message":"The fit could not finish with the current measurements."},
+                 "images":[{"id":"photo","status":"pending"}]}
+            ]}"#,
+        )
+        .unwrap();
+        let feedback = ActivitySummary::of(&activity).into_feedback();
+        assert_eq!(feedback.label, "Received");
+        assert_eq!(feedback.detail, "1 waiting for the model fit");
+        assert_eq!(
+            feedback.reasons,
+            ["The fit could not finish with the current measurements."]
+        );
+    }
+
+    #[test]
+    fn existing_model_use_stays_visible_with_a_numerical_wait() {
+        let activity: ActivityView = serde_json::from_str(
+            r#"{"source":"send","created_at":1700000000,"contributions":[
+                {"id":"sample","status":"accepted","render_class":"colour","created_at":1700000000,
+                 "body_id":"fujifilm/x-t5","intent":"native",
+                 "waiting":{"reason":"numerical_progress","message":"The shared Look fit could not make further progress."},
+                 "images":[{"id":"photo","status":"accepted","uses":[
+                     {"capability":"color","outcome":"pass","selection":"qualified","applicability":{"state":"current"}}
+                 ]}]}
+            ]}"#,
+        )
+        .unwrap();
+        let feedback = ActivitySummary::of(&activity).into_feedback();
+        assert_eq!(feedback.label, "Used in a measured check");
+        assert!(feedback.detail.contains("1 counted"));
+        assert!(feedback.detail.contains("1 waiting for the model fit"));
+        assert_eq!(
+            feedback.reasons,
+            ["The shared Look fit could not make further progress."]
+        );
     }
 }

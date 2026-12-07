@@ -330,7 +330,42 @@ impl core::fmt::Debug for AppState {
 }
 
 impl AppState {
-    pub async fn new(mut config: Config) -> Result<Self, StateError> {
+    pub async fn new(config: Config) -> Result<Self, StateError> {
+        let state = Self::open(config).await?;
+        {
+            let mut conn = state.db.acquire().await?;
+            crate::store::request_publication(&mut conn).await?;
+        }
+        crate::intake::resolve_waiting(&state.db, &*state.bodies.read().await, None)
+            .await
+            .map_err(crate::db::DbError::from)?;
+        crate::store::quarantine_excluded_images(&state.db)
+            .await
+            .map_err(crate::db::DbError::from)?;
+        Ok(state)
+    }
+
+    pub(crate) async fn refresh_body_snapshot(&self) -> Result<(), StateError> {
+        let Some((version, _)) = crate::store::active_snapshot_identity(&self.db)
+            .await
+            .map_err(crate::db::DbError::from)?
+        else {
+            return Ok(());
+        };
+        if self.bodies.read().await.current_version().get() < version {
+            let mut current = self.bodies.write().await;
+            if current.current_version().get() < version {
+                *current = Bodies::load_active(
+                    &self.config.bodies_dir,
+                    &self.config.snapshot_dir,
+                    Some(version),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn open(mut config: Config) -> Result<Self, StateError> {
         config.normalize_origin()?;
         config.validate()?;
         let db = open(&config.db_path).await?;
@@ -344,13 +379,6 @@ impl AppState {
             active.map(|(version, _)| version),
         )?);
         let manuals = Arc::new(Manuals::load(&config.manuals_dir)?);
-        {
-            let mut conn = db.acquire().await?;
-            crate::store::request_publication(&mut conn).await?;
-        }
-        crate::store::quarantine_excluded_images(&db)
-            .await
-            .map_err(crate::db::DbError::from)?;
         let secret = ServerSecret::load_or_create(&config.server_secret_path)?;
         let origin =
             Url::parse(&config.origin).map_err(|error| StateError::Webauthn(error.to_string()))?;

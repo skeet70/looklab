@@ -157,6 +157,28 @@ fn uncertainty_arrays_round_trip() {
 }
 
 #[test]
+fn exposure_reference_fields_round_trip_and_legacy_defaults_are_unknown() {
+    use looklab_model::file::{ExposureOriginSd, ExposureOriginSetId, UncertaintyRecord};
+    let legacy: UncertaintyRecord = serde_json::from_str(r#"{"method":"sandwich"}"#).unwrap();
+    assert_eq!(legacy.exposure_origin_sd, None);
+    assert_eq!(legacy.exposure_origin_set, None);
+
+    let mut document = LookDocument::from_look(
+        identity("exposure-reference", "1.0.0").unwrap(),
+        Look::colorimetric(),
+    )
+    .unwrap();
+    let sd = ExposureOriginSd::checked(0.125);
+    let set = Some(ExposureOriginSetId::from_digest([42; 32]));
+    document.file.uncertainty.exposure_origin_sd = sd;
+    document.file.uncertainty.exposure_origin_set = set;
+    let decoded = LookDocument::decode(&document.encode().unwrap()).unwrap();
+    assert_eq!(decoded.file.uncertainty.exposure_origin_sd, sd);
+    assert_eq!(decoded.file.uncertainty.exposure_origin_set, set);
+    assert!(serde_json::from_str::<UncertaintyRecord>(r#"{"exposure_origin_sd":-0.1}"#).is_err());
+}
+
+#[test]
 fn uncertainty_dimensions_are_checked() {
     use looklab_model::{Density, ProbeCovariance, UncertaintyData, probes};
 

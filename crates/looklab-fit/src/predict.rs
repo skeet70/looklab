@@ -1989,13 +1989,75 @@ pub(crate) fn clip_jacobian(pre: Ucs, space: RgbSpace, clip_k: f64) -> Mat3 {
 
 /// Pre-clip `J'a'b'` of one probe and `dJ'a'b'/dθ`, for the sandwich estimator.
 pub(crate) fn evaluate_probe(look: &Look, layout: &Layout, xyz: Xyz, jac: &mut Jac) -> Ucs {
+    evaluate_probe_inner(look, layout, xyz, jac, None)
+}
+
+pub(crate) fn evaluate_probe_with_exposure(
+    look: &Look,
+    layout: &Layout,
+    xyz: Xyz,
+    jac: &mut Jac,
+) -> (Ucs, [f64; 3]) {
+    let mut slope = [0.0; 3];
+    let pre = evaluate_probe_inner(look, layout, xyz, jac, Some(&mut slope));
+    (pre, slope)
+}
+
+fn evaluate_probe_inner(
+    look: &Look,
+    layout: &Layout,
+    xyz: Xyz,
+    jac: &mut Jac,
+    exposure: Option<&mut [f64; 3]>,
+) -> Ucs {
     jac.clear();
     let input = LookInput::new(xyz);
     let values = look.layer_values(&input);
     let pre = look.eval_from_layer_values(&input, &values);
     let d_layer = look.d_output_d_layer_values(&input, &values);
     push_look_columns(jac, look, layout, &input, &values, &d_layer, None);
+    if let Some(slope) = exposure {
+        *slope = probe_exposure_slope(look, &input, &values, &d_layer);
+    }
     pre
+}
+
+/// Derivative of the published pre-clip probe with respect to scene exposure in stops.
+fn probe_exposure_slope(
+    look: &Look,
+    input: &LookInput,
+    values: &LayerValues,
+    d_layer: &[[f64; 9]; 3],
+) -> [f64; 3] {
+    let lookup_slope = looklab_model::basis::exposure_lookup_derivative(input.s);
+    let s_derivative = basis::s_values(input.s_lookup)
+        .2
+        .map(|value| value * lookup_slope);
+    let (_, _, hue_derivative) = basis::hue_values(input.h_in);
+    let (_, _, c_derivative) = basis::c_values(input.c_in);
+    let grl = [&look.color.g, &look.color.r, &look.color.lambda].map(|component| {
+        grl_terms(
+            component,
+            input,
+            &s_derivative,
+            &hue_derivative,
+            &c_derivative,
+        )
+    });
+    let (_, _, [du, _, _]) =
+        looklab_model::basis::residual_values(input.s_lookup, input.residual_a, input.residual_b);
+    let taper = look.residual_taper(input);
+    let du = du.map(|value| taper.value * value * lookup_slope);
+    let dres = residual_terms(look, input, &du, &[0.0; 64], &[0.0; 64]);
+    let (na_slope, nb_slope) = look.d_tint_d_t(values.t);
+    appearance_slope(
+        d_layer,
+        na_slope,
+        nb_slope,
+        grl,
+        dres,
+        tone_slope(look, input),
+    )
 }
 
 #[cfg(test)]

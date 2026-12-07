@@ -5,22 +5,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use tracing::Instrument as _;
-
-use looklab_body::{Cct, Delta6, InputTransform, TransformVersion};
+use looklab_body::{Cct, InputTransform, TransformVersion};
 use looklab_export::card::{CardMeta, CardOptions, card_status, write_card};
 use looklab_export::checked_appearance;
 use looklab_fit::gauge::{ComponentGauge, WbModeClass};
 use looklab_fit::hierarchical::{
-    BodyData, BodyParameters, BodyPin, BodyResume, BodyWarmStart, FamilyData, FamilyFirmwareId,
-    FamilyMode, FirmwareId, GaugeScope, HierImage, HierInput, HierOptions, HierState,
-    NativeEndpoint, NativeEndpointFamilyClip, NativeEndpointResidualMask, NativeStageMemo,
-    RealizationData, RealizationWarmStart, certify_native_endpoint, fit_hierarchical,
-    fit_hierarchical_from_native_stage, fit_realizations, native_stage_digest,
+    BodyData, BodyParameters, BodyPin, BodyResume, BodyWarmStart, CheckpointProgress, FamilyData,
+    FamilyFirmwareId, FamilyMode, FamilyParameters, FirmwareId, GaugeScope, HierImage, HierInput,
+    HierOptions, HierState, NativeAttempt, NativeEndpoint, NativeEndpointFamilyClip,
+    NativeEndpointResidualMask, RealizationData, RealizationWarmStart, certify_native_endpoint,
+    fit_family_update, fit_hierarchical, fit_realizations, native_stage_digest,
 };
 use looklab_fit::{
-    ExposureGauge, ExposureModeId, FitOptions, ImageIntent, ImageNuisances, ImageProjection,
-    PreviousSupport, ProbeUncertainty, firmware_images, post_clip,
+    ContributorId, ExposureGauge, ExposureModeId, FitOptions, ImageIntent, ImageNuisances,
+    ImageProjection, PreviousSupport, ProbeUncertainty, StageLambdas, firmware_images, post_clip,
 };
 use looklab_model::file::{BodyProvenance, Provenance, RootProvenance, identity};
 use looklab_model::realization::{ControlResponseModel, ControlValue, Settings, encode_crm};
@@ -50,12 +48,12 @@ use looklab_server::admin::{self, ManifestArtifact};
 use looklab_server::model_store::{
     self, AcceptedFamilyVersionStatus, EvidenceBlob, EvidenceGroupId, EvidenceMembership,
     EvidenceRole as StoredEvidenceRole, ExpectedSelection, FamilyCohortState, FitCheckpoint,
-    JobLease, NativeStageKey, NewRealizationRevision, RealizationEstimator, RealizationSelection,
-    RealizationStage, SelectionOutcome, SelectionRef,
+    JobLease, NewRealizationRevision, RealizationEstimator, RealizationSelection, RealizationStage,
+    SelectionOutcome, SelectionRef,
 };
 use looklab_server::{BlobError, BlobHash, BlobStore, ContributionId, CredentialId, FsBlobStore};
 use looklab_trust::{
-    DriftGateReport, GateInput, GateKind, GateReport, GatedUnion,
+    DriftGateReport, EffectiveContributorId, GateInput, GateKind, GateReport, GatedUnion,
     ProbeEstimate as TrustProbeEstimate, ProbeSupport as TrustProbeSupport, Reputation,
     ReputationUpdate, RootGateReport, RootObservation, Standing, Tier, TrustParams, VersionId,
     VersionProbes, gate_reanchor, gate_release,
@@ -72,7 +70,7 @@ use crate::clock::{now_unix, rfc3339};
 use crate::config::WorkerConfig;
 use crate::db::{self, ImageId, ImageOutcome};
 use crate::error::{Result, WorkerError};
-use crate::jobs::{JobId, JobKind, JobOwnership, JobPayload};
+use crate::jobs::{FamilyJob, JobId, JobKind, JobOwnership, JobPayload};
 use crate::model_assessment::diagnostics::{
     CameraLocalDiagnostics, DIAGNOSTIC_FIT_FORMAT, DIAGNOSTIC_FORMAT, DiagnosticBudget,
     DiagnosticProbe, DiagnosticSource,
@@ -85,6 +83,14 @@ use crate::refit::{
 use crate::roots::{self, RootData};
 use crate::source_identity;
 use crate::weights::{self, ConsistencyScores, WeightedFamily};
+
+mod scoped_work;
+pub(crate) use scoped_work::{calibrate, fit_family_job, fit_realization_job};
+
+#[cfg(feature = "fit-replay")]
+mod conditional_replay;
+#[cfg(feature = "fit-replay")]
+pub use conditional_replay::{ConditionalReplayReport, replay_conditional_members};
 
 pub const PARTITION_POLICY: &str = "looklab-group-partition/1";
 
@@ -140,12 +146,31 @@ struct StoredFitProvenance<'a> {
     crm: Option<&'a ControlResponseModel>,
     control_response: Option<&'a ControlResponseProvenance>,
     membership: &'a EvidenceMembership,
-    state: StoredFirmware<'a>,
+    state: StoredFitState<'a>,
 }
 
 #[derive(Serialize)]
-struct StoredFirmware<'a> {
+struct StoredFitState<'a> {
     firmware: &'a [(FamilyFirmwareId, [f64; 2])],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firmware_reference: Option<&'a FirmwareId>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    profiled_log_sigma: &'a ContributorNoise,
+    #[serde(skip_serializing_if = "<[ImageId]>::is_empty")]
+    fit_rows: &'a [ImageId],
+    #[serde(skip_serializing_if = "<[f64]>::is_empty")]
+    response_coefficients: &'a [f64],
+    pooled_cap: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe_local_modes: Option<&'a RecipeLocalModes>,
+    #[serde(skip_serializing_if = "<[looklab_fit::RealizationCaptureNuisance]>::is_empty")]
+    capture_nuisances: &'a [looklab_fit::RealizationCaptureNuisance],
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RecipeLocalModes {
+    pub(crate) exposure: Vec<ExposureModeOffset>,
+    pub(crate) wb: Vec<WbModeOffset>,
 }
 
 #[derive(Deserialize)]
@@ -155,7 +180,110 @@ struct PinnedFirmware {
 
 #[derive(Deserialize)]
 struct PinnedFirmwareState {
+    firmware: Vec<(StoredFirmwareId, [f64; 2])>,
+    #[serde(default)]
+    firmware_reference: Option<FirmwareId>,
+}
+
+#[derive(Deserialize)]
+struct StoredFirmwareId {
+    family: LookId,
+    #[serde(default)]
+    realization: Option<BodyRealizationId>,
+    firmware: FirmwareId,
+}
+
+type ContributorNoise = BTreeMap<EffectiveContributorId, f64>;
+
+#[derive(Serialize, Deserialize)]
+struct PinnedFitInputs {
+    log_sigma: ContributorNoise,
+    aliases: BTreeMap<looklab_trust::CredentialId, EffectiveContributorId>,
+    lambdas: StageLambdas,
     firmware: Vec<(FamilyFirmwareId, [f64; 2])>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    firmware_references: Vec<(BodyRealizationId, FirmwareId)>,
+}
+
+#[derive(Deserialize)]
+struct LegacyPinnedFitInputs {
+    log_sigma: ContributorNoise,
+    aliases: BTreeMap<looklab_trust::CredentialId, EffectiveContributorId>,
+    lambdas: StageLambdas,
+    firmware: Vec<(StoredFirmwareId, [f64; 2])>,
+}
+
+impl PinnedFitInputs {
+    fn firmware_reference_matches(
+        &self,
+        realization: &BodyRealizationId,
+        reference: Option<&FirmwareId>,
+    ) -> bool {
+        self.firmware_references
+            .iter()
+            .find(|(id, _)| id == realization)
+            .map_or_else(
+                || {
+                    !self
+                        .firmware
+                        .iter()
+                        .any(|(id, _)| &id.realization == realization)
+                },
+                |(_, pinned)| Some(pinned) == reference,
+            )
+    }
+
+    fn apply(
+        &self,
+        options: &mut HierOptions,
+        target: &FamilyTargetId,
+        pool: &LookPool,
+        bodies: &mut [BodyData],
+        control: &BTreeMap<BodyRealizationId, ControlEvidence>,
+        contributor_count: usize,
+    ) -> Result<()> {
+        options.pinned_lambdas.insert(target.clone(), self.lambdas);
+        options.firmware.clone_from(&self.firmware);
+        let pinned_rows: BTreeMap<_, _> = pool
+            .images
+            .iter()
+            .filter_map(|image| {
+                let credential = EffectiveContributorId::from(image.credential.trust);
+                let contributor = self
+                    .aliases
+                    .get(&image.credential.trust)
+                    .copied()
+                    .or_else(|| {
+                        self.log_sigma
+                            .contains_key(&credential)
+                            .then_some(credential)
+                    })
+                    .unwrap_or(image.contributor);
+                self.log_sigma
+                    .get(&contributor)
+                    .map(|sigma| (image.image.id, (contributor, *sigma)))
+            })
+            .collect();
+        let mut offsets = BTreeMap::new();
+        for realization in bodies.iter_mut().flat_map(|body| &mut body.realizations) {
+            for (tag, row) in realization
+                .images
+                .iter_mut()
+                .zip(&control[&realization.id].fit_rows)
+            {
+                let Some((contributor, sigma)) = pinned_rows.get(row) else {
+                    continue;
+                };
+                let next = u32::try_from(contributor_count + offsets.len()).map_err(|_| {
+                    WorkerError::Data("too many contributor noise groups".to_owned())
+                })?;
+                let id = *offsets.entry(*contributor).or_insert(ContributorId(next));
+                tag.image.contributor = id;
+                options.pinned_sigma.insert(id, *sigma);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize)]
@@ -168,6 +296,14 @@ struct NativeFitSummary {
 struct ControlEvidence {
     native: BTreeSet<ImageId>,
     recipe: BTreeSet<ImageId>,
+    #[serde(skip)]
+    fit_rows: Vec<ImageId>,
+    #[serde(skip)]
+    native_captures: BTreeSet<looklab_schema::CaptureId>,
+    #[serde(skip)]
+    native_pooled_cap: bool,
+    #[serde(skip)]
+    published_pooled_cap: bool,
 }
 
 impl ControlEvidence {
@@ -236,7 +372,6 @@ struct Lineage {
     /// The published-stage body state of the component fit behind each qualified body state.
     published_body_state: BTreeMap<UploadBodyId, BodyStateVersion>,
     selected_body_states: BTreeMap<UploadBodyId, BodyStateVersion>,
-    selected_revisions: BTreeMap<BodyRealizationId, looklab_schema::RealizationRevisionId>,
     authoritative_missing: BTreeSet<BodyRealizationId>,
 }
 
@@ -269,6 +404,8 @@ struct SavedGauge {
 struct StoredCheckpoint {
     state: HierState,
     inventories: BTreeMap<UploadBodyId, BodyModes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_fingerprint: Option<Sha256Hex>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -328,30 +465,109 @@ impl StoredNativeEndpoint {
 struct Partition {
     assessment: BTreeSet<EvidenceGroupId>,
     training_groups: BTreeSet<EvidenceGroupId>,
+    holdout: BTreeMap<ImageId, crate::pool::HoldoutUnit>,
 }
 
-/// Fit every dirty or explicitly requested family and realization.
+/// Dispatch dirty and explicitly requested fit work.
 pub async fn run(
     db_pool: &SqlitePool,
     config: &WorkerConfig,
     bodies: &[UploadBodyId],
     ownership: &JobOwnership,
 ) -> Result<Vec<(UploadBodyId, LookSlug, RefitOutcome)>> {
-    run_inner(db_pool, config, bodies, ownership, false, None).await
+    if config.native_endpoint.is_some() {
+        return certify_historical_component(db_pool, config, bodies).await;
+    }
+    let outcomes = scoped_work::dispatch(db_pool, config, bodies, None).await?;
+    restore_superseded_experimental(db_pool, bodies, ownership).await?;
+    Ok(outcomes)
+}
+
+async fn restore_superseded_experimental(
+    pool: &SqlitePool,
+    bodies: &[UploadBodyId],
+    ownership: &JobOwnership,
+) -> Result<()> {
+    let mut conn = pool.acquire().await?;
+    let selected: Vec<String> = sqlx::query_scalar(
+        "SELECT superseded.id
+         FROM model_effective_projections p
+         JOIN model_superseded_realization_estimators s ON s.id = p.selected_candidate_id
+         JOIN model_realization_revisions superseded ON superseded.id = s.id
+         WHERE p.\"use\" = ? AND p.capability = ? AND p.scope_key = ? AND p.invalidated_reason = ?",
+    )
+    .bind(ProjectionUse::ExperimentalMatch.as_str())
+    .bind(QualificationCapability::NativePrediction.as_str())
+    .bind(ScopeKey::all().as_str())
+    .bind(looklab_schema::InvalidationReason::Superseded.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut repairs = Vec::new();
+    for id in selected {
+        let id = RealizationRevisionId::new(id).map_err(model_store::StoreError::from)?;
+        let Some(revision) = model_store::realization_revision(&mut conn, &id).await? else {
+            continue;
+        };
+        if !bodies.is_empty() && !bodies.contains(&revision.subject.body) {
+            continue;
+        }
+        let subject = SubjectKey::for_realization(&revision.subject);
+        let candidates = model_store::realization_revisions(&mut conn, Some(&subject)).await?;
+        let Some(replacement) = candidates.into_iter().rev().find(|candidate| {
+            candidate.target == revision.target
+                && matches!(
+                    candidate.estimator,
+                    RealizationEstimator::FamilyUpdate | RealizationEstimator::ComponentJoint
+                )
+                && candidate.selectable_candidate()
+        }) else {
+            continue;
+        };
+        let generation = model_store::pending_generation(&mut conn, &subject).await?;
+        let anchor = model_store::subject_state(
+            &mut conn,
+            &SubjectKey::for_family(&replacement.target.family),
+        )
+        .await?
+        .and_then(|state| state.anchor_revision);
+        let candidate = ModelVersionId::BodyRealization {
+            realization: looklab_schema::BodyRealizationVersionId {
+                realization: replacement.subject,
+                version: replacement.version,
+                target: replacement.target.clone(),
+            },
+        };
+        repairs.push((subject, candidate, replacement.target, generation, anchor));
+    }
+    drop(conn);
+    for (subject, candidate, target, generation, anchor) in repairs {
+        select_experimental(
+            pool,
+            ownership,
+            &subject,
+            &candidate,
+            &target,
+            generation,
+            anchor,
+            now_unix(),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Bypasses the unchanged-fingerprint shortcut for moderator revert requests.
 pub async fn run_forced(
     db_pool: &SqlitePool,
     config: &WorkerConfig,
-    ownership: &JobOwnership,
+    _ownership: &JobOwnership,
 ) -> Result<Vec<(UploadBodyId, LookSlug, RefitOutcome)>> {
     let requests = db::pending_refit_requests(db_pool).await?;
     let looks: BTreeSet<LookSlug> = requests
         .iter()
         .map(|request| request.look.clone())
         .collect();
-    let outcomes = run_inner(db_pool, config, &[], ownership, true, Some(looks)).await?;
+    let outcomes = scoped_work::dispatch(db_pool, config, &[], Some(&looks)).await?;
     for request in requests {
         db::clear_refit_request(db_pool, &request.look, request.generation).await?;
     }
@@ -370,11 +586,17 @@ pub async fn enqueue_pending(
         "SELECT p.subject_key, s.body FROM model_pending_work p
          JOIN model_subjects s ON s.key = p.subject_key
          LEFT JOIN model_pending_consumption c ON c.subject_key = p.subject_key
-         WHERE p.generation > COALESCE(c.generation, 0)",
+         LEFT JOIN model_fit_dispatched d ON d.subject_key = p.subject_key
+         WHERE p.generation > MAX(COALESCE(c.generation, 0), COALESCE(d.generation, 0))",
     )
     .fetch_all(&mut *tx)
     .await?;
-    if pending.is_empty() {
+    let due: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM model_calibration_schedule WHERE active = 1 AND next_due <= ?
+            AND NOT (COALESCE(waiting_reason = 'uncertified', 0) AND checkpoint IS NULL))
+            AND NOT EXISTS(SELECT 1 FROM jobs WHERE kind = 'calibration_release' AND status IN ('queued', 'running'))",
+    ).bind(now).fetch_one(&mut *tx).await?;
+    if pending.is_empty() && !due {
         tx.commit().await?;
         return Ok(None);
     }
@@ -398,7 +620,7 @@ pub async fn enqueue_pending(
         let covers = if bodies.is_empty() {
             true
         } else {
-            !requires_all && pending_bodies.iter().all(|body| bodies.contains(body))
+            !due && !requires_all && pending_bodies.iter().all(|body| bodies.contains(body))
         };
         if covers {
             tx.commit().await?;
@@ -411,87 +633,19 @@ pub async fn enqueue_pending(
     Ok(Some(id))
 }
 
-fn native_group_count<'a>(pools: impl IntoIterator<Item = &'a LookPool>) -> Result<usize> {
-    let mut groups = BTreeSet::new();
+fn native_group_count<'a>(
+    pools: impl IntoIterator<Item = &'a LookPool>,
+    identity: &crate::pool::HoldoutIdentity,
+) -> Result<usize> {
+    let mut units = BTreeSet::new();
     for pool in pools {
         for image in &pool.images {
             if image.role == EvidenceRole::Native && image.is_eligible() {
-                groups.insert(evidence_group(image)?);
+                units.insert(identity.unit(image)?);
             }
         }
     }
-    Ok(groups.len())
-}
-
-struct ObservedPlan {
-    family: PendingGeneration,
-    members: BTreeMap<BodyRealizationId, PendingGeneration>,
-}
-
-async fn observe_plan(db_pool: &SqlitePool, plan: &FamilyPlan) -> Result<ObservedPlan> {
-    let mut conn = db_pool.acquire().await?;
-    let family = SubjectKey::for_family(&plan.family_id);
-    let family = model_store::pending_generation(&mut conn, &family).await?;
-    let mut members = BTreeMap::new();
-    for member in plan.members.iter().chain(plan.nonmembers.iter()) {
-        let subject = ModelSubject::BodyRealization {
-            realization: member.realization.clone(),
-        }
-        .key();
-        members.insert(
-            member.realization.clone(),
-            model_store::pending_generation(&mut conn, &subject).await?,
-        );
-    }
-    Ok(ObservedPlan { family, members })
-}
-
-async fn ack_observed_plans(
-    db_pool: &SqlitePool,
-    plans: &[&FamilyPlan],
-    observed: &BTreeMap<LookId, ObservedPlan>,
-    now: i64,
-) -> Result<()> {
-    for plan in plans {
-        if let Some(entry) = observed.get(&plan.family_id) {
-            ack_observed_plan(db_pool, plan, entry, now).await?;
-        }
-    }
-    Ok(())
-}
-
-async fn ack_observed_plan(
-    db_pool: &SqlitePool,
-    plan: &FamilyPlan,
-    observed: &ObservedPlan,
-    now: i64,
-) -> Result<()> {
-    let mut conn = db_pool.acquire().await?;
-    model_store::register_subject(
-        &mut conn,
-        &ModelSubject::SharedFamily {
-            family: plan.family_id.clone(),
-        },
-        now,
-    )
-    .await?;
-    ack_pending(
-        &mut conn,
-        &SubjectKey::for_family(&plan.family_id),
-        observed.family,
-        now,
-    )
-    .await?;
-    for member in plan.members.iter().chain(plan.nonmembers.iter()) {
-        if let Some(generation) = observed.members.get(&member.realization) {
-            let subject = ModelSubject::BodyRealization {
-                realization: member.realization.clone(),
-            }
-            .key();
-            ack_pending(&mut conn, &subject, *generation, now).await?;
-        }
-    }
-    Ok(())
+    Ok(units.len())
 }
 
 async fn ack_subject_generation(
@@ -546,10 +700,10 @@ async fn note_missing_capture_groups(
             let needed = if count == 0 {
                 "An independent capture from a different scene is needed"
             } else {
-                "A second independent capture from a different scene is needed"
+                "More independent evidence is needed"
             };
             let detail = format!(
-                "{}: {count} independent RAW capture(s) exist. {needed} to check the look against photos it was not fitted to. One RAW re-rendered to several film simulations counts as one capture.",
+                "{}: {count} independent holdout unit(s) exist. {needed} to check the look against photos it was not fitted to. Photos from the same contributor, camera body and capture month count as one unit.",
                 name_of(&member.body),
             );
             model_store::record_active_evidence_request(
@@ -591,17 +745,17 @@ async fn note_missing_capture_groups(
             bodies.join(", ")
         };
         let captures = if count == 1 {
-            "1 independent RAW capture exists".to_owned()
+            "1 independent holdout unit exists".to_owned()
         } else {
-            format!("{count} independent RAW captures exist")
+            format!("{count} independent holdout units exist")
         };
         let needed = if count == 0 {
             "An independent capture from a different scene is needed"
         } else {
-            "A second independent capture from a different scene is needed"
+            "More independent evidence is needed"
         };
         let detail = format!(
-            "{bodies}: {captures}. {needed} to check the look against photos it was not fitted to. One RAW re-rendered to several film simulations counts as one capture."
+            "{bodies}: {captures}. {needed} to check the look against photos it was not fitted to. Photos from the same contributor, camera body and capture month count as one unit."
         );
         model_store::record_active_evidence_request(
             conn,
@@ -652,13 +806,16 @@ struct PendingObservation {
     body: Option<UploadBodyId>,
     family: Option<LookSlug>,
     generation: PendingGeneration,
+    dispatched: PendingGeneration,
 }
 
 async fn observe_pending(db_pool: &SqlitePool) -> Result<Vec<PendingObservation>> {
     Ok(sqlx::query(
-        "SELECT p.subject_key, s.body, s.family, p.generation FROM model_pending_work p
+        "SELECT p.subject_key, s.body, s.family, p.generation, COALESCE(d.generation, 0) AS dispatched
+         FROM model_pending_work p
          JOIN model_subjects s ON s.key = p.subject_key
          LEFT JOIN model_pending_consumption c ON c.subject_key = p.subject_key
+         LEFT JOIN model_fit_dispatched d ON d.subject_key = p.subject_key
          WHERE p.generation > COALESCE(c.generation, 0)",
     )
     .try_map(|row: sqlx::sqlite::SqliteRow| {
@@ -683,6 +840,8 @@ async fn observe_pending(db_pool: &SqlitePool) -> Result<Vec<PendingObservation>
             body,
             family,
             generation,
+            dispatched: PendingGeneration::new(u64::try_from(row.try_get::<i64, _>("dispatched")?)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?),
         })
     })
     .fetch_all(db_pool)
@@ -735,200 +894,147 @@ async fn ack_unplanned_pending(
     Ok(())
 }
 
-async fn run_inner(
+async fn certify_historical_component(
     db_pool: &SqlitePool,
     config: &WorkerConfig,
-    bodies: &[UploadBodyId],
-    ownership: &JobOwnership,
-    force: bool,
-    only_looks: Option<BTreeSet<LookSlug>>,
+    requested: &[UploadBodyId],
 ) -> Result<Vec<(UploadBodyId, LookSlug, RefitOutcome)>> {
-    let pending = observe_pending(db_pool).await?;
-    let plans = discover(db_pool, config, bodies).await?;
-    let (snapshot_version, snapshot_root) =
-        crate::body::published_snapshot(db_pool, config).await?;
-    let plans: Vec<FamilyPlan> = plans
-        .into_iter()
-        .filter(|plan| {
-            only_looks
-                .as_ref()
-                .is_none_or(|looks| looks.contains(&plan.family))
-        })
-        .collect();
-    let components = group_components(&plans);
-    if config.native_endpoint.is_some()
-        && (components.len() != 1
-            || components[0]
-                .iter()
-                .filter(|plan| !plan.members.is_empty())
-                .count()
-                < 2
-            || plans.iter().any(|plan| !plan.nonmembers.is_empty()))
+    let plans = discover_plans(db_pool, config, requested).await?;
+    let groups = group_components(&plans);
+    if groups.len() != 1
+        || groups[0].len() < 2
+        || plans
+            .iter()
+            .any(|plan| plan.members.is_empty() || !plan.nonmembers.is_empty())
     {
         return Err(WorkerError::Data(
-            "native endpoint certification requires one free-family component without pinned realizations"
-                .to_owned(),
+            "native endpoint certification requires one free-family component without pinned realizations".to_owned(),
         ));
     }
-    let force = force || config.native_endpoint.is_some();
-    let mut outcomes = Vec::new();
-    let mut touched: Vec<TouchedEpoch> = Vec::new();
-    for (index, component) in components.into_iter().enumerate() {
-        // Observations bound the post-fit acknowledgement to the generations the
-        // fit examined; arrivals during fitting stay pending for a successor.
-        let mut observed: BTreeMap<LookId, ObservedPlan> = BTreeMap::new();
-        for plan in &component {
-            observed.insert(plan.family_id.clone(), observe_plan(db_pool, plan).await?);
-        }
-        let free: Vec<&FamilyPlan> = component
-            .iter()
-            .copied()
-            .filter(|plan| !plan.members.is_empty())
-            .collect();
-        if free.len() > 1 {
-            match fit_component(
+    let mut pools = Vec::new();
+    let mut targets = BTreeMap::new();
+    let mut families = Vec::new();
+    for plan in &plans {
+        let previous = match &plan.head {
+            Some(head) => Some(
+                load_target_snapshot(db_pool, config, &plan.family, head.target.version).await?,
+            ),
+            None => None,
+        };
+        let next: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM look_versions WHERE look = ?",
+        )
+        .bind(plan.family.as_str())
+        .fetch_one(db_pool)
+        .await?;
+        let target = FamilyTargetId {
+            family: plan.family_id.clone(),
+            version: u32::try_from(next)
+                .ok()
+                .and_then(TargetVersion::new)
+                .ok_or_else(|| {
+                    WorkerError::Data("historical fit target is out of range".to_owned())
+                })?,
+        };
+        families.push(free_family(
+            target.clone(),
+            previous.as_ref().map(|snapshot| &snapshot.record),
+        ));
+        for member in &plan.members {
+            let pool = crate::pool::build(
                 db_pool,
                 config,
-                ownership,
-                &free,
-                force,
-                snapshot_version,
-                &snapshot_root,
+                &member.body,
+                &plan.family,
+                &member.realization,
+                &member.scope,
             )
-            .instrument(tracing::info_span!("fit_component", index))
-            .await
-            {
-                Ok((mut result, mut epochs)) => {
-                    outcomes.append(&mut result);
-                    touched.append(&mut epochs);
-                }
-                Err(error) => {
-                    if config.native_endpoint.is_some() {
-                        return Err(error);
-                    }
-                    for plan in &free {
-                        tracing::warn!(family = %plan.family, %error, "component fit failed");
-                        for member in &plan.members {
-                            outcomes.push((
-                                member.body.clone(),
-                                plan.family.clone(),
-                                RefitOutcome::Unavailable(error.to_string()),
-                            ));
-                        }
-                    }
-                }
-            }
-        } else {
-            for plan in &free {
-                match fit_free(
-                    db_pool,
-                    config,
-                    ownership,
-                    plan,
-                    force,
-                    snapshot_version,
-                    &snapshot_root,
-                )
-                .instrument(tracing::info_span!("fit_family", family = %plan.family))
-                .await
-                {
-                    Ok((mut result, mut epochs)) => {
-                        outcomes.append(&mut result);
-                        touched.append(&mut epochs);
-                    }
-                    Err(error) => {
-                        tracing::warn!(family = %plan.family, %error, "family fit failed");
-                        for member in &plan.members {
-                            outcomes.push((
-                                member.body.clone(),
-                                plan.family.clone(),
-                                RefitOutcome::Unavailable(error.to_string()),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        discard_unselected_reservations(db_pool, &component).await?;
-        for plan in &component {
-            let Some(observed) = observed.get(&plan.family_id) else {
-                continue;
-            };
-            if plan.members.is_empty() && plan.nonmembers.is_empty() {
-                for reason in &plan.missing {
-                    tracing::warn!(family = %plan.family, %reason, "model fit has no evidence");
-                }
-                continue;
-            }
-            for reason in &plan.missing {
-                if let Some(member) = plan.members.first().or_else(|| plan.nonmembers.first()) {
-                    outcomes.push((
-                        member.body.clone(),
-                        plan.family.clone(),
-                        RefitOutcome::Unavailable(reason.clone()),
-                    ));
-                }
-            }
-            ack_observed_plan(db_pool, plan, observed, now_unix()).await?;
-            if plan.nonmembers.is_empty() {
-                continue;
-            }
-            let head = {
-                let mut conn = db_pool.acquire().await?;
-                model_store::family_head(&mut conn, &plan.family_id).await?
-            };
-            for member in &plan.nonmembers {
-                match fit_pinned(
-                    db_pool,
-                    config,
-                    ownership,
-                    plan,
-                    head.as_ref().map(|head| &head.target),
-                    member,
-                    snapshot_version,
-                    &snapshot_root,
-                )
-                .instrument(tracing::info_span!(
-                    "fit_pinned",
-                    family = %plan.family,
-                    body = %member.body
-                ))
-                .await
-                {
-                    Ok((outcome, mut epochs)) => {
-                        if outcome != RefitOutcome::Skipped {
-                            outcomes.push((member.body.clone(), plan.family.clone(), outcome));
-                        }
-                        touched.append(&mut epochs);
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            family = %plan.family,
-                            body = %member.body,
-                            %error,
-                            "pinned realization fit failed"
-                        );
-                        outcomes.push((
-                            member.body.clone(),
-                            plan.family.clone(),
-                            RefitOutcome::Unavailable(error.to_string()),
-                        ));
-                    }
-                }
+            .await?;
+            if !pool.images.is_empty() {
+                targets.insert(member.realization.clone(), target.clone());
+                pools.push((member.clone(), pool));
             }
         }
     }
-    ack_unplanned_pending(
-        db_pool,
-        &pending,
-        &plans,
-        bodies,
-        only_looks.as_ref(),
-        now_unix(),
-    )
-    .await?;
-    register_bundles(db_pool, config, ownership, &touched).await?;
-    Ok(outcomes)
+    let mut modes = admit_calibration_pools(&mut pools)?;
+    let scores = load_consistency_scores(db_pool, &pools).await?;
+    let mut training = Vec::new();
+    let mut partitions = BTreeMap::new();
+    for (member, pool) in &pools {
+        let partition = partition_pool(
+            pool,
+            &ModelSubject::BodyRealization {
+                realization: member.realization.clone(),
+            }
+            .key(),
+        )?;
+        training.push(training_pool(pool, &partition)?);
+        partitions.insert((member.body.clone(), member.realization.clone()), partition);
+    }
+    let params = TrustParams {
+        support_sigma_exit: fit_options(config).support_sigma_exit,
+        ..TrustParams::default()
+    };
+    let roots = roots::load_family(&training, &scores)?;
+    let weighted = weights::weigh_family(&training, &params, &roots.weights, &scores)?;
+    let contributors = weights::family_contributor_index(&training, &scores);
+    let participating = pools
+        .iter()
+        .filter(|(_, pool)| !weighted.body_entries_native(pool).is_empty())
+        .map(|(member, _)| (member.body.clone(), member.realization.clone()))
+        .collect();
+    let mut lineage = load_lineage(db_pool, config, &pools, &participating).await?;
+    rebind_lineage_modes(&mut lineage, &mut modes)?;
+    let endpoint = StoredNativeEndpoint::load(
+        config
+            .native_endpoint
+            .as_deref()
+            .expect("historical endpoint path"),
+    )?
+    .rebind(&mut modes)?;
+    let BuiltBodies {
+        bodies, mut modes, ..
+    } = build_bodies(
+        &pools,
+        &weighted,
+        &contributors,
+        &targets,
+        &partitions,
+        &modes,
+    )?;
+    if let Some(designation) =
+        component_designation(db_pool, bodies.iter().map(|body| &body.id)).await?
+    {
+        apply_designation(
+            db_pool,
+            config,
+            &designation,
+            &mut lineage,
+            &bodies,
+            &mut modes,
+        )
+        .await?;
+    }
+    let mut options = hier_options(config, &lineage, &bodies, None, BodyPin::Free);
+    let input = HierInput { families, bodies };
+    let mut conn = db_pool.acquire().await?;
+    for realization in input.bodies.iter().flat_map(|body| &body.realizations) {
+        if let Some(version) = model_store::firmware_reference(&mut conn, &realization.id).await? {
+            options.firmware_references.insert(
+                realization.id.clone(),
+                FirmwareId {
+                    body: realization.id.body.clone(),
+                    epoch: realization.id.epoch,
+                    version,
+                },
+            );
+        }
+    }
+    drop(conn);
+    log_fit_input(&input);
+    let fit = certify_native_endpoint(&input, &options, &endpoint)?;
+    log_fit_result(&fit.diagnostics, fit.numerically_publishable());
+    Ok(Vec::new())
 }
 
 fn group_components(plans: &[FamilyPlan]) -> Vec<Vec<&FamilyPlan>> {
@@ -991,6 +1097,37 @@ async fn discard_unselected_reservations(
 }
 
 async fn discover(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    bodies: &[UploadBodyId],
+) -> Result<Vec<FamilyPlan>> {
+    let plans = discover_plans(db_pool, config, bodies).await?;
+    let now = now_unix();
+    let mut conn = db_pool.acquire().await?;
+    for plan in &plans {
+        model_store::register_subject(
+            &mut conn,
+            &ModelSubject::SharedFamily {
+                family: plan.family_id.clone(),
+            },
+            now,
+        )
+        .await?;
+        for member in plan.members.iter().chain(plan.nonmembers.iter()) {
+            model_store::register_subject(
+                &mut conn,
+                &ModelSubject::BodyRealization {
+                    realization: member.realization.clone(),
+                },
+                now,
+            )
+            .await?;
+        }
+    }
+    Ok(plans)
+}
+
+async fn discover_plans(
     db_pool: &SqlitePool,
     config: &WorkerConfig,
     bodies: &[UploadBodyId],
@@ -1293,48 +1430,49 @@ async fn discover(
         }
         plans.push(plan);
     }
-    let now = now_unix();
-    let mut conn = db_pool.acquire().await?;
-    for plan in &plans {
-        model_store::register_subject(
-            &mut conn,
-            &ModelSubject::SharedFamily {
-                family: plan.family_id.clone(),
-            },
-            now,
-        )
-        .await?;
-        for member in plan.members.iter().chain(plan.nonmembers.iter()) {
-            model_store::register_subject(
-                &mut conn,
-                &ModelSubject::BodyRealization {
-                    realization: member.realization.clone(),
-                },
-                now,
-            )
-            .await?;
-        }
-    }
     Ok(plans)
 }
 
-async fn fit_free(
+#[allow(clippy::too_many_arguments)]
+async fn fit_pinned_family(
     db_pool: &SqlitePool,
     config: &WorkerConfig,
     ownership: &JobOwnership,
     plan: &FamilyPlan,
-    force: bool,
+    request: &FamilyJob,
     snapshot_version: u64,
     snapshot_root: &std::path::Path,
 ) -> Result<(
     Vec<(UploadBodyId, LookSlug, RefitOutcome)>,
     Vec<TouchedEpoch>,
 )> {
+    let FamilyJob {
+        calibration, force, ..
+    } = *request;
     let server_job = ownership.server_id();
     let sources = source_identity::sources().storage();
     let subject = SubjectKey::for_family(&plan.family_id);
-    let observed = observe_plan(db_pool, plan).await?;
-    let observed_pending = observed.family;
+    let (observed_pending, release_calibration, mut stored_calibration) = {
+        let mut conn = db_pool.acquire().await?;
+        let observed = model_store::pending_generation(&mut conn, &subject).await?;
+        let (release, payload) = scoped_work::load(&mut conn, config, calibration)
+            .await?
+            .ok_or_else(|| {
+                WorkerError::Data("current calibration artifact is missing".to_owned())
+            })?;
+        (observed, release, payload)
+    };
+    let designation = if release_calibration.lane == looklab_schema::CalibrationLane::Experimental {
+        None
+    } else {
+        let designation = component_designation(db_pool, stored_calibration.modes.keys()).await?;
+        if designation.as_ref().map(|designation| designation.id)
+            != release_calibration.provenance.gauge_designation
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        designation
+    };
     let observed_anchor = {
         let mut conn = db_pool.acquire().await?;
         model_store::subject_state(&mut conn, &subject)
@@ -1346,7 +1484,6 @@ async fn fit_free(
     for member in &plan.members {
         let transforms = TransformDir::new(&config.transforms);
         if transforms.load_optional(&member.body)?.is_none() {
-            ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
             return Ok((
                 vec![(
                     member.body.clone(),
@@ -1369,11 +1506,11 @@ async fn fit_free(
         )
         .await?;
         if !pool.images.is_empty() {
-            member_pools.push((member.clone(), pool));
+            member_pools.push((member.clone(), eligible_native_only(&pool)));
         }
     }
     if member_pools.is_empty() {
-        ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
+        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
         return Ok((
             plan.members
                 .iter()
@@ -1391,8 +1528,23 @@ async fn fit_free(
         ));
     }
 
-    crate::pool::resolve_contributors(member_pools.iter_mut().map(|(_, pool)| pool))?;
-    let capture_groups = native_group_count(member_pools.iter().map(|(_, pool)| pool))?;
+    if admitted_scoring_pending(
+        db_pool,
+        member_pools.iter().map(|(member, pool)| (member, pool)),
+    )
+    .await?
+    {
+        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        return Ok((
+            component_unavailable(&[plan], QUALIFIED_SCORING_PENDING),
+            Vec::new(),
+        ));
+    }
+    let scores = apply_consistency_scores(db_pool, &mut member_pools).await?;
+
+    admit_calibration_pools(&mut member_pools)?;
+    let identity = crate::pool::HoldoutIdentity::load(&mut *db_pool.acquire().await?).await?;
+    let capture_groups = native_group_count(member_pools.iter().map(|(_, pool)| pool), &identity)?;
     {
         let mut conn = db_pool.acquire().await?;
         let names = body_display_names(snapshot_root, &plan.members);
@@ -1407,7 +1559,7 @@ async fn fit_free(
         .await?;
     }
     if capture_groups == 0 {
-        ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
+        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
         return Ok((
             plan.members
                 .iter()
@@ -1415,29 +1567,7 @@ async fn fit_free(
                     (
                         member.body.clone(),
                         plan.family.clone(),
-                        RefitOutcome::Unavailable(
-                            "no eligible native images remain after excluding unsupported settings"
-                                .to_owned(),
-                        ),
-                    )
-                })
-                .collect(),
-            Vec::new(),
-        ));
-    }
-    if capture_groups < 2 && plan.kind == PlanKind::Qualified {
-        ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
-        return Ok((
-            plan.members
-                .iter()
-                .map(|member| {
-                    (
-                        member.body.clone(),
-                        plan.family.clone(),
-                        RefitOutcome::Unavailable(
-                            "missing independent capture groups for a held-out family fold"
-                                .to_owned(),
-                        ),
+                        RefitOutcome::Unavailable("no eligible native images remain".to_owned()),
                     )
                 })
                 .collect(),
@@ -1445,29 +1575,21 @@ async fn fit_free(
         ));
     }
 
-    if admitted_scoring_pending(
-        db_pool,
-        member_pools.iter().map(|(member, pool)| (member, pool)),
-    )
-    .await?
-    {
-        ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
-        return Ok((
-            component_unavailable(&[plan], QUALIFIED_SCORING_PENDING),
-            Vec::new(),
-        ));
-    }
     let mut observed_evidence = crate::pool::EvidenceObservation::merge(
         member_pools.iter().map(|(_, pool)| &pool.observation),
     )?;
-    let scores = load_consistency_scores(db_pool, &member_pools).await?;
     let mut training_pools: Vec<LookPool> = Vec::new();
     let mut partitions: BTreeMap<(UploadBodyId, BodyRealizationId), Partition> = BTreeMap::new();
     for (member, pool) in &member_pools {
-        let partition = partition_pool(pool, &subject)?;
+        let partition = scoped_work::reserved_partition(pool, &identity)?;
         training_pools.push(training_pool(pool, &partition)?);
         partitions.insert((member.body.clone(), member.realization.clone()), partition);
     }
+    let training_units = native_group_count(&training_pools, &identity)?;
+    let prepared_modes = scoped_work::align_modes(
+        body_modes_for_pools(&training_pools)?,
+        &stored_calibration.modes,
+    );
     let params = TrustParams {
         support_sigma_exit: fit_options(config).support_sigma_exit,
         ..TrustParams::default()
@@ -1475,10 +1597,8 @@ async fn fit_free(
     let roots = roots::load_family(&training_pools, &scores)?;
     let weighted = weights::weigh_family(&training_pools, &params, &roots.weights, &scores)?;
     let contributors = weights::family_contributor_index(&training_pools, &scores);
-    let projection_pools: Vec<LookPool> = member_pools
-        .iter()
-        .map(|(_, pool)| native_only(pool))
-        .collect();
+    stored_calibration.pin.log_sigma =
+        scoped_work::local_sigma(&stored_calibration.sigma, &contributors);
     let options = fit_options(config);
     let weighting = weighting_dependencies(plan, &member_pools);
     let prefit_native = prefit_body_dependencies(
@@ -1489,15 +1609,7 @@ async fn fit_free(
         &options,
         BodyStateStage::Native,
     )?;
-    let prefit_published = prefit_body_dependencies(
-        config,
-        &[plan],
-        &member_pools,
-        snapshot_version,
-        &options,
-        BodyStateStage::Published,
-    )?;
-    let target_deps = target_dependencies(
+    let mut target_deps = target_dependencies(
         config,
         plan,
         &member_pools,
@@ -1507,10 +1619,11 @@ async fn fit_free(
         &partitions,
         BodyStateStage::Native,
     )?;
+    target_deps.push(model_store::calibration_dependency(calibration));
     let mut split_deps = {
         let mut dependencies = target_deps.clone();
         dependencies.extend(crate::pool::stage_dependencies(
-            &projection_pools,
+            &training_pools,
             crate::pool::EvidenceStage::Native,
         ));
         dependencies.sort();
@@ -1519,38 +1632,11 @@ async fn fit_free(
     };
     let mut all = weighting.clone();
     all.extend(prefit_native.iter().cloned());
-    all.extend(prefit_published.iter().cloned());
     all.extend(target_deps.iter().cloned());
     all.extend(split_deps.iter().cloned());
     crate::pool::complete_observation(db_pool, &mut observed_evidence, &all).await?;
-    let prefit_native_snapshot = observed_evidence.snapshot_for(&prefit_native)?;
-    let prefit_published_snapshot = observed_evidence.snapshot_for(&prefit_published)?;
     let target_snapshot = observed_evidence.snapshot_for(&target_deps)?;
     let mut split_snapshot = observed_evidence.snapshot_for(&split_deps)?;
-    let participating: BTreeSet<(UploadBodyId, BodyRealizationId)> = member_pools
-        .iter()
-        .filter(|(_, pool)| !weighted.body_entries_native(pool).is_empty())
-        .map(|(member, _)| (member.body.clone(), member.realization.clone()))
-        .collect();
-    let mut lineage = load_lineage(db_pool, config, &member_pools, &participating).await?;
-    if !lineage.authoritative_missing.is_empty() {
-        ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
-        return Ok((
-            plan.members
-                .iter()
-                .map(|member| {
-                    (
-                        member.body.clone(),
-                        plan.family.clone(),
-                        RefitOutcome::Unavailable(
-                            "admitted lineage state is not recoverable".to_owned(),
-                        ),
-                    )
-                })
-                .collect(),
-            Vec::new(),
-        ));
-    }
 
     let previous = match &plan.head {
         Some(head) => {
@@ -1579,11 +1665,9 @@ async fn fit_free(
         .iter()
         .map(|(member, _)| (member.realization.clone(), target.clone()))
         .collect();
-    let mut prepared_modes = body_modes_for_members(&member_pools)?;
-    rebind_lineage_modes(&mut lineage, &mut prepared_modes)?;
     let BuiltBodies {
         bodies: bodies_data,
-        modes: mut body_modes,
+        modes: body_modes,
         admitted,
         control: control_evidence,
     } = build_bodies(
@@ -1593,12 +1677,10 @@ async fn fit_free(
         &targets,
         &partitions,
         &prepared_modes,
-        true,
     )?;
     drop(weighted);
-    drop(contributors);
     if bodies_data.is_empty() {
-        ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
+        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
         return Ok((
             plan.members
                 .iter()
@@ -1616,131 +1698,162 @@ async fn fit_free(
             Vec::new(),
         ));
     }
-    let designation =
-        component_designation(db_pool, bodies_data.iter().map(|body| &body.id)).await?;
-    let reanchor = reanchor_pending(designation.as_ref(), previous.as_ref());
-    let shift = match &designation {
-        Some(designation) => {
-            apply_designation(
-                db_pool,
-                config,
-                designation,
-                &mut lineage,
-                &bodies_data,
-                &mut body_modes,
-            )
-            .await?
-        }
-        None => None,
+    let reanchor = reanchor_pending(designation.as_ref(), &plan.family, previous.as_ref());
+    let shift = if reanchor {
+        scoped_work::family_gauge_shift(db_pool, config, plan, designation.as_ref()).await?
+    } else {
+        None
     };
-    let fingerprint = standalone_family_fingerprint(
-        plan,
-        &member_pools,
-        &training_pools,
-        &roots,
-        &scores,
-        &options,
-    )?;
-    drop(training_pools);
+    let firmware_references = resolve_firmware_references(
+        db_pool,
+        config,
+        &bodies_data,
+        member_pools
+            .iter()
+            .map(|(member, pool)| (plan, member, pool)),
+    )
+    .await?;
+    let fingerprint = format!(
+        "{calibration}/{}",
+        standalone_family_fingerprint(
+            plan,
+            &member_pools,
+            &training_pools,
+            &roots,
+            &scores,
+            &options,
+            &identity,
+        )
+        .map(|fingerprint| firmware_reference_fingerprint(&fingerprint, &firmware_references))?
+    );
+    let numerical_fingerprint =
+        Sha256Hex::from_bytes(Sha256::digest(fingerprint.as_bytes()).into());
+    {
+        let mut conn = db_pool.acquire().await?;
+        if scoped_work::family_blocked(&mut conn, &plan.family_id, numerical_fingerprint).await? {
+            ack_pending(&mut conn, &subject, observed_pending, now_unix()).await?;
+            return Ok((Vec::new(), Vec::new()));
+        }
+    }
+    let projection_pools = training_pools;
     let prior_attempt = {
         let mut conn = db_pool.acquire().await?;
         model_store::fit_attempt(&mut conn, &subject).await?
     };
     if !force && !reanchor && prior_attempt.is_none() && {
         let mut conn = db_pool.acquire().await?;
-        pool_fingerprint_matches(
-            model_store::pool_fingerprint(&mut conn, &subject)
-                .await?
-                .as_deref(),
-            &fingerprint,
-        )
+        model_store::pool_fingerprint(&mut conn, &subject)
+            .await?
+            .as_deref()
+            == Some(fingerprint.as_str())
     } {
-        let touched = diagnose_members(
-            db_pool,
-            config,
-            ownership,
-            plan,
-            snapshot_version,
-            snapshot_root,
-        )
-        .await?;
-        return Ok((Vec::new(), touched));
+        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        return Ok((Vec::new(), Vec::new()));
     }
-    let mut resume_inventories = BTreeMap::new();
-    let mut resume = prior_attempt
+    let checkpoint = prior_attempt
         .as_ref()
         .and_then(|attempt| attempt.states.get(FAMILY_BLOCK))
-        .and_then(|checkpoint| {
-            serde_json::from_str::<StoredCheckpoint>(checkpoint.as_str())
-                .ok()
-                .map(|checkpoint| {
-                    resume_inventories = checkpoint.inventories;
-                    checkpoint.state
-                })
+        .and_then(|checkpoint| serde_json::from_str::<StoredCheckpoint>(checkpoint.as_str()).ok());
+    let same_input = checkpoint
+        .as_ref()
+        .is_some_and(|checkpoint| checkpoint.input_fingerprint == Some(numerical_fingerprint));
+    let resume = checkpoint
+        .filter(|checkpoint| {
+            checkpoint
+                .input_fingerprint
+                .is_none_or(|fingerprint| fingerprint == numerical_fingerprint)
         })
-        .filter(|state| state.generation.resumable());
-    if let Some(state) = &mut resume
-        && (rebind_hier_state(state, &resume_inventories, &mut prepared_modes).is_err()
-            || shift.is_some()
-                && !lineage
-                    .gauge
-                    .as_ref()
-                    .is_some_and(|saved| resumes_in_gauge(state, &saved.gauge)))
-    {
-        resume = None;
-    }
-    let mut hier_options = hier_options(config, &lineage, &bodies_data, resume, BodyPin::Free);
+        .map(|checkpoint| checkpoint.state)
+        .filter(|state| same_input || state.generation.resumable());
+    let mut hier_options = hier_options(
+        config,
+        &Lineage::default(),
+        &bodies_data,
+        resume,
+        BodyPin::Free,
+    );
     let mut input = HierInput {
         families: vec![family_data],
         bodies: bodies_data,
     };
-    let native_evidence = component_native_evidence(&[plan], &member_pools, &scores, &options)?;
-    let fingerprints = BTreeMap::from([(plan.family_id.clone(), fingerprint.clone())]);
-    if !force
-        && !reanchor
-        && let Some(refresh) = fit_recipe_refresh(
-            db_pool,
-            &mut input,
-            &mut hier_options,
-            native_evidence,
-            &[plan],
-            &fingerprints,
-        )
-        .await?
-    {
-        let refreshed = publish_component_recipe_refresh(
-            db_pool,
-            config,
-            ownership,
-            &[plan],
-            &BTreeMap::from([(plan.family_id.clone(), observed)]),
-            &member_pools,
-            &partitions,
-            &scores,
-            &refresh,
-            &body_modes,
-            &control_evidence,
-            &fingerprints,
-            &mut observed_evidence,
-            snapshot_version,
-            snapshot_root,
-        )
-        .await?;
-        return Ok(refreshed);
-    }
+    let uses_calibration_origin = scoped_work::bind_capture_pins(
+        &mut hier_options,
+        &input,
+        &stored_calibration.captures,
+        &stored_calibration.origin_sets,
+        &stored_calibration.capture_gauges,
+    );
+    hier_options.firmware_references = firmware_references;
     target = reserve_fit_targets(db_pool, &[plan], &mut input, now_unix())
         .await?
         .remove(&plan.family)
         .expect("every plan has a target");
-    let native_key = component_native_key(&input, &mut hier_options, native_evidence);
-    let native_support = capture_previous_support(&input);
     log_fit_input(&input);
-    let fit = fit_with_checkpoint(&input, &mut hier_options, fit_hierarchical);
-    drop(input);
-    let mut fit = match fit {
-        Ok(fit) => fit,
-        Err(looklab_fit::FitError::NoImages) => {
-            ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
+    let fit = if same_input {
+        fit_family_update(&input, &hier_options, &stored_calibration.pin)
+    } else {
+        fit_with_checkpoint(&input, &mut hier_options, |input, options| {
+            fit_family_update(input, options, &stored_calibration.pin)
+        })
+    };
+    let settle_terminal = async || {
+        let now = now_unix();
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        if scoped_work::lease_current(&mut tx, ownership, now).await? {
+            model_store::clear_fit_attempt(&mut tx, &subject).await?;
+            model_store::record_pool_fingerprint(&mut tx, &subject, &fingerprint, now).await?;
+            ack_pending(&mut tx, &subject, observed_pending, now).await?;
+            tx.commit().await?;
+        }
+        Ok::<_, WorkerError>(())
+    };
+    let evaluated = match fit {
+        Ok(NativeAttempt::Certified(fit)) => fit,
+        Ok(NativeAttempt::Unfinished(state, progress)) => {
+            scoped_work::record_family_checkpoint(
+                db_pool,
+                ownership,
+                plan,
+                &FamilyJob {
+                    generation: observed_pending,
+                    ..request.clone()
+                },
+                *state,
+                progress,
+                numerical_fingerprint,
+            )
+            .await?;
+            return Ok((
+                plan.members
+                    .iter()
+                    .map(|member| {
+                        (
+                            member.body.clone(),
+                            plan.family.clone(),
+                            RefitOutcome::NotConverged(target.version.get()),
+                        )
+                    })
+                    .collect(),
+                Vec::new(),
+            ));
+        }
+        Err(looklab_fit::FitError::CalibrationPin { body, cause }) => {
+            let mut tx = model_store::begin_immediate(db_pool).await?;
+            model_store::note_calibration_change(
+                &mut tx,
+                &body,
+                release_calibration.lane,
+                now_unix(),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok((
+                component_unavailable(&[plan], &cause.to_string()),
+                Vec::new(),
+            ));
+        }
+        Err(looklab_fit::FitError::NoImages | looklab_fit::FitError::NoNativeImages) => {
+            settle_terminal().await?;
             return Ok((
                 plan.members
                     .iter()
@@ -1759,11 +1872,7 @@ async fn fit_free(
             ));
         }
         Err(looklab_fit::FitError::NoModelErrorEvidence) => {
-            let mut conn = db_pool.acquire().await?;
-            model_store::record_pool_fingerprint(&mut conn, &subject, &fingerprint, now_unix())
-                .await?;
-            drop(conn);
-            ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
+            settle_terminal().await?;
             return Ok((
                 plan.members
                     .iter()
@@ -1781,48 +1890,17 @@ async fn fit_free(
                 Vec::new(),
             ));
         }
-        Err(error) => return Err(WorkerError::Fit(error)),
-    };
-    hier_options.resume = None;
-    log_fit_result(&fit.diagnostics, fit.numerically_publishable());
-    let now = now_unix();
-    if !fit.numerically_publishable() {
-        let state = serde_json::to_string(&StoredCheckpoint {
-            state: fit.state.clone(),
-            inventories: body_modes.clone(),
-        })?;
-        let diagnostics = serde_json::json!({
-            "converged": fit.diagnostics.converged,
-            "evaluations": fit.diagnostics.evaluations,
-            "outer_iterations": fit.diagnostics.outer_iterations,
-            "limitations": fit.diagnostics.limitations,
-        })
-        .to_string();
-        let first_attempt = prior_attempt
-            .as_ref()
-            .map_or(now, |attempt| attempt.started_at);
-        let mut tx = model_store::begin_immediate(db_pool).await?;
-        let consecutive = model_store::record_fit_attempt(
-            &mut tx,
-            &subject,
-            FAMILY_BLOCK,
-            Some(&FitCheckpoint::new(state)),
-            now,
-        )
-        .await?;
-        if consecutive >= config.max_consecutive_nonconverged {
-            model_store::open_fit_hold(
-                &mut tx,
-                &subject,
-                consecutive,
-                first_attempt,
-                now,
-                &diagnostics,
-            )
-            .await?;
+        Err(error) if crate::error::terminal_fit_error(&error) => {
+            settle_terminal().await?;
+            return Err(WorkerError::Fit(error));
         }
-        tx.commit().await?;
-        ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
+        Err(error) => return Err(error.into()),
+    };
+    let mut fit = evaluated.fit;
+    let now = now_unix();
+    log_fit_result(&fit.diagnostics, fit.numerically_publishable());
+    if !fit.numerically_publishable() {
+        settle_terminal().await?;
         return Ok((
             plan.members
                 .iter()
@@ -1841,32 +1919,55 @@ async fn fit_free(
         let mut conn = db_pool.acquire().await?;
         model_store::clear_fit_attempt(&mut conn, &subject).await?;
         model_store::resolve_fit_hold(&mut conn, &subject).await?;
+        scoped_work::clear_family_blocker(&mut conn, &plan.family_id).await?;
     }
 
-    if capture_groups < 2
+    if training_units < 2
         && let Some(family) = fit
             .families
             .iter_mut()
             .find(|family| family.target.family == plan.family_id)
     {
         clear_family_support(family);
+        family.held_out = looklab_fit::HeldOutEvidence::Unavailable;
     }
     let family = fit
         .family_of(&plan.family_id)
         .ok_or_else(|| WorkerError::Data("the hierarchical fit produced no family".to_owned()))?;
-    let gauge = fit
-        .components
-        .iter()
-        .find(|gauge| {
-            plan.members
-                .iter()
-                .any(|member| member.body.as_str() == gauge.designated.as_str())
-        })
-        .cloned();
-    let gauge_value = gauge
-        .as_ref()
-        .map_or(0.0, |gauge| gauge_value(&fit.bodies, gauge));
-    let candidate = candidate_estimates(&family.look, &family.probes, family.output_space);
+    let origin = if uses_calibration_origin {
+        let (set, sd) = stored_calibration
+            .origin_sets
+            .iter()
+            .find(|set| {
+                set.families
+                    .iter()
+                    .any(|member| member.family == plan.family_id)
+            })
+            .and_then(|set| set.sd.map(|sd| (set, sd)))
+            .ok_or_else(|| {
+                WorkerError::Data("calibration lacks exposure reference uncertainty".to_owned())
+            })?;
+        PublishedExposureOrigin {
+            sd,
+            set: exposure_origin_set(calibration, &set.families),
+        }
+    } else {
+        PublishedExposureOrigin {
+            sd: family.probes.exposure_origin_sd.ok_or_else(|| {
+                WorkerError::Data("family fit lacks exposure reference uncertainty".to_owned())
+            })?,
+            set: local_exposure_origin_set(&target),
+        }
+    };
+    let gauge = &stored_calibration.pin.gauge;
+    let gauge_value = gauge_value(&stored_calibration.pin.bodies, gauge);
+    let candidate = candidate_estimates(
+        &family.look,
+        &family.probes,
+        family.output_space,
+        family.clip_k,
+        Some(origin),
+    );
     let candidate_probes = stored_probes(&family.look, &family.probes);
     let (gate, anchor_id, published_gated, gauge_use) = match (&designation, &previous) {
         (Some(designation), Some(snapshot)) if reanchor => {
@@ -1903,11 +2004,15 @@ async fn fit_free(
                 return migration_outcome(db_pool, plan, &target, snapshot.record.version).await;
             }
             let previous_probes = match &previous {
-                Some(snapshot) => stored_estimates(&snapshot.look, &snapshot.record, gauge_value)?,
+                Some(snapshot) => {
+                    stored_estimates(&snapshot.look, &snapshot.record, gauge_value, family.clip_k)?
+                }
                 None => candidate.clone(),
             };
             let anchor_probes = match &anchor {
-                Some(snapshot) => stored_estimates(&snapshot.look, &snapshot.record, gauge_value)?,
+                Some(snapshot) => {
+                    stored_estimates(&snapshot.look, &snapshot.record, gauge_value, family.clip_k)?
+                }
                 None => previous_probes.clone(),
             };
             let anchor_id = anchor_version.unwrap_or(target.version.get());
@@ -1935,6 +2040,10 @@ async fn fit_free(
             (gate, anchor_id, published_gated, gauge_use)
         }
     };
+    let mut gate = gate;
+    if !gate.passed && scoped_work::has_historical_predecessor(db_pool, plan).await? {
+        gate.kind = GateKind::ReAnchor;
+    }
     tracing::info!(
         family = %plan.family,
         version = target.version.get(),
@@ -1943,18 +2052,35 @@ async fn fit_free(
         "release gate"
     );
     if !gate.passed {
-        db::insert_gate_failure(
-            db_pool,
-            plan.family.as_str(),
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        if scoped_work::family_pin(&mut tx, plan).await? != Some(calibration)
+            || model_store::family_head(&mut tx, &plan.family_id)
+                .await?
+                .as_ref()
+                .map(|head| &head.target)
+                != plan.head.as_ref().map(|head| &head.target)
+            || !model_store::execution_current(
+                &mut tx,
+                lease(ownership, &server_job),
+                &source_identity::sources().storage(),
+                &target_deps,
+                &target_snapshot,
+            )
+            .await?
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        admin::insert_gate_failure_conn(
+            &mut tx,
+            &plan.family,
             target.version.get(),
             &gate_failure_json(&gate, gauge_use.as_ref())?,
             now,
         )
         .await?;
-        let mut conn = db_pool.acquire().await?;
-        model_store::record_pool_fingerprint(&mut conn, &subject, &fingerprint, now).await?;
-        drop(conn);
-        ack_observed_plan(db_pool, plan, &observed, now_unix()).await?;
+        model_store::record_pool_fingerprint(&mut tx, &subject, &fingerprint, now).await?;
+        ack_pending(&mut tx, &subject, observed_pending, now).await?;
+        tx.commit().await?;
         return Ok((
             plan.members
                 .iter()
@@ -1970,7 +2096,7 @@ async fn fit_free(
         ));
     }
 
-    let summary = provenance_summary(
+    let mut summary = provenance_summary(
         family,
         &member_pools,
         anchor_id,
@@ -1978,6 +2104,44 @@ async fn fit_free(
         snapshot_version,
         now,
     )?;
+    let training_bodies: BTreeSet<_> = family
+        .provenance
+        .iter()
+        .map(|member| &member.body)
+        .collect();
+    let diagnostics = prepare_member_diagnostics(
+        db_pool,
+        config,
+        plan,
+        &target,
+        &member_pools,
+        &fit,
+        (training_bodies.len() >= 2).then_some(&body_modes),
+        snapshot_version,
+        now,
+    )
+    .await?;
+    if training_bodies.len() >= 2 {
+        let reference_by_body: BTreeMap<_, _> = diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    &diagnostic.record.subject.body,
+                    (
+                        diagnostic.record.probes.as_slice(),
+                        &diagnostic.reference_probes,
+                    ),
+                )
+            })
+            .collect();
+        let probes: Option<Vec<_>> = training_bodies
+            .iter()
+            .map(|body| reference_by_body.get(body).copied())
+            .collect();
+        summary.cross_body_agreement_unassessed = probes
+            .as_deref()
+            .and_then(crate::model_assessment::diagnostics::cross_body_unassessed);
+    }
     let document_provenance = embedded_provenance(family, &summary);
     let maker = member_pools.first().map_or_else(
         || plan.family.as_str().to_owned(),
@@ -1989,6 +2153,7 @@ async fn fit_free(
         family,
         &maker,
         &document_provenance,
+        Some(origin),
     )?;
     let release = ReleaseRecord {
         version: target.version.get(),
@@ -1998,6 +2163,8 @@ async fn fit_free(
         clip_k: family.clip_k,
         output_space: family.output_space,
         probes: candidate_probes,
+        exposure_origin_sd: Some(origin.sd),
+        exposure_origin_set: Some(origin.set),
         gated_since_anchor: published_gated,
         converged: fit.diagnostics.converged,
         gate: Some(gate.clone()),
@@ -2013,21 +2180,13 @@ async fn fit_free(
         release_gates: SafetyCheck::Passed,
     };
     let facts = release_facts(&admitted, &plan.members);
-    let diagnostics = prepare_member_diagnostics(
-        db_pool,
-        config,
-        plan,
-        &target,
-        &member_pools,
-        &fit,
-        snapshot_version,
-        now,
-    )
-    .await?;
     let mut touched = Vec::new();
     let mut candidates: Vec<(ModelSubject, ModelVersionId)> = Vec::new();
     let mut tx = model_store::begin_immediate(db_pool).await?;
-    let published = publish_target(
+    if scoped_work::family_pin(&mut tx, plan).await? != Some(calibration) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let published = match publish_target(
         &mut tx,
         config,
         plan,
@@ -2043,9 +2202,18 @@ async fn fit_free(
         &lease(ownership, &server_job),
         observed_pending,
         safety,
+        Some(calibration),
         now,
     )
-    .await?;
+    .await
+    {
+        Ok(published) => published,
+        Err(WorkerError::Admin(admin::AdminError::RootRevoked(_))) => {
+            tx.rollback().await?;
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Err(error) => return Err(error),
+    };
     let family_dependency = DependencyRef::required(
         DependencyKind::FamilyVersion,
         DependencyTarget::family_version(&target),
@@ -2067,29 +2235,19 @@ async fn fit_free(
         .filter(|artifact| artifact.role == ArtifactRole::Look)
         .copied()
         .collect();
-    let body_versions = persist_body_states(
+    let body_versions = scoped_work::body_versions(
         &mut tx,
-        config,
-        plan,
-        &fit,
-        &body_modes,
-        gauge.as_ref(),
-        gauge_value,
-        snapshot_version,
-        &prefit_native,
-        &prefit_native_snapshot,
-        &prefit_published,
-        &prefit_published_snapshot,
-        &options,
-        now,
+        calibration,
+        plan.members.iter().map(|member| &member.body),
     )
     .await?;
+    let noise = contributor_noise(&contributors, &evaluated.native_log_sigma);
     for (member, pool) in &member_pools {
         let partition = partitions
             .get(&(member.body.clone(), member.realization.clone()))
             .expect("every member has a partition");
         let membership = membership(pool, partition)?;
-        let (native_version, recipe_version) = persist_realization(
+        let (native_version, _) = persist_realization(
             &mut tx,
             config,
             &target,
@@ -2104,35 +2262,21 @@ async fn fit_free(
             &membership,
             &target_deps,
             &prefit_native,
-            &prefit_published,
+            &[],
+            RealizationWrites::Native,
+            Some((&noise, &noise)),
             safety,
             now,
         )
         .await?;
-        if let Some(version) = recipe_version {
-            if let Some(published) = body_versions.get(&member.body) {
-                touched.push(TouchedEpoch {
-                    body: member.body.clone(),
-                    epoch: member.realization.epoch.get(),
-                    snapshot_version,
-                    snapshot_root: snapshot_root.to_owned(),
-                    published_state_version: published.published,
-                });
-            }
-            let candidate = ModelVersionId::BodyRealization {
-                realization: looklab_schema::BodyRealizationVersionId {
-                    realization: member.realization.clone(),
-                    version,
-                    target: target.clone(),
-                },
-            };
-            let subject = ModelSubject::BodyRealization {
-                realization: member.realization.clone(),
-            };
-            if safety.accepted() {
-                schedule_candidate(&mut tx, &subject, &candidate, now).await?;
-                candidates.push((subject, candidate));
-            }
+        if let Some(published) = body_versions.get(&member.body) {
+            touched.push(TouchedEpoch {
+                body: member.body.clone(),
+                epoch: member.realization.epoch.get(),
+                snapshot_version,
+                snapshot_root: snapshot_root.to_owned(),
+                published_state_version: published.published,
+            });
         }
         if let Some(version) = native_version {
             let candidate = ModelVersionId::BodyRealization {
@@ -2151,6 +2295,16 @@ async fn fit_free(
             }
         }
     }
+    record_pinned_fit_inputs(
+        &mut tx,
+        config,
+        family,
+        &fit,
+        noise,
+        &observed_evidence.native_contributors,
+        now,
+    )
+    .await?;
     let family_subject = ModelSubject::SharedFamily {
         family: plan.family_id.clone(),
     };
@@ -2161,16 +2315,14 @@ async fn fit_free(
         schedule_candidate(&mut tx, &family_subject, &family_candidate, now).await?;
         candidates.push((family_subject, family_candidate));
     }
-    record_joint_fingerprint(
-        &mut tx,
-        &plan.family_id,
-        &fingerprint,
-        fit.native_stage.as_ref().map(|_| &native_key),
-        &native_support,
-        now,
-    )
-    .await?;
-    record_native_stage(&mut tx, &native_key, &[plan], &fit, now).await?;
+    model_store::record_pool_fingerprint(&mut tx, &subject, &fingerprint, now).await?;
+    sqlx::query("INSERT INTO model_family_native_endpoints
+        (family, target_version, calibration_id, native_fingerprint, endpoint, previous_support) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(target.family.as_str()).bind(i64::from(target.version.get()))
+        .bind(calibration.to_hex()).bind(&fingerprint).bind(evaluated.endpoint.to_bytes())
+        .bind(serde_json::to_string(&input.families[0].previous_support)?)
+        .execute(&mut *tx).await?;
+    scoped_work::fan_out_family(&mut tx, plan, &target, now).await?;
     for diagnostic in diagnostics {
         let body_state = body_versions[&diagnostic.record.subject.body].published;
         persist_diagnostic(&mut tx, config, diagnostic, body_state, now).await?;
@@ -2206,7 +2358,7 @@ async fn fit_free(
         weights::weigh_family(&projection_pools, &params, &roots.weights, &scores)
     {
         let projection_contributors = weights::family_contributor_index(&projection_pools, &scores);
-        for (member, pool) in &member_pools {
+        for ((member, _), pool) in member_pools.iter().zip(&projection_pools) {
             let Some(body) = fit.state.bodies.iter().find(|body| body.id == member.body) else {
                 continue;
             };
@@ -2237,7 +2389,7 @@ async fn fit_free(
     } else {
         tracing::warn!(family = %plan.family, "firmware split weighting failed");
     }
-    ack_observed_plan(db_pool, plan, &observed, now).await?;
+    ack_subject_generation(db_pool, &subject, observed_pending, now).await?;
 
     if plan.kind == PlanKind::Qualified {
         update_reputation(
@@ -2355,197 +2507,6 @@ async fn reserve_fit_targets(
     Ok(targets)
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredJointFingerprint {
-    pool: Sha256Hex,
-    native: Sha256Hex,
-    support: Option<PreviousSupport>,
-}
-
-fn pool_fingerprint_matches(stored: Option<&str>, pool: &str) -> bool {
-    stored.is_some_and(|stored| {
-        stored == pool
-            || serde_json::from_str::<StoredJointFingerprint>(stored)
-                .is_ok_and(|stored| stored.pool.to_hex() == pool)
-    })
-}
-
-fn capture_previous_support(input: &HierInput) -> BTreeMap<LookId, Option<PreviousSupport>> {
-    input
-        .families
-        .iter()
-        .map(|family| {
-            (
-                family.target.family.clone(),
-                family.previous_support.clone(),
-            )
-        })
-        .collect()
-}
-
-async fn record_joint_fingerprint(
-    conn: &mut sqlx::SqliteConnection,
-    family: &LookId,
-    pool: &str,
-    native: Option<&NativeStageKey>,
-    support: &BTreeMap<LookId, Option<PreviousSupport>>,
-    now: i64,
-) -> Result<()> {
-    let Some(native) = native else {
-        model_store::record_pool_fingerprint(conn, &SubjectKey::for_family(family), pool, now)
-            .await?;
-        return Ok(());
-    };
-    let pool = Sha256Hex::parse(pool).expect("pool fingerprints are SHA-256");
-    let fingerprint = StoredJointFingerprint {
-        pool,
-        native: *native.as_sha256(),
-        support: support[family].clone(),
-    };
-    model_store::record_pool_fingerprint(
-        conn,
-        &SubjectKey::for_family(family),
-        &serde_json::to_string(&fingerprint)?,
-        now,
-    )
-    .await?;
-    Ok(())
-}
-
-fn component_native_key(
-    input: &HierInput,
-    options: &mut HierOptions,
-    evidence: Sha256Hex,
-) -> NativeStageKey {
-    let resume = options.resume.take();
-    let numerical = native_stage_digest(input, options);
-    options.resume = resume;
-    let mut hash = Sha256::new();
-    hash.update(b"looklab-component-native-stage/1");
-    hash.update(source_identity::checkpoint_identity().to_hex().as_bytes());
-    hash.update(evidence.to_hex().as_bytes());
-    hash.update(numerical.0);
-    NativeStageKey::new(Sha256Hex::from_bytes(hash.finalize().into()))
-}
-
-struct RecipeRefresh {
-    fit: looklab_fit::hierarchical::HierarchicalFit,
-    native_key: NativeStageKey,
-    support: BTreeMap<LookId, Option<PreviousSupport>>,
-    computed_native: bool,
-}
-
-async fn fit_recipe_refresh(
-    db_pool: &SqlitePool,
-    input: &mut HierInput,
-    options: &mut HierOptions,
-    evidence: Sha256Hex,
-    plans: &[&FamilyPlan],
-    fingerprints: &BTreeMap<LookId, String>,
-) -> Result<Option<RecipeRefresh>> {
-    if plans.iter().any(|plan| {
-        plan.head
-            .as_ref()
-            .is_none_or(|head| !head.applicability.is_current())
-    }) {
-        return Ok(None);
-    }
-    let mut conn = db_pool.acquire().await?;
-    let mut changed = false;
-    let mut support = BTreeMap::new();
-    let mut previous_keys = Vec::with_capacity(plans.len());
-    for plan in plans {
-        let stored =
-            model_store::pool_fingerprint(&mut conn, &SubjectKey::for_family(&plan.family_id))
-                .await?;
-        let Some(stored) =
-            stored.and_then(|stored| serde_json::from_str::<StoredJointFingerprint>(&stored).ok())
-        else {
-            return Ok(None);
-        };
-        previous_keys.push(stored.native);
-        changed |= stored.pool.to_hex() != fingerprints[&plan.family_id];
-        support.insert(plan.family_id.clone(), stored.support);
-    }
-    if !changed {
-        return Ok(None);
-    }
-    // Support hysteresis is bound to the release that established this pin.
-    let current_support: Vec<_> = input
-        .families
-        .iter_mut()
-        .map(|family| {
-            std::mem::replace(
-                &mut family.previous_support,
-                support[&family.target.family].clone(),
-            )
-        })
-        .collect();
-    let native_key = component_native_key(input, options, evidence);
-    if previous_keys
-        .iter()
-        .any(|key| key != native_key.as_sha256())
-    {
-        for (family, support) in input.families.iter_mut().zip(current_support) {
-            family.previous_support = support;
-        }
-        return Ok(None);
-    }
-    let memo = model_store::component_native_stage(&mut conn, &native_key)
-        .await?
-        .and_then(|bytes| NativeStageMemo::from_bytes(&bytes).ok());
-    drop(conn);
-    let resume = options.resume.take();
-    let started = std::time::Instant::now();
-    let cached = match &memo {
-        Some(memo) => match fit_hierarchical_from_native_stage(input, options, memo) {
-            Ok(fit) => Some(fit),
-            Err(looklab_fit::FitError::NativeStageMismatch) => None,
-            Err(error) => return Err(error.into()),
-        },
-        None => None,
-    };
-    let computed_native = cached.is_none();
-    let fit = match cached {
-        Some(fit) => fit,
-        None => fit_hierarchical(input, options)?,
-    };
-    options.resume = resume;
-    tracing::info!(computed_native, elapsed = ?started.elapsed(), "component recipe refresh fitted");
-    Ok(Some(RecipeRefresh {
-        fit,
-        native_key,
-        support,
-        computed_native,
-    }))
-}
-
-async fn record_native_stage(
-    tx: &mut sqlx::SqliteConnection,
-    key: &NativeStageKey,
-    plans: &[&FamilyPlan],
-    fit: &looklab_fit::hierarchical::HierarchicalFit,
-    now: i64,
-) -> Result<()> {
-    let Some(memo) = &fit.native_stage else {
-        return Ok(());
-    };
-    let families: Vec<_> = plans.iter().map(|plan| plan.family_id.clone()).collect();
-    for family in &families {
-        if !model_store::family_head(tx, family)
-            .await?
-            .is_some_and(|head| {
-                fit.family_of(family)
-                    .is_some_and(|result| result.target == head.target)
-            })
-        {
-            return Ok(());
-        }
-    }
-    model_store::record_component_native_stage(tx, key, &families, &memo.to_bytes(), now).await?;
-    Ok(())
-}
-
 /// The consistency job releases the hold by noting evidence arrival when it finishes.
 const QUALIFIED_SCORING_PENDING: &str = "qualified consistency scoring is pending";
 
@@ -2565,1420 +2526,6 @@ fn component_unavailable(
             })
         })
         .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn publish_component_recipe_refresh(
-    db_pool: &SqlitePool,
-    config: &WorkerConfig,
-    ownership: &JobOwnership,
-    plans: &[&FamilyPlan],
-    observed_plans: &BTreeMap<LookId, ObservedPlan>,
-    member_pools: &[(ScopeMember, LookPool)],
-    partitions: &BTreeMap<(UploadBodyId, BodyRealizationId), Partition>,
-    scores: &ConsistencyScores,
-    refresh: &RecipeRefresh,
-    body_modes: &BTreeMap<UploadBodyId, BodyModes>,
-    control_evidence: &BTreeMap<BodyRealizationId, ControlEvidence>,
-    fingerprints: &BTreeMap<LookId, String>,
-    observed: &mut crate::pool::EvidenceObservation,
-    snapshot_version: u64,
-    snapshot_root: &std::path::Path,
-) -> Result<(
-    Vec<(UploadBodyId, LookSlug, RefitOutcome)>,
-    Vec<TouchedEpoch>,
-)> {
-    let now = now_unix();
-    let fit = &refresh.fit;
-    let publishable = fit.numerically_publishable();
-    log_fit_result(&fit.diagnostics, publishable);
-    if !publishable {
-        ack_observed_plans(db_pool, plans, observed_plans, now).await?;
-        return Ok((
-            plans
-                .iter()
-                .flat_map(|plan| {
-                    let version = current_fit_target(plan).version.get();
-                    plan.members.iter().map(move |member| {
-                        (
-                            member.body.clone(),
-                            plan.family.clone(),
-                            RefitOutcome::NotConverged(version),
-                        )
-                    })
-                })
-                .collect(),
-            Vec::new(),
-        ));
-    }
-
-    let options = fit_options(config);
-    let prefit_native = prefit_body_dependencies(
-        config,
-        plans,
-        member_pools,
-        snapshot_version,
-        &options,
-        BodyStateStage::Native,
-    )?;
-    let prefit_published = prefit_body_dependencies(
-        config,
-        plans,
-        member_pools,
-        snapshot_version,
-        &options,
-        BodyStateStage::Published,
-    )?;
-    let mut dependencies = prefit_published.clone();
-    let mut families = Vec::new();
-    for plan in plans {
-        let target = current_fit_target(plan);
-        let pools: Vec<_> = member_pools
-            .iter()
-            .filter(|(_, pool)| pool.look == plan.family)
-            .cloned()
-            .collect();
-        let roots = roots::load_family(pools.iter().map(|(_, pool)| pool), scores)?;
-        let mut edges = target_dependencies(
-            config,
-            plan,
-            &pools,
-            &roots,
-            snapshot_version,
-            &options,
-            partitions,
-            BodyStateStage::Native,
-        )?;
-        edges.push(DependencyRef::required(
-            DependencyKind::FamilyVersion,
-            DependencyTarget::family_version(&target),
-        ));
-        let previous = load_target_snapshot(db_pool, config, &plan.family, target.version).await?;
-        let look_artifacts = target_artifact_bindings(&previous.document);
-        dependencies.extend(edges.iter().cloned());
-        families.push((plan, target, pools, edges, look_artifacts));
-    }
-    dependencies.sort();
-    dependencies.dedup();
-    crate::pool::complete_observation(db_pool, observed, &dependencies).await?;
-    let snapshot = observed.snapshot_for(&dependencies)?;
-    let native_snapshot = observed.snapshot_for(&prefit_native)?;
-    let published_snapshot = observed.snapshot_for(&prefit_published)?;
-    let sources = source_identity::sources().storage();
-    let server_job = ownership.server_id();
-    let mut tx = model_store::begin_immediate(db_pool).await?;
-    let current = model_store::execution_current(
-        &mut tx,
-        lease(ownership, &server_job),
-        &sources,
-        &dependencies,
-        &snapshot,
-    )
-    .await?;
-    if !current {
-        return Ok((
-            component_unavailable(plans, "recipe fit inputs changed"),
-            Vec::new(),
-        ));
-    }
-    let mut anchors = BTreeMap::new();
-    for (plan, target, ..) in &families {
-        if !model_store::family_head(&mut tx, &plan.family_id)
-            .await?
-            .is_some_and(|head| head.target == *target && head.applicability.is_current())
-        {
-            return Ok((
-                component_unavailable(plans, "family pin changed during recipe fit"),
-                Vec::new(),
-            ));
-        }
-        let subject = SubjectKey::for_family(&plan.family_id);
-        anchors.insert(
-            plan.family_id.clone(),
-            model_store::subject_state(&mut tx, &subject)
-                .await?
-                .and_then(|state| state.anchor_revision),
-        );
-        model_store::clear_fit_attempt(&mut tx, &subject).await?;
-        model_store::resolve_fit_hold(&mut tx, &subject).await?;
-    }
-    let gauge = fit.components.first();
-    let gauge_value = gauge.map_or(0.0, |gauge| gauge_value(&fit.bodies, gauge));
-    let body_versions = persist_body_states(
-        &mut tx,
-        config,
-        plans[0],
-        fit,
-        body_modes,
-        gauge,
-        gauge_value,
-        snapshot_version,
-        &prefit_native,
-        &native_snapshot,
-        &prefit_published,
-        &published_snapshot,
-        &options,
-        now,
-    )
-    .await?;
-    let safety = CandidateSafety {
-        numerical: SafetyCheck::Passed,
-        release_gates: SafetyCheck::Passed,
-    };
-    let mut outcomes = Vec::new();
-    let mut candidates = Vec::new();
-    let mut touched = Vec::new();
-    for (plan, target, pools, edges, look_artifacts) in &families {
-        for (member, pool) in pools {
-            let membership = membership(
-                pool,
-                &partitions[&(member.body.clone(), member.realization.clone())],
-            )?;
-            let (native, recipe) = persist_realization(
-                &mut tx,
-                config,
-                target,
-                member,
-                &control_evidence
-                    .get(&member.realization)
-                    .cloned()
-                    .unwrap_or_default(),
-                fit,
-                &body_versions,
-                look_artifacts,
-                &membership,
-                edges,
-                &prefit_native,
-                &prefit_published,
-                safety,
-                now,
-            )
-            .await?;
-            let subject = ModelSubject::BodyRealization {
-                realization: member.realization.clone(),
-            };
-            for version in [native, recipe].into_iter().flatten() {
-                let candidate = ModelVersionId::BodyRealization {
-                    realization: looklab_schema::BodyRealizationVersionId {
-                        realization: member.realization.clone(),
-                        version,
-                        target: target.clone(),
-                    },
-                };
-                schedule_candidate(&mut tx, &subject, &candidate, now).await?;
-                candidates.push((subject.key(), candidate, target.clone()));
-            }
-            touched.push(TouchedEpoch {
-                body: member.body.clone(),
-                epoch: member.realization.epoch.get(),
-                snapshot_version,
-                snapshot_root: snapshot_root.to_owned(),
-                published_state_version: body_versions[&member.body].published,
-            });
-            outcomes.push((
-                member.body.clone(),
-                plan.family.clone(),
-                RefitOutcome::Published(target.version.get()),
-            ));
-        }
-        record_joint_fingerprint(
-            &mut tx,
-            &plan.family_id,
-            &fingerprints[&plan.family_id],
-            Some(&refresh.native_key),
-            &refresh.support,
-            now,
-        )
-        .await?;
-    }
-    if refresh.computed_native {
-        record_native_stage(&mut tx, &refresh.native_key, plans, fit, now).await?;
-    }
-    tx.commit().await?;
-    for (subject, candidate, target) in candidates {
-        let pending =
-            model_store::pending_generation(&mut *db_pool.acquire().await?, &subject).await?;
-        select_experimental(
-            db_pool,
-            ownership,
-            &subject,
-            &candidate,
-            &target,
-            pending,
-            anchors[&target.family],
-            now,
-        )
-        .await?;
-    }
-    ack_observed_plans(db_pool, plans, observed_plans, now).await?;
-    Ok((outcomes, touched))
-}
-
-async fn fit_component(
-    db_pool: &SqlitePool,
-    config: &WorkerConfig,
-    ownership: &JobOwnership,
-    plans: &[&FamilyPlan],
-    force: bool,
-    snapshot_version: u64,
-    snapshot_root: &std::path::Path,
-) -> Result<(
-    Vec<(UploadBodyId, LookSlug, RefitOutcome)>,
-    Vec<TouchedEpoch>,
-)> {
-    let server_job = ownership.server_id();
-    let sources = source_identity::sources().storage();
-    let now = now_unix();
-    let mut observed_plans: BTreeMap<LookId, ObservedPlan> = BTreeMap::new();
-    let mut observed_anchors: BTreeMap<LookId, Option<u32>> = BTreeMap::new();
-    {
-        let mut conn = db_pool.acquire().await?;
-        for plan in plans {
-            observed_plans.insert(plan.family_id.clone(), observe_plan(db_pool, plan).await?);
-            observed_anchors.insert(
-                plan.family_id.clone(),
-                model_store::subject_state(&mut conn, &SubjectKey::for_family(&plan.family_id))
-                    .await?
-                    .and_then(|state| state.anchor_revision),
-            );
-        }
-    }
-    let mut member_pools: Vec<(ScopeMember, LookPool)> = Vec::new();
-    for plan in plans {
-        for member in &plan.members {
-            if TransformDir::new(&config.transforms)
-                .load_optional(&member.body)?
-                .is_none()
-            {
-                continue;
-            }
-            let pool = crate::pool::build(
-                db_pool,
-                config,
-                &member.body,
-                &plan.family,
-                &member.realization,
-                &member.scope,
-            )
-            .await?;
-            if !pool.images.is_empty() {
-                member_pools.push((member.clone(), pool));
-            }
-        }
-    }
-    if member_pools.is_empty() {
-        ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-        return Ok((
-            plans
-                .iter()
-                .flat_map(|plan| {
-                    plan.members.iter().map(|member| {
-                        (
-                            member.body.clone(),
-                            plan.family.clone(),
-                            RefitOutcome::Unavailable(
-                                "no eligible evidence enters the component fit".to_owned(),
-                            ),
-                        )
-                    })
-                })
-                .collect(),
-            Vec::new(),
-        ));
-    }
-    crate::pool::resolve_contributors(member_pools.iter_mut().map(|(_, pool)| pool))?;
-    let mut observed = crate::pool::EvidenceObservation::merge(
-        member_pools.iter().map(|(_, pool)| &pool.observation),
-    )?;
-    crate::pool::complete_observation(
-        db_pool,
-        &mut observed,
-        &source_identity::sources().dependencies(),
-    )
-    .await?;
-    let mut one_group = BTreeSet::new();
-    for plan in plans {
-        let capture_groups = native_group_count(
-            member_pools
-                .iter()
-                .filter(|(_, pool)| pool.look == plan.family)
-                .map(|(_, pool)| pool),
-        )?;
-        if capture_groups < 2 {
-            one_group.insert(plan.family_id.clone());
-        }
-        {
-            let mut conn = db_pool.acquire().await?;
-            let members: Vec<ScopeMember> = plans
-                .iter()
-                .filter(|candidate| candidate.family_id == plan.family_id)
-                .flat_map(|candidate| candidate.members.iter().cloned())
-                .collect();
-            let names = body_display_names(snapshot_root, &members);
-            note_missing_capture_groups(
-                &mut conn,
-                &plan.family_id,
-                &members,
-                &names,
-                capture_groups,
-                now_unix(),
-            )
-            .await?;
-        }
-        if capture_groups == 0 {
-            ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-            return Ok((
-                plans
-                    .iter()
-                    .flat_map(|plan| {
-                        plan.members.iter().map(|member| {
-                            (
-                                member.body.clone(),
-                                plan.family.clone(),
-                                RefitOutcome::Unavailable(
-                                    "no eligible native images remain after excluding unsupported settings"
-                                        .to_owned(),
-                                ),
-                            )
-                        })
-                    })
-                    .collect(),
-                Vec::new(),
-            ));
-        }
-        if capture_groups < 2 && plan.kind == PlanKind::Qualified {
-            ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-            return Ok((
-                plans
-                    .iter()
-                    .flat_map(|plan| {
-                        plan.members.iter().map(|member| {
-                            (
-                                member.body.clone(),
-                                plan.family.clone(),
-                                RefitOutcome::Unavailable(
-                                    "missing independent capture groups for a held-out family fold"
-                                        .to_owned(),
-                                ),
-                            )
-                        })
-                    })
-                    .collect(),
-                Vec::new(),
-            ));
-        }
-    }
-    if admitted_scoring_pending(
-        db_pool,
-        member_pools.iter().map(|(member, pool)| (member, pool)),
-    )
-    .await?
-    {
-        ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-        return Ok((
-            component_unavailable(plans, QUALIFIED_SCORING_PENDING),
-            Vec::new(),
-        ));
-    }
-    let scores = load_consistency_scores(db_pool, &member_pools).await?;
-    let mut training_pools: Vec<LookPool> = Vec::new();
-    let mut partitions: BTreeMap<(UploadBodyId, BodyRealizationId), Partition> = BTreeMap::new();
-    for (member, pool) in &member_pools {
-        let subject = ModelSubject::BodyRealization {
-            realization: member.realization.clone(),
-        }
-        .key();
-        let partition = partition_pool(pool, &subject)?;
-        training_pools.push(training_pool(pool, &partition)?);
-        partitions.insert((member.body.clone(), member.realization.clone()), partition);
-    }
-    let params = TrustParams {
-        support_sigma_exit: fit_options(config).support_sigma_exit,
-        ..TrustParams::default()
-    };
-    let roots = roots::load_family(&training_pools, &scores)?;
-    let weighted = weights::weigh_family(&training_pools, &params, &roots.weights, &scores)?;
-    let contributors = weights::family_contributor_index(&training_pools, &scores);
-    drop(training_pools);
-    let participating: BTreeSet<(UploadBodyId, BodyRealizationId)> = member_pools
-        .iter()
-        .filter(|(_, pool)| !weighted.body_entries_native(pool).is_empty())
-        .map(|(member, _)| (member.body.clone(), member.realization.clone()))
-        .collect();
-    let mut lineage = load_lineage(db_pool, config, &member_pools, &participating).await?;
-    if !lineage.authoritative_missing.is_empty() {
-        ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-        return Ok((
-            plans
-                .iter()
-                .flat_map(|plan| {
-                    plan.members.iter().map(|member| {
-                        (
-                            member.body.clone(),
-                            plan.family.clone(),
-                            RefitOutcome::Unavailable(
-                                "admitted lineage state is not recoverable".to_owned(),
-                            ),
-                        )
-                    })
-                })
-                .collect(),
-            Vec::new(),
-        ));
-    }
-    let options = fit_options(config);
-    let fingerprints = plans
-        .iter()
-        .map(|plan| {
-            Ok((
-                plan.family_id.clone(),
-                family_fingerprint(plan, &member_pools, &scores, &options)?,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut family_data = Vec::new();
-    let mut previous: BTreeMap<LookId, TargetSnapshot> = BTreeMap::new();
-    let mut dirty = force;
-    let designation =
-        component_designation(db_pool, member_pools.iter().map(|(member, _)| &member.body)).await?;
-    for plan in plans {
-        let snapshot = match &plan.head {
-            Some(head) => Some(
-                load_target_snapshot(db_pool, config, &plan.family, head.target.version).await?,
-            ),
-            None => None,
-        };
-        if let Some(snapshot) = snapshot {
-            if relative_gauge(&snapshot.record).is_none() {
-                let version = plan
-                    .head
-                    .as_ref()
-                    .map_or(0, |head| head.target.version.get());
-                return Ok((
-                    plan.members
-                        .iter()
-                        .map(|member| {
-                            (
-                                member.body.clone(),
-                                plan.family.clone(),
-                                RefitOutcome::MigrationRequired(version),
-                            )
-                        })
-                        .collect(),
-                    Vec::new(),
-                ));
-            }
-            previous.insert(plan.family_id.clone(), snapshot);
-        }
-        if !force {
-            let subject = SubjectKey::for_family(&plan.family_id);
-            let mut conn = db_pool.acquire().await?;
-            let stored = model_store::pool_fingerprint(&mut conn, &subject).await?;
-            if !pool_fingerprint_matches(stored.as_deref(), &fingerprints[&plan.family_id]) {
-                dirty = true;
-            }
-        }
-    }
-    let reanchor: BTreeSet<LookId> = plans
-        .iter()
-        .filter(|plan| reanchor_pending(designation.as_ref(), previous.get(&plan.family_id)))
-        .map(|plan| plan.family_id.clone())
-        .collect();
-    dirty |= !reanchor.is_empty();
-    if !dirty {
-        let mut touched = Vec::new();
-        for plan in plans {
-            touched.extend(
-                diagnose_members(
-                    db_pool,
-                    config,
-                    ownership,
-                    plan,
-                    snapshot_version,
-                    snapshot_root,
-                )
-                .await?,
-            );
-        }
-        ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-        return Ok((Vec::new(), touched));
-    }
-    let mut targets: BTreeMap<LookSlug, FamilyTargetId> = plans
-        .iter()
-        .map(|plan| (plan.family.clone(), current_fit_target(plan)))
-        .collect();
-    for plan in plans {
-        let target = targets
-            .get(&plan.family)
-            .cloned()
-            .ok_or_else(|| WorkerError::Data("missing component target".to_owned()))?;
-        family_data.push(free_family(
-            target,
-            previous
-                .get(&plan.family_id)
-                .map(|snapshot| &snapshot.record),
-        ));
-    }
-    let realization_targets: BTreeMap<BodyRealizationId, FamilyTargetId> = member_pools
-        .iter()
-        .map(|(member, pool)| {
-            (
-                member.realization.clone(),
-                targets
-                    .get(&pool.look)
-                    .cloned()
-                    .expect("every plan has a target"),
-            )
-        })
-        .collect();
-    let mut prepared_modes = body_modes_for_members(&member_pools)?;
-    rebind_lineage_modes(&mut lineage, &mut prepared_modes)?;
-    let native_endpoint = config
-        .native_endpoint
-        .as_deref()
-        .map(StoredNativeEndpoint::load)
-        .transpose()?
-        .map(|endpoint| endpoint.rebind(&mut prepared_modes))
-        .transpose()?;
-    let BuiltBodies {
-        bodies: bodies_data,
-        modes: mut body_modes,
-        admitted,
-        control: control_evidence,
-    } = build_bodies(
-        &member_pools,
-        &weighted,
-        &contributors,
-        &realization_targets,
-        &partitions,
-        &prepared_modes,
-        true,
-    )?;
-    drop(weighted);
-    drop(contributors);
-    if bodies_data.is_empty() {
-        ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-        return Ok((
-            component_unavailable(
-                plans,
-                "no native evidence with an observed WB mode enters the component fit",
-            ),
-            Vec::new(),
-        ));
-    }
-    let shift = match &designation {
-        Some(designation) => {
-            apply_designation(
-                db_pool,
-                config,
-                designation,
-                &mut lineage,
-                &bodies_data,
-                &mut body_modes,
-            )
-            .await?
-        }
-        None => None,
-    };
-    let designation = designation.filter(|_| shift.is_some());
-    let reanchor = if designation.is_some() {
-        reanchor
-    } else {
-        BTreeSet::new()
-    };
-    let prior_attempts: BTreeMap<LookId, Option<model_store::FitAttempt>> = {
-        let mut conn = db_pool.acquire().await?;
-        let mut attempts = BTreeMap::new();
-        for plan in plans {
-            let subject = SubjectKey::for_family(&plan.family_id);
-            attempts.insert(
-                plan.family_id.clone(),
-                model_store::fit_attempt(&mut conn, &subject).await?,
-            );
-        }
-        attempts
-    };
-    let mut resume_inventories = BTreeMap::new();
-    let mut resume = component_checkpoint(&prior_attempts)
-        .map(|checkpoint| {
-            resume_inventories = checkpoint.inventories;
-            checkpoint.state
-        })
-        .filter(|state| state.generation.resumable());
-    if let Some(state) = &mut resume
-        && (rebind_hier_state(state, &resume_inventories, &mut prepared_modes).is_err()
-            || shift.is_some()
-                && !lineage
-                    .gauge
-                    .as_ref()
-                    .is_some_and(|saved| resumes_in_gauge(state, &saved.gauge)))
-    {
-        resume = None;
-    }
-    if let Some(state) = &resume {
-        tracing::info!(
-            outer_iterations = state.outer_iterations,
-            "component fit resumes from its checkpoint"
-        );
-    }
-    let mut hier_options = hier_options(
-        config,
-        &lineage,
-        &bodies_data,
-        resume.filter(|_| native_endpoint.is_none()),
-        BodyPin::Free,
-    );
-    let mut input = HierInput {
-        families: family_data,
-        bodies: bodies_data,
-    };
-    let native_evidence = component_native_evidence(plans, &member_pools, &scores, &options)?;
-    if !force
-        && reanchor.is_empty()
-        && let Some(refresh) = fit_recipe_refresh(
-            db_pool,
-            &mut input,
-            &mut hier_options,
-            native_evidence,
-            plans,
-            &fingerprints,
-        )
-        .await?
-    {
-        return publish_component_recipe_refresh(
-            db_pool,
-            config,
-            ownership,
-            plans,
-            &observed_plans,
-            &member_pools,
-            &partitions,
-            &scores,
-            &refresh,
-            &body_modes,
-            &control_evidence,
-            &fingerprints,
-            &mut observed,
-            snapshot_version,
-            snapshot_root,
-        )
-        .await;
-    }
-    targets = reserve_fit_targets(db_pool, plans, &mut input, now).await?;
-    let native_key = component_native_key(&input, &mut hier_options, native_evidence);
-    let native_support = capture_previous_support(&input);
-    log_fit_input(&input);
-    let fitted = match &native_endpoint {
-        Some(endpoint) => certify_native_endpoint(&input, &hier_options, endpoint),
-        None => fit_with_checkpoint(&input, &mut hier_options, fit_hierarchical),
-    };
-    drop(input);
-    let mut fit = match fitted {
-        Ok(fit) => fit,
-        Err(looklab_fit::FitError::NoImages) => {
-            ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-            return Ok((
-                component_unavailable(
-                    plans,
-                    "no native images remain after partition and eligibility",
-                ),
-                Vec::new(),
-            ));
-        }
-        Err(looklab_fit::FitError::NoModelErrorEvidence) => {
-            let mut conn = db_pool.acquire().await?;
-            for plan in plans {
-                let subject = SubjectKey::for_family(&plan.family_id);
-                model_store::record_pool_fingerprint(
-                    &mut conn,
-                    &subject,
-                    &fingerprints[&plan.family_id],
-                    now,
-                )
-                .await?;
-            }
-            drop(conn);
-            ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-            return Ok((
-                plans
-                    .iter()
-                    .flat_map(|plan| {
-                        plan.members.iter().map(|member| {
-                            (
-                                member.body.clone(),
-                                plan.family.clone(),
-                                RefitOutcome::Unavailable(
-                                    "missing independent capture groups for held-out model error"
-                                        .to_owned(),
-                                ),
-                            )
-                        })
-                    })
-                    .collect(),
-                Vec::new(),
-            ));
-        }
-        Err(error) => return Err(WorkerError::Fit(error)),
-    };
-    hier_options.resume = None;
-    log_fit_result(&fit.diagnostics, fit.numerically_publishable());
-    if !fit.numerically_publishable() {
-        let state = serde_json::to_string(&StoredCheckpoint {
-            state: fit.state.clone(),
-            inventories: body_modes.clone(),
-        })?;
-        let diagnostics = serde_json::json!({
-            "converged": fit.diagnostics.converged,
-            "evaluations": fit.diagnostics.evaluations,
-            "outer_iterations": fit.diagnostics.outer_iterations,
-            "limitations": fit.diagnostics.limitations,
-        })
-        .to_string();
-        let mut tx = model_store::begin_immediate(db_pool).await?;
-        for plan in plans {
-            let subject = SubjectKey::for_family(&plan.family_id);
-            let first_attempt = prior_attempts
-                .get(&plan.family_id)
-                .and_then(|attempt| attempt.as_ref())
-                .map_or(now, |attempt| attempt.started_at);
-            let consecutive = model_store::record_fit_attempt(
-                &mut tx,
-                &subject,
-                FAMILY_BLOCK,
-                Some(&FitCheckpoint::new(state.clone())),
-                now,
-            )
-            .await?;
-            if consecutive >= config.max_consecutive_nonconverged {
-                model_store::open_fit_hold(
-                    &mut tx,
-                    &subject,
-                    consecutive,
-                    first_attempt,
-                    now,
-                    &diagnostics,
-                )
-                .await?;
-            }
-        }
-        tx.commit().await?;
-        ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-        return Ok((
-            plans
-                .iter()
-                .flat_map(|plan| {
-                    plan.members.iter().map(|member| {
-                        (
-                            member.body.clone(),
-                            plan.family.clone(),
-                            RefitOutcome::NotConverged(targets[&plan.family].version.get()),
-                        )
-                    })
-                })
-                .collect(),
-            Vec::new(),
-        ));
-    }
-    {
-        let mut tx = model_store::begin_immediate(db_pool).await?;
-        for plan in plans {
-            let subject = SubjectKey::for_family(&plan.family_id);
-            model_store::clear_fit_attempt(&mut tx, &subject).await?;
-            model_store::resolve_fit_hold(&mut tx, &subject).await?;
-        }
-        tx.commit().await?;
-    }
-    for family in &mut fit.families {
-        if one_group.contains(&family.target.family) {
-            clear_family_support(family);
-        }
-    }
-    let gauge = fit
-        .components
-        .iter()
-        .find(|gauge| {
-            member_pools
-                .iter()
-                .any(|(member, _)| member.body.as_str() == gauge.designated.as_str())
-        })
-        .cloned();
-    let gauge_value = gauge
-        .as_ref()
-        .map_or(0.0, |gauge| gauge_value(&fit.bodies, gauge));
-    let mut all_gates_pass = true;
-    for plan in plans {
-        let target = targets
-            .get(&plan.family)
-            .cloned()
-            .ok_or_else(|| WorkerError::Data("missing component target".to_owned()))?;
-        let Some(family) = fit.family_of(&plan.family_id) else {
-            all_gates_pass = false;
-            continue;
-        };
-        let pools = member_pools
-            .iter()
-            .filter(|(_, pool)| pool.look == plan.family)
-            .map(|(_, pool)| pool);
-        let plan_roots = roots::load_family(pools, &scores)?;
-        let candidate = candidate_estimates(&family.look, &family.probes, family.output_space);
-        let (gate, _, _, gauge_use) = family_release_gate(
-            db_pool,
-            config,
-            &params,
-            plan,
-            &target,
-            previous.get(&plan.family_id),
-            &candidate,
-            plan_roots.observations.clone(),
-            gauge_value,
-            designation
-                .as_ref()
-                .filter(|_| reanchor.contains(&plan.family_id)),
-            designation.as_ref(),
-            shift.as_ref(),
-        )
-        .await?;
-        tracing::info!(
-            family = %plan.family,
-            version = target.version.get(),
-            passed = gate.passed,
-            reanchor = gate.kind == GateKind::ReAnchor,
-            "release gate"
-        );
-        if !gate.passed {
-            db::insert_gate_failure(
-                db_pool,
-                plan.family.as_str(),
-                target.version.get(),
-                &gate_failure_json(&gate, gauge_use.as_ref())?,
-                now,
-            )
-            .await?;
-            all_gates_pass = false;
-        }
-    }
-    if !all_gates_pass {
-        ack_observed_plans(db_pool, plans, &observed_plans, now_unix()).await?;
-        return Ok((
-            plans
-                .iter()
-                .flat_map(|plan| {
-                    plan.members.iter().map(|member| {
-                        (
-                            member.body.clone(),
-                            plan.family.clone(),
-                            RefitOutcome::Held(targets[&plan.family].version.get()),
-                        )
-                    })
-                })
-                .collect(),
-            Vec::new(),
-        ));
-    }
-    let mut shared_deps = source_identity::sources().dependencies();
-    shared_deps.push(DependencyRef::required(
-        DependencyKind::RootWeighting,
-        DependencyTarget::root_weighting_global(),
-    ));
-    for plan in plans {
-        shared_deps.push(DependencyRef::required(
-            DependencyKind::RootWeighting,
-            DependencyTarget::root_weighting_family(&plan.family_id),
-        ));
-    }
-    let mut shared_bodies: Vec<&UploadBodyId> = member_pools
-        .iter()
-        .map(|(member, _)| &member.body)
-        .collect();
-    shared_bodies.sort_by(|left, right| left.as_str().cmp(right.as_str()));
-    shared_bodies.dedup();
-    for body in shared_bodies {
-        shared_deps.push(DependencyRef::required(
-            DependencyKind::RootWeighting,
-            DependencyTarget::root_weighting_body(body),
-        ));
-    }
-    for (member, pool) in &member_pools {
-        shared_deps.push(DependencyRef::required(
-            DependencyKind::Schema,
-            DependencyTarget::published_schema(&PublishedSchemaSnapshot::new(
-                member.body.clone(),
-                snapshot_version,
-            )),
-        ));
-        shared_deps.push(DependencyRef::required(
-            DependencyKind::Transform,
-            DependencyTarget::transform(&member.body, pool.transforms.version()),
-        ));
-        if let Ok(bytes) = TransformDir::new(&config.transforms).snapshot(&member.body) {
-            let hash = Sha256Hex::from_bytes(Sha256::digest(&bytes).into());
-            if let Ok(id) = ProfileId::new(hash.to_hex()) {
-                shared_deps.push(DependencyRef::required(
-                    DependencyKind::Profile,
-                    DependencyTarget::profile(&id, pool.transforms.version()),
-                ));
-            }
-        }
-        for image in &pool.images {
-            if image.role != EvidenceRole::Native || !image.is_eligible() {
-                continue;
-            }
-            if let Ok(contribution) = ContributionRef::new(image.contribution.id.as_str()) {
-                shared_deps.push(DependencyRef::required(
-                    DependencyKind::Contribution,
-                    DependencyTarget::contribution(&contribution),
-                ));
-            }
-            if let Ok(image_ref) = ImageRef::new(image.image.id.as_str()) {
-                shared_deps.push(DependencyRef::required(
-                    DependencyKind::Image,
-                    DependencyTarget::image(&image_ref),
-                ));
-            }
-            if let Ok(standing) = StandingRef::new(image.credential.id.as_str()) {
-                shared_deps.push(DependencyRef::required(
-                    DependencyKind::Standing,
-                    DependencyTarget::standing(&standing),
-                ));
-            }
-            if let Ok(identity) = IdentityResolutionRef::new(image.credential.id.as_str()) {
-                shared_deps.push(DependencyRef::required(
-                    DependencyKind::IdentityResolution,
-                    DependencyTarget::identity_resolution(&identity),
-                ));
-            }
-        }
-    }
-    if let Ok(probe_set) = ProbeSetId::new(PROBE_SET) {
-        shared_deps.push(DependencyRef::required(
-            DependencyKind::ProbeSet,
-            DependencyTarget::probe_set(&probe_set),
-        ));
-    }
-    if let Ok(digest) = effective_options_digest(&options) {
-        shared_deps.push(DependencyRef::required(
-            DependencyKind::EffectiveOptions,
-            DependencyTarget::effective_options(digest),
-        ));
-    }
-    shared_deps.sort();
-    shared_deps.dedup();
-    let prefit_native = prefit_body_dependencies(
-        config,
-        plans,
-        &member_pools,
-        snapshot_version,
-        &options,
-        BodyStateStage::Native,
-    )?;
-    let prefit_published = prefit_body_dependencies(
-        config,
-        plans,
-        &member_pools,
-        snapshot_version,
-        &options,
-        BodyStateStage::Published,
-    )?;
-    let mut all = prefit_native.clone();
-    all.extend(prefit_published.iter().cloned());
-    crate::pool::complete_observation(db_pool, &mut observed, &all).await?;
-    let prefit_native_snapshot = observed.snapshot_for(&prefit_native)?;
-    let prefit_published_snapshot = observed.snapshot_for(&prefit_published)?;
-    let body_versions = {
-        let mut tx = model_store::begin_immediate(db_pool).await?;
-        let versions = persist_body_states(
-            &mut tx,
-            config,
-            plans[0],
-            &fit,
-            &body_modes,
-            gauge.as_ref(),
-            gauge_value,
-            snapshot_version,
-            &prefit_native,
-            &prefit_native_snapshot,
-            &prefit_published,
-            &prefit_published_snapshot,
-            &options,
-            now,
-        )
-        .await?;
-        tx.commit().await?;
-        versions
-    };
-    let mut outcomes = Vec::new();
-    let mut touched = Vec::new();
-    for plan in plans {
-        let target = targets
-            .get(&plan.family)
-            .cloned()
-            .ok_or_else(|| WorkerError::Data("missing component target".to_owned()))?;
-        let Some(family) = fit.family_of(&plan.family_id) else {
-            continue;
-        };
-        let pools = member_pools
-            .iter()
-            .filter(|(_, pool)| pool.look == plan.family)
-            .map(|(_, pool)| pool);
-        let plan_roots = roots::load_family(pools, &scores)?;
-        let candidate = candidate_estimates(&family.look, &family.probes, family.output_space);
-        let candidate_probes = stored_probes(&family.look, &family.probes);
-        let (gate, anchor_id, published_gated, gauge_use) = family_release_gate(
-            db_pool,
-            config,
-            &params,
-            plan,
-            &target,
-            previous.get(&plan.family_id),
-            &candidate,
-            plan_roots.observations.clone(),
-            gauge_value,
-            designation
-                .as_ref()
-                .filter(|_| reanchor.contains(&plan.family_id)),
-            designation.as_ref(),
-            shift.as_ref(),
-        )
-        .await?;
-        tracing::info!(
-            family = %plan.family,
-            version = target.version.get(),
-            passed = gate.passed,
-            reanchor = gate.kind == GateKind::ReAnchor,
-            "release gate"
-        );
-        if !gate.passed {
-            db::insert_gate_failure(
-                db_pool,
-                plan.family.as_str(),
-                target.version.get(),
-                &gate_failure_json(&gate, gauge_use.as_ref())?,
-                now,
-            )
-            .await?;
-            for member in &plan.members {
-                outcomes.push((
-                    member.body.clone(),
-                    plan.family.clone(),
-                    RefitOutcome::Held(target.version.get()),
-                ));
-            }
-            if let Some(entry) = observed_plans.get(&plan.family_id) {
-                ack_observed_plan(db_pool, plan, entry, now_unix()).await?;
-            }
-            continue;
-        }
-        let plan_pools: Vec<_> = member_pools
-            .iter()
-            .filter(|(member, _)| {
-                plan.members
-                    .iter()
-                    .any(|entry| entry.realization == member.realization)
-            })
-            .cloned()
-            .collect();
-        let summary = provenance_summary(
-            family,
-            &plan_pools,
-            anchor_id,
-            &plan_roots,
-            snapshot_version,
-            now,
-        )?;
-        let document_provenance = embedded_provenance(family, &summary);
-        let maker = plan_pools.first().map_or_else(
-            || plan.family.as_str().to_owned(),
-            |(_, pool)| pool.body.make().to_owned(),
-        );
-        let (document, document_bytes) = look_document(
-            &plan.family,
-            target.version.get(),
-            family,
-            &maker,
-            &document_provenance,
-        )?;
-        let release = ReleaseRecord {
-            version: target.version.get(),
-            gauge: gauge_value,
-            gauge_convention: GaugeConvention::Relative,
-            anchor: anchor_id,
-            clip_k: family.clip_k,
-            output_space: family.output_space,
-            probes: candidate_probes,
-            gated_since_anchor: published_gated,
-            converged: fit.diagnostics.converged,
-            gate: Some(gate.clone()),
-            approximation_p95: None,
-            target: ReleaseTarget::Fitted,
-            held_out_refit: HeldOutRefit::of(family.held_out),
-            gauge_designation: gauge_use,
-            provenance: summary,
-            created_at: now,
-        };
-        let projection_pools: Vec<LookPool> = plan_pools
-            .iter()
-            .map(|(_, pool)| native_only(pool))
-            .collect();
-        let target_deps = target_dependencies(
-            config,
-            plan,
-            &plan_pools,
-            &plan_roots,
-            snapshot_version,
-            &options,
-            &partitions,
-            BodyStateStage::Native,
-        )?;
-        let mut split_deps = {
-            let mut dependencies = target_deps.clone();
-            dependencies.extend(crate::pool::stage_dependencies(
-                &projection_pools,
-                crate::pool::EvidenceStage::Native,
-            ));
-            dependencies.sort();
-            dependencies.dedup();
-            dependencies
-        };
-        let safety = CandidateSafety {
-            numerical: SafetyCheck::Passed,
-            release_gates: SafetyCheck::Passed,
-        };
-        let observed_pending = observed_plans
-            .get(&plan.family_id)
-            .map_or(PendingGeneration::new(0), |observed| observed.family);
-        let weighting = weighting_dependencies(plan, &plan_pools);
-        let mut all = weighting.clone();
-        all.extend(prefit_native.iter().cloned());
-        all.extend(prefit_published.iter().cloned());
-        all.extend(target_deps.iter().cloned());
-        all.extend(split_deps.iter().cloned());
-        crate::pool::complete_observation(db_pool, &mut observed, &all).await?;
-        let target_snapshot = observed.snapshot_for(&target_deps)?;
-        let mut split_snapshot = observed.snapshot_for(&split_deps)?;
-        let facts = release_facts(&admitted, &plan.members);
-        let diagnostics = prepare_member_diagnostics(
-            db_pool,
-            config,
-            plan,
-            &target,
-            &plan_pools,
-            &fit,
-            snapshot_version,
-            now,
-        )
-        .await?;
-        let mut tx = model_store::begin_immediate(db_pool).await?;
-        let published = publish_target(
-            &mut tx,
-            config,
-            plan,
-            &target,
-            &document,
-            &document_bytes,
-            &release,
-            &facts,
-            &plan_roots,
-            &target_deps,
-            &target_snapshot,
-            observed_anchors.get(&plan.family_id).copied().flatten(),
-            &lease(ownership, &server_job),
-            observed_pending,
-            safety,
-            now,
-        )
-        .await?;
-        let family_dependency = DependencyRef::required(
-            DependencyKind::FamilyVersion,
-            DependencyTarget::family_version(&target),
-        );
-        let accepted_target = model_store::observe_dependency_snapshot(
-            &mut tx,
-            std::slice::from_ref(&family_dependency),
-            now,
-        )
-        .await?;
-        if !split_deps.contains(&family_dependency) {
-            split_deps.push(family_dependency.clone());
-        }
-        split_snapshot.retain(|entry| entry.dependency != family_dependency);
-        split_snapshot.extend(accepted_target);
-        let look_artifacts: Vec<ArtifactBinding> = published
-            .artifacts
-            .iter()
-            .filter(|artifact| artifact.role == ArtifactRole::Look)
-            .copied()
-            .collect();
-        let mut candidates: Vec<(ModelSubject, ModelVersionId)> = Vec::new();
-        for (member, pool) in &plan_pools {
-            let partition = partitions
-                .get(&(member.body.clone(), member.realization.clone()))
-                .expect("every member has a partition");
-            let membership = membership(pool, partition)?;
-            let (native_version, recipe_version) = persist_realization(
-                &mut tx,
-                config,
-                &target,
-                member,
-                &control_evidence
-                    .get(&member.realization)
-                    .cloned()
-                    .unwrap_or_default(),
-                &fit,
-                &body_versions,
-                &look_artifacts,
-                &membership,
-                &target_deps,
-                &prefit_native,
-                &prefit_published,
-                safety,
-                now,
-            )
-            .await?;
-            for version in [native_version, recipe_version].into_iter().flatten() {
-                let subject = ModelSubject::BodyRealization {
-                    realization: member.realization.clone(),
-                };
-                let candidate = ModelVersionId::BodyRealization {
-                    realization: looklab_schema::BodyRealizationVersionId {
-                        realization: member.realization.clone(),
-                        version,
-                        target: target.clone(),
-                    },
-                };
-                if safety.accepted() {
-                    schedule_candidate(&mut tx, &subject, &candidate, now).await?;
-                    candidates.push((subject, candidate));
-                }
-                if let Some(persisted) = body_versions.get(&member.body) {
-                    touched.push(TouchedEpoch {
-                        body: member.body.clone(),
-                        epoch: member.realization.epoch.get(),
-                        snapshot_version,
-                        snapshot_root: snapshot_root.to_owned(),
-                        published_state_version: persisted.published,
-                    });
-                }
-            }
-            outcomes.push((
-                member.body.clone(),
-                plan.family.clone(),
-                RefitOutcome::Published(target.version.get()),
-            ));
-        }
-        let family_subject = ModelSubject::SharedFamily {
-            family: plan.family_id.clone(),
-        };
-        if safety.accepted() {
-            schedule_candidate(
-                &mut tx,
-                &family_subject,
-                &ModelVersionId::SharedFamily {
-                    target: target.clone(),
-                },
-                now,
-            )
-            .await?;
-        }
-        record_joint_fingerprint(
-            &mut tx,
-            &plan.family_id,
-            &fingerprints[&plan.family_id],
-            fit.native_stage.as_ref().map(|_| &native_key),
-            &native_support,
-            now,
-        )
-        .await?;
-        for diagnostic in diagnostics {
-            let body_state = body_versions[&diagnostic.record.subject.body].published;
-            persist_diagnostic(&mut tx, config, diagnostic, body_state, now).await?;
-        }
-        if plan.family_id == plans.last().expect("component has plans").family_id {
-            record_native_stage(&mut tx, &native_key, plans, &fit, now).await?;
-        }
-        tx.commit().await?;
-        tracing::info!(
-            family = %plan.family,
-            version = target.version.get(),
-            members = plan.members.len(),
-            accepted = safety.accepted(),
-            "family subject persisted"
-        );
-        for (subject, candidate) in &candidates {
-            if matches!(candidate, ModelVersionId::BodyRealization { .. }) {
-                let pending = {
-                    let mut conn = db_pool.acquire().await?;
-                    model_store::pending_generation(&mut conn, &subject.key()).await?
-                };
-                select_experimental(
-                    db_pool,
-                    ownership,
-                    &subject.key(),
-                    candidate,
-                    &target,
-                    pending,
-                    published.anchor,
-                    now,
-                )
-                .await?;
-            }
-        }
-        if let Ok(projection_weighted) =
-            weights::weigh_family(&projection_pools, &params, &roots.weights, &scores)
-        {
-            let projection_contributors =
-                weights::family_contributor_index(&projection_pools, &scores);
-            for (member, pool) in &plan_pools {
-                let Some(body) = fit.state.bodies.iter().find(|body| body.id == member.body) else {
-                    continue;
-                };
-                let Some(realization) = fit.state.realizations.iter().find(|realization| {
-                    realization.id == member.realization && realization.target == target
-                }) else {
-                    continue;
-                };
-                propose_firmware_split(
-                    db_pool,
-                    config,
-                    ownership,
-                    pool,
-                    &target,
-                    &family.look,
-                    family.output_space,
-                    &body.state,
-                    realization.state.clip_k,
-                    body_modes.get(&member.body),
-                    &projection_weighted,
-                    &projection_contributors,
-                    &split_deps,
-                    &split_snapshot,
-                    &options,
-                )
-                .await;
-            }
-        } else {
-            tracing::warn!(family = %plan.family, "firmware split weighting failed");
-        }
-        if let Some(entry) = observed_plans.get(&plan.family_id) {
-            ack_observed_plan(db_pool, plan, entry, now).await?;
-        }
-        if plan.kind == PlanKind::Qualified {
-            update_reputation(
-                db_pool,
-                &plan.family,
-                target.version.get(),
-                &plan_pools,
-                previous
-                    .get(&plan.family_id)
-                    .map(|snapshot| snapshot.record.created_at),
-                lease(ownership, &server_job),
-                &sources,
-                &target_deps,
-                &target_snapshot,
-            )
-            .await?;
-        }
-    }
-    Ok((outcomes, touched))
 }
 
 /// Whether a stored diagnostic fingerprint matches the inputs of this fit.
@@ -4022,22 +2569,17 @@ fn diagnostic_fingerprint(
     target: &FamilyTargetId,
     input: &HierInput,
     options: &HierOptions,
-    member: &ScopeMember,
+    partitions: &BTreeMap<(UploadBodyId, BodyRealizationId), Partition>,
     transform: Option<&[u8]>,
     snapshot_version: u64,
 ) -> Result<String> {
-    let mut partitions = BTreeMap::new();
-    partitions.insert(
-        (member.body.clone(), member.realization.clone()),
-        partition_pool(pool, subject)?,
-    );
     let base = subject_fingerprint(
         subject,
         std::slice::from_ref(pool),
         &RootData::default(),
         target,
         &options.fit,
-        &partitions,
+        partitions,
         &FitQualification::default(),
         &ConsistencyScores::new(),
     )?;
@@ -4098,139 +2640,12 @@ struct PreparedDiagnostic {
     control_response_version: u32,
     clip_k: f64,
     numerical: SafetyCheck,
+    reference_probes: crate::model_assessment::diagnostics::ReferenceProbes,
 }
 
-async fn diagnose_members(
-    db_pool: &SqlitePool,
-    config: &WorkerConfig,
-    ownership: &JobOwnership,
-    plan: &FamilyPlan,
-    snapshot_version: u64,
-    snapshot_root: &std::path::Path,
-) -> Result<Vec<TouchedEpoch>> {
-    if config.native_endpoint.is_some() {
-        return Ok(Vec::new());
-    }
-    let Some(head) = &plan.head else {
-        return Ok(Vec::new());
-    };
-    let now = now_unix();
-    let mut touched = Vec::new();
-    for member in &plan.members {
-        let subject = ModelSubject::BodyRealization {
-            realization: member.realization.clone(),
-        }
-        .key();
-        let mut conn = db_pool.acquire().await?;
-        let revisions = model_store::realization_revisions(&mut conn, Some(&subject)).await?;
-        let candidates = || {
-            model_store::preferred_realization_revisions(&revisions).filter(|revision| {
-                revision.target == head.target
-                    && revision.status == RealizationStatus::Candidate
-                    && revision.safety.accepted()
-            })
-        };
-        let body_state = candidates()
-            .max_by_key(|revision| revision.version)
-            .map(|revision| {
-                (
-                    revision.body_state_version,
-                    revision.input_transform_version,
-                )
-            });
-        let mut replacements = Vec::new();
-        let projections =
-            model_store::current_projections(&mut conn, &subject, ProjectionUse::ExperimentalMatch)
-                .await?;
-        for projection in projections {
-            let looklab_schema::Applicability::Invalidated {
-                reason: looklab_schema::InvalidationReason::Superseded,
-            } = projection.applicability
-            else {
-                continue;
-            };
-            let Some(ModelVersionId::BodyRealization { realization }) =
-                projection.selected_candidate
-            else {
-                continue;
-            };
-            if realization.target != head.target
-                || projection.scope_key != ScopeKey::all()
-                || projection.selected_report.is_some()
-                || !revisions.iter().any(|revision| {
-                    revision.version == realization.version
-                        && revision.estimator == RealizationEstimator::Conditional
-                })
-            {
-                continue;
-            }
-            for revision in candidates().rev() {
-                if revision.estimator != RealizationEstimator::ComponentJoint {
-                    continue;
-                }
-                let candidate = ModelVersionId::BodyRealization {
-                    realization: looklab_schema::BodyRealizationVersionId {
-                        realization: revision.subject.clone(),
-                        version: revision.version,
-                        target: revision.target.clone(),
-                    },
-                };
-                if crate::model_assessment::candidate_capability(&mut conn, &candidate).await?
-                    == Some(projection.capability)
-                {
-                    replacements.push(candidate);
-                    break;
-                }
-            }
-        }
-        let pending = model_store::pending_generation(&mut conn, &subject).await?;
-        let anchor =
-            model_store::subject_state(&mut conn, &SubjectKey::for_family(&plan.family_id))
-                .await?
-                .and_then(|state| state.anchor_revision);
-        drop(conn);
-        let mut repaired = false;
-        for candidate in replacements {
-            repaired |= select_experimental(
-                db_pool,
-                ownership,
-                &subject,
-                &candidate,
-                &head.target,
-                pending,
-                anchor,
-                now,
-            )
-            .await?;
-        }
-        if repaired && let Some((published_state_version, _)) = body_state {
-            touched.push(TouchedEpoch {
-                body: member.body.clone(),
-                epoch: member.realization.epoch.get(),
-                snapshot_version,
-                snapshot_root: snapshot_root.to_owned(),
-                published_state_version,
-            });
-        }
-        if let Some((version, transform)) = body_state
-            && let Some(diagnostic) = prepare_diagnostic(
-                db_pool,
-                config,
-                plan,
-                &head.target,
-                member,
-                snapshot_version,
-                transform,
-                now,
-            )
-            .await?
-        {
-            let mut tx = model_store::begin_immediate(db_pool).await?;
-            persist_diagnostic(&mut tx, config, diagnostic, version, now).await?;
-            tx.commit().await?;
-        }
-    }
-    Ok(touched)
+struct SharedDiagnosticAlignment<'a> {
+    body: &'a BodyParameters,
+    modes: &'a BodyModes,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4241,6 +2656,7 @@ async fn prepare_member_diagnostics(
     target: &FamilyTargetId,
     member_pools: &[(ScopeMember, LookPool)],
     fit: &impl FitOutput,
+    body_modes: Option<&BTreeMap<UploadBodyId, BodyModes>>,
     snapshot_version: u64,
     now: i64,
 ) -> Result<Vec<PreparedDiagnostic>> {
@@ -4258,6 +2674,9 @@ async fn prepare_member_diagnostics(
                 member,
                 snapshot_version,
                 body.transform.version().get(),
+                body_modes
+                    .and_then(|modes| modes.get(&member.body))
+                    .map(|modes| SharedDiagnosticAlignment { body, modes }),
                 now,
             )
             .await?
@@ -4277,9 +2696,10 @@ async fn prepare_diagnostic(
     member: &ScopeMember,
     snapshot_version: u64,
     transform_version: u32,
+    shared: Option<SharedDiagnosticAlignment<'_>>,
     now: i64,
 ) -> Result<Option<PreparedDiagnostic>> {
-    let mut pool = crate::pool::build(
+    let pool = crate::pool::build(
         db_pool,
         config,
         &member.body,
@@ -4288,7 +2708,10 @@ async fn prepare_diagnostic(
         &EvidenceScope::Experimental,
     )
     .await?;
-    pool.images.retain(PoolImage::is_eligible);
+    let identity = crate::pool::HoldoutIdentity::load(&mut *db_pool.acquire().await?).await?;
+    let partition = scoped_work::reserved_partition(&pool, &identity)?;
+    let full_pool = pool;
+    let mut pool = training_pool(&full_pool, &partition)?;
     crate::pool::resolve_contributors(std::slice::from_mut(&mut pool))?;
     if pool.images.is_empty() {
         return Ok(None);
@@ -4317,8 +2740,12 @@ async fn prepare_diagnostic(
     let modes = mode_maps(&[epoch], &physical_wb_modes(&pool));
     let entries = weighted.fit_entries(&pool);
     let fits = weights::fit_images(&pool, &weighted, &contributors);
-    for (entry, fit) in entries.iter().zip(fits) {
+    for (entry, mut fit) in entries.iter().zip(fits) {
         let image = &pool.images[entry.0];
+        fit.holdout_group = partition
+            .holdout
+            .get(&image.image.id)
+            .map(|unit| looklab_fit::HoldoutGroupId::new(unit.key()));
         images.push(HierImage {
             image: fit,
             firmware: FirmwareId::new(
@@ -4359,25 +2786,35 @@ async fn prepare_diagnostic(
         families: vec![free_family(target.clone(), None)],
         bodies: vec![body],
     };
-    let options = hier_options(
+    let mut options = hier_options(
         config,
         &Lineage::default(),
         &input.bodies,
         None,
         BodyPin::Free,
     );
+    bind_firmware_references(
+        db_pool,
+        config,
+        &mut options,
+        &input,
+        [(plan, member, &full_pool)],
+    )
+    .await?;
     // A body without a transform file is reported elsewhere; the diagnostic
     // fingerprint must not turn it into a job failure.
     let transform = TransformDir::new(&config.transforms)
         .snapshot(&member.body)
         .ok();
+    let partition_key = (member.body.clone(), member.realization.clone());
+    let partitions = BTreeMap::from([(partition_key.clone(), partition)]);
     let fingerprint = diagnostic_fingerprint(
         &subject,
         &pool,
         target,
         &input,
         &options,
-        member,
+        &partitions,
         transform.as_deref(),
         snapshot_version,
     )?;
@@ -4435,13 +2872,13 @@ async fn prepare_diagnostic(
         family,
         &maker,
         &provenance,
+        None,
     )?;
     let look_binding = store_binding(config, &document_bytes, ArtifactRole::Look)?;
     let clip_k = fit
         .native_realization_warm(&member.realization, target)
         .map_or(family.clip_k, |state| state.clip_k);
-    let partition = partition_pool(&pool, &subject)?;
-    let membership = membership(&pool, &partition)?;
+    let membership = membership(&pool, &partitions[&partition_key])?;
     let local_body = fit
         .bodies
         .iter()
@@ -4487,7 +2924,7 @@ async fn prepare_diagnostic(
         let mut groups = BTreeSet::new();
         for image in &pool.images {
             if image.role == EvidenceRole::Native && image.is_eligible() {
-                groups.insert(evidence_group(image)?);
+                groups.insert(identity.unit(image)?.group()?);
             }
         }
         groups.into_iter().collect()
@@ -4504,6 +2941,38 @@ async fn prepare_diagnostic(
             sigma_de: probe.post_sigma_de,
         })
         .collect();
+    let alignment = shared.and_then(|shared| {
+        let mode = modes.exposure.get(&gauge.exposure_mode)?;
+        let (shared_id, _) = shared.modes.exposure.iter().find(|(_, key)| *key == mode)?;
+        let shared_xi = shared
+            .body
+            .exposure
+            .iter()
+            .find(|offset| offset.mode == *shared_id)
+            .map_or(0.0, |offset| offset.offset);
+        Some(libm::exp2(gauge_value - shared_xi))
+    });
+    let reference_probes = alignment.map_or_else(BTreeMap::new, |scale| {
+        looklab_model::probes::v1()
+            .probes
+            .into_iter()
+            .filter_map(|probe| {
+                let xyz = probe.xyz.scale(scale);
+                checked_appearance(&family.look, xyz).ok()?;
+                let value = post_clip(
+                    &family.look,
+                    xyz,
+                    family.output_space,
+                    looklab_model::output::REFERENCE_CLIP_K,
+                );
+                value
+                    .to_array()
+                    .iter()
+                    .all(|v| v.is_finite())
+                    .then_some((probe.id, value))
+            })
+            .collect()
+    });
     let diagnostics = CameraLocalDiagnostics {
         format: DIAGNOSTIC_FORMAT.to_owned(),
         subject: member.realization.clone(),
@@ -4625,7 +3094,7 @@ async fn prepare_diagnostic(
         DependencyKind::PartitionPolicy,
         DependencyTarget::partition_policy(partition_policy_digest(
             &subject,
-            &partition.assessment,
+            &partitions[&partition_key].assessment,
         )),
     ));
     edges.sort();
@@ -4637,6 +3106,7 @@ async fn prepare_diagnostic(
         transform_version,
         control_response_version: zero_crm.version,
         clip_k,
+        reference_probes,
         numerical: if fit.numerically_publishable() {
             SafetyCheck::Passed
         } else {
@@ -4660,6 +3130,7 @@ async fn persist_diagnostic(
         control_response_version,
         clip_k,
         numerical,
+        ..
     } = diagnostic;
     let (_, version) =
         model_store::reserve_realization_version(conn, &record.subject, &record.target, now)
@@ -4877,6 +3348,7 @@ fn native_only(pool: &LookPool) -> LookPool {
             .filter(|image| image.role == EvidenceRole::Native)
             .cloned()
             .collect(),
+        charts: pool.charts.clone(),
         snapshot_version: pool.snapshot_version,
         data: pool.data.clone(),
         observation: pool.observation.clone(),
@@ -4898,103 +3370,36 @@ fn standalone_family_fingerprint(
     roots: &RootData,
     scores: &ConsistencyScores,
     options: &FitOptions,
+    identity: &crate::pool::HoldoutIdentity,
 ) -> Result<String> {
     let subject = SubjectKey::for_family(&plan.family_id);
     let target = FamilyTargetId {
         family: plan.family_id.clone(),
         version: TargetVersion::new(1).expect("one is a positive target version"),
     };
-    let native_pools: Vec<LookPool> = training_pools.iter().map(eligible_native_only).collect();
+    let native_pools: Vec<_> = training_pools.iter().map(eligible_native_only).collect();
     let mut native_partitions = BTreeMap::new();
     for (member, pool) in member_pools {
         native_partitions.insert(
             (member.body.clone(), member.realization.clone()),
-            partition_pool(&native_only(pool), &subject)?,
+            scoped_work::reserved_partition(pool, identity)?,
         );
     }
     let qualification = FitQualification::new(plan.cohort_report, plan.members.iter().cloned());
-    let native = subject_fingerprint(
+    let numerical_options = FitOptions {
+        sweep_budget: 0.0,
+        ..*options
+    };
+    subject_fingerprint(
         &subject,
         &native_pools,
         roots,
         &target,
-        options,
+        &numerical_options,
         &native_partitions,
         &qualification,
         scores,
-    )?;
-    with_recipe_evidence(&native, plan, member_pools, scores)
-}
-
-struct FamilyFingerprintInputs {
-    pools: Vec<LookPool>,
-    partitions: BTreeMap<(UploadBodyId, BodyRealizationId), Partition>,
-    roots: RootData,
-    qualification: FitQualification,
-}
-
-/// The inputs a family fingerprint hashes, independent of the component fit.
-fn family_fingerprint_inputs(
-    plan: &FamilyPlan,
-    member_pools: &[(ScopeMember, LookPool)],
-    scores: &ConsistencyScores,
-) -> Result<FamilyFingerprintInputs> {
-    let family = &plan.family_id;
-    let subject = SubjectKey::for_family(family);
-    let mut pools = Vec::new();
-    let mut partitions = BTreeMap::new();
-    for (member, pool) in member_pools
-        .iter()
-        .filter(|(_, pool)| pool.look == plan.family)
-    {
-        let native = eligible_native_only(pool);
-        partitions.insert(
-            (member.body.clone(), member.realization.clone()),
-            partition_pool(&native, &subject)?,
-        );
-        pools.push(native);
-    }
-    let qualification = FitQualification::new(plan.cohort_report, plan.members.iter().cloned());
-    let roots = roots::load_family(&pools, scores)?;
-    Ok(FamilyFingerprintInputs {
-        pools,
-        partitions,
-        roots,
-        qualification,
-    })
-}
-
-fn native_family_fingerprint(
-    plan: &FamilyPlan,
-    member_pools: &[(ScopeMember, LookPool)],
-    scores: &ConsistencyScores,
-    options: &FitOptions,
-) -> Result<String> {
-    let inputs = family_fingerprint_inputs(plan, member_pools, scores)?;
-    let target = FamilyTargetId {
-        family: plan.family_id.clone(),
-        version: TargetVersion::new(1).expect("one is a positive target version"),
-    };
-    subject_fingerprint(
-        &SubjectKey::for_family(&plan.family_id),
-        &inputs.pools,
-        &inputs.roots,
-        &target,
-        options,
-        &inputs.partitions,
-        &inputs.qualification,
-        scores,
     )
-}
-
-fn family_fingerprint(
-    plan: &FamilyPlan,
-    member_pools: &[(ScopeMember, LookPool)],
-    scores: &ConsistencyScores,
-    options: &FitOptions,
-) -> Result<String> {
-    let native = native_family_fingerprint(plan, member_pools, scores, options)?;
-    with_recipe_evidence(&native, plan, member_pools, scores)
 }
 
 fn with_recipe_evidence(
@@ -5018,28 +3423,6 @@ fn with_recipe_evidence(
         }
     }
     Ok(db::hex(&hash.finalize()))
-}
-
-fn component_native_evidence(
-    plans: &[&FamilyPlan],
-    member_pools: &[(ScopeMember, LookPool)],
-    scores: &ConsistencyScores,
-    options: &FitOptions,
-) -> Result<Sha256Hex> {
-    let mut hash = Sha256::new();
-    for plan in plans {
-        hash.update(native_family_fingerprint(plan, member_pools, scores, options)?.as_bytes());
-    }
-    for (_, pool) in member_pools {
-        for image in pool
-            .images
-            .iter()
-            .filter(|image| image.role == EvidenceRole::Native && image.is_eligible())
-        {
-            hash.update(image.credential.reputation.value().to_bits().to_le_bytes());
-        }
-    }
-    Ok(Sha256Hex::from_bytes(hash.finalize().into()))
 }
 
 async fn migration_outcome(
@@ -5101,8 +3484,10 @@ async fn fit_pinned(
     config: &WorkerConfig,
     ownership: &JobOwnership,
     plan: &FamilyPlan,
-    target: Option<&FamilyTargetId>,
+    target: &FamilyTargetId,
     member: &ScopeMember,
+    observed_pending: PendingGeneration,
+    phase: crate::jobs::RealizationPhase,
     snapshot_version: u64,
     snapshot_root: &std::path::Path,
 ) -> Result<(RefitOutcome, Vec<TouchedEpoch>)> {
@@ -5110,25 +3495,33 @@ async fn fit_pinned(
         realization: member.realization.clone(),
     }
     .key();
-    let observed_pending = {
-        let mut conn = db_pool.acquire().await?;
-        model_store::pending_generation(&mut conn, &subject).await?
-    };
-    let Some(target) = target.cloned() else {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
-        return Ok((
-            RefitOutcome::Unavailable(format!(
-                "{} has no published family target to pin",
-                plan.family
-            )),
-            Vec::new(),
-        ));
-    };
+    let target = target.clone();
+    let recipe_only = phase == crate::jobs::RealizationPhase::Recipe;
     let observed_anchor = {
         let mut conn = db_pool.acquire().await?;
         if model_store::component_fitted_realization(&mut conn, &subject, &target).await? {
             ack_pending(&mut conn, &subject, observed_pending, now_unix()).await?;
             return Ok((RefitOutcome::Skipped, Vec::new()));
+        }
+        if recipe_only
+            && !model_store::realization_revisions(&mut conn, Some(&subject))
+                .await?
+                .iter()
+                .any(|revision| {
+                    revision.target == target
+                        && revision
+                            .artifacts
+                            .iter()
+                            .any(|binding| binding.role == ArtifactRole::NativeWarmState)
+                        && revision.estimator == RealizationEstimator::Conditional
+                })
+        {
+            return Ok((
+                RefitOutcome::Unavailable(
+                    "waiting for a native conditional at this pin".to_owned(),
+                ),
+                Vec::new(),
+            ));
         }
         model_store::subject_state(&mut conn, &SubjectKey::for_family(&target.family))
             .await?
@@ -5149,6 +3542,42 @@ async fn fit_pinned(
             Vec::new(),
         ));
     }
+    let Some((fit_pin_hash, mut fit_pins)) =
+        load_pinned_fit_inputs(db_pool, config, &target).await?
+    else {
+        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        return Ok((
+            RefitOutcome::Unavailable(format!(
+                "{target:?} needs a cold family refit to bind its numerical inputs"
+            )),
+            Vec::new(),
+        ));
+    };
+    let (calibration, calibration_lane, stored, body_state) = {
+        let mut conn = db_pool.acquire().await?;
+        let Some(calibration) =
+            scoped_work::conditional_calibration(&mut conn, &target, &member.body).await?
+        else {
+            return Ok((
+                RefitOutcome::Unavailable("waiting for body calibration".to_owned()),
+                Vec::new(),
+            ));
+        };
+        let (release, stored) = scoped_work::load(&mut conn, config, calibration)
+            .await?
+            .ok_or_else(|| {
+                WorkerError::Data("conditional calibration artifact is missing".to_owned())
+            })?;
+        let version = model_store::calibration_body_state(&mut conn, calibration, &member.body)
+            .await?
+            .ok_or_else(|| WorkerError::Data("body is missing from its calibration".to_owned()))?;
+        let state = model_store::body_state(&mut conn, &member.body, version)
+            .await?
+            .ok_or_else(|| WorkerError::Data("conditional body state is missing".to_owned()))?;
+        (calibration, release.lane, stored, state)
+    };
+    fit_pins.log_sigma = stored.sigma;
+    fit_pins.aliases = stored.aliases;
     let transforms = TransformDir::new(&config.transforms);
     if transforms.load_optional(&member.body)?.is_none() {
         ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
@@ -5160,7 +3589,7 @@ async fn fit_pinned(
             Vec::new(),
         ));
     }
-    let mut pool = crate::pool::build(
+    let pool = crate::pool::build(
         db_pool,
         config,
         &member.body,
@@ -5169,7 +3598,9 @@ async fn fit_pinned(
         &member.scope,
     )
     .await?;
-    crate::pool::resolve_contributors(std::slice::from_mut(&mut pool))?;
+    let mut members = [(member.clone(), pool)];
+    admit_calibration_pools(&mut members)?;
+    let [(_, pool)] = members;
     if pool.images.is_empty() {
         ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
         return Ok((
@@ -5185,7 +3616,8 @@ async fn fit_pinned(
         std::slice::from_ref(&(member.clone(), pool.clone())),
     )
     .await?;
-    let partition = partition_pool(&pool, &subject)?;
+    let identity = crate::pool::HoldoutIdentity::load(&mut *db_pool.acquire().await?).await?;
+    let partition = scoped_work::reserved_partition(&pool, &identity)?;
     let training = training_pool(&pool, &partition)?;
     let partitions =
         BTreeMap::from([((member.body.clone(), member.realization.clone()), partition)]);
@@ -5201,45 +3633,17 @@ async fn fit_pinned(
         &scores,
     )?;
     let contributors = weights::contributor_index(&training, &scores);
-    // The pinned conditional fit reads its own saved target-bound reference state;
-    // this lineage is not written into the common family lineage.
-    let participating = BTreeSet::from([(member.body.clone(), member.realization.clone())]);
-    let mut lineage = load_lineage(
-        db_pool,
-        config,
-        std::slice::from_ref(&(member.clone(), pool.clone())),
-        &participating,
-    )
-    .await?;
-    let component_state = if lineage.qualified {
-        None
-    } else {
-        let mut conn = db_pool.acquire().await?;
-        model_store::component_published_body_state(
-            &mut conn,
-            &member.body,
-            pool.transforms.version(),
-        )
-        .await?
+    let lineage = Lineage {
+        gauge: Some(load_saved_gauge(config, &body_state)?),
+        ..Lineage::default()
     };
-    if let Some(state) = &component_state {
-        lineage.gauge = Some(load_saved_gauge(config, state)?);
-    }
-    if !lineage.authoritative_missing.is_empty() {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
-        return Ok((
-            RefitOutcome::Unavailable("admitted lineage state is not recoverable".to_owned()),
-            Vec::new(),
-        ));
-    }
     let options = fit_options(config);
     let targets = BTreeMap::from([(member.realization.clone(), target.clone())]);
     let mut prepared_modes =
-        body_modes_for_members(std::slice::from_ref(&(member.clone(), pool.clone())))?;
-    rebind_lineage_modes(&mut lineage, &mut prepared_modes)?;
+        scoped_work::align_modes(body_modes_for_pools([&training])?, &stored.modes);
     let BuiltBodies {
-        bodies: bodies_data,
-        modes: mut body_modes,
+        bodies: mut bodies_data,
+        modes: body_modes,
         admitted: _admitted,
         control: control_evidence,
     } = build_bodies(
@@ -5249,8 +3653,13 @@ async fn fit_pinned(
         &targets,
         &partitions,
         &prepared_modes,
-        !lineage.qualified,
     )?;
+    let pinned = stored
+        .pin
+        .bodies
+        .iter()
+        .find(|pin| pin.id == member.body)
+        .ok_or_else(|| WorkerError::Data("conditional body parameters are missing".to_owned()))?;
     if bodies_data.is_empty() {
         ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
         return Ok((
@@ -5261,39 +3670,85 @@ async fn fit_pinned(
             Vec::new(),
         ));
     }
+    let body = &mut bodies_data[0];
+    if pinned.transform.version() != body.transform.version()
+        || body
+            .realizations
+            .iter()
+            .flat_map(|realization| &realization.images)
+            .filter(|image| image.image.intent == ImageIntent::Native)
+            .any(|image| {
+                !pinned
+                    .exposure
+                    .iter()
+                    .any(|offset| offset.mode == image.image.exposure_mode)
+                    || !pinned.wb.iter().any(|(class, _)| *class == image.wb_mode)
+            })
+    {
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        model_store::note_calibration_change(&mut tx, &member.body, calibration_lane, now_unix())
+            .await?;
+        tx.commit().await?;
+        return Ok((
+            RefitOutcome::Unavailable("waiting for a compatible body calibration".to_owned()),
+            Vec::new(),
+        ));
+    }
+    body.transform = pinned.transform.clone();
+    let firmware_references =
+        resolve_firmware_references(db_pool, config, &bodies_data, [(plan, member, &pool)]).await?;
+    if !fit_pins.firmware_reference_matches(
+        &member.realization,
+        firmware_references.get(&member.realization),
+    ) {
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        scoped_work::queue_firmware_family_update(&mut tx, plan, now_unix()).await?;
+        tx.commit().await?;
+        return Ok((
+            RefitOutcome::Unavailable(
+                "waiting for the family update to pin the firmware reference".to_owned(),
+            ),
+            Vec::new(),
+        ));
+    }
     let fingerprint = subject_fingerprint(
         &subject,
         std::slice::from_ref(&training),
         &roots,
         &target,
-        &options,
+        &FitOptions {
+            sweep_budget: 0.0,
+            ..options
+        },
         &partitions,
         &FitQualification::new(None, std::iter::once(member.clone())),
         &scores,
     )?;
-    let fingerprint = match &component_state {
-        Some(state) => {
-            let mut digest = Sha256::new();
-            digest.update(fingerprint);
-            digest.update(state.version.get().to_le_bytes());
-            db::hex(&digest.finalize())
-        }
-        None => fingerprint,
+    let fingerprint = {
+        let mut digest = Sha256::new();
+        digest.update(firmware_reference_fingerprint(
+            &fingerprint,
+            &firmware_references,
+        ));
+        digest.update(fit_pin_hash.as_bytes());
+        digest.update(calibration.digest().as_bytes());
+        digest.update(if recipe_only { b"recipe" } else { b"native" });
+        db::hex(&digest.finalize())
     };
     drop(training);
     drop(weighted);
-    drop(contributors);
     let prior_attempt = {
         let mut conn = db_pool.acquire().await?;
         model_store::fit_attempt(&mut conn, &subject).await?
     };
-    if prior_attempt.is_none() && {
+    let unchanged = {
         let mut conn = db_pool.acquire().await?;
         model_store::pool_fingerprint(&mut conn, &subject)
             .await?
             .as_deref()
             == Some(fingerprint.as_str())
-    } {
+    };
+    if unchanged {
         ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
         return Ok((RefitOutcome::Skipped, Vec::new()));
     }
@@ -5316,70 +3771,14 @@ async fn fit_pinned(
         resume = None;
     }
     let mut observed = crate::pool::EvidenceObservation::merge([&pool.observation])?;
-    let pin_stage = lineage
-        .body_stage
-        .get(&member.body)
-        .copied()
-        .unwrap_or(BodyStateStage::Published);
-    // The component's gauge can sit on a body outside this one-body input, so a
-    // pinned-family fit holds the body calibration the component fitted.
-    let prior_body_state = component_state
-        .as_ref()
-        .map(|state| state.version)
-        .or_else(|| {
-            lineage
-                .body_state
-                .get(&member.body)
-                .map(|(version, _, _)| *version)
-                .or_else(|| lineage.selected_body_states.get(&member.body).copied())
-        });
-    let pinned_body = if let Some(version) = prior_body_state {
-        let mut conn = db_pool.acquire().await?;
-        let mut state = model_store::body_state(&mut conn, &member.body, version).await?;
-        if let Some(prior) = &state
-            && prior.stage == BodyStateStage::Native
-            && pin_stage == BodyStateStage::Published
-        {
-            state = match published_sibling(&mut conn, prior).await? {
-                Some(version) => model_store::body_state(&mut conn, &member.body, version).await?,
-                None => None,
-            };
-        }
-        match state {
-            None => None,
-            Some(state) => {
-                let params = read_body_match_params(config, &state)?;
-                body_modes
-                    .get_mut(&member.body)
-                    .and_then(|modes| body_pin_from_params(&params, modes))
-            }
-        }
-    } else {
-        None
-    };
-    if (lineage.qualified || component_state.is_some()) && pinned_body.is_none() {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
-        return Ok((
-            RefitOutcome::Unavailable(
-                "pinned body calibration is not recoverable from its immutable body state"
-                    .to_owned(),
-            ),
-            Vec::new(),
-        ));
-    }
-    let projection_published = pinned_body.is_some() && pin_stage == BodyStateStage::Published;
-    let body_pin = pinned_body
-        .map(|state| {
-            let resume = vec![BodyResume {
-                id: member.body.clone(),
-                state,
-            }];
-            match pin_stage {
-                BodyStateStage::Native => BodyPin::Native(resume),
-                BodyStateStage::Published => BodyPin::Published(resume),
-            }
-        })
-        .unwrap_or(BodyPin::Free);
+    let body_pin = BodyPin::Published(vec![BodyResume {
+        id: member.body.clone(),
+        state: BodyWarmStart {
+            delta: pinned.transform.delta(),
+            exposure: pinned.exposure.clone(),
+            wb: pinned.wb.clone(),
+        },
+    }]);
     let prefit_native = prefit_body_dependencies(
         config,
         &[plan],
@@ -5403,24 +3802,47 @@ async fn fit_pinned(
     let mut all = prefit_native.clone();
     all.extend(prefit_published.iter().cloned());
     all.push(target_version_dependency.clone());
+    all.push(model_store::calibration_dependency(calibration));
     crate::pool::complete_observation(db_pool, &mut observed, &all).await?;
-    let prefit_native_snapshot = observed.snapshot_for(&prefit_native)?;
-    let prefit_published_snapshot = observed.snapshot_for(&prefit_published)?;
+    let selection_snapshot = observed.snapshot_for(&all)?;
     let mut hier_options = hier_options(config, &lineage, &bodies_data, resume, body_pin);
-    if let Some(revision) = lineage.selected_revisions.get(&member.realization) {
-        hier_options.firmware = pinned_firmware(db_pool, config, revision).await?;
-    }
+    fit_pins.apply(
+        &mut hier_options,
+        &target,
+        &pool,
+        &mut bodies_data,
+        &control_evidence,
+        contributors.len(),
+    )?;
     let input = HierInput {
         families: vec![FamilyData::pinned(target.clone(), snapshot.look.clone())],
         bodies: bodies_data,
     };
+    scoped_work::bind_capture_pins(
+        &mut hier_options,
+        &input,
+        &stored.captures,
+        &stored.origin_sets,
+        &stored.capture_gauges,
+    );
+    hier_options.firmware_references = firmware_references;
     log_fit_input(&input);
     let fit = fit_with_checkpoint(&input, &mut hier_options, fit_realizations);
     drop(input);
+    let settle_terminal = async || {
+        let now = now_unix();
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        if scoped_work::lease_current(&mut tx, ownership, now).await? {
+            model_store::record_pool_fingerprint(&mut tx, &subject, &fingerprint, now).await?;
+            ack_pending(&mut tx, &subject, observed_pending, now).await?;
+            tx.commit().await?;
+        }
+        Ok::<_, WorkerError>(())
+    };
     let fit = match fit {
         Ok(fit) => fit,
         Err(looklab_fit::FitError::NoImages) => {
-            ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+            settle_terminal().await?;
             return Ok((
                 RefitOutcome::Unavailable(
                     "no native images remain after partition and eligibility".to_owned(),
@@ -5429,11 +3851,7 @@ async fn fit_pinned(
             ));
         }
         Err(looklab_fit::FitError::NoModelErrorEvidence) => {
-            let mut conn = db_pool.acquire().await?;
-            model_store::record_pool_fingerprint(&mut conn, &subject, &fingerprint, now_unix())
-                .await?;
-            drop(conn);
-            ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+            settle_terminal().await?;
             return Ok((
                 RefitOutcome::Unavailable(
                     "missing independent capture groups for held-out model error".to_owned(),
@@ -5441,8 +3859,17 @@ async fn fit_pinned(
                 Vec::new(),
             ));
         }
-        Err(error) => return Err(WorkerError::Fit(error)),
+        Err(error) if crate::error::terminal_fit_error(&error) => {
+            settle_terminal().await?;
+            return Err(WorkerError::Fit(error));
+        }
+        Err(error) => return Err(error.into()),
     };
+    let native_noise = contributor_noise(&contributors, &fit.profiled_sigma);
+    let published_noise = fit
+        .published_profiled_sigma
+        .as_ref()
+        .map(|sigma| contributor_noise(&contributors, sigma));
     hier_options.resume = None;
     let now = now_unix();
     log_fit_result(&fit.diagnostics, fit.numerically_publishable());
@@ -5450,8 +3877,12 @@ async fn fit_pinned(
         let state = serde_json::to_string(&StoredCheckpoint {
             state: fit.state.clone(),
             inventories: body_modes.clone(),
+            input_fingerprint: None,
         })?;
-        let mut conn = db_pool.acquire().await?;
+        let mut conn = model_store::begin_immediate(db_pool).await?;
+        if !scoped_work::lease_current(&mut conn, ownership, now).await? {
+            return Ok((RefitOutcome::Skipped, Vec::new()));
+        }
         let consecutive = model_store::record_fit_attempt(
             &mut conn,
             &subject,
@@ -5479,7 +3910,9 @@ async fn fit_pinned(
             )
             .await?;
         }
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+        model_store::record_pool_fingerprint(&mut conn, &subject, &fingerprint, now).await?;
+        ack_pending(&mut conn, &subject, observed_pending, now).await?;
+        conn.commit().await?;
         return Ok((RefitOutcome::NotConverged(target.version.get()), Vec::new()));
     }
     {
@@ -5487,15 +3920,8 @@ async fn fit_pinned(
         model_store::clear_fit_attempt(&mut conn, &subject).await?;
         model_store::resolve_fit_hold(&mut conn, &subject).await?;
     }
-    let gauge = fit
-        .gauges
-        .iter()
-        .map(|binding| binding.gauge.clone())
-        .find(|gauge| gauge.designated.as_str() == member.body.as_str());
-    let gauge_value = gauge
-        .as_ref()
-        .map_or(0.0, |gauge| gauge_value(&fit.bodies, gauge));
-    let target_deps = target_dependencies(
+    let selection_dependencies = all;
+    let mut target_deps = target_dependencies(
         config,
         plan,
         std::slice::from_ref(&(member.clone(), pool.clone())),
@@ -5505,6 +3931,7 @@ async fn fit_pinned(
         &partitions,
         BodyStateStage::Native,
     )?;
+    target_deps.push(model_store::calibration_dependency(calibration));
     let projection_pool = native_only(&pool);
     let split_deps = {
         let mut dependencies = target_deps.clone();
@@ -5528,42 +3955,15 @@ async fn fit_pinned(
         release_gates: SafetyCheck::Passed,
     };
     let look_artifacts = target_artifact_bindings(&snapshot.document);
-    let pinned_bodies = if let Some(state) = component_state {
-        Some(BTreeMap::from([(
-            member.body.clone(),
-            PersistedBody {
-                native: None,
-                published: state.version,
-                gauge: state.pins.gauge.sha256,
-                transform_version: pool.transforms.version(),
-            },
-        )]))
-    } else if lineage.qualified && lineage.body_state.contains_key(&member.body) {
-        let mut bodies = BTreeMap::new();
-        for (body, (version, gauge, transform_version)) in &lineage.body_state {
-            let Some(published) = lineage.published_body_state.get(body) else {
-                ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
-                return Ok((
-                    RefitOutcome::Unavailable(format!(
-                        "the qualified lineage of {body} has no published-stage body state"
-                    )),
-                    Vec::new(),
-                ));
-            };
-            bodies.insert(
-                body.clone(),
-                PersistedBody {
-                    native: Some(*version),
-                    published: *published,
-                    gauge: *gauge,
-                    transform_version: *transform_version,
-                },
-            );
-        }
-        Some(bodies)
-    } else {
-        None
-    };
+    let body_versions = BTreeMap::from([(
+        member.body.clone(),
+        PersistedBody {
+            native: Some(body_state.version),
+            published: body_state.version,
+            gauge: body_state.pins.gauge.sha256,
+            transform_version: pool.transforms.version(),
+        },
+    )]);
     let diagnostic = prepare_diagnostic(
         db_pool,
         config,
@@ -5572,32 +3972,27 @@ async fn fit_pinned(
         member,
         snapshot_version,
         pool.transforms.version(),
+        None,
         now,
     )
     .await?;
     let mut tx = model_store::begin_immediate(db_pool).await?;
-    let body_versions: BTreeMap<UploadBodyId, PersistedBody> = match pinned_bodies {
-        Some(bodies) => bodies,
-        None => {
-            persist_body_states(
-                &mut tx,
-                config,
-                plan,
-                &fit,
-                &body_modes,
-                gauge.as_ref(),
-                gauge_value,
-                snapshot_version,
-                &prefit_native,
-                &prefit_native_snapshot,
-                &prefit_published,
-                &prefit_published_snapshot,
-                &options,
-                now,
-            )
+    if scoped_work::conditional_calibration(&mut tx, &target, &member.body).await?
+        != Some(calibration)
+        || model_store::family_head(&mut tx, &plan.family_id)
             .await?
-        }
-    };
+            .is_none_or(|head| head.target != target)
+        || !model_store::execution_current(
+            &mut tx,
+            lease(ownership, &ownership.server_id()),
+            &source_identity::sources().storage(),
+            &selection_dependencies,
+            &selection_snapshot,
+        )
+        .await?
+    {
+        return Ok((RefitOutcome::Skipped, Vec::new()));
+    }
     let membership = membership(
         &pool,
         &partitions[&(member.body.clone(), member.realization.clone())],
@@ -5618,22 +4013,33 @@ async fn fit_pinned(
         &target_deps,
         &prefit_native,
         &prefit_published,
+        if recipe_only {
+            RealizationWrites::Recipe
+        } else {
+            RealizationWrites::Both
+        },
+        Some((
+            &native_noise,
+            published_noise.as_ref().unwrap_or(&native_noise),
+        )),
         safety,
         now,
     )
     .await?;
     let mut touched = Vec::new();
     let mut candidates: Vec<(ModelSubject, ModelVersionId)> = Vec::new();
+    if native_version.or(recipe_version).is_some()
+        && let Some(published) = body_versions.get(&member.body)
+    {
+        touched.push(TouchedEpoch {
+            body: member.body.clone(),
+            epoch: member.realization.epoch.get(),
+            snapshot_version,
+            snapshot_root: snapshot_root.to_owned(),
+            published_state_version: published.published,
+        });
+    }
     if let Some(version) = recipe_version {
-        if let Some(published) = body_versions.get(&member.body) {
-            touched.push(TouchedEpoch {
-                body: member.body.clone(),
-                epoch: member.realization.epoch.get(),
-                snapshot_version,
-                snapshot_root: snapshot_root.to_owned(),
-                published_state_version: published.published,
-            });
-        }
         let candidate = ModelVersionId::BodyRealization {
             realization: looklab_schema::BodyRealizationVersionId {
                 realization: member.realization.clone(),
@@ -5673,17 +4079,13 @@ async fn fit_pinned(
     tx.commit().await?;
     for (subject, candidate) in &candidates {
         if matches!(candidate, ModelVersionId::BodyRealization { .. }) {
-            let pending = {
-                let mut conn = db_pool.acquire().await?;
-                model_store::pending_generation(&mut conn, &subject.key()).await?
-            };
             select_experimental(
                 db_pool,
                 ownership,
                 &subject.key(),
                 candidate,
                 &target,
-                pending,
+                observed_pending,
                 observed_anchor,
                 now,
             )
@@ -5698,14 +4100,8 @@ async fn fit_pinned(
     ) {
         let projection_contributors =
             weights::family_contributor_index(std::slice::from_ref(&projection_pool), &scores);
-        let (state_bodies, state_realizations) = if projection_published {
-            (
-                &fit.state.published_bodies,
-                &fit.state.published_realizations,
-            )
-        } else {
-            (&fit.state.bodies, &fit.state.realizations)
-        };
+        let state_bodies = &fit.state.bodies;
+        let state_realizations = &fit.state.realizations;
         if let Some(body) = state_bodies.iter().find(|body| body.id == member.body)
             && let Some(realization) = state_realizations.iter().find(|realization| {
                 realization.id == member.realization && realization.target == target
@@ -5738,9 +4134,11 @@ async fn fit_pinned(
         ack_pending(&mut conn, &subject, observed_pending, now).await?;
     }
     Ok((
-        recipe_version.map_or(RefitOutcome::Held(target.version.get()), |version| {
-            RefitOutcome::Published(version.get())
-        }),
+        recipe_version
+            .or(native_version)
+            .map_or(RefitOutcome::Held(target.version.get()), |version| {
+                RefitOutcome::Published(version.get())
+            }),
         touched,
     ))
 }
@@ -5822,6 +4220,7 @@ fn partition_pool(pool: &LookPool, subject: &SubjectKey) -> Result<Partition> {
     Ok(Partition {
         assessment,
         training_groups,
+        holdout: BTreeMap::new(),
     })
 }
 
@@ -5839,6 +4238,7 @@ fn training_pool(pool: &LookPool, partition: &Partition) -> Result<LookPool> {
         resources: pool.resources.clone(),
         transforms: pool.transforms.clone(),
         images,
+        charts: pool.charts.clone(),
         snapshot_version: pool.snapshot_version,
         data: pool.data.clone(),
         observation: pool.observation.clone(),
@@ -5856,8 +4256,10 @@ fn membership(pool: &LookPool, partition: &Partition) -> Result<EvidenceMembersh
         let group = evidence_group(image)?;
         let role = if partition.assessment.contains(&group) {
             StoredEvidenceRole::Assessment
-        } else {
+        } else if partition.training_groups.contains(&group) {
             StoredEvidenceRole::Training
+        } else {
+            StoredEvidenceRole::Excluded
         };
         blobs.push(EvidenceBlob {
             image: ImageRef::new(image.image.id.as_str()).map_err(|error| {
@@ -5898,18 +4300,81 @@ fn membership(pool: &LookPool, partition: &Partition) -> Result<EvidenceMembersh
     })
 }
 
-fn body_modes_for_members(
-    members: &[(ScopeMember, LookPool)],
+fn body_modes_for_pools<'a>(
+    pools: impl IntoIterator<Item = &'a LookPool>,
 ) -> Result<BTreeMap<UploadBodyId, BodyModes>> {
-    let mut by_body: BTreeMap<UploadBodyId, Vec<&(ScopeMember, LookPool)>> = BTreeMap::new();
-    for entry in members {
-        by_body.entry(entry.0.body.clone()).or_default().push(entry);
+    let mut by_body: BTreeMap<_, (Vec<_>, BTreeSet<_>)> = BTreeMap::new();
+    for pool in pools {
+        let (epochs, physical) = by_body.entry(&pool.body).or_default();
+        epochs.push(realization_epoch(
+            &pool.resources.schema,
+            &pool.realization,
+        )?);
+        physical.extend(physical_wb_modes(pool));
     }
-    let mut modes = BTreeMap::new();
-    for (body, entries) in by_body {
-        modes.insert(body.clone(), body_modes(&body, &entries)?);
+    Ok(by_body
+        .into_iter()
+        .map(|(body, (epochs, physical))| (body.clone(), mode_maps(&epochs, &physical)))
+        .collect())
+}
+
+fn realization_epoch<'a>(
+    schema: &'a looklab_schema::ControlSchema,
+    realization: &BodyRealizationId,
+) -> Result<&'a Epoch> {
+    schema
+        .epochs
+        .iter()
+        .find(|epoch| epoch.id == realization.epoch.get())
+        .ok_or_else(|| {
+            WorkerError::Data(format!(
+                "epoch {} is not in the schema of {}",
+                realization.epoch.get(),
+                realization.body
+            ))
+        })
+}
+
+fn fit_calibration_modes(
+    epoch: &Epoch,
+    image: &PoolImage,
+    modes: &BodyModes,
+) -> Option<(ExposureModeId, WbModeClass)> {
+    let exposure_key = &epoch
+        .exposure_modes
+        .get(image.exposure_mode.0 as usize)?
+        .key;
+    let exposure = modes
+        .exposure
+        .iter()
+        .find_map(|(id, key)| (key == exposure_key).then_some(*id))?;
+    let wb = wb_class(
+        epoch,
+        &image.settings,
+        modes,
+        image.physical.as_ref().map(|physical| &physical.wb_mode),
+    )?;
+    Some((exposure, wb))
+}
+
+fn admit_calibration_pools(
+    members: &mut [(ScopeMember, LookPool)],
+) -> Result<BTreeMap<UploadBodyId, BodyModes>> {
+    let modes = body_modes_for_pools(members.iter().map(|(_, pool)| pool))?;
+    let mut changed = false;
+    for (member, pool) in members.iter_mut() {
+        let epoch = realization_epoch(&pool.resources.schema, &member.realization)?;
+        let before = pool.images.len();
+        pool.images
+            .retain(|image| fit_calibration_modes(epoch, image, &modes[&member.body]).is_some());
+        changed |= pool.images.len() != before;
     }
-    Ok(modes)
+    crate::pool::resolve_contributors(members.iter_mut().map(|(_, pool)| pool))?;
+    if changed {
+        body_modes_for_pools(members.iter().map(|(_, pool)| pool))
+    } else {
+        Ok(modes)
+    }
 }
 
 struct BuiltBodies {
@@ -5927,7 +4392,6 @@ fn build_bodies(
     targets: &BTreeMap<BodyRealizationId, FamilyTargetId>,
     partitions: &BTreeMap<(UploadBodyId, BodyRealizationId), Partition>,
     body_modes_map: &BTreeMap<UploadBodyId, BodyModes>,
-    require_observed_wb: bool,
 ) -> Result<BuiltBodies> {
     let mut by_body: BTreeMap<UploadBodyId, Vec<&(ScopeMember, LookPool)>> = BTreeMap::new();
     for entry in members {
@@ -5953,18 +4417,7 @@ fn build_bodies(
         let mut realizations = Vec::new();
         let mut wb_counts: BTreeMap<WbModeClass, usize> = BTreeMap::new();
         for &(member, pool) in &entries {
-            let epoch = pool
-                .resources
-                .schema
-                .epochs
-                .iter()
-                .find(|epoch| epoch.id == member.realization.epoch.get())
-                .ok_or_else(|| {
-                    WorkerError::Data(format!(
-                        "epoch {} is not in the schema of {body}",
-                        member.realization.epoch.get()
-                    ))
-                })?;
+            let epoch = realization_epoch(&pool.resources.schema, &member.realization)?;
             let partition = partitions
                 .get(&(member.body.clone(), member.realization.clone()))
                 .ok_or_else(|| WorkerError::Data("missing partition".to_owned()))?;
@@ -5981,6 +4434,12 @@ fn build_bodies(
             );
             let mut images = Vec::new();
             let mut evidence = ControlEvidence::default();
+            for image in &pool.images {
+                if let Some(weight) = weighted.get(&image.image.id) {
+                    evidence.native_pooled_cap |= weight.native_pooled_cap;
+                    evidence.published_pooled_cap |= weight.published_pooled_cap;
+                }
+            }
             let held_out = pool
                 .images
                 .iter()
@@ -5989,48 +4448,24 @@ fn build_bodies(
                         .is_ok_and(|group| !partition.training_groups.contains(&group))
                 })
                 .count();
-            let (mut unknown_exposure, mut unobserved_wb) = (0usize, 0usize);
             for index in &entries {
                 let image = &pool.images[*index];
                 if !partition.training_groups.contains(&evidence_group(image)?) {
                     continue;
                 }
-                let Some(exposure_key) = epoch
-                    .exposure_modes
-                    .get(image.exposure_mode.0 as usize)
-                    .map(|mode| mode.key.clone())
-                else {
-                    unknown_exposure += 1;
-                    continue;
-                };
-                let Some(exposure_mode) = modes
-                    .exposure
-                    .iter()
-                    .find_map(|(id, key)| (*key == exposure_key).then_some(*id))
-                else {
-                    unknown_exposure += 1;
-                    continue;
-                };
+                let (exposure, wb_mode) = fit_calibration_modes(epoch, image, &modes)
+                    .expect("weighted rows passed calibration admission");
                 let mut fit = weights::stage_fit_image(pool, weighted, contributors, *index);
-                fit.exposure_mode = exposure_mode;
-                let wb_mode = match (
-                    wb_class(
-                        epoch,
-                        &image.settings,
-                        &modes,
-                        image.physical.as_ref().map(|physical| &physical.wb_mode),
-                    ),
-                    require_observed_wb,
-                ) {
-                    (Some(class), _) => class,
-                    (None, true) => {
-                        unobserved_wb += 1;
-                        continue;
-                    }
-                    (None, false) => UNKNOWN_WB_CLASS,
-                };
-                if fit.intent == ImageIntent::Native && wb_mode != UNKNOWN_WB_CLASS {
+                fit.holdout_group = partition
+                    .holdout
+                    .get(&image.image.id)
+                    .map(|unit| looklab_fit::HoldoutGroupId::new(unit.key()));
+                fit.exposure_mode = exposure;
+                if fit.intent == ImageIntent::Native {
                     *wb_counts.entry(wb_mode).or_default() += 1;
+                    if let Some(id) = fit.capture_id {
+                        evidence.native_captures.insert(id);
+                    }
                 }
                 let look_weights = fit.stage_weights.look();
                 if crate::pool::is_control_evidence(pool, image)? {
@@ -6039,6 +4474,7 @@ fn build_bodies(
                         EvidenceRole::Recipe => evidence.recipe.insert(image.image.id),
                     };
                 }
+                evidence.fit_rows.push(image.image.id);
                 admitted.push(AdmittedImage {
                     image: image.image.id,
                     body: body.clone(),
@@ -6073,8 +4509,6 @@ fn build_bodies(
                     pool_images = pool.images.len(),
                     weighted = entries.len(),
                     held_out,
-                    unknown_exposure,
-                    unobserved_wb,
                     "no image of this realization enters the fit"
                 );
                 continue;
@@ -6088,9 +4522,9 @@ fn build_bodies(
                     &member.realization.native_sim,
                     1,
                 )?;
-                control.insert(member.realization.clone(), evidence);
                 Some(zero)
             };
+            control.insert(member.realization.clone(), evidence);
             realizations.push(RealizationData {
                 id: member.realization.clone(),
                 target: targets
@@ -6182,28 +4616,6 @@ fn reference_modes(
         })
         .unwrap_or(UNKNOWN_WB_CLASS);
     (exposure, wb)
-}
-
-fn body_modes(body: &UploadBodyId, entries: &[&(ScopeMember, LookPool)]) -> Result<BodyModes> {
-    let mut epochs = Vec::new();
-    let mut physical = BTreeSet::new();
-    for (member, pool) in entries {
-        let epoch = pool
-            .resources
-            .schema
-            .epochs
-            .iter()
-            .find(|epoch| epoch.id == member.realization.epoch.get())
-            .ok_or_else(|| {
-                WorkerError::Data(format!(
-                    "epoch {} is not in the schema of {body}",
-                    member.realization.epoch.get()
-                ))
-            })?;
-        epochs.push(epoch);
-        physical.extend(physical_wb_modes(pool));
-    }
-    Ok(mode_maps(&epochs, &physical))
 }
 
 fn physical_wb_modes(pool: &LookPool) -> BTreeSet<WbModeKey> {
@@ -6478,8 +4890,9 @@ fn read_body_match_params(config: &WorkerConfig, state: &BodyStateRecord) -> Res
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[cfg(feature = "fit-replay")]
 fn body_pin_from_params(params: &MatchParams, modes: &mut BodyModes) -> Option<BodyWarmStart> {
-    let delta = Delta6::new(params.transform.delta).ok()?;
+    let delta = looklab_body::Delta6::new(params.transform.delta).ok()?;
     let exposure = params
         .exposure
         .iter()
@@ -6535,6 +4948,114 @@ fn hier_options(
     }
 }
 
+async fn bind_firmware_references<'a>(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    options: &mut HierOptions,
+    input: &HierInput,
+    pools: impl IntoIterator<Item = (&'a FamilyPlan, &'a ScopeMember, &'a LookPool)>,
+) -> Result<()> {
+    options.firmware_references =
+        resolve_firmware_references(db_pool, config, &input.bodies, pools).await?;
+    Ok(())
+}
+
+async fn resolve_firmware_references<'a>(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    bodies: &[BodyData],
+    pools: impl IntoIterator<Item = (&'a FamilyPlan, &'a ScopeMember, &'a LookPool)>,
+) -> Result<BTreeMap<BodyRealizationId, FirmwareId>> {
+    let subjects: BTreeSet<_> = bodies
+        .iter()
+        .flat_map(|body| &body.realizations)
+        .map(|realization| &realization.id)
+        .collect();
+    let mut counts = BTreeMap::new();
+    for (plan, member, pool) in pools {
+        if !subjects.contains(&member.realization) {
+            continue;
+        }
+        let unrestricted;
+        let pool = if matches!(member.scope, EvidenceScope::Qualified { .. }) {
+            unrestricted = crate::pool::build(
+                db_pool,
+                config,
+                &member.body,
+                &pool.look,
+                &member.realization,
+                &EvidenceScope::Experimental,
+            )
+            .await?;
+            &unrestricted
+        } else {
+            pool
+        };
+        let versions = counts
+            .entry(member.realization.clone())
+            .or_insert_with(|| (plan, BTreeMap::new()));
+        for image in pool
+            .images
+            .iter()
+            .filter(|image| image.is_eligible() && image.role == EvidenceRole::Native)
+        {
+            let firmware = FirmwareId::new(
+                member.body.clone(),
+                member.realization.epoch,
+                &image.contribution.firmware,
+            )?;
+            versions
+                .1
+                .entry(firmware.version)
+                .or_insert_with(BTreeSet::new)
+                .insert(image.capture_id());
+        }
+    }
+    let mut tx = model_store::begin_immediate(db_pool).await?;
+    let mut references = BTreeMap::new();
+    for (realization, (plan, versions)) in counts {
+        let captures = versions
+            .into_iter()
+            .map(|(version, ids)| (version, ids.len()))
+            .collect();
+        if let Some(version) = scoped_work::bind_firmware_reference_and_queue(
+            &mut tx,
+            plan,
+            &realization,
+            &captures,
+            now_unix(),
+        )
+        .await?
+        {
+            references.insert(
+                realization.clone(),
+                FirmwareId {
+                    body: realization.body,
+                    epoch: realization.epoch,
+                    version,
+                },
+            );
+        }
+    }
+    tx.commit().await?;
+    Ok(references)
+}
+
+fn firmware_reference_fingerprint<'a>(
+    fingerprint: &str,
+    references: impl IntoIterator<Item = (&'a BodyRealizationId, &'a FirmwareId)>,
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(fingerprint.as_bytes());
+    for (subject, firmware) in references {
+        digest.update(SubjectKey::for_realization(subject).as_str().as_bytes());
+        digest.update([0]);
+        digest.update(firmware.version.as_str().as_bytes());
+        digest.update([0]);
+    }
+    db::hex(&digest.finalize())
+}
+
 /// The latest gauge designation naming one of `bodies` ([docs/02 §2.1]).
 ///
 /// [docs/02 §2.1]: ../../../docs/02-color-pipeline.md
@@ -6542,9 +5063,16 @@ async fn component_designation<'a>(
     db_pool: &SqlitePool,
     bodies: impl IntoIterator<Item = &'a UploadBodyId>,
 ) -> Result<Option<admin::GaugeDesignation>> {
-    let bodies: BTreeSet<&UploadBodyId> = bodies.into_iter().collect();
     let mut conn = db_pool.acquire().await?;
-    Ok(admin::gauge_designations(&mut conn)
+    component_designation_conn(&mut conn, bodies).await
+}
+
+async fn component_designation_conn<'a>(
+    conn: &mut sqlx::SqliteConnection,
+    bodies: impl IntoIterator<Item = &'a UploadBodyId>,
+) -> Result<Option<admin::GaugeDesignation>> {
+    let bodies: BTreeSet<&UploadBodyId> = bodies.into_iter().collect();
+    Ok(admin::gauge_designations(conn)
         .await?
         .into_iter()
         .rev()
@@ -6554,16 +5082,21 @@ async fn component_designation<'a>(
 /// A family's first release under `designation` re-anchors it when it has a previous release.
 fn reanchor_pending(
     designation: Option<&admin::GaugeDesignation>,
+    family: &LookSlug,
     previous: Option<&TargetSnapshot>,
 ) -> bool {
     match (designation, previous) {
         (Some(designation), Some(previous)) => {
-            previous
-                .record
-                .gauge_designation
+            designation
+                .families
                 .as_ref()
-                .map(|used| used.designation)
-                != Some(designation.id)
+                .is_none_or(|families| families.contains(family))
+                && previous
+                    .record
+                    .gauge_designation
+                    .as_ref()
+                    .map(|used| used.designation)
+                    != Some(designation.id)
         }
         _ => false,
     }
@@ -6656,26 +5189,8 @@ fn pin_designation(
     }))
 }
 
-/// A checkpoint fitted under `gauge` holds its reference at exactly 0.
-fn resumes_in_gauge(state: &HierState, gauge: &ComponentGauge) -> bool {
-    state
-        .bodies
-        .iter()
-        .find(|body| body.id.as_str() == gauge.designated.as_str())
-        .is_some_and(|body| {
-            body.state
-                .exposure
-                .iter()
-                .all(|offset| offset.mode != gauge.exposure_mode || offset.offset == 0.0)
-                && body
-                    .state
-                    .wb
-                    .iter()
-                    .all(|(class, value)| *class != gauge.wb_mode || *value == [0.0; 2])
-        })
-}
-
 /// The checkpoint an unconverged component fit recorded for every one of its families.
+#[cfg(test)]
 fn component_checkpoint(
     attempts: &BTreeMap<LookId, Option<model_store::FitAttempt>>,
 ) -> Option<StoredCheckpoint> {
@@ -6754,9 +5269,6 @@ async fn load_lineage(
             .selected_body_states
             .entry(member.body.clone())
             .or_insert(stored.body_state_version);
-        lineage
-            .selected_revisions
-            .insert(member.realization.clone(), revision);
         if qualified {
             lineage.qualified = true;
             if let Some(state) = &state {
@@ -6845,39 +5357,32 @@ fn load_saved_gauge(config: &WorkerConfig, state: &BodyStateRecord) -> Result<Sa
     })
 }
 
-async fn pinned_firmware(
-    db_pool: &SqlitePool,
-    config: &WorkerConfig,
-    revision: &looklab_schema::RealizationRevisionId,
-) -> Result<Vec<(FamilyFirmwareId, [f64; 2])>> {
-    let mut conn = db_pool.acquire().await?;
-    let artifacts =
-        model_store::artifacts(&mut conn, "realization_revision", revision.as_str()).await?;
-    drop(conn);
-    for artifact in artifacts {
-        if artifact.role != ArtifactRole::FitResume {
-            continue;
-        }
-        let bytes = match read_blob(config, &artifact.sha256) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::warn!(%error, hash = %artifact.sha256.to_hex(), "missing private fit artifact");
-                continue;
-            }
-        };
-        if let Ok(firmware) = decode_fit_firmware(&bytes) {
-            return Ok(firmware);
-        }
-    }
-    Ok(Vec::new())
-}
-
 pub(crate) fn decode_fit_firmware(
     bytes: &[u8],
-) -> serde_json::Result<Vec<(FamilyFirmwareId, [f64; 2])>> {
-    Ok(serde_json::from_slice::<PinnedFirmware>(bytes)?
-        .state
-        .firmware)
+    realization: &BodyRealizationId,
+    family: &LookId,
+) -> serde_json::Result<Vec<(FirmwareId, [f64; 2])>> {
+    let state = serde_json::from_slice::<PinnedFirmware>(bytes)?.state;
+    let mut firmware: Vec<_> = state
+        .firmware
+        .into_iter()
+        .filter(|(id, _)| {
+            id.family == *family
+                && id
+                    .realization
+                    .as_ref()
+                    .is_none_or(|owner| owner == realization)
+                && id.firmware.body == realization.body
+                && id.firmware.epoch == realization.epoch
+                && state.firmware_reference.as_ref() != Some(&id.firmware)
+        })
+        .map(|(id, shift)| (id.firmware, shift))
+        .collect();
+    if let Some(reference) = state.firmware_reference {
+        firmware.push((reference, [0.0; 2]));
+    }
+    firmware.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(firmware)
 }
 
 async fn native_sibling(
@@ -6993,6 +5498,17 @@ async fn load_consistency_scores(
                 }
             }
         }
+    }
+    Ok(scores)
+}
+
+async fn apply_consistency_scores(
+    db_pool: &SqlitePool,
+    members: &mut [(ScopeMember, LookPool)],
+) -> Result<ConsistencyScores> {
+    let scores = load_consistency_scores(db_pool, members).await?;
+    for (_, pool) in members {
+        pool.images.retain(|image| !scores.excludes(image));
     }
     Ok(scores)
 }
@@ -7619,6 +6135,7 @@ async fn publish_target(
     lease: &JobLease<'_>,
     observed_pending: PendingGeneration,
     safety: CandidateSafety,
+    calibration: Option<looklab_schema::CalibrationVersionId>,
     now: i64,
 ) -> Result<PublishedTarget> {
     let sources = source_identity::sources().storage();
@@ -7717,6 +6234,17 @@ async fn publish_target(
         dependencies: dependencies.to_vec(),
     };
     model_store::record_target_eligibility(conn, &eligibility, now).await?;
+    let retained_calibration = if let Some(id) = calibration {
+        if !model_store::bind_family_calibration(conn, target, id, now).await? {
+            return Err(WorkerError::Data(
+                "family update calibration was superseded".to_owned(),
+            ));
+        }
+        model_store::calibration_pin_health(conn, id).await?
+            != model_store::CalibrationPinHealth::Current
+    } else {
+        false
+    };
 
     let expected_anchor = observed_anchor;
     let seed_bodies: Vec<UploadBodyId> = plan
@@ -7724,7 +6252,8 @@ async fn publish_target(
         .iter()
         .map(|member| member.body.clone())
         .collect();
-    let source_limited = plan.kind != PlanKind::Qualified
+    let source_limited = retained_calibration
+        || plan.kind != PlanKind::Qualified
         || !release.probes.iter().any(|probe| probe.support.supported());
     let outcome = match &plan.head {
         None => {
@@ -7803,21 +6332,10 @@ async fn publish_target(
                 observed_anchor
             }
         }
-        model_store::FamilySelectionOutcome::Stale { actual } => {
-            tracing::warn!(
-                family = %plan.family,
-                ?actual,
-                "family head changed during the fit; the candidate stays unselected"
-            );
-            observed_anchor
-        }
-        model_store::FamilySelectionOutcome::Rejected(rejection) => {
-            tracing::warn!(
-                family = %plan.family,
-                ?rejection,
-                "family head selection was fenced"
-            );
-            observed_anchor
+        stale => {
+            return Err(WorkerError::Data(format!(
+                "family candidate was fenced: {stale:?}"
+            )));
         }
     };
     Ok(PublishedTarget {
@@ -7860,7 +6378,17 @@ trait FitOutput {
 
     fn bodies(&self) -> &[BodyParameters];
     fn firmware(&self) -> &[(FamilyFirmwareId, [f64; 2])];
-    fn family_firmware(&self, target: &FamilyTargetId) -> Vec<(FirmwareId, [f64; 2])>;
+    fn family_firmware(
+        &self,
+        target: &FamilyTargetId,
+        realization: &BodyRealizationId,
+    ) -> Vec<(FirmwareId, [f64; 2])> {
+        self.firmware()
+            .iter()
+            .filter(|(key, _)| key.family == target.family && &key.realization == realization)
+            .map(|(key, offset)| (key.firmware.clone(), *offset))
+            .collect()
+    }
     fn native_body_warm(&self, body: &UploadBodyId) -> Option<BodyWarmStart>;
     fn native_realization_warm(
         &self,
@@ -7880,14 +6408,16 @@ trait FitOutput {
 }
 
 struct RealizationParametersView {
+    firmware_reference: Option<FirmwareId>,
     clip_k: f64,
     model: Option<ControlResponseModel>,
     recipe_fitted: bool,
     images: Vec<ImageNuisances>,
+    captures: Vec<looklab_fit::RealizationCaptureNuisance>,
 }
 
 impl FitOutput for looklab_fit::hierarchical::HierarchicalFit {
-    const ESTIMATOR: RealizationEstimator = RealizationEstimator::ComponentJoint;
+    const ESTIMATOR: RealizationEstimator = RealizationEstimator::FamilyUpdate;
 
     fn bodies(&self) -> &[BodyParameters] {
         &self.bodies
@@ -7895,12 +6425,6 @@ impl FitOutput for looklab_fit::hierarchical::HierarchicalFit {
 
     fn firmware(&self) -> &[(FamilyFirmwareId, [f64; 2])] {
         &self.state.firmware
-    }
-
-    fn family_firmware(&self, target: &FamilyTargetId) -> Vec<(FirmwareId, [f64; 2])> {
-        self.family(target)
-            .map(|family| family.firmware.clone())
-            .unwrap_or_default()
     }
 
     fn native_body_warm(&self, body: &UploadBodyId) -> Option<BodyWarmStart> {
@@ -7930,10 +6454,12 @@ impl FitOutput for looklab_fit::hierarchical::HierarchicalFit {
     ) -> Option<RealizationParametersView> {
         self.realization(id, target)
             .map(|realization| RealizationParametersView {
+                firmware_reference: realization.firmware_reference.clone(),
                 clip_k: realization.clip_k,
                 model: realization.model.clone(),
                 recipe_fitted: realization.recipe_fitted,
                 images: realization.images.clone(),
+                captures: realization.captures.clone(),
             })
     }
 }
@@ -7949,15 +6475,6 @@ impl FitOutput for looklab_fit::hierarchical::RealizationFit {
         &self.state.firmware
     }
 
-    fn family_firmware(&self, target: &FamilyTargetId) -> Vec<(FirmwareId, [f64; 2])> {
-        self.state
-            .firmware
-            .iter()
-            .filter(|(key, _)| key.family.as_str() == target.family.as_str())
-            .map(|(key, offset)| (key.firmware.clone(), *offset))
-            .collect()
-    }
-
     fn native_body_warm(&self, body: &UploadBodyId) -> Option<BodyWarmStart> {
         self.body_warm(body)
     }
@@ -7985,244 +6502,21 @@ impl FitOutput for looklab_fit::hierarchical::RealizationFit {
     ) -> Option<RealizationParametersView> {
         self.realization(id, target)
             .map(|realization| RealizationParametersView {
+                firmware_reference: realization.firmware_reference.clone(),
                 clip_k: realization.clip_k,
                 model: realization.model.clone(),
                 recipe_fitted: realization.recipe_fitted,
                 images: realization.images.clone(),
+                captures: realization.captures.clone(),
             })
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn persist_body_states(
-    conn: &mut sqlx::SqliteConnection,
-    config: &WorkerConfig,
-    _plan: &FamilyPlan,
-    fit: &impl FitOutput,
-    modes: &BTreeMap<UploadBodyId, BodyModes>,
-    gauge: Option<&ComponentGauge>,
-    gauge_value: f64,
-    snapshot_version: u64,
-    native_dependencies: &[DependencyRef],
-    native_snapshot: &[DependencyGeneration],
-    published_dependencies: &[DependencyRef],
-    published_snapshot: &[DependencyGeneration],
-    options: &FitOptions,
-    now: i64,
-) -> Result<BTreeMap<UploadBodyId, PersistedBody>> {
-    let mut versions = BTreeMap::new();
-    if fit.bodies().is_empty() {
-        return Ok(versions);
-    }
-    let gauge = gauge
-        .ok_or_else(|| WorkerError::Data("body calibration has no component gauge".to_owned()))?;
-    let gauge_modes = modes
-        .iter()
-        .find(|(body, _)| body.as_str() == gauge.designated.as_str())
-        .map(|(_, inventory)| inventory)
-        .ok_or_else(|| {
-            WorkerError::Data("component gauge has no designated-body inventory".to_owned())
-        })?;
-    let gauge_artifact = GaugeArtifact {
-        designated: UploadBodyId::new(gauge.designated.as_str())
-            .map_err(|error| WorkerError::Data(error.to_string()))?,
-        exposure_mode: gauge.exposure_mode.0,
-        wb_mode: gauge.wb_mode.0,
-        inventory: Some(gauge_modes.clone()),
-        anchored_delta: gauge.anchored_delta,
-        gauge: gauge_value,
-        convention: GaugeConvention::Relative,
-    };
-    let gauge_binding = store_binding(
-        config,
-        &serde_json::to_vec(&gauge_artifact)?,
-        ArtifactRole::Gauge,
-    )?;
-    let transforms = TransformDir::new(&config.transforms);
-    for body in fit.bodies() {
-        let Some(modes) = modes.get(&body.id) else {
-            continue;
-        };
-        let native = fit
-            .native_body_warm(&body.id)
-            .unwrap_or_else(|| BodyWarmStart {
-                delta: body.transform.delta(),
-                exposure: body.exposure.clone(),
-                wb: body.wb.clone(),
-            });
-        let native_params = match_params(
-            &body.id,
-            MatchStage::Native,
-            &body
-                .transform
-                .with_delta(native.delta, body.transform.covariance()),
-            &native.exposure,
-            &native.wb,
-            modes,
-        )?;
-        let published_params = match_params(
-            &body.id,
-            MatchStage::Published,
-            &body.transform,
-            &body.exposure,
-            &body.wb,
-            modes,
-        )?;
-        let transform_binding = store_binding(
-            config,
-            &serde_json::to_vec(&body.transform)?,
-            ArtifactRole::InputTransform,
-        )?;
-        let profile_bytes = transforms.snapshot(&body.id)?;
-        let profile_hash = Sha256Hex::from_bytes(Sha256::digest(&profile_bytes).into());
-        let profile_binding =
-            store_binding(config, &profile_bytes, ArtifactRole::CalibrationProfile)?;
-        let native_state_dependencies = body_state_dependencies(
-            &body.id,
-            snapshot_version,
-            body.transform.version().get(),
-            profile_hash,
-            gauge_binding.sha256,
-            options,
-            native_dependencies,
-        );
-        let published_state_dependencies = body_state_dependencies(
-            &body.id,
-            snapshot_version,
-            body.transform.version().get(),
-            profile_hash,
-            gauge_binding.sha256,
-            options,
-            published_dependencies,
-        );
-        let native_params = store_binding(
-            config,
-            &serde_json::to_vec(&native_params)?,
-            ArtifactRole::BodyRealizationParams,
-        )?;
-        let published_params = store_binding(
-            config,
-            &serde_json::to_vec(&published_params)?,
-            ArtifactRole::BodyRealizationParams,
-        )?;
-        let native_version = reserve_and_insert_body_state(
-            conn,
-            &body.id,
-            BodyStateStage::Native,
-            transform_binding,
-            native_params,
-            gauge_binding,
-            profile_binding,
-            &native_state_dependencies,
-            native_snapshot,
-            now,
-        )
-        .await?;
-        let published_version = reserve_and_insert_body_state(
-            conn,
-            &body.id,
-            BodyStateStage::Published,
-            transform_binding,
-            published_params,
-            gauge_binding,
-            profile_binding,
-            &published_state_dependencies,
-            published_snapshot,
-            now,
-        )
-        .await?;
-        versions.insert(
-            body.id.clone(),
-            PersistedBody {
-                native: Some(native_version),
-                published: published_version,
-                gauge: gauge_binding.sha256,
-                transform_version: body.transform.version().get(),
-            },
-        );
-    }
-    Ok(versions)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn reserve_and_insert_body_state(
-    conn: &mut sqlx::SqliteConnection,
-    body: &UploadBodyId,
-    stage: BodyStateStage,
-    transform: ArtifactBinding,
-    params: ArtifactBinding,
-    gauge: ArtifactBinding,
-    profile: ArtifactBinding,
-    dependencies: &[DependencyRef],
-    snapshot: &[DependencyGeneration],
-    now: i64,
-) -> Result<BodyStateVersion> {
-    let version = model_store::reserve_body_state(conn, body, stage, now).await?;
-    let record = BodyStateRecord {
-        body: body.clone(),
-        version,
-        stage,
-        pins: BodyStatePins {
-            profile: Some(profile),
-            input_transform: transform,
-            body_params: params,
-            gauge,
-        },
-        dependencies: dependencies.to_vec(),
-    };
-    Ok(model_store::insert_body_state(conn, &record, snapshot, now).await?)
-}
-
-fn body_state_dependencies(
-    body: &UploadBodyId,
-    snapshot_version: u64,
-    transform_version: u32,
-    profile: Sha256Hex,
-    _gauge: Sha256Hex,
-    options: &FitOptions,
-    target_dependencies: &[DependencyRef],
-) -> Vec<DependencyRef> {
-    let mut dependencies = target_dependencies.to_vec();
-    dependencies.push(DependencyRef::required(
-        DependencyKind::Schema,
-        DependencyTarget::published_schema(&PublishedSchemaSnapshot::new(
-            body.clone(),
-            snapshot_version,
-        )),
-    ));
-    dependencies.push(DependencyRef::required(
-        DependencyKind::Transform,
-        DependencyTarget::transform(body, transform_version),
-    ));
-    if let Ok(id) = ProfileId::new(profile.to_hex()) {
-        dependencies.push(DependencyRef::required(
-            DependencyKind::Profile,
-            DependencyTarget::profile(&id, transform_version),
-        ));
-    }
-    if let Ok(digest) = effective_options_digest(options) {
-        dependencies.push(DependencyRef::required(
-            DependencyKind::EffectiveOptions,
-            DependencyTarget::effective_options(digest),
-        ));
-    }
-    if let Ok(probe_set) = ProbeSetId::new(PROBE_SET) {
-        dependencies.push(DependencyRef::required(
-            DependencyKind::ProbeSet,
-            DependencyTarget::probe_set(&probe_set),
-        ));
-    }
-    dependencies.push(DependencyRef::required(
-        DependencyKind::RootWeighting,
-        DependencyTarget::root_weighting_global(),
-    ));
-    dependencies.push(DependencyRef::required(
-        DependencyKind::RootWeighting,
-        DependencyTarget::root_weighting_body(body),
-    ));
-    dependencies.sort();
-    dependencies.dedup();
-    dependencies
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RealizationWrites {
+    Native,
+    Recipe,
+    Both,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8239,6 +6533,8 @@ async fn persist_realization<F: FitOutput>(
     dependencies: &[DependencyRef],
     native_stage: &[DependencyRef],
     published_stage: &[DependencyRef],
+    writes: RealizationWrites,
+    profiled_sigma: Option<(&ContributorNoise, &ContributorNoise)>,
     safety: CandidateSafety,
     now: i64,
 ) -> Result<(Option<RealizationVersion>, Option<RealizationVersion>)> {
@@ -8276,7 +6572,9 @@ async fn persist_realization<F: FitOutput>(
             !control.native.is_empty(),
         )
     };
-    let family_firmware = fit.family_firmware(target);
+    let family_firmware = fit.family_firmware(target, &member.realization);
+    let empty_noise = BTreeMap::new();
+    let (native_sigma, published_sigma) = profiled_sigma.unwrap_or((&empty_noise, &empty_noise));
     let mut native_edges = dependencies.to_vec();
     native_edges.extend(native_stage.iter().cloned());
     native_edges.sort();
@@ -8285,34 +6583,58 @@ async fn persist_realization<F: FitOutput>(
     published_edges.extend(published_stage.iter().cloned());
     published_edges.sort();
     published_edges.dedup();
-    let native_version = persist_one_revision(
-        conn,
-        config,
-        member,
-        target,
-        RealizationStage::Native,
-        F::ESTIMATOR,
-        if safety.accepted() {
-            RealizationStatus::Candidate
-        } else {
-            RealizationStatus::Diagnostic
-        },
-        safety,
-        persisted.native.unwrap_or(persisted.published),
-        persisted.transform_version,
-        persisted.gauge,
-        target_artifacts,
-        &native_warm,
-        native_crm.as_ref(),
-        native_provenance.as_ref(),
-        fit.firmware(),
-        membership,
-        &native_edges,
-        native_warm.clip_k,
-        &family_firmware,
-        now,
-    )
-    .await?;
+    let native_version = if writes != RealizationWrites::Recipe {
+        let native_captures: Vec<_> = realization
+            .captures
+            .iter()
+            .filter(|capture| control.native_captures.contains(&capture.id))
+            .copied()
+            .collect();
+        Some(
+            persist_one_revision(
+                conn,
+                config,
+                member,
+                target,
+                RealizationStage::Native,
+                F::ESTIMATOR,
+                if safety.accepted() {
+                    RealizationStatus::Candidate
+                } else {
+                    RealizationStatus::Diagnostic
+                },
+                safety,
+                persisted.native.unwrap_or(persisted.published),
+                persisted.transform_version,
+                persisted.gauge,
+                target_artifacts,
+                &native_warm,
+                native_crm.as_ref(),
+                native_provenance.as_ref(),
+                StoredFitState {
+                    firmware: fit.firmware(),
+                    firmware_reference: realization.firmware_reference.as_ref(),
+                    profiled_log_sigma: native_sigma,
+                    fit_rows: &control.fit_rows,
+                    response_coefficients: &native_warm.coefficients,
+                    pooled_cap: control.native_pooled_cap,
+                    recipe_local_modes: None,
+                    capture_nuisances: &native_captures,
+                },
+                membership,
+                &native_edges,
+                native_warm.clip_k,
+                &family_firmware,
+                now,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    if writes == RealizationWrites::Native || !realization.recipe_fitted {
+        return Ok((native_version, None));
+    }
     let recipe_version = persist_one_revision(
         conn,
         config,
@@ -8333,7 +6655,16 @@ async fn persist_realization<F: FitOutput>(
         &published_warm,
         published_crm.as_ref(),
         published_provenance.as_ref(),
-        fit.firmware(),
+        StoredFitState {
+            firmware: fit.firmware(),
+            firmware_reference: realization.firmware_reference.as_ref(),
+            profiled_log_sigma: published_sigma,
+            fit_rows: &control.fit_rows,
+            response_coefficients: &published_warm.coefficients,
+            pooled_cap: control.published_pooled_cap,
+            recipe_local_modes: None,
+            capture_nuisances: &realization.captures,
+        },
         membership,
         &published_edges,
         realization.clip_k,
@@ -8341,7 +6672,7 @@ async fn persist_realization<F: FitOutput>(
         now,
     )
     .await?;
-    Ok((Some(native_version), Some(recipe_version)))
+    Ok((native_version, Some(recipe_version)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8361,7 +6692,7 @@ async fn persist_one_revision(
     warm: &RealizationWarmStart,
     crm: Option<&ControlResponseModel>,
     control_response: Option<&ControlResponseProvenance>,
-    firmware: &[(FamilyFirmwareId, [f64; 2])],
+    state: StoredFitState<'_>,
     membership: &EvidenceMembership,
     dependencies: &[DependencyRef],
     clip_k: f64,
@@ -8379,7 +6710,15 @@ async fn persist_one_revision(
         )?);
     }
     if stage == RealizationStage::Native || crm.is_some() {
-        let params = realization_params(target, member, version, crm, clip_k, family_firmware)?;
+        let params = realization_params(
+            target,
+            member,
+            version,
+            crm,
+            clip_k,
+            family_firmware,
+            state.firmware_reference,
+        )?;
         if stage == RealizationStage::Native {
             params
                 .validate_native()
@@ -8399,7 +6738,7 @@ async fn persist_one_revision(
         crm,
         control_response,
         membership,
-        state: StoredFirmware { firmware },
+        state,
     };
     if stage == RealizationStage::Native {
         artifacts.push(store_binding(
@@ -8508,9 +6847,13 @@ fn realization_params(
     crm: Option<&ControlResponseModel>,
     clip_k: f64,
     firmware: &[(FirmwareId, [f64; 2])],
+    firmware_reference: Option<&FirmwareId>,
 ) -> Result<MatchRealizationParams> {
-    let firmware = firmware
+    let mut firmware: Vec<_> = firmware
         .iter()
+        .filter(|(id, _)| Some(id) != firmware_reference)
+        .map(|(id, offset)| (id, *offset))
+        .chain(firmware_reference.map(|reference| (reference, [0.0; 2])))
         .filter(|(id, _)| id.body == member.body && id.epoch == member.realization.epoch)
         .map(|(id, offset)| FirmwareOffset {
             firmware: looklab_schema::FirmwareId {
@@ -8522,6 +6865,7 @@ fn realization_params(
             log_g_shift: offset[1],
         })
         .collect();
+    firmware.sort_unstable_by(|left, right| left.firmware.cmp(&right.firmware));
     let params = MatchRealizationParams {
         format: MatchParamsFormat::V1,
         realization: looklab_schema::BodyRealizationVersionId {
@@ -8664,7 +7008,7 @@ fn target_dependencies(
             let group = evidence_group(image)?;
             if partitions
                 .get(&(member.body.clone(), member.realization.clone()))
-                .is_some_and(|partition| partition.assessment.contains(&group))
+                .is_some_and(|partition| !partition.training_groups.contains(&group))
             {
                 continue;
             }
@@ -8858,10 +7202,16 @@ fn subject_fingerprint(
     hasher.update(target.to_key().as_bytes());
     qualification.hash_into(&mut hasher);
     for pool in pools.iter().filter(|pool| !pool.images.is_empty()) {
-        hasher.update(pool.snapshot_version.get().to_le_bytes());
+        hasher.update(pool.resources.schema.source().as_bytes());
         hasher.update(pool.transforms.version().to_le_bytes());
+        let partition = partitions.get(&(pool.body.clone(), pool.realization.clone()));
         for image in &pool.images {
             hash_fit_image_identity(&mut hasher, pool, image, scores)?;
+            if let Some(unit) =
+                partition.and_then(|partition| partition.holdout.get(&image.image.id))
+            {
+                hasher.update(unit.key());
+            }
         }
     }
     let mut admissions: Vec<&str> = roots
@@ -8938,12 +7288,45 @@ fn hash_fit_image_identity(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PublishedExposureOrigin {
+    sd: looklab_model::file::ExposureOriginSd,
+    set: looklab_model::file::ExposureOriginSetId,
+}
+
+fn exposure_origin_set(
+    calibration: looklab_schema::CalibrationVersionId,
+    families: &[FamilyTargetId],
+) -> looklab_model::file::ExposureOriginSetId {
+    let mut ids: Vec<_> = families.iter().map(|target| &target.family).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut hash = Sha256::new();
+    hash.update(b"calibration exposure reference v1");
+    hash.update(calibration.digest().as_bytes());
+    for id in ids {
+        let bytes = id.as_str().as_bytes();
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    looklab_model::file::ExposureOriginSetId::from_digest(hash.finalize().into())
+}
+
+fn local_exposure_origin_set(target: &FamilyTargetId) -> looklab_model::file::ExposureOriginSetId {
+    let mut hash = Sha256::new();
+    hash.update(b"local family exposure reference v1");
+    hash.update(target.version.get().to_le_bytes());
+    hash.update(target.family.as_str().as_bytes());
+    looklab_model::file::ExposureOriginSetId::from_digest(hash.finalize().into())
+}
+
 fn look_document(
     look: &LookSlug,
     version: u32,
     family: &looklab_fit::hierarchical::FamilyParameters,
     maker: &str,
     provenance: &Provenance,
+    origin: Option<PublishedExposureOrigin>,
 ) -> Result<(LookDocument, Vec<u8>)> {
     let identity = identity(look.as_str(), &format!("{version}.0.0"))?;
     let mut document = LookDocument::from_look(identity, family.look.clone())?;
@@ -8984,6 +7367,10 @@ fn look_document(
         support: Some(ProbeScalars::new(support)?),
         density: Some(Density::new(density)?),
     })?;
+    document.file.uncertainty.exposure_origin_sd = origin
+        .map(|origin| origin.sd)
+        .or(family.probes.exposure_origin_sd);
+    document.file.uncertainty.exposure_origin_set = origin.map(|origin| origin.set);
     let bytes = document.encode()?;
     Ok((document, bytes))
 }
@@ -9071,7 +7458,9 @@ fn stored_probes(look: &Look, probes: &ProbeUncertainty) -> Vec<StoredProbe> {
 fn candidate_estimates(
     look: &Look,
     probes: &ProbeUncertainty,
-    _output_space: looklab_color::RgbSpace,
+    output_space: looklab_color::RgbSpace,
+    clip_k: f64,
+    origin: Option<PublishedExposureOrigin>,
 ) -> VersionProbes {
     let xyz = probe_xyz();
     VersionProbes {
@@ -9101,6 +7490,18 @@ fn candidate_estimates(
                     } else {
                         f64::MAX
                     },
+                    origin_sigma_post_clip: if feasible {
+                        looklab_trust::gates::origin_sigma_post_clip(
+                            origin.map(|origin| origin.sd),
+                            |ev| {
+                                post_clip(look, xyz[id].scale(libm::exp2(ev)), output_space, clip_k)
+                                    .to_array()
+                            },
+                        )
+                    } else {
+                        0.0
+                    },
+                    exposure_origin_set: origin.map(|origin| origin.set),
                     bias_de: probe.bias_de,
                     pre_clip_identified: feasible && probe.pre_clip_reliable,
                     support: if feasible {
@@ -9120,84 +7521,6 @@ fn candidate_estimates(
     }
 }
 
-/// A component family's gate, anchor and published gated union. `reanchor` is the
-/// designation whose first release this is.
-#[allow(clippy::too_many_arguments)]
-async fn family_release_gate(
-    db_pool: &SqlitePool,
-    config: &WorkerConfig,
-    params: &TrustParams,
-    plan: &FamilyPlan,
-    target: &FamilyTargetId,
-    previous: Option<&TargetSnapshot>,
-    candidate: &VersionProbes,
-    root_observations: Vec<RootObservation>,
-    gauge_value: f64,
-    reanchor: Option<&admin::GaugeDesignation>,
-    designation: Option<&admin::GaugeDesignation>,
-    shift: Option<&GaugeShift>,
-) -> Result<(GateReport, u32, GatedUnion, Option<GaugeDesignationUse>)> {
-    if let (Some(designation), Some(previous)) = (reanchor, previous) {
-        let (gate, published_gated, gauge_use) = reanchor_release(
-            params,
-            designation,
-            shift,
-            previous,
-            candidate,
-            root_observations,
-            gauge_value,
-        )?;
-        return Ok((gate, target.version.get(), published_gated, Some(gauge_use)));
-    }
-    let previous_probes = match previous {
-        Some(snapshot) => stored_estimates(&snapshot.look, &snapshot.record, gauge_value)?,
-        None => candidate.clone(),
-    };
-    let anchor_version = select_anchor(db_pool, &plan.family, target.version).await?;
-    let anchor_snapshot = match anchor_version {
-        Some(version) => Some(
-            load_target_snapshot(
-                db_pool,
-                config,
-                &plan.family,
-                TargetVersion::new(version)
-                    .ok_or_else(|| WorkerError::Data("anchor target version is zero".to_owned()))?,
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    let anchor_probes = match &anchor_snapshot {
-        Some(snapshot) => stored_estimates(&snapshot.look, &snapshot.record, gauge_value)?,
-        None => previous_probes.clone(),
-    };
-    let anchor_id = anchor_snapshot
-        .as_ref()
-        .map_or(target.version.get(), |snapshot| snapshot.record.version);
-    let gated = gated_since_anchor(previous, anchor_id, &anchor_probes);
-    let mut published_gated = if anchor_id == target.version.get() {
-        GatedUnion::at_anchor(candidate)
-    } else {
-        gated.clone()
-    };
-    published_gated.include(candidate);
-    let gate = gate_release(
-        params,
-        &GateInput {
-            candidate: candidate.clone(),
-            previous: previous_probes,
-            anchor: anchor_probes,
-            root_observations,
-            gated_since_anchor: gated,
-        },
-    );
-    let gauge_use = designation.map(|designation| GaugeDesignationUse {
-        designation: designation.id,
-        reanchor: None,
-    });
-    Ok((gate, anchor_id, published_gated, gauge_use))
-}
-
 /// The gate of a family's first release under `designation`: the previous release in the
 /// new exposure gauge, for root non-regression only.
 fn reanchor_release(
@@ -9214,7 +7537,12 @@ fn reanchor_release(
         params,
         &GateInput {
             candidate: candidate.clone(),
-            previous: stored_estimates(&previous.look, &previous.record, gauge_value + delta_xi)?,
+            previous: stored_estimates(
+                &previous.look,
+                &previous.record,
+                gauge_value + delta_xi,
+                looklab_model::output::REFERENCE_CLIP_K,
+            )?,
             anchor: VersionProbes::default(),
             root_observations,
             gated_since_anchor: previous.record.gated_since_anchor.clone(),
@@ -9243,7 +7571,12 @@ fn gate_failure_json(gate: &GateReport, gauge: Option<&GaugeDesignationUse>) -> 
     Ok(serde_json::to_string(&value)?)
 }
 
-fn stored_estimates(look: &Look, record: &ReleaseRecord, gauge: f64) -> Result<VersionProbes> {
+fn stored_estimates(
+    look: &Look,
+    record: &ReleaseRecord,
+    gauge: f64,
+    reference_clip: f64,
+) -> Result<VersionProbes> {
     let by_id: BTreeMap<&ProbeId, &StoredProbe> = record
         .probes
         .iter()
@@ -9273,7 +7606,13 @@ fn stored_estimates(look: &Look, record: &ReleaseRecord, gauge: f64) -> Result<V
             },
             sigma_pre_clip: if feasible { stored.sigma } else { f64::MAX },
             post_clip: if feasible {
-                post_clip(look, input, record.output_space, record.clip_k).to_array()
+                post_clip(
+                    look,
+                    input,
+                    looklab_model::output::REFERENCE_OUTPUT_PIN.space(),
+                    reference_clip,
+                )
+                .to_array()
             } else {
                 [f64::NAN; 3]
             },
@@ -9282,6 +7621,20 @@ fn stored_estimates(look: &Look, record: &ReleaseRecord, gauge: f64) -> Result<V
             } else {
                 f64::MAX
             },
+            origin_sigma_post_clip: if feasible {
+                looklab_trust::gates::origin_sigma_post_clip(record.exposure_origin_sd, |ev| {
+                    post_clip(
+                        look,
+                        input.scale(libm::exp2(ev)),
+                        looklab_model::output::REFERENCE_OUTPUT_PIN.space(),
+                        reference_clip,
+                    )
+                    .to_array()
+                })
+            } else {
+                0.0
+            },
+            exposure_origin_set: record.exposure_origin_set,
             bias_de: stored.bias_de,
             pre_clip_identified: feasible && stored.pre_clip_identified,
             support: if feasible {
@@ -9375,6 +7728,7 @@ fn provenance_summary(
     bodies.dedup_by(|left, right| left.body == right.body);
     Ok(ProvenanceSummary {
         bodies,
+        cross_body_agreement_unassessed: None,
         root_admissions: roots
             .admissions
             .iter()
@@ -9502,6 +7856,140 @@ async fn load_target_snapshot(
     })
 }
 
+fn contributor_noise(
+    contributors: &std::collections::HashMap<EffectiveContributorId, u32>,
+    scales: &BTreeMap<ContributorId, f64>,
+) -> ContributorNoise {
+    contributors
+        .iter()
+        .filter_map(|(id, local)| {
+            scales
+                .get(&ContributorId(*local))
+                .map(|value| (*id, *value))
+        })
+        .collect()
+}
+
+async fn record_pinned_fit_inputs(
+    conn: &mut sqlx::SqliteConnection,
+    config: &WorkerConfig,
+    family: &FamilyParameters,
+    fit: &looklab_fit::hierarchical::HierarchicalFit,
+    sigma: ContributorNoise,
+    aliases: &BTreeMap<looklab_trust::CredentialId, EffectiveContributorId>,
+    now: i64,
+) -> Result<()> {
+    let pins = PinnedFitInputs {
+        aliases: aliases
+            .iter()
+            .filter_map(|(credential, contributor)| {
+                (*credential != contributor.representative() && sigma.contains_key(contributor))
+                    .then_some((*credential, *contributor))
+            })
+            .collect(),
+        log_sigma: sigma,
+        lambdas: family.lambdas,
+        firmware_references: fit
+            .realizations
+            .iter()
+            .filter(|realization| realization.target == family.target)
+            .filter_map(|realization| {
+                realization
+                    .firmware_reference
+                    .as_ref()
+                    .map(|reference| (realization.id.clone(), reference.clone()))
+            })
+            .collect(),
+        firmware: fit
+            .state
+            .firmware
+            .iter()
+            .filter(|(id, _)| id.family == family.target.family)
+            .cloned()
+            .collect(),
+    };
+    let hash = store_binding(
+        config,
+        &serde_json::to_vec(&pins)?,
+        ArtifactRole::PinnedFitInputs,
+    )?
+    .sha256;
+    model_store::record_pinned_fit_inputs(conn, &family.target, hash, now).await?;
+    Ok(())
+}
+
+async fn load_pinned_fit_inputs(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    target: &FamilyTargetId,
+) -> Result<Option<(Sha256Hex, PinnedFitInputs)>> {
+    let mut conn = db_pool.acquire().await?;
+    let hash = model_store::pinned_fit_inputs(&mut conn, target).await?;
+    let Some(hash) = hash else { return Ok(None) };
+    let bytes = read_blob(config, &hash)?;
+    if Sha256Hex::from_bytes(Sha256::digest(&bytes).into()) != hash {
+        return Err(WorkerError::Data(format!(
+            "{} pinned fit inputs do not match their hash",
+            target.to_key()
+        )));
+    }
+    if let Ok(pins) = serde_json::from_slice(&bytes) {
+        return Ok(Some((hash, pins)));
+    }
+    let legacy: LegacyPinnedFitInputs = serde_json::from_slice(&bytes)?;
+    let mut firmware = Vec::new();
+    for (id, shift) in legacy.firmware {
+        let realizations = match id.realization {
+            Some(realization) => vec![realization],
+            None => {
+                let sims: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT subject.native_sim
+                     FROM model_subjects subject
+                     JOIN model_realization_revisions revision ON revision.subject_key = subject.key
+                     WHERE revision.family = ? AND revision.target_version = ?
+                       AND subject.body = ? AND subject.epoch = ?",
+                )
+                .bind(id.family.as_str())
+                .bind(i64::from(target.version.get()))
+                .bind(id.firmware.body.as_str())
+                .bind(i64::from(id.firmware.epoch.get()))
+                .fetch_all(&mut *conn)
+                .await?;
+                sims.into_iter()
+                    .map(|sim| {
+                        Ok(BodyRealizationId {
+                            body: id.firmware.body.clone(),
+                            epoch: id.firmware.epoch,
+                            native_sim: looklab_schema::SimKey::new(sim.as_str())
+                                .map_err(|error| WorkerError::Data(error.to_string()))?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            }
+        };
+        firmware.extend(realizations.into_iter().map(|realization| {
+            (
+                FamilyFirmwareId {
+                    family: id.family.clone(),
+                    realization,
+                    firmware: id.firmware.clone(),
+                },
+                shift,
+            )
+        }));
+    }
+    Ok(Some((
+        hash,
+        PinnedFitInputs {
+            log_sigma: legacy.log_sigma,
+            aliases: legacy.aliases,
+            lambdas: legacy.lambdas,
+            firmware,
+            firmware_references: Vec::new(),
+        },
+    )))
+}
+
 async fn select_anchor(
     db_pool: &SqlitePool,
     look: &LookSlug,
@@ -9581,16 +8069,15 @@ async fn register_bundles(
     ownership: &JobOwnership,
     touched: &[TouchedEpoch],
 ) -> Result<()> {
-    let server_job = ownership.server_id();
-    let sources = source_identity::sources().storage();
     let mut seen = BTreeSet::new();
     for entry in touched {
         if !seen.insert((entry.body.clone(), entry.epoch)) {
             continue;
         }
-        let recorded = bundle::record_epoch_revision(
+        bundle::refresh_epoch(
             db_pool,
             config,
+            ownership,
             entry.snapshot_version,
             &entry.snapshot_root,
             &entry.body,
@@ -9598,49 +8085,6 @@ async fn register_bundles(
             entry.published_state_version,
         )
         .await?;
-        let Some((id, scope)) = recorded else {
-            continue;
-        };
-        let use_ = match scope {
-            looklab_schema::SelectionScope::Qualified => ProjectionUse::QualifiedMatch,
-            looklab_schema::SelectionScope::Experimental => ProjectionUse::ExperimentalMatch,
-            looklab_schema::SelectionScope::Unassessed => continue,
-        };
-        let now = now_unix();
-        let mut conn = db_pool.acquire().await?;
-        let dependencies =
-            model_store::dependencies(&mut conn, "bundle_revision", &id.to_hex()).await?;
-        let snapshot = model_store::dependency_snapshot(&mut conn, &dependencies).await?;
-        let current = model_store::current_bundles(&mut conn).await?;
-        let expected = current
-            .iter()
-            .find(|current| {
-                current.body == entry.body && current.epoch == entry.epoch && current.use_ == use_
-            })
-            .map(|current| current.bundle);
-        let outcome = model_store::select_bundle(
-            &mut conn,
-            &model_store::BundleSelection {
-                body: &entry.body,
-                epoch: entry.epoch,
-                use_,
-                id: &id,
-                expected: expected.as_ref(),
-                lease: lease(ownership, &server_job),
-                sources: &sources,
-                snapshot: &snapshot,
-            },
-            now,
-        )
-        .await?;
-        if let model_store::BundleSelectionOutcome::Rejected(rejection) = outcome {
-            tracing::warn!(
-                body = %entry.body,
-                epoch = entry.epoch,
-                ?rejection,
-                "bundle selection was fenced"
-            );
-        }
     }
     Ok(())
 }
@@ -10081,6 +8525,11 @@ camera_to_xyz:
     fn saved_firmware(body: &SchemaBodyId) -> FamilyFirmwareId {
         FamilyFirmwareId {
             family: family(),
+            realization: BodyRealizationId {
+                body: body.clone(),
+                epoch: ControlEpochId::new(1),
+                native_sim: SimKey::new(SIM).expect("sim"),
+            },
             firmware: looklab_fit::FirmwareId {
                 body: body.clone(),
                 epoch: ControlEpochId::new(1),
@@ -10177,8 +8626,15 @@ camera_to_xyz:
                     crm: None,
                     control_response: None,
                     membership: &EvidenceMembership::default(),
-                    state: StoredFirmware {
+                    state: StoredFitState {
                         firmware: &[(saved_firmware(&body), [0.1, 0.01])],
+                        firmware_reference: None,
+                        profiled_log_sigma: &BTreeMap::new(),
+                        fit_rows: &[],
+                        response_coefficients: &[],
+                        pooled_cap: false,
+                        recipe_local_modes: None,
+                        capture_nuisances: &[],
                     },
                 })
                 .expect("provenance"),
@@ -10706,6 +9162,74 @@ camera_to_xyz:
     }
 
     #[tokio::test]
+    async fn fit_options_bind_and_reanchor_the_subject_firmware_reference() {
+        let fixture = fixture().await;
+        insert_in_scope_contribution(&fixture, &[0, 1]).await;
+        insert_out_of_scope_contribution(&fixture).await;
+        let look = LookSlug::new(FAMILY).unwrap();
+        let member = ScopeMember {
+            body: fixture.realization.body.clone(),
+            realization: fixture.realization.clone(),
+            scope: EvidenceScope::Experimental,
+            admission: None,
+        };
+        let plan = FamilyPlan {
+            family: look.clone(),
+            family_id: family(),
+            head: None,
+            kind: PlanKind::Seed,
+            members: vec![member.clone()],
+            nonmembers: Vec::new(),
+            missing: Vec::new(),
+            cohort_report: None,
+        };
+        let load = || {
+            crate::pool::build(
+                &fixture.pool,
+                &fixture.config,
+                &member.body,
+                &look,
+                &member.realization,
+                &member.scope,
+            )
+        };
+        let mut input = looklab_fit::synth::multi_body(&looklab_fit::synth::MultiBodyConfig {
+            bodies: 1,
+            images_per_body: 1,
+            look_families: 1,
+            ..Default::default()
+        })
+        .body_data();
+        input.bodies[0].realizations[0].id = member.realization.clone();
+        let bind = async |pool: LookPool| {
+            let mut options = HierOptions::default();
+            bind_firmware_references(
+                &fixture.pool,
+                &fixture.config,
+                &mut options,
+                &input,
+                [(&plan, &member, &pool)],
+            )
+            .await
+            .unwrap();
+            options.firmware_references[&member.realization]
+                .version
+                .clone()
+        };
+        let old: looklab_schema::FirmwareVersion = FIRMWARE.parse().unwrap();
+        let new: looklab_schema::FirmwareVersion = OUT_OF_SCOPE_FIRMWARE.parse().unwrap();
+        assert_eq!(bind(load().await.unwrap()).await, old);
+        insert_out_of_scope_contribution(&fixture).await;
+        insert_out_of_scope_contribution(&fixture).await;
+        assert_eq!(bind(load().await.unwrap()).await, old);
+        let mut surviving = load().await.unwrap();
+        surviving
+            .images
+            .retain(|image| image.contribution.firmware == OUT_OF_SCOPE_FIRMWARE);
+        assert_eq!(bind(surviving).await, new);
+    }
+
+    #[tokio::test]
     async fn out_of_scope_admitted_evidence_does_not_schedule_a_second_member_fit() {
         let fixture = fixture().await;
         insert_head(&fixture.pool, true).await;
@@ -10774,17 +9298,21 @@ camera_to_xyz:
     }
 
     async fn insert_target_manifest(fixture: &CohortFixture) {
+        insert_target_manifest_for(fixture, Look::colorimetric()).await;
+    }
+
+    async fn insert_target_manifest_for(
+        fixture: &CohortFixture,
+        look: Look,
+    ) -> Vec<ArtifactBinding> {
         let document = LookDocument::from_look(
             identity(family().as_str(), "1.0.0").expect("identity"),
-            Look::colorimetric(),
+            look,
         )
         .expect("look document");
-        let look_artifact = store_artifact(
-            &fixture.config,
-            LOOK_ARTIFACT,
-            &document.encode().expect("look bytes"),
-        )
-        .expect("look artifact");
+        let document = document.encode().expect("look bytes");
+        let look_artifact =
+            store_artifact(&fixture.config, LOOK_ARTIFACT, &document).expect("look artifact");
         let release = ReleaseRecord {
             version: 1,
             gauge: 1.0,
@@ -10793,6 +9321,8 @@ camera_to_xyz:
             clip_k: 0.03,
             output_space: looklab_fit::RgbSpace::Srgb,
             probes: Vec::new(),
+            exposure_origin_sd: None,
+            exposure_origin_set: None,
             gated_since_anchor: GatedUnion::default(),
             converged: true,
             gate: Some(gate_release(&TrustParams::default(), &GateInput::default())),
@@ -10818,6 +9348,188 @@ camera_to_xyz:
         .execute(&fixture.pool)
         .await
         .expect("manifest");
+        target_artifact_bindings(&document)
+    }
+
+    #[tokio::test]
+    async fn subject_noise_is_retained_by_the_realization_not_its_family_pin() {
+        let fixture = fixture().await;
+        insert_head(&fixture.pool, true).await;
+        record_seed_cohort(&fixture.pool).await;
+        let subject = second_realization();
+        let member = ScopeMember {
+            body: subject.body.clone(),
+            realization: subject.clone(),
+            scope: EvidenceScope::Experimental,
+            admission: None,
+        };
+        let data = looklab_fit::synth::multi_body(&looklab_fit::synth::MultiBodyConfig {
+            bodies: 1,
+            images_per_body: 1,
+            samples_per_image: 20,
+            look_families: 1,
+            exposure_modes: 1,
+            wb_modes: 1,
+            noise_ucs: 0.15,
+            ..looklab_fit::synth::MultiBodyConfig::default()
+        });
+        let mut input = data.body_data();
+        let look = data.truths[0].1.clone();
+        let target_artifacts = insert_target_manifest_for(&fixture, look.clone()).await;
+        input.families = vec![FamilyData::pinned(fixture.target.clone(), look)];
+        let body = &mut input.bodies[0];
+        body.id = member.body.clone();
+        body.transform = InputTransform::prior(
+            looklab_body::BodyId::new(member.body.as_str()).unwrap(),
+            TransformVersion::new(1),
+            looklab_body::BodyPrior {
+                source: looklab_body::A0Source::Dng,
+                a0_a: data.bodies[0].a0,
+                a0_d65: data.bodies[0].a0,
+            },
+        );
+        let realization = &mut body.realizations[0];
+        realization.id = member.realization.clone();
+        realization.target = fixture.target.clone();
+        realization.images[0].firmware.body = member.body.clone();
+        let local = realization.images[0].image.contributor;
+        let family_contributor =
+            EffectiveContributorId::from(looklab_trust::CredentialId::from_u128(1));
+        let subject_contributor =
+            EffectiveContributorId::from(looklab_trust::CredentialId::from_u128(2));
+        let pins = PinnedFitInputs {
+            log_sigma: BTreeMap::from([(family_contributor, 0.2)]),
+            aliases: BTreeMap::new(),
+            lambdas: StageLambdas::default(),
+            firmware: Vec::new(),
+            firmware_references: Vec::new(),
+        };
+        let store =
+            |role, bytes: Vec<u8>| store_binding(&fixture.config, &bytes, role).expect("artifact");
+        let fit_pin = store(
+            ArtifactRole::PinnedFitInputs,
+            serde_json::to_vec(&pins).unwrap(),
+        );
+        let transform = store(
+            ArtifactRole::InputTransform,
+            serde_json::to_vec(&body.transform).unwrap(),
+        );
+        let gauge = store(
+            ArtifactRole::Gauge,
+            serde_json::to_vec(&gauge_artifact(&member.body)).unwrap(),
+        );
+        let mut conn = fixture.pool.acquire().await.unwrap();
+        model_store::record_pinned_fit_inputs(&mut conn, &fixture.target, fit_pin.sha256, 0)
+            .await
+            .unwrap();
+        let body_version =
+            model_store::reserve_body_state(&mut conn, &member.body, BodyStateStage::Published, 0)
+                .await
+                .unwrap();
+        model_store::insert_body_state(
+            &mut conn,
+            &BodyStateRecord {
+                body: member.body.clone(),
+                version: body_version,
+                stage: BodyStateStage::Published,
+                pins: BodyStatePins {
+                    profile: None,
+                    input_transform: transform,
+                    body_params: ArtifactBinding {
+                        sha256: store_body_params(&fixture.config, &member.body),
+                        role: ArtifactRole::BodyRealizationParams,
+                    },
+                    gauge,
+                },
+                dependencies: Vec::new(),
+            },
+            &[],
+            0,
+        )
+        .await
+        .unwrap();
+        let options = HierOptions {
+            pinned_lambdas: BTreeMap::from([(fixture.target.clone(), pins.lambdas)]),
+            body_pin: BodyPin::Published(vec![BodyResume {
+                id: member.body.clone(),
+                state: BodyWarmStart {
+                    delta: data.bodies[0].truth_delta,
+                    exposure: vec![],
+                    wb: vec![],
+                },
+            }]),
+            ..HierOptions::default()
+        };
+        let fit = fit_realizations(&input, &options).expect("conditional fit");
+        assert!(fit.numerically_publishable());
+        let noise = contributor_noise(
+            &std::collections::HashMap::from([(subject_contributor, local.0)]),
+            &fit.profiled_sigma,
+        );
+        let persisted = BTreeMap::from([(
+            member.body.clone(),
+            PersistedBody {
+                native: None,
+                published: body_version,
+                gauge: gauge.sha256,
+                transform_version: 1,
+            },
+        )]);
+        let (native, _) = persist_realization(
+            &mut conn,
+            &fixture.config,
+            &fixture.target,
+            &member,
+            &ControlEvidence::default(),
+            &fit,
+            &persisted,
+            &target_artifacts,
+            &EvidenceMembership::default(),
+            &[],
+            &[],
+            &[],
+            RealizationWrites::Native,
+            Some((&noise, &noise)),
+            CandidateSafety {
+                numerical: SafetyCheck::Passed,
+                release_gates: SafetyCheck::Passed,
+            },
+            0,
+        )
+        .await
+        .expect("realization revision");
+        let revision = RealizationRevisionId::for_version(&BodyRealizationVersionId {
+            realization: member.realization,
+            version: native.unwrap(),
+            target: fixture.target.clone(),
+        });
+        let artifacts =
+            model_store::artifacts(&mut conn, "realization_revision", revision.as_str())
+                .await
+                .unwrap();
+        let provenance = artifacts
+            .iter()
+            .find(|artifact| artifact.role == ArtifactRole::FitResume)
+            .unwrap();
+        #[derive(Deserialize)]
+        struct RevisionFit {
+            state: RevisionNoise,
+        }
+        #[derive(Deserialize)]
+        struct RevisionNoise {
+            profiled_log_sigma: ContributorNoise,
+        }
+        let recorded: RevisionFit =
+            serde_json::from_slice(&read_blob(&fixture.config, &provenance.sha256).unwrap())
+                .unwrap();
+        let scale = recorded.state.profiled_log_sigma[&subject_contributor];
+        assert!((scale - libm::log(1.5)).abs() > 0.05, "{scale}");
+        assert_eq!(
+            model_store::pinned_fit_inputs(&mut conn, &fixture.target)
+                .await
+                .unwrap(),
+            Some(fit_pin.sha256)
+        );
     }
 
     /// Mirrors the standalone fit's pool, partition, root and verdict inputs for its cache.
@@ -10851,10 +9563,14 @@ camera_to_xyz:
         let scores = load_consistency_scores(&fixture.pool, &member_pools)
             .await
             .expect("scores");
-        let subject = SubjectKey::for_family(&plan.family_id);
+        let identity = crate::pool::HoldoutIdentity::load(
+            &mut fixture.pool.acquire().await.expect("connection"),
+        )
+        .await
+        .expect("holdout identity");
         let mut training_pools = Vec::new();
         for (_, pool) in &member_pools {
-            let partition = partition_pool(pool, &subject).expect("partition");
+            let partition = scoped_work::reserved_partition(pool, &identity).expect("partition");
             training_pools.push(training_pool(pool, &partition).expect("training pool"));
         }
         let roots = roots::load_family(&training_pools, &scores).expect("roots");
@@ -10864,6 +9580,11 @@ camera_to_xyz:
     /// Persists the standalone family fingerprint the worker compares before a fit.
     async fn persist_family_cache(fixture: &CohortFixture, plan: &FamilyPlan) {
         let (member_pools, training_pools, roots, scores) = standalone_cache(fixture, plan).await;
+        let identity = crate::pool::HoldoutIdentity::load(
+            &mut fixture.pool.acquire().await.expect("connection"),
+        )
+        .await
+        .expect("holdout identity");
         let fingerprint = standalone_family_fingerprint(
             plan,
             &member_pools,
@@ -10871,6 +9592,7 @@ camera_to_xyz:
             &roots,
             &scores,
             &fit_options(&fixture.config),
+            &identity,
         )
         .expect("family fingerprint");
         let mut conn = fixture.pool.acquire().await.expect("connection");
@@ -10893,41 +9615,35 @@ camera_to_xyz:
     }
 
     #[tokio::test]
-    async fn admission_without_new_images_does_not_skip_the_qualified_solve() {
-        let mut fixture = fixture().await;
-        fixture.config.sweep_budget = Some(1.0);
+    async fn admission_without_new_images_queues_qualified_calibration() {
+        let fixture = fixture().await;
         insert_head(&fixture.pool, true).await;
         insert_target_manifest(&fixture).await;
         record_seed_cohort(&fixture.pool).await;
         let (full, _) = insert_in_scope_contribution(&fixture, &[0, 1]).await;
-        let seed_plan = family_plan(&fixture).await;
-        assert_eq!(seed_plan.kind, PlanKind::SeedAdvance);
-        persist_family_cache(&fixture, &seed_plan).await;
+        assert_eq!(family_plan(&fixture).await.kind, PlanKind::SeedAdvance);
+        let baseline = dispatch_qualified_calibrations(&fixture).await;
+        assert!(baseline.is_empty());
 
         record_admission_with_mask(&fixture, full).await;
         score_admitted_images(&fixture).await;
         let qualified_plan = family_plan(&fixture).await;
         assert_eq!(qualified_plan.kind, PlanKind::Qualified);
 
-        let ownership = JobOwnership {
-            id: JobId::new(),
-            attempts: 1,
-        };
-        assert!(!family_attempt(&fixture).await);
-        let outcomes = run(&fixture.pool, &fixture.config, &[], &ownership)
-            .await
-            .expect("run");
-        assert!(
-            family_attempt(&fixture).await,
-            "admission without new images must start a canonical family attempt: {outcomes:?}"
+        let jobs = dispatch_qualified_calibrations(&fixture).await;
+        assert_eq!(
+            jobs.len(),
+            1,
+            "admission must queue calibration without new images"
         );
+        assert_ne!(qualified_generation(&fixture).await, 0);
+        assert!(!family_attempt(&fixture).await);
         assert_eq!(head_version(&fixture).await, 1);
     }
 
     #[tokio::test]
-    async fn an_effective_admitted_mask_change_does_not_skip_the_qualified_solve() {
-        let mut fixture = fixture().await;
-        fixture.config.sweep_budget = Some(1.0);
+    async fn an_effective_admitted_mask_change_queues_another_qualified_calibration() {
+        let fixture = fixture().await;
         insert_head(&fixture.pool, true).await;
         insert_target_manifest(&fixture).await;
         record_seed_cohort(&fixture.pool).await;
@@ -10936,26 +9652,112 @@ camera_to_xyz:
         score_admitted_images(&fixture).await;
         let qualified_plan = family_plan(&fixture).await;
         assert_eq!(qualified_plan.kind, PlanKind::Qualified);
-        persist_family_cache(&fixture, &qualified_plan).await;
+        let initial = dispatch_qualified_calibrations(&fixture).await;
+        assert_eq!(initial.len(), 1);
+        let generation = qualified_generation(&fixture).await;
 
         record_admission_with_mask(&fixture, reduced).await;
         score_admitted_images(&fixture).await;
         let changed_plan = family_plan(&fixture).await;
         assert_eq!(changed_plan.kind, PlanKind::Qualified);
 
-        let ownership = JobOwnership {
-            id: JobId::new(),
-            attempts: 1,
-        };
+        assert_eq!(qualified_generation(&fixture).await, generation + 1);
+        let queued = dispatch_qualified_calibrations(&fixture).await;
+        assert_eq!(queued.len(), 2, "a new mask must queue another calibration");
+        assert!(queued.contains(&initial[0]));
         assert!(!family_attempt(&fixture).await);
-        let outcomes = run(&fixture.pool, &fixture.config, &[], &ownership)
-            .await
-            .expect("run");
-        assert!(
-            family_attempt(&fixture).await,
-            "an effective admitted-mask change must start a canonical family attempt: {outcomes:?}"
-        );
         assert_eq!(head_version(&fixture).await, 1);
+    }
+
+    async fn qualified_generation(fixture: &CohortFixture) -> i64 {
+        sqlx::query_scalar(
+            "SELECT generation FROM model_calibration_pending WHERE lane = 'qualified' AND body = ?",
+        )
+        .bind(fixture.realization.body.as_str())
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn dispatch_qualified_calibrations(fixture: &CohortFixture) -> Vec<String> {
+        scoped_work::dispatch(&fixture.pool, &fixture.config, &[], None)
+            .await
+            .unwrap();
+        sqlx::query_scalar(
+            "SELECT payload FROM jobs WHERE kind = 'calibration_release'
+               AND json_extract(payload, '$.lane') = 'qualified'",
+        )
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn expired_stalled_calibration_is_not_dispatched_until_evidence_changes() {
+        let fixture = fixture().await;
+        insert_in_scope_contribution(&fixture, &[0]).await;
+        scoped_work::dispatch(&fixture.pool, &fixture.config, &[], None)
+            .await
+            .unwrap();
+        let calibration_jobs = "SELECT COUNT(*) FROM jobs WHERE kind = 'calibration_release'";
+        let count: i64 = sqlx::query_scalar(calibration_jobs)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        // A stalled schedule written by an older worker can still have a finite due date.
+        sqlx::query(
+            "UPDATE model_calibration_schedule SET next_due = 0, waiting_reason = 'uncertified'",
+        )
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE jobs SET status = 'done' WHERE kind IN ('calibration_release', 'nightly_refit')")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        assert!(
+            enqueue_pending(&fixture.pool, &fixture.config, now_unix())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        scoped_work::dispatch(&fixture.pool, &fixture.config, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(calibration_jobs)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap(),
+            1
+        );
+
+        insert_in_scope_contribution(&fixture, &[1]).await;
+        let subject = SubjectKey::for_family(&family_plan(&fixture).await.family_id);
+        model_store::note_evidence_arrival(
+            &mut fixture.pool.acquire().await.unwrap(),
+            &subject,
+            now_unix(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            enqueue_pending(&fixture.pool, &fixture.config, now_unix())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        scoped_work::dispatch(&fixture.pool, &fixture.config, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(calibration_jobs)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -11072,40 +9874,120 @@ camera_to_xyz:
     }
 
     #[tokio::test]
-    async fn a_pinned_conditional_keeps_its_fixed_firmware_offsets() {
+    async fn a_patch_table_waits_for_illuminant_without_entering_photo_fits() {
+        use looklab_samples::{
+            InputSpace, OutputSpace, PatchId, PatchRow, PatchTable, PatchTableHeader, PrepVersion,
+        };
         let fixture = fixture().await;
-        insert_head(&fixture.pool, true).await;
-        let (full, _) = insert_in_scope_contribution(&fixture, &[0, 1]).await;
-        record_admission_with_mask(&fixture, full).await;
-        let plan = family_plan(&fixture).await;
-        let empty = member_for(&plan, &second_realization());
-        let empty_pool = crate::pool::build(
-            &fixture.pool,
-            &fixture.config,
-            &empty.body,
-            &plan.family,
-            &empty.realization,
-            &empty.scope,
-        )
-        .await
-        .expect("empty pool");
-        assert!(
-            empty_pool.images.is_empty(),
-            "the pinned conditional has no evidence rows"
-        );
-
-        let members = [(empty.clone(), empty_pool)];
-        let pinned = BTreeSet::from([(empty.body.clone(), empty.realization.clone())]);
-        let pinned_lineage = load_lineage(&fixture.pool, &fixture.config, &members, &pinned)
-            .await
-            .expect("pinned lineage");
-        let revision = &pinned_lineage.selected_revisions[&empty.realization];
-        assert_eq!(
-            pinned_firmware(&fixture.pool, &fixture.config, revision)
+        insert_in_scope_contribution(&fixture, &[0]).await;
+        let contribution: String =
+            sqlx::query_scalar("UPDATE contributions SET kind = 'chart' RETURNING id")
+                .fetch_one(&fixture.pool)
                 .await
-                .expect("firmware offsets"),
-            vec![(saved_firmware(&empty.body), [0.1, 0.01])],
+                .unwrap();
+        sqlx::query("INSERT INTO grants (id, subject_credential, role_or_tier, granted_by, reason, granted_at)
+            SELECT ?, credential_id, 'seeder', 'fixture', 'chart standing', 0 FROM contributions WHERE id = ?")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(&contribution)
+            .execute(&fixture.pool).await.unwrap();
+        let look = LookSlug::new(FAMILY).unwrap();
+        let build = || {
+            crate::pool::build(
+                &fixture.pool,
+                &fixture.config,
+                &fixture.realization.body,
+                &look,
+                &fixture.realization,
+                &EvidenceScope::Seed,
+            )
+        };
+        let before = build().await.unwrap();
+        let rows: Vec<_> = (0..24)
+            .map(|id| PatchRow {
+                id: PatchId::new(id),
+                in_mean: [0.18; 3],
+                in_std: [0.01; 3],
+                out_mean: [0.18; 3],
+                out_std: [0.01; 3],
+            })
+            .collect();
+        let patches = PatchTable::new(
+            PatchTableHeader {
+                n: 24,
+                input_space: InputSpace::CameraRgbWbLinear,
+                output_space: OutputSpace::Srgb,
+                prep_version: PrepVersion::new(1),
+            },
+            rows,
+        )
+        .unwrap();
+        let bytes = looklab_samples::encode_patch_table(&patches).unwrap();
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+        std::fs::write(fixture.config.blobs.join(db::hex(&hash)), bytes).unwrap();
+        sqlx::query("INSERT INTO blobs (hash, ref_count) VALUES (?, 1)")
+            .bind(hash.as_slice())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        let image = "00000000-0000-0000-0000-000000000011";
+        sqlx::query("INSERT INTO contribution_images (id, contribution_id, samples_hash, n_samples, meta, status)
+            VALUES (?, ?, ?, 24, ?, 'accepted')")
+            .bind(image).bind(contribution).bind(hash.as_slice())
+            .bind(serde_json::to_string(&metadata_at(0)).unwrap())
+            .execute(&fixture.pool).await.unwrap();
+        let after = build().await.unwrap();
+        assert_eq!(
+            before
+                .images
+                .iter()
+                .map(|image| image.image.id)
+                .collect::<Vec<_>>(),
+            after
+                .images
+                .iter()
+                .map(|image| image.image.id)
+                .collect::<Vec<_>>()
         );
+        assert!(after.charts.is_empty());
+        let reason: String =
+            sqlx::query_scalar("SELECT status_reason FROM contribution_images WHERE id = ?")
+                .bind(image)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(reason, "chart_waiting_for_as_shot_illuminant");
+    }
+
+    #[tokio::test]
+    async fn rollout_schedules_one_calibration_for_two_families_on_one_body() {
+        let fixture = fixture().await;
+        insert_in_scope_contribution(&fixture, &[0]).await;
+        sqlx::query("INSERT INTO contributions
+            (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent,
+             body_id, firmware_version, sim_key, settings, status, created_at)
+            SELECT '00000000-0000-0000-0000-000000000110', credential_id, batch_manifest_hash, session_token_hash, pow,
+                   kind, intent, body_id, firmware_version, 'provia', settings, status, created_at
+            FROM contributions")
+            .execute(&fixture.pool).await.unwrap();
+        scoped_work::dispatch(&fixture.pool, &fixture.config, &[], None)
+            .await
+            .unwrap();
+        scoped_work::dispatch(&fixture.pool, &fixture.config, &[], None)
+            .await
+            .unwrap();
+        let jobs: Vec<(String, String)> = sqlx::query_as(
+            "SELECT kind, payload FROM jobs WHERE kind IN ('calibration_release', 'family_update')",
+        )
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        let JobPayload::CalibrationRelease(release) =
+            JobPayload::decode(&JobKind::parse(&jobs[0].0), &jobs[0].1).unwrap()
+        else {
+            panic!("targets are queued only after the calibration commits");
+        };
+        assert_eq!(release.body, fixture.realization.body);
+        assert_eq!(release.lane, looklab_schema::CalibrationLane::Seed);
     }
 }
 
@@ -11195,6 +10077,7 @@ mod tests {
     fn all_supported_probes(look: &looklab_model::Look) -> ProbeUncertainty {
         let ids = looklab_model::probes::v1();
         ProbeUncertainty {
+            exposure_origin_sd: None,
             probes: ids
                 .probes
                 .iter()
@@ -11203,6 +10086,7 @@ mod tests {
                     id_hint: index,
                     ucs: look.eval(probe.xyz),
                     covariance: [[0.0; 3]; 3],
+                    prior_covariance: None,
                     sigma_de: 0.0,
                     post_ucs: look.eval(probe.xyz),
                     post_covariance: [[0.0; 3]; 3],
@@ -11261,7 +10145,13 @@ mod tests {
         assert!(probe.sigma && probe.density && probe.clusters && probe.bias);
         assert!(stored.iter().any(|probe| probe.support.supported()));
 
-        let candidate = candidate_estimates(&look, &probes, looklab_color::RgbSpace::Srgb);
+        let candidate = candidate_estimates(
+            &look,
+            &probes,
+            looklab_color::RgbSpace::Srgb,
+            look.clip.k,
+            None,
+        );
         let probe = &candidate.probes[MID_GRAY].support;
         assert!(!probe.evidence);
         assert!(!probe.supported(), "the mask ignored the evidence cause");
@@ -11557,130 +10447,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fitting_window_arrival_stays_pending_and_queues_a_successor() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let db = dir.path().join("looklab.sqlite3");
-        let pool = looklab_server::open_database(&db).await.expect("database");
-        let mut config = WorkerConfig::new(&db, dir.path().join("blobs"));
+    async fn arrivals_after_dispatch_observation_queue_a_successor() {
+        let (_dir, pool, mut config) = pending_fixture().await;
         config.data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
-        let transforms = dir.path().join("transforms");
-        std::fs::create_dir_all(&transforms).expect("transform dir");
-        std::fs::write(
-            transforms.join("fujifilm-x-t5.yaml"),
-            "format: looklab-transform/1
-version: 1
-camera_to_xyz:
-  - [1.0, 0.0, 0.0]
-  - [0.0, 1.0, 0.0]
-  - [0.0, 0.0, 1.0]
-",
-        )
-        .expect("transform file");
-        config.transforms = transforms;
-
-        let body = UploadBodyId::new("fujifilm/x-t5").expect("body");
-        let examined = ModelSubject::BodyRealization {
-            realization: BodyRealizationId {
+        let body = UploadBodyId::new("fujifilm/x-t5").unwrap();
+        let sim = looklab_schema::SimKey::new("classic_chrome").unwrap();
+        let subject = |epoch| {
+            SubjectKey::for_realization(&BodyRealizationId {
                 body: body.clone(),
-                epoch: ControlEpochId::new(1),
-                native_sim: looklab_schema::SimKey::new("classic_chrome").expect("sim"),
-            },
+                epoch: ControlEpochId::new(epoch),
+                native_sim: sim.clone(),
+            })
+        };
+        let examined = subject(1);
+        let unplanned = subject(99);
+        let mut conn = pool.acquire().await.unwrap();
+        for subject in [&examined, &unplanned] {
+            model_store::note_evidence_arrival(&mut conn, subject, 0)
+                .await
+                .unwrap();
         }
-        .key();
-        let unvisited = ModelSubject::BodyRealization {
-            realization: BodyRealizationId {
-                body: UploadBodyId::new("sony/a7").expect("body"),
-                epoch: ControlEpochId::new(1),
-                native_sim: looklab_schema::SimKey::new("classic_chrome").expect("sim"),
-            },
-        }
-        .key();
-        let unplanned = ModelSubject::BodyRealization {
-            realization: BodyRealizationId {
-                body: body.clone(),
-                epoch: ControlEpochId::new(99),
-                native_sim: looklab_schema::SimKey::new("classic_chrome").expect("sim"),
-            },
-        }
-        .key();
-        {
-            let mut conn = pool.acquire().await.expect("connection");
-            for subject in [&examined, &unvisited, &unplanned] {
-                model_store::note_evidence_arrival(&mut conn, subject, 0)
-                    .await
-                    .expect("pending arrival");
-            }
-        }
-        // The fit registers its dependency snapshot after observing its inputs.
-        let trigger = format!(
-            "CREATE TRIGGER arrival_during_fit AFTER INSERT ON model_dependency_generations
-             WHEN NEW.kind = 'schema'
+        sqlx::query(&format!(
+            "CREATE TRIGGER arrival_during_dispatch AFTER INSERT ON model_calibration_schedule
              BEGIN
-               INSERT INTO model_pending_work (subject_key, generation, updated_at)
-               VALUES ('{}', 1, 0), ('{}', 1, 0)
-               ON CONFLICT (subject_key) DO UPDATE
-               SET generation = model_pending_work.generation + 1,
-                   updated_at = excluded.updated_at;
+               UPDATE model_pending_work SET generation = generation + 1
+               WHERE subject_key IN ('{}', '{}');
              END",
             examined.as_str(),
-            unplanned.as_str()
-        );
-        sqlx::query(&trigger)
-            .execute(&pool)
-            .await
-            .expect("arrival trigger");
-
-        let ownership = JobOwnership {
-            id: JobId::new(),
-            attempts: 1,
-        };
-        let outcomes = run(&pool, &config, std::slice::from_ref(&body), &ownership)
-            .await
-            .expect("fit-free run");
-        assert_eq!(outcomes.len(), 1);
-        assert!(
-            matches!(&outcomes[0].2, RefitOutcome::Unavailable(_)),
-            "the fixture must stop before a numerical fit"
-        );
-
-        for subject in [&examined, &unplanned] {
-            let (pending, consumed): (i64, i64) = sqlx::query_as(
-                "SELECT p.generation, COALESCE(c.generation, 0)
-                 FROM model_pending_work p
-                 LEFT JOIN model_pending_consumption c ON c.subject_key = p.subject_key
-                 WHERE p.subject_key = ?",
-            )
-            .bind(subject.as_str())
-            .fetch_one(&pool)
-            .await
-            .expect("examined pending");
-            assert!(
-                consumed >= 1,
-                "the generation observed before fitting must be consumed"
-            );
-            assert!(
-                pending > consumed,
-                "an arrival during fitting must stay pending"
-            );
-        }
-        assert!(
-            enqueue_pending(&pool, &config, 1)
-                .await
-                .expect("enqueue")
-                .is_some(),
-            "an arrival during fitting must queue a successor"
-        );
-        let unvisited_consumed: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM model_pending_consumption WHERE subject_key = ?",
-        )
-        .bind(unvisited.as_str())
-        .fetch_one(&pool)
+            unplanned.as_str(),
+        ))
+        .execute(&mut *conn)
         .await
-        .expect("unvisited consumption");
-        assert_eq!(
-            unvisited_consumed, 0,
-            "a body-scoped run must not consume an unvisited body's arrival"
-        );
+        .unwrap();
+        drop(conn);
+
+        scoped_work::dispatch(&pool, &config, std::slice::from_ref(&body), None)
+            .await
+            .unwrap();
+        let pending: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT p.generation, MAX(COALESCE(c.generation, 0), COALESCE(d.generation, 0))
+             FROM model_pending_work p LEFT JOIN model_pending_consumption c USING (subject_key)
+             LEFT JOIN model_fit_dispatched d USING (subject_key)
+             WHERE p.subject_key IN (?, ?)",
+        )
+        .bind(examined.as_str())
+        .bind(unplanned.as_str())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, [(2, 1), (2, 1)]);
+        assert!(enqueue_pending(&pool, &config, 1).await.unwrap().is_some());
     }
 
     #[test]
@@ -12270,6 +11086,8 @@ camera_to_xyz:
             clip_k: NATIVE_CLIP_K,
             output_space: RgbSpace::Srgb,
             probes: native_release_probes(&native_probe_indices(&look)),
+            exposure_origin_sd: None,
+            exposure_origin_set: None,
             gated_since_anchor: GatedUnion::default(),
             converged: true,
             gate: Some(gate_release(&TrustParams::default(), &GateInput::default())),
@@ -12353,6 +11171,7 @@ camera_to_xyz:
                 vec![(
                     FamilyFirmwareId {
                         family: family.clone(),
+                        realization: realization.clone(),
                         firmware: FirmwareId::new(body.clone(), realization.epoch, NATIVE_FIRMWARE)
                             .expect("firmware id"),
                     },
@@ -12440,7 +11259,7 @@ camera_to_xyz:
             &member,
             &target,
             stage,
-            RealizationEstimator::ComponentJoint,
+            RealizationEstimator::Conditional,
             RealizationStatus::Candidate,
             CandidateSafety {
                 numerical: SafetyCheck::Passed,
@@ -12453,7 +11272,16 @@ camera_to_xyz:
             &warm,
             None,
             None,
-            &firmware,
+            StoredFitState {
+                firmware: &firmware,
+                firmware_reference: None,
+                profiled_log_sigma: &BTreeMap::new(),
+                fit_rows: &[],
+                response_coefficients: &[],
+                pooled_cap: false,
+                recipe_local_modes: None,
+                capture_nuisances: &[],
+            },
             &evidence.membership,
             &[],
             NATIVE_CLIP_K,
@@ -12812,6 +11640,8 @@ camera_to_xyz:
             clip_k: 0.03,
             output_space: looklab_fit::RgbSpace::Srgb,
             probes: Vec::new(),
+            exposure_origin_sd: None,
+            exposure_origin_set: None,
             gated_since_anchor: GatedUnion::default(),
             converged: true,
             gate: Some(gate()),
@@ -12928,6 +11758,7 @@ camera_to_xyz:
             &job_lease,
             PendingGeneration::new(0),
             safety,
+            None,
             now,
         )
         .await
@@ -13378,6 +12209,7 @@ camera_to_xyz:
             resources,
             transforms,
             images,
+            charts: Default::default(),
             snapshot_version: CommunitySnapshotVersion::new(0),
             data,
             observation: EvidenceObservation {
@@ -13391,6 +12223,130 @@ camera_to_xyz:
         }
     }
 
+    #[tokio::test]
+    async fn capture_identity_across_rerenders_preserves_reserved_training_boundary() {
+        let fixture = fixture().await;
+        let id = credential_row(&fixture, "seeder", "holdout").await;
+        let mut credential = load_credential(&fixture, &id).await;
+        credential.trust =
+            looklab_trust::CredentialId::from_u128(0x00000000000040008000000000000002);
+        let dataset = synth_dataset(&SynthConfig {
+            images: 1,
+            samples_per_image: 24,
+            ..SynthConfig::default()
+        });
+        let make_render = |id, group: Option<[u8; 16]>, month| {
+            let source = &dataset.images[0].samples;
+            let mut header = source.header().clone();
+            header.rerender_group = group.map(looklab_upload::RerenderGroupId::new);
+            let mut image = pool_image(
+                ImageSpec {
+                    image: id,
+                    credential: credential.clone(),
+                    intent: ContributionIntent::Native,
+                    physical_wb: Some(WbModeKey::new("Daylight").unwrap()),
+                    exposure: ExposureModeId(0),
+                    outcome: None,
+                    serial_hmac: None,
+                    samples: SampleSet::new(
+                        header,
+                        source.in_rgb().to_vec(),
+                        source.out_rgb().to_vec(),
+                        source.density_w().to_vec(),
+                        source.flags().to_vec(),
+                    )
+                    .unwrap(),
+                },
+                &fixture.body,
+                &fixture.realization,
+                1,
+            );
+            image.image.meta_json =
+                format!(r#"{{"capture_month":{{"year":2024,"month":{month}}}}}"#);
+            image
+        };
+        let first = make_render("00000000-0000-4000-8000-000000000021", Some([1; 16]), 1);
+        let second = make_render("00000000-0000-4000-8000-000000000022", Some([2; 16]), 1);
+        let singleton = make_render("00000000-0000-4000-8000-000000000023", None, 1);
+        let training = make_render("00000000-0000-4000-8000-000000000024", None, 3);
+        let mut rerender = first.clone();
+        let captures: BTreeSet<_> = [
+            "provia",
+            "velvia",
+            "astia",
+            "classic_chrome",
+            "pro_neg_hi",
+            "pro_neg_std",
+            "classic_neg",
+            "eterna",
+            "acros",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, sim)| {
+            rerender.image.id =
+                ImageId::parse(&format!("00000000-0000-4000-8000-{:012x}", 100 + index)).unwrap();
+            rerender.contribution.id =
+                ContributionId::try_from(format!("00000000-0000-4000-9000-{:012x}", 100 + index))
+                    .unwrap();
+            rerender.image.contribution = rerender.contribution.id.clone();
+            rerender.contribution.sim_key = sim.to_owned();
+            rerender.capture_id()
+        })
+        .collect();
+        assert_eq!(captures, BTreeSet::from([first.capture_id()]));
+        assert_ne!(first.capture_id(), second.capture_id());
+        assert_ne!(singleton.capture_id(), training.capture_id());
+        rerender.credential.id =
+            looklab_server::CredentialId::try_from("00000000-0000-4000-a000-000000000001").unwrap();
+        rerender.contribution.credential = rerender.credential.id.clone();
+        assert_ne!(first.capture_id(), rerender.capture_id());
+        let identity = crate::pool::HoldoutIdentity::default();
+        let mut pool = pool(
+            &fixture,
+            &fixture.body,
+            &fixture.realization,
+            vec![first, second, singleton],
+        );
+        let single_unit = scoped_work::reserved_partition(&pool, &identity).unwrap();
+        assert!(
+            training_pool(&pool, &single_unit)
+                .unwrap()
+                .images
+                .is_empty()
+        );
+        assert!(
+            membership(&pool, &single_unit)
+                .unwrap()
+                .blobs
+                .iter()
+                .all(|row| row.role == StoredEvidenceRole::Excluded)
+        );
+
+        let training_id = training.image.id;
+        pool.images.push(training);
+        assert_eq!(native_group_count([&pool], &identity).unwrap(), 2);
+        let partition = scoped_work::reserved_partition(&pool, &identity).unwrap();
+        let selected = training_pool(&pool, &partition).unwrap();
+        assert_eq!(
+            selected
+                .images
+                .iter()
+                .map(|image| image.image.id)
+                .collect::<Vec<_>>(),
+            [training_id]
+        );
+        let evidence = membership(&pool, &partition).unwrap();
+        assert_eq!(
+            evidence
+                .blobs
+                .iter()
+                .filter(|row| row.role == StoredEvidenceRole::Assessment)
+                .count(),
+            3
+        );
+    }
+
     fn training_partition(pool: &LookPool) -> Partition {
         let training_groups = pool
             .images
@@ -13400,6 +12356,7 @@ camera_to_xyz:
         Partition {
             assessment: BTreeSet::new(),
             training_groups,
+            holdout: BTreeMap::new(),
         }
     }
 
@@ -13408,7 +12365,6 @@ camera_to_xyz:
         body: &UploadBodyId,
         look_weight: f64,
         body_weight: f64,
-        native_body_weight: f64,
         duplicates: usize,
         outcome: Option<ImageOutcome>,
     ) -> WeightedImage {
@@ -13417,15 +12373,117 @@ camera_to_xyz:
             body: body.clone(),
             look_weight,
             body_weight,
-            native_body_weight,
             per_region: BTreeMap::from([(
                 Region::new(0, 0).expect("region"),
                 look_weight.max(1.0),
             )]),
             duplicates,
-            native_body_duplicates: duplicates,
+            published_duplicates: duplicates,
+            published_per_region: BTreeMap::from([(
+                Region::new(0, 0).expect("region"),
+                body_weight,
+            )]),
+            native_pooled_cap: false,
+            published_pooled_cap: false,
             outcome,
         }
+    }
+
+    #[tokio::test]
+    async fn missing_white_balance_does_not_change_capped_weights() {
+        let fixture = fixture().await;
+        let trusted = credential_row(&fixture, "seeder", "trusted-wb").await;
+        let unknown = credential_row(&fixture, "seeder", "unknown-wb").await;
+        let new = credential_row(&fixture, "new", "new-wb").await;
+        for credential in [&trusted, &unknown] {
+            grant_unrestricted_seeder(&fixture, credential).await;
+        }
+        let samples = synth_dataset(&SynthConfig {
+            images: 1,
+            samples_per_image: 24,
+            ..SynthConfig::default()
+        });
+        let daylight = WbModeKey::new("Daylight").expect("WB mode");
+        let make_image = |id, credential, wb| {
+            let mut image = pool_image(
+                ImageSpec {
+                    image: id,
+                    credential,
+                    intent: ContributionIntent::Native,
+                    physical_wb: wb,
+                    exposure: ExposureModeId(0),
+                    outcome: None,
+                    serial_hmac: None,
+                    samples: (*samples.images[0].samples).clone(),
+                },
+                &fixture.body,
+                &fixture.realization,
+                1,
+            );
+            image.axes = vec![(0.0, 15.0, 0.2)].into();
+            image
+        };
+        let trusted = make_image(
+            "00000000-0000-4000-8000-000000000021",
+            load_credential(&fixture, &trusted).await,
+            Some(daylight.clone()),
+        );
+        let unknown_credential = load_credential(&fixture, &unknown).await;
+        let unknown_id = "00000000-0000-4000-8000-000000000022";
+        let mut new = make_image(
+            "00000000-0000-4000-8000-000000000023",
+            load_credential(&fixture, &new).await,
+            Some(daylight.clone()),
+        );
+        new.contribution.kind = looklab_upload::ContributionKind::Chart;
+        let member = ScopeMember {
+            body: fixture.body.clone(),
+            realization: fixture.realization.clone(),
+            scope: EvidenceScope::Experimental,
+            admission: None,
+        };
+        let params = TrustParams::default();
+        let weight = |images| {
+            let mut pools = [(
+                member.clone(),
+                pool(&fixture, &fixture.body, &fixture.realization, images),
+            )];
+            admit_calibration_pools(&mut pools).expect("calibration admission");
+            weights::weigh(
+                &pools[0].1,
+                &params,
+                &weights::RootWeights::default(),
+                &ConsistencyScores::default(),
+            )
+            .expect("weights")
+        };
+        let baseline = weight(vec![trusted.clone(), new.clone()]);
+        let without_wb = weight(vec![
+            trusted.clone(),
+            new.clone(),
+            make_image(unknown_id, unknown_credential.clone(), None),
+        ]);
+        let with_wb = weight(vec![
+            trusted,
+            new.clone(),
+            make_image(unknown_id, unknown_credential, Some(daylight)),
+        ]);
+        let current = baseline.get(&new.image.id).expect("new-tier evidence");
+        let unchanged = without_wb.get(&new.image.id).expect("new-tier evidence");
+        let changed = with_wb.get(&new.image.id).expect("new-tier evidence");
+        let native_total: f64 = baseline.images.iter().map(|row| row.look_weight).sum();
+        assert!(current.look_weight > 0.0);
+        assert!((current.look_weight - params.new_group_cap * native_total).abs() < 1e-12);
+        assert_eq!(
+            unchanged.look_weight.to_bits(),
+            current.look_weight.to_bits()
+        );
+        assert_eq!(
+            unchanged.body_weight.to_bits(),
+            current.body_weight.to_bits()
+        );
+        assert!(changed.look_weight > current.look_weight);
+        assert!(changed.body_weight > current.body_weight);
     }
 
     #[tokio::test]
@@ -13593,27 +12651,26 @@ camera_to_xyz:
             scope: EvidenceScope::Experimental,
             admission: None,
         };
-        let members = vec![
+        let mut members = vec![
             (member.clone(), first_pool.clone()),
             (second_member, second_pool.clone()),
         ];
         let weighted = WeightedFamily {
             images: vec![
-                weighted_image(IMAGES[0], &fixture.body, 2.0, 1.0, 1.0, 2, None),
-                weighted_image(IMAGES[1], &fixture.body, 1.0, 0.5, 0.5, 1, None),
+                weighted_image(IMAGES[0], &fixture.body, 2.0, 1.0, 2, None),
+                weighted_image(IMAGES[1], &fixture.body, 1.0, 0.5, 1, None),
                 weighted_image(
                     IMAGES[2],
                     &fixture.body,
                     0.75,
                     0.25,
-                    0.25,
                     3,
                     Some(ImageOutcome::DownWeighted),
                 ),
-                weighted_image(IMAGES[3], &fixture.body, 5.0, 5.0, 5.0, 1, None),
-                weighted_image(IMAGES[4], &fixture.body, 4.0, 4.0, 4.0, 1, None),
-                weighted_image(IMAGES[5], &fixture.body, 0.0, 0.5, 0.0, 1, None),
-                weighted_image(IMAGES[6], &second_body, 9.0, 9.0, 9.0, 1, None),
+                weighted_image(IMAGES[3], &fixture.body, 5.0, 5.0, 1, None),
+                weighted_image(IMAGES[4], &fixture.body, 4.0, 4.0, 1, None),
+                weighted_image(IMAGES[5], &fixture.body, 0.0, 0.5, 1, None),
+                weighted_image(IMAGES[6], &second_body, 9.0, 9.0, 1, None),
             ],
         };
         let contributors: HashMap<EffectiveContributorId, u32> = HashMap::from([
@@ -13638,7 +12695,7 @@ camera_to_xyz:
                 training_partition(&second_pool),
             ),
         ]);
-        let modes = body_modes_for_members(&members).expect("body modes");
+        let modes = admit_calibration_pools(&mut members).expect("calibration admission");
         let BuiltBodies {
             bodies, admitted, ..
         } = build_bodies(
@@ -13648,7 +12705,6 @@ camera_to_xyz:
             &targets,
             &partitions,
             &modes,
-            true,
         )
         .expect("build bodies");
 
@@ -14258,6 +13314,10 @@ epochs:
 
     /// Two synthetic bodies whose images use dr100 and the physical `Custom` WB mode.
     fn component(modes: &BodyModes) -> HierInput {
+        component_for_space(modes, looklab_color::RgbSpace::Srgb)
+    }
+
+    fn component_for_space(modes: &BodyModes, space: looklab_color::RgbSpace) -> HierInput {
         let data = multi_body(&MultiBodyConfig {
             seed: 0x51e2_0031,
             bodies: 2,
@@ -14266,6 +13326,7 @@ epochs:
             look_families: 1,
             exposure_modes: 1,
             wb_modes: 1,
+            space,
             ..MultiBodyConfig::default()
         });
         let mut input = data.body_data();
@@ -14438,6 +13499,7 @@ epochs:
         let saved = serde_json::to_string(&StoredCheckpoint {
             state: first.state.clone(),
             inventories: BTreeMap::new(),
+            input_fingerprint: None,
         })
         .expect("checkpoint");
         let attempts = |states: [&str; 2]| -> BTreeMap<LookId, Option<model_store::FitAttempt>> {
@@ -14473,19 +13535,84 @@ epochs:
     #[test]
     fn a_refit_after_publication_restarts_the_same_estimation() {
         let modes = mode_maps(&[&schema(false).epochs[0]], &physical());
-        let mut input = component(&modes);
+        let mut input = component_for_space(&modes, looklab_color::RgbSpace::AdobeRgb);
         let options = reduced_options(Vec::new());
         let target = input.families[0].target.clone();
         input.families[0] = free_family(target.clone(), None);
         let first =
             fit_with_checkpoint(&input, &mut options.clone(), fit_hierarchical).expect("first fit");
 
-        let previous = previous_release();
+        let published = &first.families[0];
+        let reference = first
+            .state
+            .realizations
+            .iter()
+            .find(|realization| {
+                realization.id.body.as_str() == first.components[0].designated.as_str()
+            })
+            .expect("reference realization");
+        let reference_clip = looklab_model::output::REFERENCE_CLIP_K;
+        assert_eq!(published.clip_k, reference_clip);
+        assert_eq!(
+            published.output_space,
+            looklab_model::output::REFERENCE_OUTPUT_PIN.space()
+        );
+        assert_ne!(reference.state.clip_k, reference_clip);
+        let mut previous = previous_release();
+        let (document, bytes) = look_document(
+            &LookSlug::new("family-0").expect("slug"),
+            1,
+            published,
+            "synthetic",
+            &Provenance::empty(),
+            None,
+        )
+        .expect("publish Look");
+        previous.look = LookDocument::decode(&bytes)
+            .expect("read published Look")
+            .layers
+            .expect("Look layers");
+        assert_eq!(
+            previous.look,
+            document.layers.expect("published Look layers")
+        );
+        assert_eq!(previous.look.clip.k, reference_clip);
+        assert_eq!(document.file.output_clip.k, reference_clip);
+        previous.record.clip_k = published.clip_k;
+        previous.record.output_space = published.output_space;
+        previous.record.probes = stored_probes(&published.look, &published.probes);
+        previous.record = serde_json::from_slice(
+            &serde_json::to_vec(&previous.record).expect("publish release record"),
+        )
+        .expect("read release record");
+        assert_eq!(previous.record.clip_k, reference_clip);
         input.families[0] = free_family(target, Some(&previous.record));
         let refit =
             fit_with_checkpoint(&input, &mut options.clone(), fit_hierarchical).expect("refit");
-
-        assert_ne!(first.families[0].look, previous.look);
+        let candidate = candidate_estimates(
+            &refit.families[0].look,
+            &refit.families[0].probes,
+            refit.families[0].output_space,
+            refit.families[0].clip_k,
+            None,
+        );
+        let stored = stored_estimates(&previous.look, &previous.record, 0.0, reference_clip)
+            .expect("published estimates");
+        let mut compared = 0;
+        for (candidate, stored) in candidate.probes.iter().zip(&stored.probes) {
+            assert_eq!(candidate.id, stored.id);
+            if stored.post_clip.iter().all(|value| value.is_finite()) {
+                assert_eq!(
+                    candidate.post_clip,
+                    stored.post_clip,
+                    "{}",
+                    candidate.id.as_str()
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared > 0);
+        assert_eq!(refit.families[0].clip_k, previous.record.clip_k);
         assert_eq!(first.families[0].look, refit.families[0].look);
         assert_eq!(
             first.state.families[0].lambdas,
@@ -14523,6 +13650,8 @@ epochs:
                 clip_k: 0.03,
                 output_space: looklab_fit::RgbSpace::Srgb,
                 probes,
+                exposure_origin_sd: None,
+                exposure_origin_set: None,
                 gated_since_anchor: GatedUnion::default(),
                 converged: true,
                 gate: None,
@@ -14537,10 +13666,61 @@ epochs:
         }
     }
 
+    #[test]
+    fn a_reference_clip_change_is_not_look_drift() {
+        let previous = previous_release();
+        let reference_clip = looklab_model::output::REFERENCE_CLIP_K;
+        assert_ne!(previous.record.clip_k, reference_clip);
+        let old = stored_estimates(
+            &previous.look,
+            &previous.record,
+            0.0,
+            previous.record.clip_k,
+        )
+        .expect("historical rendering");
+        let mut next = previous_release();
+        next.record.clip_k = reference_clip;
+        let candidate = stored_estimates(&next.look, &next.record, 0.0, reference_clip)
+            .expect("candidate rendering");
+        assert!(
+            candidate
+                .probes
+                .iter()
+                .zip(&old.probes)
+                .any(|(candidate, old)| {
+                    candidate.post_clip.iter().all(|value| value.is_finite())
+                        && candidate.post_clip != old.post_clip
+                })
+        );
+        let reference = stored_estimates(&previous.look, &previous.record, 0.0, reference_clip)
+            .expect("previous in the common reference encoding");
+        let gate = gate_release(
+            &TrustParams::default(),
+            &GateInput {
+                candidate,
+                previous: reference.clone(),
+                anchor: reference,
+                root_observations: Vec::new(),
+                gated_since_anchor: GatedUnion::default(),
+            },
+        );
+        assert!(gate.passed, "{:?}", gate.violations);
+        assert_eq!(gate.drift_previous.p95_ratio, 0.0);
+        assert_eq!(gate.drift_anchor.p95_ratio, 0.0);
+        assert!(gate.drift_previous.over_ceiling.is_empty());
+        assert!(gate.drift_anchor.over_ceiling.is_empty());
+    }
+
     /// The previous release's estimates and root observations on ten of its finite probes.
     fn reanchor_inputs() -> (TargetSnapshot, VersionProbes, Vec<RootObservation>) {
         let previous = previous_release();
-        let candidate = stored_estimates(&previous.look, &previous.record, 0.0).expect("estimates");
+        let candidate = stored_estimates(
+            &previous.look,
+            &previous.record,
+            0.0,
+            looklab_model::output::REFERENCE_CLIP_K,
+        )
+        .expect("estimates");
         let roots = candidate
             .probes
             .iter()
@@ -14568,6 +13748,14 @@ epochs:
         let (previous, mut candidate, roots) = reanchor_inputs();
         shifted(&mut candidate, &roots, false, 3.0);
         let designation = designation(&UploadBodyId::new("fujifilm/x-t4").expect("body"), "Custom");
+        for family in ["provia", "classic-negative"] {
+            let family = LookSlug::new(family).unwrap();
+            assert!(reanchor_pending(
+                Some(&designation),
+                &family,
+                Some(&previous)
+            ));
+        }
         let params = TrustParams::default();
         let (gate, published_gated, gauge) = reanchor_release(
             &params,
@@ -14591,14 +13779,26 @@ epochs:
             &params,
             &GateInput {
                 candidate: candidate.clone(),
-                previous: stored_estimates(&previous.look, &previous.record, 0.0)
-                    .expect("estimates"),
-                anchor: stored_estimates(&previous.look, &previous.record, 0.0).expect("estimates"),
+                previous: stored_estimates(
+                    &previous.look,
+                    &previous.record,
+                    0.0,
+                    looklab_model::output::REFERENCE_CLIP_K,
+                )
+                .expect("estimates"),
+                anchor: stored_estimates(
+                    &previous.look,
+                    &previous.record,
+                    0.0,
+                    looklab_model::output::REFERENCE_CLIP_K,
+                )
+                .expect("estimates"),
                 root_observations: roots,
                 gated_since_anchor: GatedUnion::default(),
             },
         );
         assert!(!ordinary.passed);
+        assert!(!ordinary.drift_previous.over_ceiling.is_empty());
     }
 
     #[test]

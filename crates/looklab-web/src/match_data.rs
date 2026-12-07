@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Resolving a settings card from published, hash-checked artifacts.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use looklab_match::{
     Calibration, Permalink, QualificationRef, ReportPin, ReportSubject, ScoringMetric,
 };
 use looklab_model::file::LookVersion;
 use looklab_publish::{
-    ArtifactEntry, ArtifactHash, CameraModelProvenance, ExcludedSim, MatchBundle, SelectionScope,
-    SimExclusion, body_artifact, bundle_artifact, bundle_dir, transform_artifact,
+    ArtifactEntry, ArtifactHash, BundleSelection, CameraModelProvenance, ExcludedSim, MatchBundle,
+    SelectionScope, SimExclusion, SubjectCurrentPage, body_artifact, bundle_artifact, bundle_dir,
+    transform_artifact,
 };
 use looklab_schema::{
-    BodyId, MatchBundleRevision, MatchBundleRevisionId, OutputEncoding, Sha256Hex,
+    BodyId, MatchBundleRevision, MatchBundleRevisionId, OutputEncoding, Sha256Hex, SimKey,
 };
 use looklab_wasm::MatchInputs;
 use looklab_wasm::SimInputs;
@@ -49,12 +52,106 @@ pub struct MatchRequest<'a> {
     pub output_encoding: OutputEncoding,
 }
 
-/// Resolves a camera match from the published target and bundle selection.
-pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs, String> {
+/// Resolves one match per current bundle. Each match keeps its own pinned physics.
+pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<Vec<ScopedInputs>, String> {
+    camera_inputs(request, None).await
+}
+
+async fn camera_inputs(
+    request: MatchRequest<'_>,
+    only_sim: Option<&SimKey>,
+) -> Result<Vec<ScopedInputs>, String> {
+    let index = data::index().await?;
+    let pages =
+        data::current_realizations(&index, request.body_page, request.epoch, only_sim).await;
+    let approximated =
+        request.page.versions.iter().any(|entry| {
+            entry.version() == &request.version.manifest.version && entry.approximated
+        });
+    let mode = if approximated {
+        SelectionScope::Experimental
+    } else {
+        request.mode
+    };
+    let preferred = data::selected_bundle(request.body_page, request.epoch);
+    let groups = bundle_groups(&pages, mode);
+    if groups.is_empty() {
+        if preferred.is_none() {
+            return legacy_inputs(
+                request.version,
+                request.camera,
+                request.emphasis,
+                request.epoch,
+                request.seed,
+                Vec::new(),
+            )
+            .await
+            .map(|inputs| vec![inputs]);
+        }
+        return Err(NO_MODEL.to_owned());
+    }
+    let mut scoped = Vec::with_capacity(groups.len());
+    let mut failure = None;
+    for group in groups.values() {
+        match inputs_for_bundle(&request, &index, group).await {
+            Ok(inputs) => scoped.push(inputs),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    if scoped.is_empty() {
+        Err(failure.unwrap_or_else(|| NO_MODEL.to_owned()))
+    } else {
+        let available: BTreeSet<SimKey> = scoped
+            .iter()
+            .flat_map(|bundle| bundle.inputs.sims.iter().map(|sim| sim.sim.clone()))
+            .collect();
+        for bundle in &mut scoped {
+            bundle
+                .inputs
+                .excluded
+                .retain(|entry| !available.contains(&entry.sim));
+            bundle.inputs.destination_scope =
+                destination_scope(bundle.scope, &bundle.inputs.excluded);
+        }
+        Ok(scoped)
+    }
+}
+
+type BundleGroup<'a> = BTreeMap<&'a SimKey, (&'a SubjectCurrentPage, &'a BundleSelection)>;
+
+fn bundle_groups(
+    pages: &BTreeMap<SimKey, SubjectCurrentPage>,
+    mode: SelectionScope,
+) -> BTreeMap<MatchBundleRevisionId, BundleGroup<'_>> {
+    let mut groups = BTreeMap::<_, BundleGroup<'_>>::new();
+    for (sim, page) in pages {
+        let selected = page.bundles.iter().find(|selection| {
+            selection.applicability.is_current()
+                && selection.scope != SelectionScope::Unassessed
+                && (mode != SelectionScope::Qualified
+                    || selection.scope == SelectionScope::Qualified)
+        });
+        if let Some(selection) = selected {
+            groups
+                .entry(selection.bundle)
+                .or_default()
+                .insert(sim, (page, selection));
+        }
+    }
+    groups
+}
+
+async fn inputs_for_bundle(
+    request: &MatchRequest<'_>,
+    index: &looklab_publish::SiteIndex,
+    group: &BundleGroup<'_>,
+) -> Result<ScopedInputs, String> {
     let MatchRequest {
         version,
         page,
-        body_page,
+        body_page: _,
         camera,
         emphasis,
         epoch,
@@ -64,7 +161,6 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
         firmware,
         output_encoding,
     } = request;
-    let index = data::index().await?;
     let target = data::published_target(&version.manifest.look, &version.manifest.version)
         .ok_or_else(|| "This look version has no published target identity.".to_owned())?;
     let version_page = page
@@ -82,7 +178,7 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
         );
         SelectionScope::Experimental
     } else {
-        mode
+        *mode
     };
 
     if !version_page.applicability.is_current() {
@@ -92,7 +188,7 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
         ));
     }
     if let Some(id) = &version_page.eligibility {
-        let snapshot = data::eligibility(&index, id).await?;
+        let snapshot = data::eligibility(index, id).await?;
         if snapshot.status != looklab_schema::TargetEligibilityStatus::Eligible {
             blockers.push("This version cannot be used for new matches or downloads.".to_owned());
         }
@@ -106,7 +202,7 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
         && head.applicability.is_current()
         && let Some(report_id) = head.report
     {
-        let report = data::report(&index, &report_id).await?;
+        let report = data::report(index, &report_id).await?;
         if report.applicability.is_current() {
             reports.push(ReportPin {
                 subject: ReportSubject::Target(target.clone()),
@@ -122,20 +218,16 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
         blockers.push("This target has not been checked for these settings.".to_owned());
     }
 
-    let Some(selection) = data::selected_bundle(body_page, epoch) else {
-        return legacy_inputs(version, camera, emphasis, epoch, seed, blockers).await;
-    };
-    if !selection.applicability.is_current() {
-        blockers.push(format!(
-            "The camera bundle is {}.",
-            data::applicability_label(&selection.applicability)
-        ));
+    if effective_mode == SelectionScope::Qualified && !blockers.is_empty() {
+        return Err(no_usable_realization(&blockers));
     }
-    let entry = data::bundle_sim_entry(&index, camera, epoch, &selection.bundle.to_hex())
+    let selection = group.values().next().expect("nonempty bundle group").1;
+    let epoch = *epoch;
+    let entry = data::bundle_sim_entry(index, camera, epoch, &selection.bundle.to_hex())
         .ok_or_else(|| "This camera's settings model is not published.".to_owned())?;
-    let manifest = data::bundle_revision(&index, entry).await?;
-    let artifacts = data::bundle_artifacts(&index, entry).await?;
-    if &manifest.body != camera || manifest.epoch.get() != epoch {
+    let manifest = data::bundle_revision(index, entry).await?;
+    let artifacts = data::bundle_artifacts(index, entry).await?;
+    if &manifest.body != *camera || manifest.epoch.get() != epoch {
         return Err(
             "This settings model belongs to a different camera or firmware version.".to_owned(),
         );
@@ -151,6 +243,9 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
 
     let mut ranked = Vec::new();
     for sim in &manifest.sims {
+        let Some((page, selection)) = group.get(&sim.native_sim) else {
+            continue;
+        };
         let Some(hash) = sim.realization_params else {
             blockers.push(format!(
                 "{} has no saved camera settings.",
@@ -176,9 +271,20 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
             .iter()
             .map(|entry| entry.firmware.clone())
             .collect();
-        let (scope, summary) =
-            data::bundle_qualification(&index, camera, epoch, &sim.native_sim, &manifest.id, mode)
-                .await?;
+        if firmware
+            .as_ref()
+            .is_some_and(|mode| !pinned_fw.contains(mode))
+            || wb_mode
+                .as_ref()
+                .is_some_and(|mode| !pinned_wb.contains(mode))
+        {
+            blockers.push(format!(
+                "{} has no model for the requested firmware or white balance.",
+                sim.native_sim
+            ));
+            continue;
+        }
+        let (scope, summary) = data::bundle_qualification(index, page, sim, selection).await?;
         if scope == SelectionScope::Unassessed {
             blockers.push(format!(
                 "{} has no current settings model for this camera.",
@@ -204,6 +310,17 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
             if effective_mode == SelectionScope::Qualified {
                 continue;
             }
+        }
+        if effective_mode == SelectionScope::Qualified
+            && !summary
+                .as_ref()
+                .is_some_and(|report| report.scope.output_encoding == *output_encoding)
+        {
+            blockers.push(format!(
+                "{} has no assessment for the requested output encoding.",
+                sim.native_sim
+            ));
+            continue;
         }
         if effective_mode == SelectionScope::Qualified && scope != SelectionScope::Qualified {
             blockers.push(format!(
@@ -295,25 +412,10 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
             controls.push(controls_report);
         }
     }
-    if effective_mode == SelectionScope::Qualified {
-        if controls.is_empty() {
-            return Err(
-                "A qualified match needs a report that declares its camera output encoding."
-                    .to_owned(),
-            );
-        }
-        if controls
+    if effective_mode != SelectionScope::Qualified
+        && !controls
             .iter()
-            .any(|report| report.scope.output_encoding != output_encoding)
-        {
-            return Err(
-                "The requested camera output encoding is not covered by the pinned qualification report."
-                    .to_owned(),
-            );
-        }
-    } else if !controls
-        .iter()
-        .any(|report| report.scope.output_encoding == output_encoding)
+            .any(|report| report.scope.output_encoding == *output_encoding)
     {
         blockers.push(
             "No qualification report covers the requested camera output encoding; matching is experimental."
@@ -321,9 +423,6 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
         );
     }
     let scope = if effective_mode == SelectionScope::Qualified {
-        if !blockers.is_empty() {
-            return Err(no_usable_realization(&blockers));
-        }
         SelectionScope::Qualified
     } else {
         SelectionScope::Experimental
@@ -342,7 +441,7 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
             epoch,
             input_transform_version,
             realization_version: 1,
-            seed,
+            seed: *seed,
             sources: SourceNames {
                 target_look: Some("look.looklab".to_owned()),
                 body: Some("body.yaml".to_owned()),
@@ -361,7 +460,7 @@ pub async fn inputs_for_camera(request: MatchRequest<'_>) -> Result<ScopedInputs
                 wb_mode: wb_mode.clone(),
             }),
             metric: ScoringMetric::RenderedPostClipV1,
-            output_encoding: Some(output_encoding),
+            output_encoding: Some(*output_encoding),
             approximated_base: approximated_base(version),
             destination_scope: destination,
             recipe: None,
@@ -567,20 +666,26 @@ async fn current_inputs_from_permalink(
         .output
         .map(|context| context.camera.encoding)
         .unwrap_or(OutputEncoding::Srgb);
-    let mut scoped = inputs_for_camera(MatchRequest {
-        version: &loaded,
-        page: &page,
-        body_page: &body_page,
-        camera: &body,
-        emphasis: &permalink.emphasis,
-        epoch: permalink.epoch,
-        seed: permalink.seed,
-        mode: scope,
-        wb_mode: selection.wb_mode.clone(),
-        firmware: selection.firmware.clone(),
-        output_encoding: output,
-    })
-    .await?;
+    let sim = SimKey::new(permalink.sim.as_str()).map_err(|error| error.to_string())?;
+    let mut scoped = camera_inputs(
+        MatchRequest {
+            version: &loaded,
+            page: &page,
+            body_page: &body_page,
+            camera: &body,
+            emphasis: &permalink.emphasis,
+            epoch: permalink.epoch,
+            seed: permalink.seed,
+            mode: scope,
+            wb_mode: selection.wb_mode.clone(),
+            firmware: selection.firmware.clone(),
+            output_encoding: output,
+        },
+        Some(&sim),
+    )
+    .await?
+    .pop()
+    .ok_or_else(|| NO_MODEL.to_owned())?;
     scoped.inputs.calibration = permalink.calibration.clone();
     Ok(scoped)
 }
@@ -1341,7 +1446,72 @@ fn artifact<'a>(version: &'a LoadedVersion, name: &str) -> Result<&'a [u8], Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{pinned_hashed_source, pinned_named_source};
+    use super::{
+        BTreeMap, BodyId, BundleSelection, MatchBundleRevisionId, SelectionScope, SimKey,
+        SubjectCurrentPage, bundle_groups, pinned_hashed_source, pinned_named_source,
+    };
+
+    #[test]
+    fn a_sim_missing_from_the_newest_bundle_still_uses_its_previous_bundle() {
+        use looklab_schema::{
+            Applicability, BodyRealizationId, ControlEpochId, ModelSubject, ProjectionUse,
+        };
+
+        let body = BodyId::new("fujifilm/x-t5").unwrap();
+        let newest = MatchBundleRevisionId::from_digest([2; 32]);
+        let previous = MatchBundleRevisionId::from_digest([1; 32]);
+        let provia = SimKey::new("provia").unwrap();
+        let astia = SimKey::new("astia").unwrap();
+        let selection = |bundle, scope| BundleSelection {
+            body: body.clone(),
+            epoch: 1,
+            use_: if scope == SelectionScope::Qualified {
+                ProjectionUse::QualifiedMatch
+            } else {
+                ProjectionUse::ExperimentalMatch
+            },
+            bundle,
+            scope,
+            applicability: Applicability::Current,
+        };
+        let page = |sim: &SimKey, bundles| {
+            SubjectCurrentPage::new(
+                ModelSubject::BodyRealization {
+                    realization: BodyRealizationId {
+                        body: body.clone(),
+                        epoch: ControlEpochId::new(1),
+                        native_sim: sim.clone(),
+                    },
+                },
+                Vec::new(),
+                bundles,
+            )
+        };
+        let pages = BTreeMap::from([
+            (
+                provia.clone(),
+                page(&provia, vec![selection(newest, SelectionScope::Qualified)]),
+            ),
+            (
+                astia.clone(),
+                page(&astia, vec![selection(previous, SelectionScope::Qualified)]),
+            ),
+        ]);
+        let matches = bundle_groups(&pages, SelectionScope::Qualified);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(
+            matches[&newest].keys().copied().collect::<Vec<_>>(),
+            vec![&provia]
+        );
+        assert_eq!(
+            matches[&previous].keys().copied().collect::<Vec<_>>(),
+            vec![&astia]
+        );
+        assert_eq!(
+            matches[&previous][&astia].1.scope,
+            SelectionScope::Qualified
+        );
+    }
 
     const NAME: &str = "match-fujifilm-x-t5-1-provia-base.looklab";
     const HASH: &str = "deadbeef";

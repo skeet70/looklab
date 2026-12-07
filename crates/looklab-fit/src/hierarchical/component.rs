@@ -53,15 +53,19 @@ struct FamilyBlock {
     start: usize,
     lambdas: StageLambdas,
     residual_free: Vec<bool>,
-    firmware: Vec<(FirmwareId, [usize; 2])>,
+    firmware: Vec<(FamilyFirmwareId, [usize; 2])>,
     firmware_prior_sd: [f64; 2],
 }
 
-struct BodyBlock {
+enum BodyBlock {
+    Free(BodyCoordinates),
+    Fixed(BodyState),
+}
+
+struct BodyCoordinates {
     delta: [usize; 6],
     xi: Vec<(ExposureModeId, usize)>,
     omega: Vec<(WbModeClass, [usize; 2])>,
-    active_images: usize,
 }
 
 struct BodyAnchor {
@@ -73,6 +77,8 @@ struct RealizationBlock {
     body: usize,
     family: usize,
     state_index: usize,
+    firmware_keys: Vec<FamilyFirmwareId>,
+    firmware_reference: Option<FirmwareId>,
     problem: Problem,
     /// Active native images, parallel to `problem.images`.
     tags: Vec<HierImage>,
@@ -151,6 +157,21 @@ pub(super) struct ComponentDefinition {
     /// Box bound of each joint coordinate: the realization clips and the family tone
     /// increments.
     joint_bounds: Vec<Option<crate::layout::Bound>>,
+    exposure_constraints: Vec<ExposureConstraint>,
+    captures: Vec<CaptureBlock>,
+}
+
+struct ExposureConstraint {
+    row: Vec<(usize, f64)>,
+    target: f64,
+    total_weight: f64,
+}
+
+struct CaptureBlock {
+    id: Option<crate::CaptureId>,
+    slots: [usize; 3],
+    hint: f64,
+    pin: Option<crate::CaptureNuisance>,
 }
 
 pub(super) struct ComponentProblem {
@@ -420,6 +441,21 @@ impl ComponentDefinition {
     where
         F: FnMut(&[Mapped], &PenaltyGn, NativeRow) -> Option<()>,
     {
+        self.visit_native_with_calibration(theta, sigma, rows, curvature, false, visitor)
+    }
+
+    fn visit_native_with_calibration<F>(
+        &self,
+        theta: &[f64],
+        sigma: &[f64],
+        rows: core::ops::Range<usize>,
+        curvature: bool,
+        calibration_columns: bool,
+        visitor: &mut F,
+    ) -> Option<()>
+    where
+        F: FnMut(&[Mapped], &PenaltyGn, NativeRow) -> Option<()>,
+    {
         let mut base = 0usize;
         for block in &self.realizations {
             if base >= rows.end {
@@ -434,13 +470,21 @@ impl ComponentDefinition {
             }
             let family = &self.families[block.family];
             let coefficients = response_coefficients(block, theta);
-            let delta = Delta6::new(core::array::from_fn(|index| {
-                theta[self.bodies[block.body].delta[index]]
-            }))
-            .ok()?;
-            let body = &self.bodies[block.body];
-            let builder =
-                ActiveLookBuilder::new(family, theta, &block.problem, &block.tags, &coefficients);
+            let (delta, coordinates, fixed) = match &self.bodies[block.body] {
+                BodyBlock::Free(body) => (
+                    Delta6::new(body.delta.map(|slot| theta[slot])).ok()?,
+                    Some(body),
+                    None,
+                ),
+                BodyBlock::Fixed(body) => (body.delta, None, Some(body)),
+            };
+            let builder = ActiveLookBuilder::new(
+                family,
+                theta,
+                &block.problem,
+                &block.firmware_keys,
+                &coefficients,
+            );
             let mut jac = Jac::default();
             let mut mapped: Vec<Mapped> = Vec::new();
             // The canonical samples are contiguous per image, but `start` may resume
@@ -461,16 +505,24 @@ impl ComponentDefinition {
                     theta[block.image[position][1]],
                     theta[block.image[position][2]],
                 ];
-                let xi = body
-                    .xi
-                    .iter()
-                    .find(|(mode, _)| *mode == tag.image.exposure_mode)
-                    .map_or(0.0, |(_, slot)| theta[*slot]);
-                let omega = body
-                    .omega
-                    .iter()
-                    .find(|(class, _)| *class == tag.wb_mode)
-                    .map_or([0.0; 2], |(_, slots)| [theta[slots[0]], theta[slots[1]]]);
+                let xi_slot = coordinates
+                    .and_then(|body| {
+                        body.xi
+                            .iter()
+                            .find(|(mode, _)| *mode == tag.image.exposure_mode)
+                    })
+                    .map(|(_, slot)| *slot);
+                let omega_slots = coordinates
+                    .and_then(|body| body.omega.iter().find(|(class, _)| *class == tag.wb_mode))
+                    .map(|(_, slots)| *slots);
+                let xi = fixed.map_or_else(
+                    || xi_slot.map_or(0.0, |slot| theta[slot]),
+                    |body| body.xi(tag.image.exposure_mode),
+                );
+                let omega = fixed.map_or_else(
+                    || omega_slots.map_or([0.0; 2], |slots| [theta[slots[0]], theta[slots[1]]]),
+                    |body| body.omega(tag.wb_mode),
+                );
                 let mut log_r = omega[0] + nuisance[1];
                 let mut log_b = omega[1] + nuisance[2];
                 let terms = &block.problem.terms[position];
@@ -501,23 +553,15 @@ impl ComponentDefinition {
                     wb_r: Some(offset + block.image[position][1]),
                     wb_b: Some(offset + block.image[position][2]),
                     clip: None,
-                    exposure_extra: body
-                        .xi
-                        .iter()
-                        .find(|(mode, _)| *mode == tag.image.exposure_mode)
-                        .map(|(_, slot)| offset + *slot),
-                    wb_r_extra: body
-                        .omega
-                        .iter()
-                        .find(|(class, _)| *class == tag.wb_mode)
-                        .map(|(_, slots)| offset + slots[0]),
-                    wb_b_extra: body
-                        .omega
-                        .iter()
-                        .find(|(class, _)| *class == tag.wb_mode)
-                        .map(|(_, slots)| offset + slots[1]),
+                    exposure_extra: xi_slot.map(|slot| offset + slot),
+                    wb_r_extra: omega_slots.map(|slots| offset + slots[0]),
+                    wb_b_extra: omega_slots.map(|slots| offset + slots[1]),
                     clip_extra: Some(offset + block.clip),
-                    delta: Some(body.delta.map(|slot| offset + slot)),
+                    delta: if calibration_columns {
+                        Some(core::array::from_fn(|axis| offset + self.dim + axis))
+                    } else {
+                        coordinates.map(|body| body.delta.map(|slot| offset + slot))
+                    },
                     second: false,
                     curvature,
                 };
@@ -624,7 +668,7 @@ impl ComponentDefinition {
                     } else {
                         u32::MAX
                     };
-                    if joint == u32::MAX || joint as usize >= self.dim {
+                    if joint == u32::MAX || (!calibration_columns && joint as usize >= self.dim) {
                         continue;
                     }
                     if retain_curvature {
@@ -668,7 +712,10 @@ impl ComponentDefinition {
                         negated_raw.push((column, beta));
                     }
                 }
-                if let Some((_, range)) = family.firmware.iter().find(|(id, _)| *id == tag.firmware)
+                if let Some((_, range)) = family
+                    .firmware
+                    .iter()
+                    .find(|(id, _)| id == &block.firmware_keys[position])
                 {
                     let tone_term = firmware_tone[0] * residual[0]
                         + firmware_tone[1] * residual[1]
@@ -872,8 +919,16 @@ impl ComponentLinearization {
 }
 
 pub(super) enum ResidualFrame<'a> {
+    Disabled,
     InputSupport,
     Captured(&'a [super::NativeEndpointResidualMask]),
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ProbeCalibrationCovariance {
+    pub pre: [[f64; 3]; 3],
+    pub post: [[f64; 3]; 3],
+    pub unavailable: bool,
 }
 
 impl ComponentProblem {
@@ -915,14 +970,12 @@ impl ComponentProblem {
         }
 
         let mut realization_blocks: Vec<RealizationBlock> = Vec::new();
-        let mut body_blocks: Vec<BodyBlock> = Vec::new();
-        let mut body_data = Vec::with_capacity(members.len());
+        let mut active_counts = Vec::with_capacity(members.len());
+        let mut body_data = Vec::new();
         let mut family_problems: Vec<Vec<usize>> = vec![Vec::new(); family_ids.len()];
         for &body_index in members {
             let body = &input.bodies[body_index];
             let body_state = &body_states[body_index];
-            let mut modes: Vec<ExposureModeId> = Vec::new();
-            let mut wb_modes: Vec<WbModeClass> = Vec::new();
             let mut active_images = 0usize;
             for (realization_index, realization) in body.realizations.iter().enumerate() {
                 let Some(family) = family_ids
@@ -937,23 +990,13 @@ impl ComponentProblem {
                     .images
                     .iter()
                     .enumerate()
-                    .filter(|(_, tag)| tag.image.intent == ImageIntent::Native)
+                    .filter(|(_, tag)| super::scoped::has_native_mass(tag, &options.fit))
                     .map(|(index, _)| index)
                     .collect();
                 if active.is_empty() {
                     continue;
                 }
                 active_images += active.len();
-                for index in &active {
-                    let mode = realization.images[*index].image.exposure_mode;
-                    if !modes.contains(&mode) {
-                        modes.push(mode);
-                    }
-                    let wb = realization.images[*index].wb_mode;
-                    if !wb_modes.contains(&wb) {
-                        wb_modes.push(wb);
-                    }
-                }
                 let template =
                     super::evidence_response(realization, state.response.as_ref(), &active);
                 let filtered: Vec<crate::types::FitImage> = active
@@ -993,8 +1036,13 @@ impl ComponentProblem {
                 let response_penalty = response_penalty_entries(&problem, &lambdas);
                 family_problems[family].push(realization_blocks.len());
                 realization_blocks.push(RealizationBlock {
-                    body: body_blocks.len(),
+                    body: active_counts.len(),
                     family,
+                    firmware_keys: tags
+                        .iter()
+                        .map(|tag| realization.firmware_key(&tag.firmware))
+                        .collect(),
+                    firmware_reference: realization.firmware_reference(options),
                     state_index,
                     problem,
                     tags,
@@ -1008,23 +1056,20 @@ impl ComponentProblem {
                     response_penalty,
                 });
             }
-            body_blocks.push(BodyBlock {
-                delta: [0; 6],
-                xi: Vec::new(),
-                omega: Vec::new(),
-                active_images,
-            });
-            body_data.push(BodyAnchor {
-                transform: body.transform.clone(),
-                charts: body.charts.clone(),
-            });
-            let _ = wb_modes;
+            active_counts.push(active_images);
+            if !options.body_pin.fixed() {
+                body_data.push(BodyAnchor {
+                    transform: body.transform.clone(),
+                    charts: body.charts.clone(),
+                });
+            }
         }
         if realization_blocks.is_empty() {
             return None;
         }
 
         let residual_free: Vec<Vec<bool>> = match residual_frame {
+            ResidualFrame::Disabled => vec![vec![false; RESIDUAL_COEFS]; family_ids.len()],
             ResidualFrame::InputSupport => {
                 let mut residual_free: Vec<Vec<bool>> = vec![Vec::new(); family_ids.len()];
                 for (family, block_indices) in family_problems.iter().enumerate() {
@@ -1096,16 +1141,23 @@ impl ComponentProblem {
                 look_joint[local] = next as u32;
                 next += 1;
             }
-            let mut firmware_ids: Vec<FirmwareId> = Vec::new();
-            for &block_index in &family_problems[family] {
-                for tag in &realization_blocks[block_index].tags {
-                    if !firmware_ids.contains(&tag.firmware) {
-                        firmware_ids.push(tag.firmware.clone());
-                    }
-                }
-            }
-            firmware_ids.sort();
-            let firmware: Vec<(FirmwareId, [usize; 2])> = firmware_ids
+            let firmware_ids: std::collections::BTreeSet<_> = family_problems[family]
+                .iter()
+                .flat_map(|&block_index| {
+                    let block = &realization_blocks[block_index];
+                    block
+                        .firmware_keys
+                        .iter()
+                        .filter(|key| {
+                            block
+                                .firmware_reference
+                                .as_ref()
+                                .is_some_and(|reference| reference != &key.firmware)
+                        })
+                        .cloned()
+                })
+                .collect();
+            let firmware: Vec<(FamilyFirmwareId, [usize; 2])> = firmware_ids
                 .into_iter()
                 .map(|firmware_id| {
                     let range = [next, next + 1];
@@ -1137,6 +1189,10 @@ impl ComponentProblem {
         let outer_count = next;
         let mut bodies = Vec::with_capacity(members.len());
         for (local_body, &body_index) in members.iter().enumerate() {
+            if options.body_pin.fixed() {
+                bodies.push(BodyBlock::Fixed(body_states[body_index].clone()));
+                continue;
+            }
             let mut delta = [0usize; 6];
             for slot in &mut delta {
                 *slot = next;
@@ -1146,25 +1202,32 @@ impl ComponentProblem {
             let mut omega = Vec::new();
             let is_designated = designated.get(body_index).copied().unwrap_or(false);
             for mode in unique_modes(&realization_blocks, local_body) {
-                if is_designated && mode == gauge.exposure_mode {
+                if super::reference_exposure(
+                    &input.bodies[body_index].id,
+                    mode,
+                    gauge,
+                    is_designated,
+                    options,
+                ) {
                     continue;
                 }
                 xi.push((mode, next));
                 next += 1;
             }
             for class in unique_wb_modes(&realization_blocks, local_body) {
-                if is_designated && class == gauge.wb_mode {
+                if super::reference_wb(
+                    &input.bodies[body_index].id,
+                    class,
+                    gauge,
+                    is_designated,
+                    options,
+                ) {
                     continue;
                 }
                 omega.push((class, [next, next + 1]));
                 next += 2;
             }
-            bodies.push(BodyBlock {
-                delta,
-                xi,
-                omega,
-                active_images: body_blocks[local_body].active_images,
-            });
+            bodies.push(BodyBlock::Free(BodyCoordinates { delta, xi, omega }));
         }
         for block in realization_blocks.iter_mut() {
             block.clip = next;
@@ -1193,25 +1256,42 @@ impl ComponentProblem {
         }
         let clip_joints: Vec<usize> = realization_blocks.iter().map(|block| block.clip).collect();
         let image_start = next;
-        let mut image_slot = 0usize;
-        for block in realization_blocks.iter_mut() {
-            block.image = block
-                .tags
-                .iter()
-                .map(|_| {
-                    let range = [next, next + 1, next + 2];
-                    next += 3;
-                    range
-                })
-                .collect();
-            block.image_slot = (0..block.tags.len())
-                .map(|_| {
-                    let slot = image_slot;
-                    image_slot += 1;
-                    slot
-                })
-                .collect();
+        let mut captures = Vec::<CaptureBlock>::new();
+        let mut by_id = std::collections::BTreeMap::new();
+        for block in &mut realization_blocks {
+            for tag in &block.tags {
+                let id = tag.image.capture_id;
+                let key = tag.image.capture_key();
+                let slot = key
+                    .and_then(|key| by_id.get(&key).copied())
+                    .unwrap_or_else(|| {
+                        let slot = captures.len();
+                        let slots = [next, next + 1, next + 2];
+                        next += 3;
+                        let pin = id.and_then(|id| {
+                            options
+                                .pinned_captures
+                                .iter()
+                                .find(|pin| pin.id == id)
+                                .copied()
+                        });
+                        captures.push(CaptureBlock {
+                            id,
+                            slots,
+                            hint: tag.image.exposure_hint.clamp(-8.0, 8.0),
+                            pin,
+                        });
+                        if let Some(key) = key {
+                            by_id.insert(key, slot);
+                        }
+                        slot
+                    });
+                block.image.push(captures[slot].slots);
+                block.image_slot.push(slot);
+            }
         }
+        let exposure_constraints =
+            exposure_constraints(&realization_blocks, &bodies, families.len(), &captures);
         let dim = next;
         let mut joint_bounds = vec![None; dim];
         for &clip in &clip_joints {
@@ -1241,10 +1321,10 @@ impl ComponentProblem {
 
         let anchored =
             gauge.anchored_delta || members.iter().any(|index| input.bodies[*index].anchored());
-        let gauge = if anchored {
+        let gauge = if anchored || options.body_pin.fixed() {
             None
         } else {
-            let total: f64 = bodies.iter().map(|body| body.active_images as f64).sum();
+            let total: f64 = active_counts.iter().map(|count| *count as f64).sum();
             if total <= 0.0 {
                 None
             } else {
@@ -1258,10 +1338,16 @@ impl ComponentProblem {
                     precision = precision.min(delta_floor(&matrix));
                 }
                 (precision.is_finite() && precision > 0.0).then(|| GaugePrior {
-                    delta: bodies.iter().map(|body| body.delta).collect(),
-                    weights: bodies
+                    delta: bodies
                         .iter()
-                        .map(|body| body.active_images as f64 / total)
+                        .filter_map(|body| match body {
+                            BodyBlock::Free(body) => Some(body.delta),
+                            BodyBlock::Fixed(_) => None,
+                        })
+                        .collect(),
+                    weights: active_counts
+                        .iter()
+                        .map(|count| *count as f64 / total)
                         .collect(),
                     precision,
                 })
@@ -1287,6 +1373,8 @@ impl ComponentProblem {
                 raw_len,
                 clip_joints,
                 joint_bounds,
+                exposure_constraints,
+                captures,
             }),
             sigma: sigma.to_vec(),
             theta: Vec::new(),
@@ -1295,6 +1383,22 @@ impl ComponentProblem {
             }),
         };
         problem.seed_theta(family_theta, body_states, realization_states, firmware);
+        let projector =
+            crate::fit::ExposureGauge::new(problem.exposure_rows(), problem.dim).ok()?;
+        let mut origin = vec![0.0; problem.dim];
+        for capture in &problem.definition.captures {
+            let values = capture.pin.map_or([capture.hint, 0.0, 0.0], |pin| {
+                [pin.exposure, pin.wb_log_r, pin.wb_log_b]
+            });
+            for (slot, value) in capture.slots.into_iter().zip(values) {
+                origin[slot] = value;
+                problem.theta[slot] -= value;
+            }
+        }
+        projector.project(&mut problem.theta);
+        for (value, offset) in problem.theta.iter_mut().zip(origin) {
+            *value += offset;
+        }
         Some(problem)
     }
 
@@ -1323,18 +1427,15 @@ impl ComponentProblem {
                     .unwrap_or(0.0);
             }
             for (firmware_id, range) in &family.firmware {
-                let offset = firmware
-                    .get(&FamilyFirmwareId {
-                        family: family.id.clone(),
-                        firmware: firmware_id.clone(),
-                    })
-                    .copied()
-                    .unwrap_or([0.0; 2]);
+                let offset = firmware.get(firmware_id).copied().unwrap_or([0.0; 2]);
                 theta[range[0]] = offset[0];
                 theta[range[1]] = offset[1];
             }
         }
         for (local_body, block) in self.bodies.iter().enumerate() {
+            let BodyBlock::Free(block) = block else {
+                continue;
+            };
             let state = &body_states[self.body_index[local_body]];
             for (slot, value) in block.delta.iter().zip(state.delta.params()) {
                 theta[*slot] = value;
@@ -1456,6 +1557,240 @@ impl ComponentProblem {
             .collect()
     }
 
+    fn nominal_realization(&self, family: usize, designated: &[bool]) -> &RealizationBlock {
+        let mut blocks = self
+            .realizations
+            .iter()
+            .filter(|block| block.family == family);
+        blocks
+            .clone()
+            .rfind(|block| designated[self.body_index[block.body]])
+            .or_else(|| blocks.next())
+            .expect("component family has native realizations")
+    }
+
+    pub(super) fn nominal_clip(&self, family: &LookId, designated: &[bool]) -> Option<f64> {
+        let family = self.families.iter().position(|block| &block.id == family)?;
+        Some(self.theta[self.nominal_realization(family, designated).clip])
+    }
+
+    pub(super) fn calibration_probe_covariance(
+        &self,
+        model: &JointModel<'_>,
+        solve: &fit::JointSolve,
+        input: &HierInput,
+    ) -> crate::Result<Vec<ProbeCalibrationCovariance>> {
+        let probes = looklab_model::probes::v1();
+        let mut covariance = vec![ProbeCalibrationCovariance::default(); probes.probes.len()];
+        let family = &self.families[0];
+        let mut local = vec![0.0; family.layout.total];
+        for (position, &coordinate) in family.look_coords.iter().enumerate() {
+            local[coordinate] = self.theta[family.start + position];
+        }
+        let look = family.layout.look(&local);
+        let clip = looklab_model::output::REFERENCE_CLIP_K;
+        let space = looklab_model::output::REFERENCE_OUTPUT_PIN.space();
+        let mut scratch = fit::CoupledScratch::new(model);
+        let mut product = vec![0.0; model.dim];
+        let mut jac = Jac::default();
+        let mut rhs: [Vec<f64>; 6] = core::array::from_fn(|_| vec![0.0; model.dim]);
+        let mut solutions: [Vec<f64>; 6] = core::array::from_fn(|_| vec![0.0; model.dim]);
+        let mut start = 0;
+        for (body_index, &input_index) in self.body_index.iter().enumerate() {
+            let end = start
+                + self
+                    .realizations
+                    .iter()
+                    .filter(|block| block.body == body_index)
+                    .map(|block| block.problem.samples.len())
+                    .sum::<usize>();
+            let calibrated = input.bodies[input_index].transform.covariance();
+            if calibrated != looklab_body::Cov6::ZERO && start < end {
+                for direction in &mut rhs {
+                    direction.fill(0.0);
+                }
+                // H_θθ ∂θ/∂Δ = −H_θΔ at the native endpoint (Gauss-Newton).
+                self.definition
+                    .visit_native_with_calibration(
+                        &self.theta,
+                        &self.sigma,
+                        start..end,
+                        false,
+                        true,
+                        &mut |mapped, penalty, row| {
+                            for (column, body_jac, _, body_axes) in
+                                mapped.iter().filter(|entry| entry.0 as usize >= self.dim)
+                            {
+                                let rhs = &mut rhs[*column as usize - self.dim];
+                                let projected: [f64; DOMAIN_AXES] = core::array::from_fn(|axis| {
+                                    crate::solve::dot(&penalty[axis], body_axes)
+                                });
+                                for &(column, fit_jac, _, fit_axes) in
+                                    mapped.iter().filter(|entry| (entry.0 as usize) < self.dim)
+                                {
+                                    let cross = row.weight * dot3(fit_jac, *body_jac)
+                                        + crate::solve::dot(&fit_axes, &projected);
+                                    rhs[column as usize] -= cross;
+                                }
+                            }
+                            Some(())
+                        },
+                    )
+                    .ok_or_else(|| {
+                        crate::FitError::Hierarchy(
+                            "calibration probe derivatives unavailable".into(),
+                        )
+                    })?;
+                for (rhs, solution) in rhs.iter_mut().zip(&mut solutions) {
+                    for (slot, bound) in self.joint_bounds.iter().enumerate() {
+                        if bound.is_some_and(|bound| {
+                            (self.theta[slot] <= bound.lower || self.theta[slot] >= bound.upper)
+                                && model.rhs[slot] == 0.0
+                        }) {
+                            rhs[slot] = 0.0;
+                        }
+                    }
+                    Self::inverse_action(model, solve, rhs, solution, &mut scratch, &mut product)?;
+                }
+                for (probe, moment) in probes.probes.iter().zip(&mut covariance) {
+                    let pre =
+                        crate::predict::evaluate_probe(&look, &family.layout, probe.xyz, &mut jac);
+                    let chain = crate::predict::clip_jacobian(pre, space, clip);
+                    let mut pre_jac = [[0.0; 3]; 6];
+                    for (&column, gradient) in jac.cols.iter().zip(&jac.derivs) {
+                        let Some(slot) = family
+                            .look_joint
+                            .get(column as usize)
+                            .copied()
+                            .filter(|slot| *slot != u32::MAX)
+                        else {
+                            continue;
+                        };
+                        for (derivative, solution) in pre_jac.iter_mut().zip(&solutions) {
+                            for (value, gradient) in derivative.iter_mut().zip(gradient) {
+                                *value += gradient * solution[slot as usize];
+                            }
+                        }
+                    }
+                    let post_jac: [[f64; 3]; 6] =
+                        core::array::from_fn(|axis| chain.mul_vec(pre_jac[axis]));
+                    if pre_jac
+                        .iter()
+                        .chain(&post_jac)
+                        .flatten()
+                        .any(|value| !value.is_finite())
+                    {
+                        moment.unavailable = true;
+                        continue;
+                    }
+                    for (output, jac) in
+                        [(&mut moment.pre, &pre_jac), (&mut moment.post, &post_jac)]
+                    {
+                        for (row, entries) in output.iter_mut().enumerate() {
+                            for (column, value) in entries.iter_mut().enumerate() {
+                                for (i, left) in jac.iter().enumerate() {
+                                    for (j, right) in jac.iter().enumerate() {
+                                        *value +=
+                                            left[row] * calibrated.as_array()[i][j] * right[column];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            start = end;
+        }
+        Ok(covariance)
+    }
+
+    pub(super) fn capture_covariance(
+        &self,
+        model: &JointModel<'_>,
+        solve: &fit::JointSolve,
+    ) -> crate::Result<Vec<crate::CaptureNuisance>> {
+        let mut rhs = vec![0.0; model.dim];
+        let mut solution = vec![0.0; model.dim];
+        let mut scratch = fit::CoupledScratch::new(model);
+        let mut product = vec![0.0; model.dim];
+        let mut records = Vec::new();
+        for capture in &self.captures {
+            let Some(id) = capture.id else { continue };
+            if let Some(pin) = capture.pin {
+                records.push(pin);
+                continue;
+            }
+            let mut block = [[0.0; 3]; 3];
+            for (axis, &column) in capture.slots.iter().enumerate() {
+                rhs.fill(0.0);
+                rhs[column] = 1.0;
+                Self::inverse_action(
+                    model,
+                    solve,
+                    &mut rhs,
+                    &mut solution,
+                    &mut scratch,
+                    &mut product,
+                )?;
+                for (row, &slot) in capture.slots.iter().enumerate() {
+                    block[row][axis] = solution[slot];
+                }
+            }
+            records.push(crate::CaptureNuisance {
+                id,
+                exposure: self.theta[capture.slots[0]],
+                wb_log_r: self.theta[capture.slots[1]],
+                wb_log_b: self.theta[capture.slots[2]],
+                covariance: core::array::from_fn(|i| {
+                    core::array::from_fn(|j| 0.5 * (block[i][j] + block[j][i]))
+                }),
+            });
+        }
+        Ok(records)
+    }
+
+    pub(super) fn delta_covariance(
+        &self,
+        model: &JointModel<'_>,
+        solve: &fit::JointSolve,
+        input: &HierInput,
+    ) -> crate::Result<std::collections::BTreeMap<super::BodyId, looklab_body::Cov6>> {
+        let mut rhs = vec![0.0; model.dim];
+        let mut solution = vec![0.0; model.dim];
+        let mut scratch = fit::CoupledScratch::new(model);
+        let mut product = vec![0.0; model.dim];
+        let mut covariance = std::collections::BTreeMap::new();
+        for (body, &index) in self.bodies.iter().zip(&self.body_index) {
+            let BodyBlock::Free(body) = body else {
+                continue;
+            };
+            let mut block = [[0.0; 6]; 6];
+            for (axis, &column) in body.delta.iter().enumerate() {
+                rhs[column] = 1.0;
+                Self::inverse_action(
+                    model,
+                    solve,
+                    &mut rhs,
+                    &mut solution,
+                    &mut scratch,
+                    &mut product,
+                )?;
+                rhs[column] = 0.0;
+                for (row, &slot) in body.delta.iter().enumerate() {
+                    block[row][axis] = solution[slot];
+                }
+            }
+            let symmetric = core::array::from_fn(|i| {
+                core::array::from_fn(|j| 0.5 * (block[i][j] + block[j][i]))
+            });
+            let covariance_block = looklab_body::Cov6::new(symmetric).map_err(|error| {
+                crate::FitError::Hierarchy(format!("calibration covariance: {error}"))
+            })?;
+            covariance.insert(input.bodies[index].id.clone(), covariance_block);
+        }
+        Ok(covariance)
+    }
+
     pub(super) fn preserves_family_coordinates(
         &self,
         saved: &std::collections::BTreeMap<LookId, Vec<f64>>,
@@ -1485,7 +1820,28 @@ impl ComponentProblem {
         })
     }
 
+    fn exposure_rows(&self) -> Vec<Vec<(usize, f64)>> {
+        self.exposure_constraints
+            .iter()
+            .map(|constraint| constraint.row.clone())
+            .collect()
+    }
+
+    fn exposure_feasible(&self, theta: &[f64]) -> bool {
+        self.exposure_constraints.iter().all(|constraint| {
+            let sum: f64 = constraint
+                .row
+                .iter()
+                .map(|&(slot, weight)| weight * theta[slot])
+                .sum();
+            (sum - constraint.target).abs() <= 1e-10 * constraint.total_weight
+        })
+    }
+
     pub(super) fn objective(&self, theta: &[f64]) -> Option<f64> {
+        if !self.exposure_feasible(theta) {
+            return None;
+        }
         self.sweep_inner(theta, false, None, &mut |_, _, _| {})
             .map(|sweep| sweep.cost)
     }
@@ -1515,13 +1871,16 @@ impl ComponentProblem {
         theta: &[f64],
         budget: Arc<DerivativeBudget>,
     ) -> Result<ComponentLinearization, SolveFailure> {
+        if !self.exposure_feasible(theta) {
+            return Err(SolveFailure::Nonfinite);
+        }
         let frozen = self.freeze_rows(theta);
         let raw_len = frozen.raw_len();
         let mut cache = RowCache::with_budget(budget, frozen.sample_count());
         let images: Vec<Vec<usize>> = self
-            .realizations
+            .captures
             .iter()
-            .flat_map(|block| block.image.iter().map(|range| range.to_vec()))
+            .map(|capture| capture.slots.to_vec())
             .collect();
         let mut accumulator = JointRowAccumulator::new(
             &images,
@@ -1582,6 +1941,7 @@ impl ComponentProblem {
             second: false,
         }
         .into_model_with_accumulator(accumulator)?;
+        model.set_exposure_constraints(self.exposure_rows())?;
         model.set_row_source(source.clone())?;
         Ok(ComponentLinearization {
             model,
@@ -1594,6 +1954,9 @@ impl ComponentProblem {
 
     #[cfg(all(test, feature = "synth"))]
     fn linearize_retained(&self, theta: &[f64]) -> Result<ComponentLinearization, SolveFailure> {
+        if !self.exposure_feasible(theta) {
+            return Err(SolveFailure::Nonfinite);
+        }
         self.sweep(theta, true)
             .map(|mut sweep| {
                 self.hold_active_bounds(theta, &mut sweep);
@@ -1681,6 +2044,9 @@ impl ComponentProblem {
         }
 
         for (local_body, body) in self.bodies.iter().enumerate() {
+            let BodyBlock::Free(body) = body else {
+                continue;
+            };
             let body_data = &self.body_data[local_body];
             let precision = body_data.transform.covariance().precision().ok()?;
             let params: [f64; 6] = core::array::from_fn(|index| theta[body.delta[index]]);
@@ -1794,7 +2160,14 @@ impl ComponentProblem {
             match row.slab {
                 Some((value, sigma)) => {
                     cost += weight * (value + row.penalty_value);
-                    if rows_wanted {
+                    if rows_wanted
+                        && weight > 0.0
+                        && (!self.options.body_pin.fixed()
+                            || !self
+                                .options
+                                .pinned_sigma
+                                .contains_key(&self.contributors[row.contributor]))
+                    {
                         pairs[row.contributor].push(SigmaSample::Slab(sigma));
                     }
                 }
@@ -1803,7 +2176,14 @@ impl ComponentProblem {
                         * (0.5 * (nu + 3.0) * libm::log1p(squared / (nu * variance))
                             + 1.5 * libm::log(variance)
                             + row.penalty_value);
-                    if rows_wanted {
+                    if rows_wanted
+                        && weight > 0.0
+                        && (!self.options.body_pin.fixed()
+                            || !self
+                                .options
+                                .pinned_sigma
+                                .contains_key(&self.contributors[row.contributor]))
+                    {
                         pairs[row.contributor].push(SigmaSample::Point { weight, squared });
                     }
                 }
@@ -1970,24 +2350,24 @@ impl ComponentProblem {
                     }
                 }
             }
-            let exposure_precision =
-                1.0 / (self.options.fit.exposure_prior_sd * self.options.fit.exposure_prior_sd);
-            let wb_precision = 1.0 / (self.options.fit.wb_prior_sd * self.options.fit.wb_prior_sd);
-            for (position, slot) in block.image.iter().enumerate() {
-                let tag = &block.tags[position];
-                let hint = tag.image.exposure_hint.clamp(-8.0, 8.0);
-                let value = theta[slot[0]] - hint;
-                gradient[slot[0]] += exposure_precision * value;
-                fixed[slot[0]] += exposure_precision;
-                floor[slot[0]] += exposure_precision;
-                cost += 0.5 * exposure_precision * value * value;
-                for channel in 1..3 {
-                    let value = theta[slot[channel]];
-                    gradient[slot[channel]] += wb_precision * value;
-                    fixed[slot[channel]] += wb_precision;
-                    floor[slot[channel]] += wb_precision;
-                    cost += 0.5 * wb_precision * value * value;
-                }
+        }
+        let exposure_precision =
+            1.0 / (self.options.fit.exposure_prior_sd * self.options.fit.exposure_prior_sd);
+        let wb_precision = 1.0 / (self.options.fit.wb_prior_sd * self.options.fit.wb_prior_sd);
+        for capture in &self.captures {
+            for (channel, slot) in capture.slots.into_iter().enumerate() {
+                let (center, precision) = if let Some(pin) = capture.pin {
+                    ([pin.exposure, pin.wb_log_r, pin.wb_log_b][channel], 1.0)
+                } else if channel == 0 {
+                    (capture.hint, exposure_precision)
+                } else {
+                    (0.0, wb_precision)
+                };
+                let value = theta[slot] - center;
+                gradient[slot] += precision * value;
+                fixed[slot] += precision;
+                floor[slot] += precision;
+                cost += 0.5 * precision * value * value;
             }
         }
 
@@ -2052,11 +2432,11 @@ impl ComponentProblem {
             data_diagonal,
         } = sweep;
         let groups = self.groups(&rows);
-        let model = JointModelParts {
+        let mut model = JointModelParts {
             images: self
-                .realizations
+                .captures
                 .iter()
-                .flat_map(|block| block.image.iter().map(|range| range.to_vec()))
+                .map(|capture| capture.slots.to_vec())
                 .collect(),
             globals: (0..self.dim).collect(),
             rows,
@@ -2075,6 +2455,7 @@ impl ComponentProblem {
         }
         .into_model()
         .ok()?;
+        model.set_exposure_constraints(self.exposure_rows()).ok()?;
         Some(ComponentLinearization {
             model,
             cost,
@@ -2112,15 +2493,15 @@ impl ComponentProblem {
                 .or_insert(local);
             for (firmware_id, range) in &family.firmware {
                 firmware.insert(
-                    FamilyFirmwareId {
-                        family: family.id.clone(),
-                        firmware: firmware_id.clone(),
-                    },
+                    firmware_id.clone(),
                     [self.theta[range[0]], self.theta[range[1]]],
                 );
             }
         }
         for (local_body, block) in self.bodies.iter().enumerate() {
+            let BodyBlock::Free(block) = block else {
+                continue;
+            };
             let state = &mut body_states[self.body_index[local_body]];
             if let Ok(delta) =
                 Delta6::new(core::array::from_fn(|slot| self.theta[block.delta[slot]]))
@@ -2180,6 +2561,50 @@ impl ComponentProblem {
                     ];
                 }
             }
+        }
+    }
+
+    fn inverse_action(
+        model: &JointModel<'_>,
+        solve: &fit::JointSolve,
+        rhs: &mut [f64],
+        solution: &mut [f64],
+        scratch: &mut fit::CoupledScratch,
+        product: &mut [f64],
+    ) -> crate::Result<()> {
+        model.project_exposure(rhs);
+        let report = crate::solve::conjugate_gradient_preconditioned(
+            model.dim,
+            |direction, out| {
+                model.apply_undamped(direction, out);
+                model.project_exposure(out);
+            },
+            |residual, out| {
+                if solve
+                    .precondition_coupled(model, residual, out, scratch)
+                    .is_err()
+                {
+                    out.fill(f64::NAN);
+                }
+            },
+            rhs,
+            solution,
+            4096,
+            1e-7,
+        );
+        model.apply_undamped(solution, product);
+        model.project_exposure(product);
+        let error = product
+            .iter()
+            .zip(rhs.iter())
+            .map(|(actual, expected)| (actual - expected) * (actual - expected))
+            .sum::<f64>();
+        if report.positive_curvature && error <= 1e-10 * crate::solve::dot(rhs, rhs) {
+            Ok(())
+        } else {
+            Err(crate::FitError::Hierarchy(
+                "calibration covariance solve did not converge".into(),
+            ))
         }
     }
 
@@ -2339,6 +2764,156 @@ impl ComponentProblem {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CaptureObservation {
+    capture: usize,
+    family: usize,
+    body: Option<[(usize, u32); 3]>,
+}
+
+fn exposure_constraints(
+    blocks: &[RealizationBlock],
+    bodies: &[BodyBlock],
+    family_count: usize,
+    captures: &[CaptureBlock],
+) -> Vec<ExposureConstraint> {
+    let observations: Vec<_> = blocks
+        .iter()
+        .flat_map(|block| {
+            block
+                .image_slot
+                .iter()
+                .zip(&block.tags)
+                .map(move |(&capture, tag)| {
+                    let body = match &bodies[block.body] {
+                        BodyBlock::Fixed(_) => None,
+                        BodyBlock::Free(_) => Some([
+                            (block.body, tag.image.exposure_mode.0),
+                            (block.body, tag.wb_mode.0),
+                            (block.body, tag.wb_mode.0),
+                        ]),
+                    };
+                    CaptureObservation {
+                        capture,
+                        family: block.family,
+                        body,
+                    }
+                })
+        })
+        .collect();
+    capture_constraints(&observations, family_count, captures)
+}
+
+fn capture_constraints(
+    observations: &[CaptureObservation],
+    family_count: usize,
+    captures: &[CaptureBlock],
+) -> Vec<ExposureConstraint> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut parents: Vec<usize> = (0..family_count).collect();
+    fn root(parents: &[usize], mut node: usize) -> usize {
+        while parents[node] != node {
+            node = parents[node];
+        }
+        node
+    }
+    let mut owner = BTreeMap::new();
+    for observation in observations {
+        if let Some(other) = owner.insert(observation.capture, observation.family) {
+            let a = root(&parents, other);
+            let b = root(&parents, observation.family);
+            parents[b] = a;
+        }
+    }
+    let mut constraints = Vec::new();
+    for channel in 0..3 {
+        let mut sets = vec![BTreeSet::new(); family_count];
+        let mut pinned = vec![false; family_count];
+        let mut modes = BTreeMap::<(usize, u32), BTreeSet<usize>>::new();
+        for observation in observations {
+            let slot = observation.capture;
+            let set = root(&parents, observation.family);
+            if captures[slot].pin.is_some() {
+                pinned[set] = true;
+                continue;
+            }
+            sets[set].insert(slot);
+            if let Some(body) = observation.body {
+                modes.entry(body[channel]).or_default().insert(slot);
+            }
+        }
+        let mut incidence = vec![0usize; captures.len()];
+        for group in modes.values() {
+            for &index in group {
+                incidence[index] += 1;
+            }
+        }
+        let mode_rows = modes.into_values().map(|group| {
+            group
+                .into_iter()
+                .map(|i| (i, 1.0 / incidence[i] as f64))
+                .collect::<Vec<_>>()
+        });
+        let origins = sets.into_iter().zip(pinned).filter_map(|(set, pinned)| {
+            (!pinned).then(|| set.into_iter().map(|i| (i, 1.0)).collect::<Vec<_>>())
+        });
+        let mut basis = Vec::<Vec<f64>>::new();
+        for group in mode_rows.chain(origins) {
+            if group.is_empty() {
+                continue;
+            }
+            let mut direction = vec![0.0; captures.len()];
+            for &(index, weight) in &group {
+                direction[index] = weight;
+            }
+            let original_norm = libm::sqrt(crate::solve::dot(&direction, &direction));
+            for _ in 0..2 {
+                for row in &basis {
+                    let along = crate::solve::dot(&direction, row);
+                    for (value, coefficient) in direction.iter_mut().zip(row) {
+                        *value -= along * coefficient;
+                    }
+                }
+            }
+            let norm = libm::sqrt(crate::solve::dot(&direction, &direction));
+            if norm <= 1e-12 * original_norm {
+                continue;
+            }
+            for value in &mut direction {
+                *value /= norm;
+            }
+            basis.push(direction);
+            let target = if channel == 0 {
+                group
+                    .iter()
+                    .map(|&(i, weight)| weight * captures[i].hint)
+                    .sum()
+            } else {
+                0.0
+            };
+            let total_weight = group.iter().map(|&(_, weight)| weight).sum();
+            constraints.push(ExposureConstraint {
+                row: group
+                    .into_iter()
+                    .map(|(i, weight)| (captures[i].slots[channel], weight))
+                    .collect(),
+                target,
+                total_weight,
+            });
+        }
+        for capture in captures {
+            if let Some(pin) = capture.pin {
+                constraints.push(ExposureConstraint {
+                    row: vec![(capture.slots[channel], 1.0)],
+                    target: [pin.exposure, pin.wb_log_r, pin.wb_log_b][channel],
+                    total_weight: 1.0,
+                });
+            }
+        }
+    }
+    constraints
+}
+
 #[allow(clippy::type_complexity)]
 fn look_prior(family: &FamilyBlock) -> (Vec<(f64, f64)>, Vec<(usize, usize, f64)>) {
     let identity = family
@@ -2398,10 +2973,10 @@ struct ActiveLook {
 /// scale with the number of images.
 struct ActiveLookBuilder<'a> {
     problem: &'a Problem,
-    tags: &'a [HierImage],
+    firmware_keys: &'a [FamilyFirmwareId],
     coefficients: &'a [f64],
     base: Look,
-    firmware: Vec<(FirmwareId, [f64; 2])>,
+    firmware: Vec<(FamilyFirmwareId, [f64; 2])>,
 }
 
 impl<'a> ActiveLookBuilder<'a> {
@@ -2409,7 +2984,7 @@ impl<'a> ActiveLookBuilder<'a> {
         family: &FamilyBlock,
         theta: &[f64],
         problem: &'a Problem,
-        tags: &'a [HierImage],
+        firmware_keys: &'a [FamilyFirmwareId],
         coefficients: &'a [f64],
     ) -> Self {
         let mut local = vec![0.0_f64; family.layout.total];
@@ -2418,7 +2993,7 @@ impl<'a> ActiveLookBuilder<'a> {
         }
         Self {
             problem,
-            tags,
+            firmware_keys,
             coefficients,
             base: family.layout.look(&local),
             firmware: firmware_offsets(family, theta),
@@ -2426,11 +3001,11 @@ impl<'a> ActiveLookBuilder<'a> {
     }
 
     fn build(&self, position: usize) -> ActiveLook {
-        let tag = &self.tags[position];
+        let key = &self.firmware_keys[position];
         let offset = self
             .firmware
             .iter()
-            .find(|(id, _)| *id == tag.firmware)
+            .find(|(id, _)| id == key)
             .map_or([0.0; 2], |(_, value)| *value);
         let mut look = firmware_look(&self.base, offset);
         let mut delta = Delta::default();
@@ -2460,7 +3035,7 @@ impl<'a> ActiveLookBuilder<'a> {
     }
 }
 
-fn firmware_offsets(family: &FamilyBlock, theta: &[f64]) -> Vec<(FirmwareId, [f64; 2])> {
+fn firmware_offsets(family: &FamilyBlock, theta: &[f64]) -> Vec<(FamilyFirmwareId, [f64; 2])> {
     family
         .firmware
         .iter()
@@ -2581,6 +3156,168 @@ mod tests {
     use crate::synth::{MultiBodyConfig, multi_body};
 
     #[test]
+    fn connected_capture_origins_remove_exposure_and_wb_null_directions() {
+        let captures: Vec<_> = (0..5)
+            .map(|i| CaptureBlock {
+                id: None,
+                slots: [3 + 3 * i, 4 + 3 * i, 5 + 3 * i],
+                hint: 0.0,
+                pin: None,
+            })
+            .collect();
+        let reference = Some([(0, 0); 3]);
+        let free = Some([(1, 0); 3]);
+        let split_reference = Some([(2, 0); 3]);
+        let base = [
+            CaptureObservation {
+                capture: 0,
+                family: 0,
+                body: reference,
+            },
+            CaptureObservation {
+                capture: 0,
+                family: 1,
+                body: reference,
+            },
+            CaptureObservation {
+                capture: 1,
+                family: 0,
+                body: free,
+            },
+            CaptureObservation {
+                capture: 2,
+                family: 1,
+                body: free,
+            },
+            CaptureObservation {
+                capture: 3,
+                family: 2,
+                body: free,
+            },
+            CaptureObservation {
+                capture: 4,
+                family: 2,
+                body: free,
+            },
+        ];
+        let mut two_sets_share_reference = base.to_vec();
+        two_sets_share_reference[5].body = reference;
+        let mut split = base.to_vec();
+        split[4].body = split_reference;
+        split[5].body = split_reference;
+        let mut overlapping = base.to_vec();
+        overlapping.push(CaptureObservation {
+            capture: 0,
+            family: 0,
+            body: free,
+        });
+        for observations in [base.to_vec(), two_sets_share_reference, split, overlapping] {
+            let constraints = capture_constraints(&observations, 3, &captures);
+            for channel in 0..3 {
+                let rows: Vec<Vec<f64>> = constraints
+                    .iter()
+                    .filter(|constraint| constraint.row[0].0 % 3 == channel)
+                    .map(|constraint| {
+                        let mut row = vec![0.0; 9];
+                        for &(index, weight) in &constraint.row {
+                            row[4 + (index - 3) / 3] = weight;
+                        }
+                        row
+                    })
+                    .collect();
+                let n = rows.len();
+                let mut gram: Vec<_> = (0..n)
+                    .flat_map(|i| {
+                        let rows = &rows;
+                        (0..n).map(move |j| crate::solve::dot(&rows[i], &rows[j]))
+                    })
+                    .collect();
+                assert!(
+                    crate::solve::factor_in_place(&mut gram, n),
+                    "dependent constraints"
+                );
+
+                let mut hessian = [0.0; 81];
+                let mut add = |row: &[f64]| {
+                    for i in 0..9 {
+                        for j in 0..9 {
+                            hessian[i * 9 + j] += row[i] * row[j];
+                        }
+                    }
+                };
+                for observation in &observations {
+                    let mut row = [0.0; 9];
+                    row[0] = if observation.body == free { 1.0 } else { 0.0 };
+                    row[1 + observation.family] = 1.0;
+                    row[4 + observation.capture] = 1.0;
+                    add(&row);
+                }
+                for row in rows {
+                    add(&row);
+                }
+                assert!(
+                    crate::solve::factor_in_place(&mut hessian, 9),
+                    "unfixed channel {channel} gauge"
+                );
+                assert!((0..9).all(|i| hessian[i * 9 + i] > 1e-6));
+            }
+        }
+    }
+
+    #[test]
+    fn family_pin_fixes_a_shared_capture_without_centering_new_captures() {
+        let pin = crate::CaptureNuisance {
+            id: crate::CaptureId::Image([1; 16]),
+            exposure: 0.4,
+            wb_log_r: 0.02,
+            wb_log_b: -0.01,
+            covariance: [[0.0; 3]; 3],
+        };
+        let captures = [
+            CaptureBlock {
+                id: Some(pin.id),
+                slots: [0, 1, 2],
+                hint: 0.0,
+                pin: Some(pin),
+            },
+            CaptureBlock {
+                id: None,
+                slots: [3, 4, 5],
+                hint: 0.0,
+                pin: None,
+            },
+        ];
+        let observations = [
+            CaptureObservation {
+                capture: 0,
+                family: 0,
+                body: None,
+            },
+            CaptureObservation {
+                capture: 0,
+                family: 0,
+                body: None,
+            },
+            CaptureObservation {
+                capture: 1,
+                family: 0,
+                body: None,
+            },
+        ];
+        let constraints = capture_constraints(&observations, 1, &captures);
+        let projector =
+            fit::ExposureGauge::new(constraints.iter().map(|c| c.row.clone()).collect(), 6)
+                .unwrap();
+        let mut direction = [1.0; 6];
+        projector.project(&mut direction);
+        assert_eq!(direction, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        let pin_values = [pin.exposure, pin.wb_log_r, pin.wb_log_b];
+        for constraint in constraints {
+            assert_eq!(constraint.target, pin_values[constraint.row[0].0]);
+        }
+    }
+
+    #[test]
     fn a_tone_response_on_its_bound_linearizes_at_every_cache_budget() {
         let schema = looklab_schema::validate_control_schema(include_str!(
             "../../../../data/bodies/fujifilm-x-t5.yaml"
@@ -2659,6 +3396,14 @@ mod tests {
         samples_per_image: usize,
         model: Option<looklab_model::realization::ControlResponseModel>,
     ) -> (ComponentProblem, Vec<f64>) {
+        fixture_with_firmware(samples_per_image, model, 1)
+    }
+
+    fn fixture_with_firmware(
+        samples_per_image: usize,
+        model: Option<looklab_model::realization::ControlResponseModel>,
+        firmware: usize,
+    ) -> (ComponentProblem, Vec<f64>) {
         let data = multi_body(&MultiBodyConfig {
             seed: 0x51e2_0021,
             bodies: 3,
@@ -2667,7 +3412,7 @@ mod tests {
             noise_ucs: 0.35,
             exposure_modes: 2,
             wb_modes: 2,
-            firmware: 1,
+            firmware,
             ..MultiBodyConfig::default()
         });
         let mut input = data.body_data();
@@ -2722,8 +3467,9 @@ mod tests {
                 realization_states[state_index].nuisances = nuisances;
             }
         }
-        let groups = super::super::components(&input.bodies);
-        let bindings = super::super::gauge_bindings(&input.bodies, &groups, &[], &[])
+        let fit_options = crate::FitOptions::default();
+        let groups = super::super::components(&input.bodies, &fit_options);
+        let bindings = super::super::gauge_bindings(&input.bodies, &groups, &[], &[], &fit_options)
             .expect("component gauges");
         let gauges: Vec<ComponentGauge> = bindings
             .iter()
@@ -2783,6 +3529,42 @@ mod tests {
         .expect("component problem");
         let theta = component.theta().to_vec();
         (component, theta)
+    }
+
+    #[test]
+    fn reference_firmware_removes_the_family_tone_shift_null_direction() {
+        let (component, theta) = fixture_with_firmware(12, None, 2);
+        let sweep = component.sweep(&theta, true).expect("data rows");
+        for family in &component.families {
+            let c0 = family.look_joint[family.layout.tone_c0];
+            let firmware: Vec<_> = family
+                .firmware
+                .iter()
+                .map(|(_, range)| range[0] as u32)
+                .collect();
+            assert!(!firmware.is_empty());
+            let mut h = [0.0; 4];
+            for row in &sweep.rows {
+                let mut a = [0.0; 3];
+                let mut b = [0.0; 3];
+                for &(column, derivative) in &row.columns {
+                    if column == c0 {
+                        a = derivative;
+                    }
+                    if firmware.contains(&column) {
+                        for i in 0..3 {
+                            b[i] += derivative[i];
+                        }
+                    }
+                }
+                h[0] += row.weight * dot3(a, a);
+                h[1] += row.weight * dot3(a, b);
+                h[2] += row.weight * dot3(b, a);
+                h[3] += row.weight * dot3(b, b);
+            }
+            assert!(crate::solve::factor_in_place(&mut h, 2));
+            assert!(h[3] > 1e-6, "a common tone offset remains a data null");
+        }
     }
 
     fn direction(dim: usize) -> Vec<f64> {
@@ -3017,7 +3799,8 @@ mod tests {
         let (component, theta) = fixture();
         let linear = component.linearize().expect("linearization");
         let gradient: Vec<f64> = linear.model.rhs.iter().map(|value| -*value).collect();
-        let direction = direction(theta.len());
+        let mut direction = direction(theta.len());
+        linear.model.project_exposure(&mut direction);
         let step = 1e-6;
         let plus = component
             .objective(&shifted(&theta, step, &direction))
@@ -3039,6 +3822,7 @@ mod tests {
         for index in (0..theta.len()).step_by(389) {
             let mut unit = vec![0.0; theta.len()];
             unit[index] = 1.0;
+            linear.model.project_exposure(&mut unit);
             let plus = component
                 .objective(&shifted(&theta, step, &unit))
                 .expect("plus objective");
@@ -3058,8 +3842,9 @@ mod tests {
     #[test]
     fn component_curvature_matches_gradient_differences() {
         let (component, theta) = fixture();
-        let direction = direction(theta.len());
+        let mut direction = direction(theta.len());
         let linear = component.linearize().expect("linearization");
+        linear.model.project_exposure(&mut direction);
         let mut product = vec![0.0; theta.len()];
         let mut raw_direction = vec![0.0; linear.raw_len];
         let mut raw_out = vec![0.0; linear.raw_len];
@@ -3071,6 +3856,7 @@ mod tests {
             &mut raw_out,
             &mut scratch
         ));
+        linear.model.project_exposure(&mut product);
         let step = 1e-6;
         let plus = component
             .linearize_at(&shifted(&theta, step, &direction))
@@ -3138,7 +3924,7 @@ mod tests {
         });
         assert!(anchored, "the control uses the anchored tone basis");
         let linear = component.linearize_at(&theta).expect("linearization");
-        let step = 1e-5;
+        let step = 5e-6;
         let mut checked: Vec<Vec<f64>> = vec![direction(theta.len())];
         for (slot, beta) in &pairs {
             for index in [*slot, *beta] {
@@ -3150,19 +3936,26 @@ mod tests {
         let mut raw_direction = vec![0.0; linear.raw_len];
         let mut raw_out = vec![0.0; linear.raw_len];
         let mut scratch = crate::predict::CurvatureScratch::default();
-        for direction in &checked {
+        for direction in &mut checked {
+            linear.model.project_exposure(direction);
             let plus = component
                 .linearize_at(&shifted(&theta, step, direction))
                 .expect("plus linearization");
             let minus = component
                 .linearize_at(&shifted(&theta, -step, direction))
                 .expect("minus linearization");
+            let plus_wide = component
+                .linearize_at(&shifted(&theta, 2.0 * step, direction))
+                .expect("wide plus linearization");
+            let minus_wide = component
+                .linearize_at(&shifted(&theta, -2.0 * step, direction))
+                .expect("wide minus linearization");
             let numeric = (plus.cost - minus.cost) / (2.0 * step);
             let analytic: f64 = linear
                 .model
                 .rhs
                 .iter()
-                .zip(direction)
+                .zip(direction.iter())
                 .map(|(rhs, direction)| -rhs * direction)
                 .sum();
             let scale = numeric.abs().max(analytic.abs()).max(1.0);
@@ -3178,14 +3971,21 @@ mod tests {
                 &mut raw_out,
                 &mut scratch
             ));
-            let mut worst = 0.0_f64;
+            linear.model.project_exposure(&mut product);
+            let mut worst = (0.0_f64, 0, 0.0, 0.0);
             for index in 0..theta.len() {
-                let numeric = (plus.model.rhs[index] - minus.model.rhs[index]) / (2.0 * step);
+                let narrow = (plus.model.rhs[index] - minus.model.rhs[index]) / (2.0 * step);
+                let wide =
+                    (plus_wide.model.rhs[index] - minus_wide.model.rhs[index]) / (4.0 * step);
+                let numeric = (4.0 * narrow - wide) / 3.0;
                 let analytic = -product[index];
                 let scale = numeric.abs().max(analytic.abs()).max(1.0);
-                worst = worst.max((numeric - analytic).abs() / scale);
+                let error = (numeric - analytic).abs() / scale;
+                if error > worst.0 {
+                    worst = (error, index, numeric, analytic);
+                }
             }
-            assert!(worst < 1e-4, "curvature mismatch {worst:.3e}");
+            assert!(worst.0 < 1e-4, "curvature mismatch {worst:?}");
         }
     }
 
@@ -3247,6 +4047,28 @@ mod tests {
             );
             match outcome {
                 crate::fit::ComponentStepOutcome::Accepted { theta, .. } => {
+                    let mut mode_offsets = std::collections::BTreeMap::new();
+                    for block in &component.realizations {
+                        for (slots, tag) in block.image.iter().zip(&block.tags) {
+                            let offset = theta[slots[0]] - tag.image.exposure_hint.clamp(-8.0, 8.0);
+                            if let BodyBlock::Free(body) = &component.bodies[block.body]
+                                && body
+                                    .xi
+                                    .iter()
+                                    .any(|(mode, _)| *mode == tag.image.exposure_mode)
+                            {
+                                mode_offsets
+                                    .entry((block.body, tag.image.exposure_mode))
+                                    .or_insert_with(Vec::new)
+                                    .push(offset);
+                            }
+                        }
+                    }
+                    assert!(!mode_offsets.is_empty());
+                    for offsets in mode_offsets.into_values() {
+                        let mean = offsets.iter().sum::<f64>() / offsets.len() as f64;
+                        assert!(mean.abs() < 1e-10, "calibration exposure mean {mean}");
+                    }
                     let next = component.linearize_at(&theta).expect("next linearization");
                     assert!(next.cost < initial_cost, "{} vs {initial_cost}", next.cost);
                     let solve = crate::fit::JointSolve::new(&next.model, 0.0).expect("factor");
@@ -3545,6 +4367,11 @@ mod cross_tests {
             .expect("precision");
         let mut body_state = body_states[0].clone();
         let mut states = realization_states.clone();
+        for block in &component.realizations {
+            for (&original, slots) in block.active.iter().zip(&block.image) {
+                states[block.state_index].nuisances[original][0] = theta[slots[0]];
+            }
+        }
         let objective = super::super::build_body_objective(
             &input.bodies[0],
             &state_indices[0],
@@ -3556,6 +4383,7 @@ mod cross_tests {
             &HierOptions::default(),
             false,
             false,
+            &std::collections::BTreeMap::new(),
         )
         .expect("body objective");
         let passes = super::super::body_pass_objective(

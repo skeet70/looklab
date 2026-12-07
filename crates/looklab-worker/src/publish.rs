@@ -26,7 +26,7 @@ use looklab_schema::{
     Applicability, ArtifactRole, BodyId, BodyRealizationId, BodyRealizationVersionId,
     CapabilityKey, ConfirmationBasis, ControlEpochId, FamilyHead, InvalidationReason, ManualUrl,
     ModelReportId, ModelSubject, ModelVersionId, ModeratorEvidenceKind, ModeratorFirmwareScope,
-    ProjectionUse, QualificationCapability, RealizationRevisionId, RealizationStatus, SubjectKey,
+    ProjectionUse, QualificationCapability, RealizationRevisionId, SubjectKey,
     TargetEligibilityStatus,
 };
 use looklab_server::admin::{self, ListingState, LookListingRecord, ManifestArtifact};
@@ -840,7 +840,7 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
         )?);
     }
 
-    let mut conn = pool.acquire().await?;
+    let mut conn = pool.begin().await?;
     let stored_reports = model_store::reports(&mut conn).await?;
     let heads = model_store::family_heads(&mut conn).await?;
     let projections = model_store::current_projections_all(&mut conn).await?;
@@ -850,6 +850,7 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
     let legacy_scopes = model_store::legacy_scopes(&mut conn).await?;
     let stored_bundles = model_store::bundle_revisions(&mut conn).await?;
     let current_bundles = model_store::current_bundles(&mut conn).await?;
+    let current_bundle_sims = model_store::current_bundle_sims(&mut conn).await?;
     let mut report_applicable = BTreeMap::new();
     for stored in &stored_reports {
         report_applicable.insert(
@@ -857,7 +858,7 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
             model_store::report_applicable(&mut conn, &stored.id).await?,
         );
     }
-    drop(conn);
+    conn.commit().await?;
 
     record_evidence_requests(pool, &stored_reports).await?;
 
@@ -889,6 +890,16 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
             .entry(projection.subject.clone())
             .or_default()
             .push(projection);
+    }
+    let mut bundles_by_subject = BTreeMap::<_, Vec<_>>::new();
+    for sim in current_bundle_sims {
+        projections_by_subject
+            .entry(sim.subject.clone())
+            .or_default();
+        bundles_by_subject
+            .entry(sim.subject)
+            .or_default()
+            .push((sim.selection, sim.report));
     }
     let reports_by_id: BTreeMap<ModelReportId, &StoredReport> = stored_reports
         .iter()
@@ -1177,9 +1188,12 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
                 .get(&subject)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let Some((revision, scope)) =
-                choose_card(subject_projections, revisions, &eligibility_by_target)
-            else {
+            let Some((revision, scope)) = choose_card(
+                subject_projections,
+                revisions,
+                &eligibility_by_target,
+                &report_applicable,
+            ) else {
                 card.scope = SelectionScope::Unassessed;
                 continue;
             };
@@ -1239,7 +1253,7 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
             .map_err(|error: looklab_schema::SubjectKeyError| {
                 WorkerError::Data(error.to_string())
             })?;
-        let page_projections = subject_projections
+        let mut page_projections: Vec<PublishedCurrentProjection> = subject_projections
             .iter()
             .map(|projection| PublishedCurrentProjection {
                 use_: projection.use_,
@@ -1259,28 +1273,38 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
                 applicability: projection.applicability.clone(),
             })
             .collect();
-        let bundles = current_bundles
-            .iter()
-            .filter(|bundle| match &subject {
-                ModelSubject::BodyRealization { realization } => {
-                    bundle.body == realization.body && bundle.epoch == realization.epoch.get()
-                }
-                ModelSubject::SharedFamily { .. } => false,
-            })
-            .map(|bundle| BundleSelection {
-                body: bundle.body.clone(),
+        let mut bundles = Vec::new();
+        for (bundle, report) in bundles_by_subject.remove(&subject_key).unwrap_or_default() {
+            if let Some(id) = report
+                && !page_projections.iter().any(|projection| {
+                    projection.selected_report == Some(id) && projection.applicability.is_current()
+                })
+            {
+                let report = &reports_by_id[&id].report;
+                page_projections.push(PublishedCurrentProjection {
+                    use_: bundle.use_,
+                    capability: report.capability,
+                    scope_key: report.scope.key(),
+                    selected_report: Some(id),
+                    selected_candidate: Some(report.candidate.clone()),
+                    selected_eligibility: None,
+                    pending_generation: looklab_schema::PendingGeneration::new(0),
+                    applicability: Applicability::Current,
+                });
+            }
+            bundles.push(BundleSelection {
+                body: bundle.body,
                 epoch: bundle.epoch,
                 use_: bundle.use_,
                 bundle: bundle.bundle,
-                scope: match bundle.use_ {
-                    ProjectionUse::QualifiedMatch => SelectionScope::Qualified,
-                    ProjectionUse::ExperimentalMatch | ProjectionUse::Preview => {
-                        SelectionScope::Experimental
-                    }
+                scope: if bundle.use_ == ProjectionUse::QualifiedMatch {
+                    SelectionScope::Qualified
+                } else {
+                    SelectionScope::Experimental
                 },
-                applicability: bundle.applicability.clone(),
-            })
-            .collect();
+                applicability: bundle.applicability,
+            });
+        }
         current_pages.push(SubjectCurrentPage::new(subject, page_projections, bundles));
     }
 
@@ -1374,32 +1398,38 @@ fn choose_card<'a>(
     projections: &[looklab_schema::CurrentProjection],
     revisions: &'a [StoredRealizationRevision],
     eligibility: &BTreeMap<String, TargetEligibilitySnapshot>,
+    report_applicable: &BTreeMap<ModelReportId, bool>,
 ) -> Option<(&'a StoredRealizationRevision, SelectionScope)> {
-    let qualified = projections.iter().find_map(|projection| {
-        if projection.use_ != ProjectionUse::QualifiedMatch
-            || projection.capability != QualificationCapability::ControlsMatching
-            || !projection.applicability.is_current()
-        {
-            return None;
-        }
-        let ModelVersionId::BodyRealization { realization } =
-            projection.selected_candidate.as_ref()?
-        else {
-            return None;
-        };
-        model_store::preferred_realization_revisions(revisions).find(|revision| {
-            revision.status == RealizationStatus::Candidate
-                && revision.safety.accepted()
-                && RealizationRevisionId::for_version(realization) == revision.id
+    let qualified = projections
+        .iter()
+        .filter_map(|projection| {
+            if projection.use_ != ProjectionUse::QualifiedMatch
+                || projection.capability != QualificationCapability::ControlsMatching
+                || !projection.applicability.is_current()
+                || !projection
+                    .selected_report
+                    .is_some_and(|report| report_applicable.get(&report).copied().unwrap_or(false))
+            {
+                return None;
+            }
+            let ModelVersionId::BodyRealization { realization } =
+                projection.selected_candidate.as_ref()?
+            else {
+                return None;
+            };
+            revisions.iter().find(|revision| {
+                revision.selectable_candidate()
+                    && RealizationRevisionId::for_version(realization) == revision.id
+            })
         })
-    });
+        .max_by_key(|revision| (revision.target.version, revision.version));
     if let Some(revision) = qualified {
         return Some((revision, SelectionScope::Qualified));
     }
-    let experimental = model_store::preferred_realization_revisions(revisions)
+    let experimental = revisions
+        .iter()
         .filter(|revision| {
-            revision.status == RealizationStatus::Candidate
-                && revision.safety.accepted()
+            revision.selectable_candidate()
                 && eligibility
                     .get(&revision.target.to_key())
                     .is_some_and(|snapshot| snapshot.status == TargetEligibilityStatus::Eligible)
@@ -1660,8 +1690,8 @@ fn role(value: &str) -> Option<Role> {
 
 fn decision(value: &str) -> Option<Decision> {
     match value {
-        "approved" => Some(Decision::Approve),
-        "rejected" => Some(Decision::Reject),
+        "approve" | "approved" => Some(Decision::Approve),
+        "reject" | "rejected" => Some(Decision::Reject),
         "request_info" => Some(Decision::RequestInfo),
         _ => None,
     }
@@ -1863,7 +1893,9 @@ async fn audit_event(
             let (Some(actor), Some(proposal), Some(outcome)) = (
                 text(payload, "actor"),
                 text(payload, "proposal"),
-                text(payload, "outcome").and_then(decision),
+                text(payload, "decision")
+                    .or_else(|| text(payload, "outcome"))
+                    .and_then(decision),
             ) else {
                 return Ok(None);
             };
@@ -2006,6 +2038,21 @@ async fn audit_event(
                 reason: text(payload, "reason").unwrap_or_default().to_owned(),
             }
         }
+        "credential_evidence_moderated" => {
+            let (Some(actor), Some(subject), Some(action)) = (
+                text(payload, "actor"),
+                text(payload, "subject"),
+                payload.get("action"),
+            ) else {
+                return Ok(None);
+            };
+            AuditEvent::CredentialEvidenceModerated {
+                moderator: credential_ref(actor)?,
+                subject: credential_ref(subject)?,
+                action: serde_json::from_value(action.clone())?,
+                reason: text(payload, "reason").unwrap_or_default().to_owned(),
+            }
+        }
         "release_manifest" => {
             let (Some(look), Some(released), Some(sha256)) = (
                 text(payload, "look"),
@@ -2077,6 +2124,29 @@ mod tests {
         assert!(published.contains("fujifilm/x-t5"), "{published}");
         assert!(published.contains("native_simulations"), "{published}");
         assert!(published.contains("1.00"), "{published}");
+    }
+
+    #[tokio::test]
+    async fn proposal_approval_publishes_the_acting_credential() {
+        let pool = SqlitePool::connect_lazy("sqlite::memory:").expect("test database");
+        let payload = serde_json::json!({
+            "actor": MODERATOR,
+            "proposal": "experimental-mapping",
+            "decision": "approve",
+            "reason": "Applied experimentally before moderation",
+        });
+        let event = audit_event(&pool, "moderation_decision", &payload, 0)
+            .await
+            .expect("valid audit row");
+        assert_eq!(
+            event,
+            Some(AuditEvent::ModerationDecision {
+                proposal: ProposalRef::new("experimental-mapping").unwrap(),
+                moderator: credential_ref(MODERATOR).unwrap(),
+                decision: Decision::Approve,
+                reason: "Applied experimentally before moderation".to_owned(),
+            })
+        );
     }
 
     #[test]

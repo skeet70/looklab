@@ -663,3 +663,46 @@ async fn admin_blocks_future_intake_through_the_cli_actor_once() {
     assert_eq!(audit["actor"], "cli");
     assert_eq!(audit["subject"], profile.as_str());
 }
+
+#[tokio::test]
+async fn admin_excludes_reviews_and_restores_credential_evidence() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("looklab.sqlite3");
+    let pool = looklab_server::open_database(&path)
+        .await
+        .expect("database");
+    let profile = CredentialId::new();
+    sqlx::query(
+        "INSERT INTO credentials (id, credential_id, webauthn_credential, created_at)
+         VALUES (?, x'01', '{}', 0)",
+    )
+    .bind(profile.as_str())
+    .execute(&pool)
+    .await
+    .expect("credential");
+    let command = |verb: &str| {
+        let mut command = Command::cargo_bin("looklab").expect("binary");
+        command.args([
+            "admin",
+            verb,
+            "--db",
+            path.to_str().expect("path"),
+            "--profile",
+            profile.as_str(),
+        ]);
+        command
+    };
+    for (verb, excluded) in [("exclude-credential", true), ("restore-credential", false)] {
+        command(verb)
+            .args(["--reason", "test decision"])
+            .assert()
+            .success();
+        let output = command("review-credential-evidence")
+            .output()
+            .expect("review command");
+        assert!(output.status.success());
+        let review: serde_json::Value = serde_json::from_slice(&output.stdout).expect("review");
+        assert_eq!(review["selected"]["credential"], profile.as_str());
+        assert_eq!(review["selected"]["excluded_at"].is_i64(), excluded);
+    }
+}

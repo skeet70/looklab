@@ -44,6 +44,14 @@ impl LookFunction for DocumentLook<'_> {
         self.target.eval(xyz)
     }
 
+    fn exposure_origin_sd(&self) -> Option<looklab_model::file::ExposureOriginSd> {
+        self.document.file.uncertainty.exposure_origin_sd
+    }
+
+    fn exposure_origin_set(&self) -> Option<looklab_model::file::ExposureOriginSetId> {
+        self.document.file.uncertainty.exposure_origin_set
+    }
+
     fn covariance(&self, probe: &Probe) -> Option<Covariance3> {
         let position = self.probe_position(probe)?;
         let uncertainty = &self.document.uncertainty;

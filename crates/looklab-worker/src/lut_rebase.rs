@@ -417,6 +417,7 @@ async fn rebase_one(
                 credentials: body.credentials,
             })
             .collect(),
+        cross_body_agreement_unassessed: None,
         root_admissions: target.provenance.root.admissions.clone(),
         anchor_version: format!("{anchor}.0.0"),
         community_snapshot_version: target.provenance.community_snapshot_version,
@@ -444,6 +445,8 @@ async fn rebase_one(
         clip_k: document.file.output_clip.k,
         output_space: RgbSpace::Srgb,
         probes: release_probes,
+        exposure_origin_sd: document.file.uncertainty.exposure_origin_sd,
+        exposure_origin_set: document.file.uncertainty.exposure_origin_set,
         gated_since_anchor: published_gated,
         converged: false,
         gate: Some(report),
@@ -692,6 +695,7 @@ async fn rebase_source_only(
                     credentials: body.credentials,
                 })
                 .collect(),
+            cross_body_agreement_unassessed: None,
             root_admissions: target.provenance.root.admissions.clone(),
             anchor_version: format!("{next}.0.0"),
             community_snapshot_version: target.provenance.community_snapshot_version,
@@ -706,6 +710,8 @@ async fn rebase_source_only(
             anchor: next,
             clip_k: document.file.output_clip.k,
             output_space: RgbSpace::Srgb,
+            exposure_origin_sd: document.file.uncertainty.exposure_origin_sd,
+            exposure_origin_set: document.file.uncertainty.exposure_origin_set,
             probes: candidate_probes
                 .probes
                 .iter()
@@ -1670,6 +1676,27 @@ pub(crate) fn document_probes(document: &LookDocument) -> VersionProbes {
                 },
                 post_clip,
                 sigma_post_clip,
+                exposure_origin_set: document.file.uncertainty.exposure_origin_set,
+                origin_sigma_post_clip: if render_feasible {
+                    looklab_trust::gates::origin_sigma_post_clip(
+                        document.file.uncertainty.exposure_origin_sd,
+                        |ev| {
+                            let xyz = probe.xyz.scale(libm::exp2(ev));
+                            match &target {
+                                Some(Target::Layered(look)) => {
+                                    looklab_fit::post_clip(look, xyz, RgbSpace::Srgb, look.clip.k)
+                                        .to_array()
+                                }
+                                Some(composition @ Target::Composition(_)) => composition
+                                    .appearance(xyz)
+                                    .map_or([f64::NAN; 3], |value| value.to_array()),
+                                None => [f64::NAN; 3],
+                            }
+                        },
+                    )
+                } else {
+                    0.0
+                },
                 bias_de: bias
                     .and_then(|values| values.get(index).copied())
                     .unwrap_or(0.0),

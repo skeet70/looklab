@@ -356,26 +356,72 @@ fn sandwich_covers_the_true_probe_error() {
         ..SynthConfig::default()
     };
     let data = synth::dataset(&config);
-    let result = fit(&data.images, &options(9)).expect("fit");
+    let options = FitOptions {
+        hessian_samples: 8_000,
+        sweep_budget: 8_000_000.0,
+        ..options(9)
+    };
+    let result = fit(&data.images, &options).expect("fit");
+    assert!(
+        result.diagnostics.converged,
+        "sandwich fit did not converge after {} sweeps: {:?}",
+        result.diagnostics.sweeps, result.diagnostics.stationarity
+    );
+    assert_eq!(result.diagnostics.hessian_samples, options.hessian_samples);
+    assert_eq!(
+        result.diagnostics.operator_rows,
+        result.diagnostics.objective_samples
+    );
     let probes = probes_v1();
     let mut inside = 0usize;
+    let mut external_inside = 0usize;
     let mut missed = 0usize;
     let mut count = 0usize;
-    let shift = libm::pow(2.0, gauge(&result, &data));
+    // docs/02 §2.1 defines the conditional origin by the mean capture hint error.
+    let shift = libm::pow(
+        2.0,
+        data.images
+            .iter()
+            .zip(&data.nuisances)
+            .map(|(image, nuisance)| image.exposure_hint - nuisance.exposure)
+            .sum::<f64>()
+            / data.images.len() as f64,
+    );
     for (probe, estimate) in probes.probes.iter().zip(result.probes.probes.iter()) {
         if !estimate.supported {
             continue;
         }
         count += 1;
         let space = result.output_space;
-        let truth = looklab_fit::post_clip(&data.truth, probe.xyz, space, data.truth.clip.k);
-        let predicted = looklab_fit::post_clip(
-            &result.look,
-            probe.xyz.scale(shift),
+        let truth = looklab_fit::post_clip(
+            &data.truth,
+            probe.xyz.scale(1.0 / shift),
             space,
-            result.realization.clip_k,
+            data.clip_k,
         );
+        let predicted = estimate.post_ucs;
         let error = delta_e_ucs(predicted, truth);
+        let origin_sd = result
+            .probes
+            .exposure_origin_sd
+            .expect("exposure origin")
+            .get();
+        let step = 1e-3;
+        let evaluate = |ev: f64| {
+            looklab_fit::post_clip(
+                &result.look,
+                probe.xyz.scale(libm::pow(2.0, ev)),
+                space,
+                result.realization.clip_k,
+            )
+        };
+        // docs/02 §5 adds the rank-one origin covariance in external comparisons.
+        let origin_sigma = origin_sd * delta_e_ucs(evaluate(step), evaluate(-step)) / (2.0 * step);
+        let external_sigma = libm::hypot(estimate.post_sigma_de, origin_sigma);
+        let external_truth = looklab_fit::post_clip(&data.truth, probe.xyz, space, data.clip_k);
+        if delta_e_ucs(predicted, external_truth) <= 2.0 * external_sigma {
+            external_inside += 1;
+        }
         if error > 2.0 * estimate.post_sigma_de && missed < 12 {
             println!(
                 "  miss {} error {:.3} sigma {:.3} density {:.2} floor {:.2}",
@@ -391,15 +437,15 @@ fn sandwich_covers_the_true_probe_error() {
             inside += 1;
         }
     }
-    let fraction = inside as f64 / count.max(1) as f64;
-    let support = result.probes.probes.iter().filter(|p| p.supported).count();
+    assert!(count >= 20, "only {count} supported probes");
+    let fraction = inside as f64 / count as f64;
     let mut biases: Vec<f64> = result.probes.probes.iter().map(|p| p.bias_de).collect();
     biases.sort_by(f64::total_cmp);
     let causes = |take: fn(&looklab_fit::ProbeEstimate) -> bool| {
         result.probes.probes.iter().filter(|p| take(p)).count()
     };
     println!(
-        "sandwich coverage {inside}/{count} = {fraction:.3}; total {support}/{}; bias median {:.3} p90 {:.3}; sigma {} density {} clusters {} bias {}",
+        "sandwich coverage {inside}/{count} = {fraction:.3}; total {count}/{}; bias median {:.3} p90 {:.3}; sigma {} density {} clusters {} bias {}",
         result.probes.probes.len(),
         biases[biases.len() / 2],
         biases[biases.len() * 9 / 10],
@@ -408,9 +454,7 @@ fn sandwich_covers_the_true_probe_error() {
         causes(|p| p.supported_clusters),
         causes(|p| p.supported_bias),
     );
-    assert!(count >= 20, "only {count} supported probes");
-    // The post-clip covariance includes the clip-k uncertainty, which dominates near
-    // the shoulders; measured 0.977 over 389 supported probes.
+    println!("external coverage {external_inside}/{count}");
     assert!(fraction >= 0.90, "coverage {fraction}");
 }
 

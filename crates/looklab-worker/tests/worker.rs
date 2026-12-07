@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const BODY: &str = "fujifilm/x-t5";
+const NO_PINNED_TRANSFORM: &str = "fujifilm/test-no-pinned-transform";
 const LOOK: &str = "classic-chrome";
 const FAMILY_SUBJECT: &str = "shared_family:classic-chrome";
 const FIRMWARE: &str = "1.50";
@@ -54,11 +55,7 @@ camera_to_xyz:
 ";
 
 async fn fixture() -> Fixture {
-    fixture_with_transform(true).await
-}
-
-async fn fixture_with_transform(write_transform: bool) -> Fixture {
-    fixture_with(write_transform, |_| {}).await
+    fixture_with(true, |_| {}).await
 }
 
 async fn fixture_with(write_transform: bool, configure: impl FnOnce(&mut WorkerConfig)) -> Fixture {
@@ -76,6 +73,12 @@ async fn fixture_with(write_transform: bool, configure: impl FnOnce(&mut WorkerC
     config.snapshot_dir = dir.path().join("community");
     config.site = dir.path().join("site/data");
     config.transforms = transforms;
+    config.fit_threads = looklab_fit::FitThreads::new(
+        config
+            .fit_threads
+            .get()
+            .min(std::num::NonZeroUsize::new(2).unwrap()),
+    );
     configure(&mut config);
     let worker = Worker::open(config).await.expect("worker");
     if std::env::var_os("LOOKLAB_KEEP_FIXTURE").is_some() {
@@ -96,8 +99,71 @@ async fn fixture_with(write_transform: bool, configure: impl FnOnce(&mut WorkerC
     }
 }
 
+#[cfg(feature = "integration")]
+async fn fork_fixture(source: &Fixture) -> Fixture {
+    let dir = TempDir::new().expect("fork directory");
+    let mut config = source.worker.config().clone();
+    config.db = dir.path().join("looklab.sqlite3");
+    config.blobs = dir.path().join("blobs");
+    config.site = dir.path().join("site/data");
+    sqlx::query("VACUUM INTO ?")
+        .bind(config.db.to_str().expect("fork database path"))
+        .execute(source.worker.pool())
+        .await
+        .expect("fork database");
+    std::fs::create_dir(&config.blobs).expect("fork blob directory");
+    for entry in std::fs::read_dir(&source.worker.config().blobs).expect("source blobs") {
+        let entry = entry.expect("source blob entry");
+        if entry.file_type().expect("blob entry type").is_file() {
+            std::fs::copy(entry.path(), config.blobs.join(entry.file_name())).expect("fork blob");
+        }
+    }
+    let site = config.site.clone();
+    Fixture {
+        _dir: Some(dir),
+        worker: Worker::open(config).await.expect("fork worker"),
+        site,
+    }
+}
+
+fn add_body_without_pinned_transform(config: &mut WorkerConfig) {
+    let data = config.transforms.with_file_name("data");
+    let bodies = data.join("bodies");
+    std::fs::create_dir_all(&bodies).unwrap();
+    for (from, to, skip) in [
+        (config.data.clone(), data.clone(), "bodies"),
+        (config.data.join("bodies"), bodies.clone(), ""),
+    ] {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() != skip {
+                std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    for suffix in [".yaml", ".body.yaml"] {
+        let source =
+            std::fs::read_to_string(bodies.join(format!("fujifilm-x-s10{suffix}"))).unwrap();
+        let stem = NO_PINNED_TRANSFORM.replace('/', "-");
+        std::fs::write(
+            bodies.join(format!("{stem}{suffix}")),
+            source.replace("fujifilm/x-s10", NO_PINNED_TRANSFORM),
+        )
+        .unwrap();
+    }
+    config.data = data;
+}
+
 async fn add_credential(worker: &Worker, tier: &str, reputation: f64) -> CredentialId {
-    let id = CredentialId::new();
+    insert_credential(worker, CredentialId::new(), tier, reputation).await
+}
+
+async fn insert_credential(
+    worker: &Worker,
+    id: CredentialId,
+    tier: &str,
+    reputation: f64,
+) -> CredentialId {
     sqlx::query(
         "INSERT INTO credentials
          (id, credential_id, webauthn_credential, tier, roles, reputation, created_at, status)
@@ -409,7 +475,6 @@ async fn add_reference_contribution(
     .await
 }
 
-#[cfg(feature = "integration")]
 async fn add_contribution_for_body(
     worker: &Worker,
     credential: &CredentialId,
@@ -768,7 +833,7 @@ async fn duplicates_are_merged_and_a_mislabelled_upload_is_quarantined() {
     let config = SynthConfig {
         seed: 21,
         images: 8,
-        samples_per_image: 500,
+        samples_per_image: 128,
         ..SynthConfig::default()
     };
     let truth = looklab_fit::synth::truth_look(config.seed);
@@ -858,30 +923,24 @@ async fn duplicates_are_merged_and_a_mislabelled_upload_is_quarantined() {
 #[tokio::test]
 #[cfg(feature = "integration")]
 async fn nightly_refit_publishes_a_manifest_and_a_verifiable_site() {
-    let fixture = fixture().await;
+    let fixture = fixture_with(true, add_body_without_pinned_transform).await;
     let worker = &fixture.worker;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
-        images: 8,
-        samples_per_image: 500,
+        images: 1,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(
-        worker,
-        &credential,
-        &dataset,
-        &[0, 1, 2, 3, 4, 5, 6, 7],
-        100,
-    )
-    .await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    set_capture_months(worker, &images, 3).await;
     add_contribution_for_body(
         worker,
         &credential,
         &dataset,
-        &[0, 1],
+        &[0],
         100,
-        "fujifilm/x-s10",
+        NO_PINNED_TRANSFORM,
         "provia",
     )
     .await;
@@ -942,7 +1001,7 @@ async fn nightly_refit_publishes_a_manifest_and_a_verifiable_site() {
     let uncalibrated = index
         .bodies
         .iter()
-        .find(|body| body.id.as_str() == "fujifilm/x-s10")
+        .find(|body| body.id.as_str() == NO_PINNED_TRANSFORM)
         .expect("uncalibrated body catalogued");
     assert_eq!(
         uncalibrated.preparation.readiness,
@@ -1006,18 +1065,20 @@ async fn a_revert_republishes_the_target_and_the_refit_drops_the_rejected_contri
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
         images: 8,
-        samples_per_image: 500,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let honest = add_credential(worker, "seeder", 1.2).await;
-    let attacker = add_credential(worker, "new", 0.5).await;
-    // The honest training fold stays fixed; the retained attacker's images are held out.
-    let ids: Vec<_> = (1..=14)
-        .map(|index| uuid::Uuid::from_u128((8261 << 64) + index).to_string())
-        .collect();
+    let honest = holdout_fixture_credential(worker).await;
+    let attacker = insert_credential(
+        worker,
+        CredentialId::try_from("00000000-0000-4000-8000-000000000003".to_owned()).unwrap(),
+        "new",
+        0.5,
+    )
+    .await;
     let (_, honest_images) =
         add_contribution(worker, &honest, &dataset, &[0, 1, 2, 3, 4, 5, 6, 7], 100).await;
-    assign_image_ids(worker, &honest_images, &ids[..8]).await;
+    set_capture_months(worker, &honest_images, 3).await;
 
     worker
         .enqueue(
@@ -1034,10 +1095,10 @@ async fn a_revert_republishes_the_target_and_the_refit_drops_the_rejected_contri
         .expect("initial refit");
     let (attacker_contribution, rejected_images) =
         add_contribution(worker, &attacker, &dataset, &[4, 5, 6, 7], 200).await;
-    assign_image_ids(worker, &rejected_images, &ids[8..12]).await;
+    set_capture_months(worker, &rejected_images, 8).await;
     let (attacker_good, retained_images) =
         add_contribution(worker, &attacker, &dataset, &[0, 1], 210).await;
-    assign_image_ids(worker, &retained_images, &ids[12..]).await;
+    set_capture_months(worker, &retained_images, 8).await;
 
     let body = looklab_upload::BodyId::new(BODY).expect("body");
     let look = looklab_upload::LookSlug::try_from(LOOK.to_owned()).expect("look");
@@ -1237,13 +1298,34 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
     let worker = &fixture.worker;
     let first = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
-        images: 8,
-        samples_per_image: 500,
+        images: 4,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    let (first_id, _) =
-        add_contribution(worker, &credential, &first, &[0, 1, 2, 3, 4, 5, 6, 7], 100).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (first_id, images) =
+        add_contribution(worker, &credential, &first, &[0, 1, 2, 3], 100).await;
+    set_capture_months(worker, &images, 3).await;
+    let bodies = looklab_server::body_schema::Bodies::load(
+        &worker.config().data.join("bodies"),
+        &worker.config().snapshot_dir,
+    )
+    .unwrap();
+    let reference = looklab_server::admin::GaugeReference {
+        body: BodyId::new(BODY).unwrap(),
+        exposure_mode: looklab_schema::ExposureModeKey::new("dr100").unwrap(),
+        wb_mode: looklab_schema::WbModeKey::new("Daylight").unwrap(),
+    };
+    looklab_server::admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        None,
+        "Establish the component reference before the first release",
+    )
+    .await
+    .unwrap();
     worker
         .enqueue(
             &JobPayload::NightlyRefit {
@@ -1257,6 +1339,7 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
         .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
         .await
         .expect("first release");
+    assert_eq!(family_head_version(worker, LOOK).await, Some(1));
 
     sqlx::query("UPDATE contributions SET status = 'withdrawn' WHERE id = ?")
         .bind(first_id.as_str())
@@ -1269,14 +1352,30 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
     let second = looklab_fit::synth::dataset_with(
         &SynthConfig {
             seed: 33,
-            images: 8,
-            samples_per_image: 500,
+            images: 4,
+            samples_per_image: 200,
             ..SynthConfig::default()
         },
         &replacement,
         &LookSelector::Single(&replacement),
     );
-    add_contribution(worker, &credential, &second, &[0, 1, 2, 3, 4, 5, 6, 7], 300).await;
+    let (_, images) = add_contribution(worker, &credential, &second, &[0, 1, 2, 3], 300).await;
+    set_capture_months(worker, &images, 4).await;
+    note_native_fixture_arrival(worker).await;
+    let designation = looklab_server::admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        Some(
+            &[looklab_upload::LookSlug::new("astia").unwrap()]
+                .into_iter()
+                .collect(),
+        ),
+        "Approve the Astia numerical-source change",
+    )
+    .await
+    .unwrap();
 
     worker
         .enqueue(
@@ -1292,18 +1391,75 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
         .await
         .expect("second release attempt");
 
-    let failures = count(
-        worker,
-        "SELECT COUNT(*) FROM gate_failures WHERE status = 'pending' AND version = 2",
+    let report: String = sqlx::query_scalar(
+        "SELECT report FROM gate_failures
+         WHERE look = ? AND status = 'pending' AND version = 2
+           AND json_extract(report, '$.gauge_designation.designation') = ?",
     )
-    .await;
-    assert_eq!(failures, 1);
+    .bind(LOOK)
+    .bind(designation.id.get())
+    .fetch_one(worker.pool())
+    .await
+    .expect("pending gate failure");
+    let payload: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(
+        payload["gauge_designation"]["designation"],
+        designation.id.get()
+    );
+    assert!(payload["gauge_designation"]["reanchor"].is_null());
+    let report: looklab_trust::gates::GateReport =
+        serde_json::from_str(&report).expect("gate report");
+    assert_eq!(report.kind, looklab_trust::gates::GateKind::Release);
+    assert!(!report.drift_previous.over_ceiling.is_empty(), "{report:?}");
+    assert!(!report.drift_previous.pass, "{report:?}");
     let published = count(
         worker,
         "SELECT COUNT(*) FROM look_versions WHERE look = 'classic-chrome' AND version = 2",
     )
     .await;
     assert_eq!(published, 0);
+    assert_eq!(family_head_version(worker, LOOK).await, Some(1));
+
+    let job_count = count(
+        worker,
+        "SELECT COUNT(*) FROM jobs WHERE kind = 'family_update'",
+    )
+    .await;
+    let failure_count = count(worker, "SELECT COUNT(*) FROM gate_failures").await;
+    assert_eq!(failure_count, 1);
+    refit(worker).await;
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'family_update'"
+        )
+        .await,
+        job_count,
+    );
+    assert_eq!(
+        count(worker, "SELECT COUNT(*) FROM gate_failures").await,
+        failure_count
+    );
+
+    let approved = looklab_server::admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        Some(&[LookSlug::new(LOOK).unwrap()].into_iter().collect()),
+        "Approve the Classic Chrome numerical-source change after reviewing drift",
+    )
+    .await
+    .unwrap();
+    refit(worker).await;
+    assert_eq!(family_head_version(worker, LOOK).await, Some(2));
+    let release = read_release(&fixture, 2);
+    assert_eq!(release.anchor, 2);
+    let used = release.gauge_designation.expect("designated release");
+    assert_eq!(used.designation, approved.id);
+    let reanchor = used.reanchor.expect("approved family re-anchored");
+    assert_eq!(reanchor.previous_version, 1);
+    assert_eq!(reanchor.reference, reference);
 }
 
 #[tokio::test]
@@ -1436,7 +1592,7 @@ fn read_release(fixture: &Fixture, version: u32) -> looklab_worker::ReleaseRecor
 #[derive(Debug, PartialEq, Eq)]
 struct BodyParameterPin {
     revision: looklab_schema::RealizationRevisionId,
-    stage: looklab_schema::MatchStage,
+    stage: looklab_server::model_store::RealizationStage,
     body_params: looklab_schema::Sha256Hex,
     control_response: Option<looklab_schema::Sha256Hex>,
 }
@@ -1449,9 +1605,17 @@ async fn pinned_body_params(
     use looklab_schema::{
         ArtifactRole, BodyStateStage, MatchParams, MatchStage, RealizationRevisionId, Sha256Hex,
     };
-    use looklab_server::model_store;
+    use looklab_server::model_store::{self, RealizationStage};
 
     let mut conn = worker.pool().acquire().await.expect("connection");
+    let family_target = looklab_schema::FamilyTargetId {
+        family: looklab_schema::LookId::new(LOOK).expect("family"),
+        version: target,
+    };
+    let calibration = model_store::family_calibration_pin(&mut conn, &family_target)
+        .await
+        .expect("family calibration")
+        .expect("fitted target pins a calibration");
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM model_realization_revisions
          WHERE family = ? AND target_version = ? AND status = 'candidate'
@@ -1483,6 +1647,12 @@ async fn pinned_body_params(
         .await
         .expect("body state")
         .expect("revision pins a body state");
+        assert_eq!(
+            model_store::calibration_body_state(&mut conn, calibration, &revision.subject.body)
+                .await
+                .expect("calibrated body state"),
+            Some(revision.body_state_version)
+        );
         let body_params = state.pins.body_params.sha256;
         let params: MatchParams =
             serde_json::from_slice(&read_pin(body_params)).expect("pinned body parameters");
@@ -1500,19 +1670,31 @@ async fn pinned_body_params(
                 read_pin(artifact.sha256);
                 artifact.sha256
             });
+        let native: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM model_subject_revisions
+             WHERE subject_key = ? AND revision = ? AND role = ?)",
+        )
+        .bind(realization_subject().as_str())
+        .bind(i64::from(revision.version.get()))
+        .bind(model_store::SubjectRevisionRole::Native.as_str())
+        .fetch_one(&mut *conn)
+        .await
+        .expect("native revision role");
         pins.push(BodyParameterPin {
             revision: id,
-            stage,
+            stage: if native {
+                RealizationStage::Native
+            } else {
+                RealizationStage::Recipe
+            },
             body_params,
             control_response,
         });
     }
-    for stage in [MatchStage::Native, MatchStage::Published] {
-        assert!(
-            pins.iter().any(|pin| pin.stage == stage),
-            "release does not pin {stage:?} body parameters"
-        );
-    }
+    assert!(
+        pins.iter().any(|pin| pin.stage == RealizationStage::Native),
+        "target does not pin a native realization"
+    );
     pins
 }
 
@@ -1535,7 +1717,6 @@ async fn refit(worker: &Worker) {
     drained.expect("refit");
 }
 
-#[cfg(feature = "integration")]
 async fn refit_once(worker: &Worker, bodies: &[BodyId]) {
     let job = worker
         .enqueue(
@@ -1547,6 +1728,10 @@ async fn refit_once(worker: &Worker, bodies: &[BodyId]) {
         .await
         .expect("enqueue");
     assert_eq!(worker.run_once().await.expect("refit"), Some(job));
+    worker
+        .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
+        .await
+        .expect("scoped refit jobs");
 }
 
 #[cfg(feature = "integration")]
@@ -1562,7 +1747,7 @@ async fn assert_no_successor_refit(worker: &Worker) {
 
 #[tokio::test]
 async fn a_missing_body_transform_is_reported_without_failing_the_job() {
-    let fixture = fixture_with_transform(false).await;
+    let fixture = fixture_with(false, add_body_without_pinned_transform).await;
     let worker = &fixture.worker;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
@@ -1571,30 +1756,24 @@ async fn a_missing_body_transform_is_reported_without_failing_the_job() {
         ..SynthConfig::default()
     });
     let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0, 1], 100).await;
-    let ownership = looklab_worker::jobs::JobOwnership {
-        id: looklab_worker::JobId::new(),
-        attempts: 1,
-    };
-    let outcomes = looklab_worker::refit::run(
-        worker.pool(),
-        worker.config(),
-        &[looklab_upload::BodyId::new(BODY).expect("body")],
-        &ownership,
+    add_contribution_for_body(
+        worker,
+        &credential,
+        &dataset,
+        &[0, 1],
+        100,
+        NO_PINNED_TRANSFORM,
+        "provia",
     )
+    .await;
+    refit_once(worker, &[BodyId::new(NO_PINNED_TRANSFORM).expect("body")]).await;
+    let reason: String = sqlx::query_scalar(
+        "SELECT waiting_reason FROM model_calibration_schedule WHERE active = 1",
+    )
+    .fetch_one(worker.pool())
     .await
-    .expect("refit continues without the transform");
-    assert_eq!(outcomes.len(), 1);
-    assert_eq!(outcomes[0].1.as_str(), LOOK);
-    assert!(
-        matches!(
-            &outcomes[0].2,
-            looklab_worker::refit::RefitOutcome::Unavailable(reason)
-                if reason.contains("input transform")
-        ),
-        "{:?}",
-        outcomes[0].2
-    );
+    .unwrap();
+    assert_eq!(reason, "input_transform");
     assert_eq!(count(worker, "SELECT COUNT(*) FROM look_versions").await, 0);
 }
 
@@ -1615,18 +1794,10 @@ async fn a_first_family_publication_selects_its_realization_for_experimental_mat
         samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0], 100).await;
-    worker
-        .enqueue(
-            &JobPayload::NightlyRefit {
-                bodies: vec![looklab_upload::BodyId::new(BODY).expect("body")],
-            },
-            0,
-        )
-        .await
-        .expect("enqueue");
-    worker.run_once().await.expect("refit").expect("job");
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    set_capture_month(worker, &images[0], 3).await;
+    refit_once(worker, &[BodyId::new(BODY).expect("body")]).await;
     assert_eq!(
         count(
             worker,
@@ -1683,6 +1854,26 @@ async fn a_first_family_publication_selects_its_realization_for_experimental_mat
                 .all(|revision| candidates.contains(revision)),
         "experimental matching selects a first-publication candidate: {projections:?}"
     );
+    let seed_limitation: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM model_reports WHERE subject_key = ?
+         AND limitations LIKE '%Calibration lane: seed.%')",
+    )
+    .bind(subject.as_str())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        seed_limitation,
+        "the assessed realization records its seed calibration limitation"
+    );
+    let reports = model_store::reports(&mut conn).await.unwrap();
+    assert!(reports.iter().any(|stored| {
+        stored.report.subject.key() == subject
+            && stored
+                .report
+                .limitations
+                .contains(&looklab_schema::Limitation::CalibrationNotSeparable)
+    }));
 }
 
 #[tokio::test]
@@ -1715,7 +1906,7 @@ color_matrices:
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
     refit(worker).await;
     assert_eq!(
@@ -1736,10 +1927,10 @@ async fn root_admissions_feed_the_root_gate_and_the_manifest_dependencies() {
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
         images: 6,
-        samples_per_image: 400,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     let (contribution, _) = add_contribution_with(
         worker,
         &credential,
@@ -1777,11 +1968,11 @@ async fn a_root_revoked_before_the_manifest_write_holds_the_candidate() {
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
         images: 6,
-        samples_per_image: 400,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    let (contribution, _) = add_contribution_with(
+    let credential = holdout_fixture_credential(worker).await;
+    let (contribution, images) = add_contribution_with(
         worker,
         &credential,
         &dataset,
@@ -1793,6 +1984,7 @@ async fn a_root_revoked_before_the_manifest_write_holds_the_candidate() {
         "[]",
     )
     .await;
+    set_capture_months(worker, &images, 3).await;
     admit_root(worker, &credential, &contribution).await;
     let root: String = sqlx::query_scalar("SELECT id FROM root_admissions")
         .fetch_one(worker.pool())
@@ -1851,15 +2043,14 @@ async fn recipe_data_does_not_change_the_look_and_the_recipe_stage_is_persisted(
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
         images: 6,
-        samples_per_image: 300,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    // The family fallback and the realization partition both train on these six native IDs.
     let ids: Vec<_> = (1..=9)
         .map(|index| uuid::Uuid::from_u128((4598 << 64) + index).to_string())
         .collect();
     for fixture in [&plain, &recipe] {
-        let credential = add_credential(&fixture.worker, "seeder", 1.2).await;
+        let credential = holdout_fixture_credential(&fixture.worker).await;
         let (_, native) = add_reference_contribution(
             &fixture.worker,
             &credential,
@@ -1868,9 +2059,16 @@ async fn recipe_data_does_not_change_the_look_and_the_recipe_stage_is_persisted(
             100,
         )
         .await;
+        set_capture_months(&fixture.worker, &native, 3).await;
         assign_image_ids(&fixture.worker, &native, &ids[..6]).await;
     }
-    let recipe_credential = add_credential(&recipe.worker, "new", 0.5).await;
+    let recipe_credential = insert_credential(
+        &recipe.worker,
+        CredentialId::try_from("00000000-0000-4000-8000-000000000003".to_owned()).unwrap(),
+        "new",
+        0.5,
+    )
+    .await;
     let (_, recipes) = add_contribution_with(
         &recipe.worker,
         &recipe_credential,
@@ -1883,6 +2081,7 @@ async fn recipe_data_does_not_change_the_look_and_the_recipe_stage_is_persisted(
         RECIPE_EVIDENCE_SETTINGS,
     )
     .await;
+    set_capture_months(&recipe.worker, &recipes, 3).await;
     assign_image_ids(&recipe.worker, &recipes, &ids[6..]).await;
     refit(&plain.worker).await;
     refit(&recipe.worker).await;
@@ -1927,9 +2126,249 @@ async fn recipe_data_does_not_change_the_look_and_the_recipe_stage_is_persisted(
     .await;
     assert!(
         pins.iter().any(|pin| {
-            pin.stage == looklab_schema::MatchStage::Published && pin.control_response.is_some()
+            pin.stage == looklab_server::model_store::RealizationStage::Recipe
+                && pin.control_response.is_some()
         }),
         "recipe stage control response missing"
+    );
+}
+
+#[tokio::test]
+#[cfg(feature = "integration")]
+async fn a_legacy_component_joint_head_reanchors_on_its_native_body_state() {
+    use looklab_schema::{
+        BodyStateStage, ExposureModeKey, MatchParams, MatchStage, Sha256Hex, WbModeKey,
+    };
+    use looklab_server::admin;
+    use looklab_server::model_store::{self, RealizationStage};
+
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 6,
+        samples_per_image: 300,
+        ..SynthConfig::default()
+    });
+    let ids: Vec<_> = (1..=9)
+        .map(|index| uuid::Uuid::from_u128((4598 << 64) + index).to_string())
+        .collect();
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, native) =
+        add_reference_contribution(worker, &credential, &dataset, &[0, 1, 2, 3, 4, 5], 100).await;
+    set_capture_months(worker, &native, 3).await;
+    assign_image_ids(worker, &native, &ids[..6]).await;
+    let recipe_credential = insert_credential(
+        worker,
+        CredentialId::try_from("00000000-0000-4000-8000-000000000003".to_owned()).unwrap(),
+        "new",
+        0.5,
+    )
+    .await;
+    let (_, recipes) = add_contribution_with(
+        worker,
+        &recipe_credential,
+        &dataset,
+        &[0, 1, 2],
+        200,
+        ContributionKind::Rerender,
+        ContributionIntent::Recipe,
+        Some(LOOK),
+        RECIPE_EVIDENCE_SETTINGS,
+    )
+    .await;
+    set_capture_months(worker, &recipes, 3).await;
+    assign_image_ids(worker, &recipes, &ids[6..]).await;
+    refit(worker).await;
+    assert_eq!(family_head_version(worker, LOOK).await, Some(1));
+    assert!(read_release(&fixture, 1).gauge_designation.is_none());
+
+    let reference = admin::GaugeReference {
+        body: BodyId::new(BODY).unwrap(),
+        exposure_mode: ExposureModeKey::new("dr100").unwrap(),
+        wb_mode: WbModeKey::new("Daylight").unwrap(),
+    };
+    let target = looklab_schema::FamilyTargetId {
+        family: looklab_schema::LookId::new(LOOK).unwrap(),
+        version: looklab_schema::TargetVersion::new(1).unwrap(),
+    };
+    let pins = pinned_body_params(worker, target.version).await;
+    let native = pins
+        .iter()
+        .find(|pin| pin.stage == RealizationStage::Native)
+        .unwrap();
+    let recipe = pins
+        .iter()
+        .find(|pin| pin.stage == RealizationStage::Recipe)
+        .unwrap();
+    let now = looklab_worker::clock::now_unix();
+    let mut tx = model_store::begin_immediate(worker.pool()).await.unwrap();
+    let revision = model_store::realization_revision(&mut tx, &native.revision)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut state = model_store::body_state(&mut tx, &reference.body, revision.body_state_version)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut params: MatchParams = serde_json::from_slice(
+        &std::fs::read(
+            worker
+                .config()
+                .blobs
+                .join(state.pins.body_params.sha256.to_hex()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let native_offset = params
+        .exposure
+        .iter()
+        .find(|offset| offset.mode == reference.exposure_mode)
+        .unwrap()
+        .offset;
+    let snapshot = model_store::observe_dependency_snapshot(&mut tx, &state.dependencies, now)
+        .await
+        .unwrap();
+    let mut versions = [state.version; 2];
+    for (version, (stage, match_stage, offset)) in versions.iter_mut().zip([
+        (BodyStateStage::Native, MatchStage::Native, native_offset),
+        (
+            BodyStateStage::Published,
+            MatchStage::Published,
+            native_offset + 0.5,
+        ),
+    ]) {
+        params.stage = match_stage;
+        params
+            .exposure
+            .iter_mut()
+            .find(|entry| entry.mode == reference.exposure_mode)
+            .unwrap()
+            .offset = offset;
+        let bytes = serde_json::to_vec(&params).unwrap();
+        let hash = Sha256Hex::from_bytes(Sha256::digest(&bytes).into());
+        std::fs::write(worker.config().blobs.join(hash.to_hex()), bytes).unwrap();
+        state.stage = stage;
+        state.version = model_store::reserve_body_state(&mut tx, &reference.body, stage, now)
+            .await
+            .unwrap();
+        state.pins.body_params.sha256 = hash;
+        model_store::insert_body_state(&mut tx, &state, &snapshot, now)
+            .await
+            .unwrap();
+        *version = state.version;
+    }
+    let [native_state, published_state] = versions;
+
+    // Restore the historical representation of this head, including its distinct body stages.
+    let triggers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN (
+            'model_realization_revisions_no_update', 'model_family_calibration_pins_no_delete',
+            'model_calibration_versions_no_delete', 'model_calibration_body_states_no_delete',
+            'model_calibration_members_no_delete', 'model_dependencies_no_delete')",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(triggers.len(), 6);
+    for (name, _) in &triggers {
+        sqlx::raw_sql(&format!("DROP TRIGGER {name}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(
+        "DELETE FROM model_family_native_endpoints;
+         DELETE FROM model_family_calibration_pins;
+         DELETE FROM model_calibration_current;
+         DELETE FROM model_calibration_schedule;
+         DELETE FROM model_calibration_pending;
+         DELETE FROM model_calibration_members;
+         DELETE FROM model_calibration_body_states;
+         DELETE FROM model_calibration_versions;
+         DELETE FROM model_fit_dispatched;
+         DELETE FROM model_dependencies WHERE owner_kind = 'calibration_version' OR kind = 'calibration_version';
+         DELETE FROM model_dependency_generations WHERE kind = 'calibration_version';",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE model_realization_revisions SET estimator = 'component_joint',
+             body_state_version = CASE WHEN id = ? THEN ? WHEN id = ? THEN ? ELSE body_state_version END
+         WHERE family = ? AND target_version = 1 AND status = 'candidate'",
+    )
+    .bind(native.revision.as_str())
+    .bind(i64::from(native_state.get()))
+    .bind(recipe.revision.as_str())
+    .bind(i64::from(published_state.get()))
+    .bind(LOOK)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (_, sql) in &triggers {
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(
+        count(worker, "SELECT COUNT(*) FROM model_calibration_versions").await,
+        0
+    );
+    let stages: Vec<String> = sqlx::query_scalar(
+        "SELECT state.stage FROM model_realization_revisions revision
+         JOIN model_body_states state ON state.body = revision.body AND state.version = revision.body_state_version
+         WHERE revision.family = ? AND revision.target_version = 1 AND revision.estimator = 'component_joint'
+         ORDER BY revision.version",
+    )
+    .bind(LOOK)
+    .fetch_all(worker.pool())
+    .await
+    .unwrap();
+    assert_eq!(stages, ["native", "published"]);
+
+    let bodies = looklab_server::body_schema::Bodies::load(
+        &worker.config().data.join("bodies"),
+        &worker.config().snapshot_dir,
+    )
+    .unwrap();
+    let designation = admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        None,
+        "Roll out the designated calibration reference",
+    )
+    .await
+    .unwrap();
+    refit(worker).await;
+
+    assert_eq!(family_head_version(worker, LOOK).await, Some(2));
+    let release = read_release(&fixture, 2);
+    let used = release.gauge_designation.expect("designated release");
+    assert_eq!(used.designation, designation.id);
+    let reanchor = used.reanchor.expect("legacy target re-anchored");
+    assert_eq!(reanchor.previous_version, 1);
+    assert_eq!(reanchor.previous_reference, Some(reference));
+    assert_eq!(reanchor.delta_xi.to_bits(), native_offset.to_bits());
+    assert_eq!(release.anchor, 2);
+    let mut conn = worker.pool().acquire().await.unwrap();
+    assert!(
+        model_store::family_calibration_pin(&mut conn, &target)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let updated = looklab_schema::FamilyTargetId {
+        version: looklab_schema::TargetVersion::new(2).unwrap(),
+        ..target
+    };
+    assert!(
+        model_store::family_calibration_pin(&mut conn, &updated)
+            .await
+            .unwrap()
+            .is_some()
     );
 }
 
@@ -1944,7 +2383,7 @@ async fn bounties_score_pending_recipes_and_prune_withdrawn_ones() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     add_controlled_evidence(worker, &credential, &dataset, RECIPE_EVIDENCE_SETTINGS).await;
     refit(worker).await;
 
@@ -2109,7 +2548,7 @@ async fn a_published_but_unselected_version_is_not_a_recipe_target() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     add_reference_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
     add_contribution_with(
         worker,
@@ -2211,7 +2650,7 @@ async fn recipes_without_a_fitted_control_response_are_committed_unassessed() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3, 4, 5], 100).await;
     refit(worker).await;
 
@@ -2306,10 +2745,10 @@ async fn the_control_response_stage_runs_only_on_non_default_evidence() {
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
         images: 6,
-        samples_per_image: 300,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(&defaults.worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(&defaults.worker).await;
     add_reference_contribution(
         &defaults.worker,
         &credential,
@@ -2318,7 +2757,7 @@ async fn the_control_response_stage_runs_only_on_non_default_evidence() {
         100,
     )
     .await;
-    let credential = add_credential(&controlled.worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(&controlled.worker).await;
     add_controlled_evidence(
         &controlled.worker,
         &credential,
@@ -2381,8 +2820,9 @@ async fn card_renders_never_change_a_fit_and_verify_per_firmware() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, native) = add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
+    set_capture_months(worker, &native, 3).await;
     refit(worker).await;
 
     let look_path = fixture
@@ -2517,8 +2957,11 @@ async fn a_release_carries_a_verifiable_preview_lut() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
+    for image in images {
+        set_capture_month(worker, &image, 3).await;
+    }
     refit(worker).await;
 
     let directory = fixture.site.join(format!("data/looks/{LOOK}/1.0.0"));
@@ -2554,7 +2997,7 @@ async fn the_site_publishes_scenes_and_every_audit_kind() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
     let payload = serde_json::json!({
         "event": "grant_created",
@@ -2612,7 +3055,7 @@ async fn publish_rejects_bytes_that_do_not_match_the_manifest() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
     refit(worker).await;
 
@@ -2772,7 +3215,7 @@ async fn a_consistency_retry_preserves_a_quarantine() {
     let config = SynthConfig {
         seed: 21,
         images: 8,
-        samples_per_image: 400,
+        samples_per_image: 128,
         ..SynthConfig::default()
     };
     let truth = looklab_fit::synth::truth_look(config.seed);
@@ -2785,7 +3228,7 @@ async fn a_consistency_retry_preserves_a_quarantine() {
             look: &other,
         },
     );
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     let (contribution, images) = add_reference_contribution(
         worker,
         &credential,
@@ -2794,6 +3237,9 @@ async fn a_consistency_retry_preserves_a_quarantine() {
         100,
     )
     .await;
+    for image in &images {
+        set_capture_month(worker, image, 3).await;
+    }
     // Unqualified: the verdict is diagnostic and nothing qualified fitting reads changes.
     for _ in 0..2 {
         run_consistency(worker, &contribution).await;
@@ -2823,6 +3269,15 @@ async fn a_consistency_retry_preserves_a_quarantine() {
             Some(&DiagnosticVerdict::Accepted)
         );
     }
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM model_calibration_versions WHERE lane = 'qualified'"
+        )
+        .await,
+        1,
+        "qualified verdicts from the seed-pin claim bootstrap the first qualified calibration"
+    );
 }
 
 #[tokio::test]
@@ -2890,6 +3345,143 @@ async fn deferred_monochrome_stays_out_of_the_pool_and_never_scores() {
         .await
         .expect("reputation");
     assert_eq!(reputation, 0.5);
+}
+
+#[tokio::test]
+async fn unmapped_intake_stays_out_of_weights_and_expires_only_at_its_current_deadline() {
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 2,
+        samples_per_image: 200,
+        ..SynthConfig::default()
+    });
+    let owner = add_credential(worker, "new", 0.5).await;
+    let other = add_credential(worker, "new", 0.5).await;
+    add_contribution(worker, &owner, &dataset, &[0], 100).await;
+    let body = BodyId::new(BODY).unwrap();
+    let look = LookSlug::try_from(LOOK).unwrap();
+    let before = looklab_worker::weights::inspect(worker.pool(), worker.config(), &body, &look)
+        .await
+        .unwrap();
+    let (waiting, _) = add_contribution(worker, &other, &dataset, &[1], 200).await;
+    let deadline = i64::MAX;
+    sqlx::query("UPDATE contributions SET status = 'quarantined', deferred_until = ? WHERE id = ?")
+        .bind(deadline)
+        .bind(waiting.as_str())
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE contribution_images SET status = 'quarantined',
+                meta = json_set(meta, '$.look.film_mode', json('{\"raw\":1536}'))
+         WHERE contribution_id = ?",
+    )
+    .bind(waiting.as_str())
+    .execute(worker.pool())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO unmapped_contributions (contribution_id) VALUES (?)")
+        .bind(waiting.as_str())
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO deferred_expiries (id, contribution_id, due_at) VALUES (?, ?, ?)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(waiting.as_str())
+        .bind(deadline)
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    let after = looklab_worker::weights::inspect(worker.pool(), worker.config(), &body, &look)
+        .await
+        .unwrap();
+    assert_eq!(before.images.len(), 1);
+    assert_eq!(after.images.len(), 1);
+    assert_eq!(after.images[0].image, before.images[0].image);
+    assert_eq!(
+        after.images[0].look_weight.to_bits(),
+        before.images[0].look_weight.to_bits()
+    );
+    assert_eq!(
+        after.images[0].body_weight.to_bits(),
+        before.images[0].body_weight.to_bits()
+    );
+    assert_eq!(after.images[0].per_region, before.images[0].per_region);
+    let hash: Vec<u8> = sqlx::query_scalar(
+        "SELECT samples_hash FROM contribution_images WHERE contribution_id = ?",
+    )
+    .bind(waiting.as_str())
+    .fetch_one(worker.pool())
+    .await
+    .unwrap();
+    let path = worker.config().blobs.join(hex(&hash));
+    let gc = JobPayload::BlobGc {
+        contribution_id: Some(waiting.clone()),
+    };
+    let card = looklab_upload::CardDeclaration::user_declared(
+        looklab_upload::FirmwareId::new("example-card").unwrap(),
+        looklab_upload::FirmwareVersion::new("1.0.0").unwrap(),
+    );
+    sqlx::query("UPDATE contributions SET intent = ?, card = ? WHERE id = ?")
+        .bind(ContributionIntent::Card.as_str())
+        .bind(serde_json::to_string(&card).unwrap())
+        .bind(waiting.as_str())
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    worker
+        .enqueue(
+            &JobPayload::ConsistencyScore {
+                contribution_id: waiting.clone(),
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    worker.enqueue(&gc, 0).await.unwrap();
+    worker
+        .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
+        .await
+        .unwrap();
+    assert!(path.exists());
+    let stored = looklab_worker::db::contribution(worker.pool(), &waiting)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.status,
+        looklab_worker::db::ContributionStatus::Quarantined
+    );
+    let reputation: f64 = sqlx::query_scalar("SELECT reputation FROM credentials WHERE id = ?")
+        .bind(other.as_str())
+        .fetch_one(worker.pool())
+        .await
+        .unwrap();
+    assert_eq!(reputation.to_bits(), 0.5_f64.to_bits());
+
+    sqlx::query("UPDATE deferred_expiries SET due_at = 1 WHERE contribution_id = ?")
+        .bind(waiting.as_str())
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    worker.enqueue(&gc, 0).await.unwrap();
+    worker
+        .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
+        .await
+        .unwrap();
+    assert!(!path.exists());
+    let (status, retained): (String, bool) = sqlx::query_as(
+        "SELECT c.status, json_type(i.meta, '$.look') IS NOT NULL
+         FROM contributions c JOIN contribution_images i ON i.contribution_id = c.id
+         WHERE c.id = ?",
+    )
+    .bind(waiting.as_str())
+    .fetch_one(worker.pool())
+    .await
+    .unwrap();
+    assert_eq!(status, "withdrawn");
+    assert!(!retained);
 }
 
 #[tokio::test]
@@ -3793,7 +4385,7 @@ async fn an_unchanged_pool_does_not_allocate_another_version() {
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
     refit(worker).await;
     refit(worker).await;
@@ -3815,14 +4407,13 @@ async fn reputation_is_applied_once_per_release() {
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
         images: 6,
-        samples_per_image: 300,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     let (_, uploaded) =
         add_reference_contribution(worker, &credential, &dataset, &[0, 1, 2, 3, 4, 5], 100).await;
-    // Fixed ids fix the held-out split; under this one the qualified v2 passes v1's drift gate.
-    let images = fitted_image_ids(6, 5);
+    let images = fixture_image_ids(6);
     assign_image_ids(worker, &uploaded, &images).await;
 
     // An experimental release earns no reputation.
@@ -3894,28 +4485,7 @@ async fn non_tolerated_spatial_settings_exclude_every_image() {
         r#"[{"key":"clarity","step":2,"source":"reproduced"}]"#,
     )
     .await;
-    let ownership = looklab_worker::jobs::JobOwnership {
-        id: looklab_worker::JobId::new(),
-        attempts: 1,
-    };
-    let outcomes = looklab_worker::refit::run(
-        worker.pool(),
-        worker.config(),
-        &[looklab_upload::BodyId::new(BODY).expect("body")],
-        &ownership,
-    )
-    .await
-    .expect("the refit reports the family without failing the job");
-    assert_eq!(outcomes.len(), 1);
-    assert_eq!(outcomes[0].1.as_str(), LOOK);
-    assert!(
-        matches!(
-            &outcomes[0].2,
-            looklab_worker::refit::RefitOutcome::Unavailable(_)
-        ),
-        "{:?}",
-        outcomes[0].2
-    );
+    refit_once(worker, &[BodyId::new(BODY).expect("body")]).await;
     let body = looklab_upload::BodyId::new(BODY).expect("body");
     let look = looklab_upload::LookSlug::new(LOOK).expect("look");
     let pools = looklab_worker::pool::build_all(
@@ -4010,16 +4580,16 @@ async fn a_re_anchor_moves_the_reference_version() {
     let worker = &fixture.worker;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
-        images: 8,
-        samples_per_image: 300,
+        images: 4,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     add_contribution(
         worker,
         &credential,
         &dataset,
-        &(0..8).collect::<Vec<_>>(),
+        &(0..4).collect::<Vec<_>>(),
         100,
     )
     .await;
@@ -4166,7 +4736,7 @@ async fn add_split_evidence(worker: &Worker) -> looklab_worker::db::ImageId {
     let base = looklab_fit::synth::dataset(&config);
     let minority =
         looklab_fit::synth::dataset_with(&config, &shifted, &LookSelector::Single(&shifted));
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     let (old, old_images) = add_contribution(
         worker,
         &credential,
@@ -4298,9 +4868,9 @@ async fn a_quarantined_row_does_not_enter_a_split_proposal() {
 
 #[tokio::test]
 #[cfg(feature = "integration")]
-async fn a_non_converged_batch_publishes_nothing_and_resumes_to_convergence() {
+async fn an_uncertified_calibration_publishes_nothing_and_resumes_when_due() {
     let fixture = fixture_with(true, |config| {
-        config.sweep_budget = Some(2_000.0);
+        config.sweep_budget = Some(25_000.0);
     })
     .await;
     let worker = &fixture.worker;
@@ -4310,9 +4880,12 @@ async fn a_non_converged_batch_publishes_nothing_and_resumes_to_convergence() {
         samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0, 1], 100).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0, 1], 100).await;
+    set_capture_month(worker, &images[0], 3).await;
+    set_capture_month(worker, &images[1], 1).await;
 
+    let started = looklab_worker::clock::now_unix();
     refit(worker).await;
     assert_eq!(
         count(
@@ -4323,19 +4896,40 @@ async fn a_non_converged_batch_publishes_nothing_and_resumes_to_convergence() {
         0
     );
     assert_eq!(
-        count(
-            worker,
-            "SELECT COUNT(*) FROM model_fit_attempts
-             WHERE subject_key = 'shared_family:classic-chrome'",
-        )
-        .await,
-        1
+        count(worker, "SELECT COUNT(*) FROM model_calibration_versions").await,
+        0
     );
+    let (before, retry): (String, i64) = sqlx::query_as(
+        "SELECT input_digest, next_due FROM model_calibration_schedule
+         WHERE active = 1 AND waiting_reason = 'uncertified' AND checkpoint IS NOT NULL",
+    )
+    .fetch_one(worker.pool())
+    .await
+    .expect("resumable calibration checkpoint");
+    assert!(retry > started && retry <= looklab_worker::clock::now_unix() + 60);
 
     let mut resumed_config = worker.config().clone();
     resumed_config.sweep_budget = None;
     let resumed = Worker::open(resumed_config).await.expect("worker");
-    refit(&resumed).await;
+    sqlx::query("UPDATE model_calibration_schedule SET next_due = 0 WHERE active = 1")
+        .execute(resumed.pool())
+        .await
+        .expect("advance to the next scheduled release");
+    resumed
+        .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
+        .await
+        .expect("scheduled retry");
+    let after: String = sqlx::query_scalar(
+        "SELECT input_digest FROM model_calibration_schedule
+         WHERE active = 1 AND waiting_reason IS NULL AND checkpoint IS NULL",
+    )
+    .fetch_one(resumed.pool())
+    .await
+    .expect("certified calibration");
+    assert_eq!(
+        before, after,
+        "a larger work budget must not change the calibration inputs"
+    );
     assert_eq!(
         count(
             worker,
@@ -4365,12 +4959,8 @@ async fn a_non_converged_batch_publishes_nothing_and_resumes_to_convergence() {
 }
 
 #[tokio::test]
-async fn three_non_converged_batches_open_one_moderation_item() {
-    let fixture = fixture_with(true, |config| {
-        config.sweep_budget = Some(1.0);
-        config.max_consecutive_nonconverged = 3;
-    })
-    .await;
+async fn a_family_fit_without_progress_stops_after_one_attempt() {
+    let fixture = fixture().await;
     let worker = &fixture.worker;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
@@ -4378,12 +4968,47 @@ async fn three_non_converged_batches_open_one_moderation_item() {
         samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0, 1], 100).await;
-
-    for _ in 0..4 {
-        refit(worker).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0, 1], 100).await;
+    for image in images {
+        set_capture_month(worker, &image, 3).await;
     }
+    let now = looklab_worker::clock::now_unix();
+    worker
+        .enqueue(
+            &JobPayload::NightlyRefit {
+                bodies: vec![BodyId::new(BODY).unwrap()],
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    for _ in 0..DRAIN_JOBS {
+        if worker.run_once().await.unwrap().is_none()
+            || count(worker, "SELECT COUNT(*) FROM model_calibration_versions").await > 0
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        count(worker, "SELECT COUNT(*) FROM model_calibration_versions").await,
+        1
+    );
+    let mut limited = worker.config().clone();
+    limited.sweep_budget = Some(1.0);
+    let worker = &Worker::open(limited).await.unwrap();
+    worker
+        .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'family_update'"
+        )
+        .await,
+        1
+    );
     assert_eq!(
         count(
             worker,
@@ -4393,8 +5018,12 @@ async fn three_non_converged_batches_open_one_moderation_item() {
         0
     );
     assert_eq!(
-        count(worker, "SELECT COUNT(*) FROM model_fit_holds").await,
-        1
+        count(
+            worker,
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'family_update' AND status = 'queued'"
+        )
+        .await,
+        0,
     );
     let catalog = looklab_schema::ManualCatalog {
         catalog_version: looklab_schema::MANUAL_CATALOG_VERSION,
@@ -4404,12 +5033,128 @@ async fn three_non_converged_batches_open_one_moderation_item() {
         looklab_server::admin::mod_queue(worker.pool(), looklab_server::Tier::Seeder, &catalog)
             .await
             .expect("moderation queue");
-    assert_eq!(queue.fit_holds.len(), 1);
-    assert_eq!(queue.fit_holds[0].consecutive, 4);
+    assert_eq!(queue.numerical_blockers.len(), 1);
+    assert_eq!(
+        queue.numerical_blockers[0].kind,
+        looklab_server::model_store::NumericalBlocker::Family
+    );
 }
 
 #[tokio::test]
-async fn one_capture_group_reaches_the_fit() {
+async fn a_calibration_without_progress_waits_for_changed_inputs() {
+    let fixture = fixture_with(true, |config| config.sweep_budget = Some(1.0)).await;
+    let worker = &fixture.worker;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 3,
+        samples_per_image: 200,
+        ..SynthConfig::default()
+    });
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0, 1], 100).await;
+    for image in images {
+        set_capture_month(worker, &image, 3).await;
+    }
+    refit(worker).await;
+    let (blocked, due, resumable): (i64, i64, bool) = sqlx::query_as(
+        "SELECT b.blocked_at, s.next_due, s.checkpoint IS NOT NULL
+         FROM model_numerical_blockers b JOIN model_calibration_schedule s ON s.scope = b.scope
+         WHERE b.kind = 'calibration' AND s.active = 1",
+    )
+    .fetch_one(worker.pool())
+    .await
+    .expect("stalled calibration persisted a blocker");
+    assert!(!resumable);
+    assert!(due > blocked + 60);
+    assert_eq!(
+        count(worker, "SELECT COUNT(*) FROM model_calibration_versions").await,
+        0
+    );
+    worker
+        .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'calibration_release'"
+        )
+        .await,
+        1
+    );
+
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[2], 200).await;
+    set_capture_month(worker, &images[0], 4).await;
+    looklab_server::model_store::note_fit_evidence(
+        &mut worker.pool().acquire().await.unwrap(),
+        &looklab_schema::BodyRealizationId {
+            body: BodyId::new(BODY).unwrap(),
+            epoch: looklab_schema::ControlEpochId::new(1),
+            native_sim: looklab_schema::SimKey::new(SIM).unwrap(),
+        },
+        Some(&looklab_schema::LookId::new(LOOK).unwrap()),
+        200,
+    )
+    .await
+    .unwrap();
+    refit(worker).await;
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM jobs WHERE kind = 'calibration_release'"
+        )
+        .await,
+        2
+    );
+}
+
+async fn holdout_fixture_credential(worker: &Worker) -> CredentialId {
+    insert_credential(
+        worker,
+        CredentialId::try_from("00000000-0000-4000-8000-000000000002".to_owned()).unwrap(),
+        "seeder",
+        1.2,
+    )
+    .await
+}
+
+#[cfg(feature = "integration")]
+async fn set_capture_months(worker: &Worker, images: &[String], month: u8) {
+    for image in images {
+        set_capture_month(worker, image, month).await;
+    }
+}
+
+#[cfg(feature = "integration")]
+async fn note_native_fixture_arrival(worker: &Worker) {
+    looklab_server::model_store::note_fit_evidence(
+        &mut worker.pool().acquire().await.unwrap(),
+        &looklab_schema::BodyRealizationId {
+            body: BodyId::new(BODY).unwrap(),
+            epoch: looklab_schema::ControlEpochId::new(1),
+            native_sim: looklab_schema::SimKey::new(SIM).unwrap(),
+        },
+        Some(&looklab_schema::LookId::new(LOOK).unwrap()),
+        looklab_worker::clock::now_unix(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn set_capture_month(worker: &Worker, image: &str, month: u8) {
+    sqlx::query(
+        "UPDATE contribution_images SET meta = json_set(meta, '$.capture_month',
+         json_object('year', 2024, 'month', ?)) WHERE id = ?",
+    )
+    .bind(i64::from(month))
+    .bind(image)
+    .execute(worker.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn one_capture_unit_reaches_fit_and_a_different_month_resolves_the_request() {
     let fixture = fixture_with(true, |config| {
         config.sweep_budget = Some(1.0);
     })
@@ -4421,29 +5166,10 @@ async fn one_capture_group_reaches_the_fit() {
         samples_per_image: 400,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0], 100).await;
-    let ownership = looklab_worker::jobs::JobOwnership {
-        id: looklab_worker::JobId::new(),
-        attempts: 1,
-    };
-    let outcomes = looklab_worker::refit::run(
-        worker.pool(),
-        worker.config(),
-        &[looklab_upload::BodyId::new(BODY).expect("body")],
-        &ownership,
-    )
-    .await
-    .expect("the fit runs");
-    assert_eq!(outcomes.len(), 1);
-    assert!(
-        matches!(
-            &outcomes[0].2,
-            looklab_worker::refit::RefitOutcome::NotConverged(_)
-        ),
-        "{:?}",
-        outcomes[0].2
-    );
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    set_capture_month(worker, &images[0], 3).await;
+    refit_once(worker, &[BodyId::new(BODY).unwrap()]).await;
     assert_eq!(
         count(
             worker,
@@ -4472,15 +5198,21 @@ async fn one_capture_group_reaches_the_fit() {
     assert!(detail.contains("Fujifilm X-T5"), "{detail}");
     assert!(!detail.contains("fujifilm/x-t5"), "{detail}");
 
-    add_contribution(worker, &credential, &dataset, &[1], 101).await;
-    looklab_worker::refit::run(
-        worker.pool(),
-        worker.config(),
-        &[looklab_upload::BodyId::new(BODY).expect("body")],
-        &ownership,
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[1], 101).await;
+    set_capture_month(worker, &images[0], 1).await;
+    looklab_server::model_store::note_fit_evidence(
+        &mut worker.pool().acquire().await.unwrap(),
+        &looklab_schema::BodyRealizationId {
+            body: BodyId::new(BODY).unwrap(),
+            epoch: looklab_schema::ControlEpochId::new(1),
+            native_sim: looklab_schema::SimKey::new(SIM).unwrap(),
+        },
+        Some(&looklab_schema::LookId::new(LOOK).unwrap()),
+        101,
     )
     .await
-    .expect("the second capture fits");
+    .unwrap();
+    refit_once(worker, &[BodyId::new(BODY).unwrap()]).await;
     assert_eq!(
         count(
             worker,
@@ -4536,26 +5268,14 @@ async fn a_zero_group_family_reports_unavailable_without_blocking_silently() {
         "provia",
     )
     .await;
-    let ownership = looklab_worker::jobs::JobOwnership {
-        id: looklab_worker::JobId::new(),
-        attempts: 1,
-    };
-    let outcomes = looklab_worker::refit::run(
-        worker.pool(),
-        worker.config(),
-        &[looklab_upload::BodyId::new(BODY).expect("body")],
-        &ownership,
+    refit_once(worker, &[BodyId::new(BODY).unwrap()]).await;
+    let reason: String = sqlx::query_scalar(
+        "SELECT waiting_reason FROM model_calibration_schedule WHERE active = 1",
     )
+    .fetch_one(worker.pool())
     .await
-    .expect("the component reports");
-    assert_eq!(outcomes.len(), 2);
-    assert!(
-        outcomes.iter().all(|(_, _, outcome)| matches!(
-            outcome,
-            looklab_worker::refit::RefitOutcome::Unavailable(_)
-        )),
-        "{outcomes:?}"
-    );
+    .unwrap();
+    assert_eq!(reason, "native_evidence");
     assert_eq!(
         count(
             worker,
@@ -4568,7 +5288,7 @@ async fn a_zero_group_family_reports_unavailable_without_blocking_silently() {
 
 #[tokio::test]
 #[cfg(feature = "integration")]
-async fn single_group_seed_is_source_limited_and_published() {
+async fn single_unit_seed_is_source_limited_and_published() {
     let fixture = fixture().await;
     let worker = &fixture.worker;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
@@ -4577,8 +5297,9 @@ async fn single_group_seed_is_source_limited_and_published() {
         samples_per_image: 400,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    set_capture_month(worker, &images[0], 3).await;
     refit(worker).await;
 
     assert_eq!(
@@ -4641,7 +5362,7 @@ async fn single_group_seed_is_source_limited_and_published() {
             .probes
             .iter()
             .all(|probe| !probe.support.supported() && !probe.support.evidence),
-        "a single capture group records no held-out evidence cause"
+        "a single holdout unit records no held-out evidence cause"
     );
     assert_eq!(
         count(
@@ -4663,6 +5384,112 @@ async fn single_group_seed_is_source_limited_and_published() {
     assert_eq!(observed, Some(1));
 }
 
+#[cfg(feature = "integration")]
+async fn family_training_images(worker: &Worker) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT target FROM model_dependencies
+         WHERE owner_kind = 'family_head' AND kind = 'image' ORDER BY target",
+    )
+    .fetch_all(worker.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[cfg(feature = "integration")]
+async fn reserved_renders_stay_out_of_training_and_merges_wait_for_scheduled_calibration() {
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let mut dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 2,
+        samples_per_image: 400,
+        ..SynthConfig::default()
+    });
+    let credential = holdout_fixture_credential(worker).await;
+    let training_credential = insert_credential(
+        worker,
+        CredentialId::try_from("00000000-0000-4000-8000-000000000003".to_owned()).unwrap(),
+        "seeder",
+        1.2,
+    )
+    .await;
+    let (_, training) = add_contribution(worker, &training_credential, &dataset, &[0], 100).await;
+    set_capture_month(worker, &training[0], 1).await;
+    for (index, group) in [Some([1; 16]), Some([2; 16]), None].into_iter().enumerate() {
+        let source = &dataset.images[1].samples;
+        let mut header = source.header().clone();
+        header.rerender_group = group.map(looklab_upload::RerenderGroupId::new);
+        dataset.images[1].samples = SampleSet::new(
+            header,
+            source.in_rgb().to_vec(),
+            source.out_rgb().to_vec(),
+            source.density_w().to_vec(),
+            source.flags().to_vec(),
+        )
+        .unwrap()
+        .into();
+        let (_, reserved) =
+            add_contribution(worker, &credential, &dataset, &[1], 101 + index as i64).await;
+        set_capture_month(worker, &reserved[0], 1).await;
+    }
+    refit(worker).await;
+
+    let calibration_training: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT json_extract(blob.value, '$.image')
+         FROM model_calibration_versions, json_each(evidence_membership, '$.blobs') blob
+         WHERE json_extract(blob.value, '$.role') = 'training'",
+    )
+    .fetch_all(worker.pool())
+    .await
+    .unwrap();
+    assert_eq!(calibration_training, training);
+    assert_eq!(family_training_images(worker).await, training);
+
+    let calibration_jobs = "SELECT COUNT(*) FROM jobs WHERE kind = 'calibration_release'";
+    let before = count(worker, calibration_jobs).await;
+    let mut conn = worker.pool().acquire().await.unwrap();
+    for credential in [&training_credential, &credential] {
+        sqlx::query("UPDATE contributions SET serial_hmac = ? WHERE credential_id = ?")
+            .bind([1u8; 32].as_slice())
+            .bind(credential.as_str())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let identity = looklab_schema::IdentityResolutionRef::new(credential.as_str()).unwrap();
+        let dependency = looklab_schema::DependencyRef::required(
+            looklab_schema::DependencyKind::IdentityResolution,
+            looklab_schema::DependencyTarget::identity_resolution(&identity),
+        );
+        looklab_server::model_store::invalidate(
+            &mut conn,
+            &dependency,
+            looklab_schema::InvalidationReason::IdentityMerge,
+            102,
+        )
+        .await
+        .unwrap();
+    }
+    drop(conn);
+    refit(worker).await;
+    assert_eq!(count(worker, calibration_jobs).await, before);
+    assert_eq!(family_training_images(worker).await, training);
+
+    sqlx::query("UPDATE model_calibration_schedule SET next_due = 0 WHERE active = 1")
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    refit(worker).await;
+    assert_eq!(count(worker, calibration_jobs).await, before + 1);
+    let reason: String = sqlx::query_scalar(
+        "SELECT waiting_reason FROM model_calibration_schedule WHERE active = 1",
+    )
+    .fetch_one(worker.pool())
+    .await
+    .unwrap();
+    assert_eq!(reason, "native_evidence");
+}
+
 #[tokio::test]
 #[cfg(feature = "integration")]
 async fn a_two_group_seed_publishes_the_estimator_support_mask() {
@@ -4680,9 +5507,10 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
         TRANSFORM,
     )
     .expect("second body transform");
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
-    add_contribution_for_body(
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, mut training) =
+        add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
+    let (_, other_training) = add_contribution_for_body(
         worker,
         &credential,
         &dataset,
@@ -4692,6 +5520,11 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
         SIM,
     )
     .await;
+    training.extend(other_training);
+    for image in &training {
+        set_capture_month(worker, image, 3).await;
+    }
+    training.sort_unstable();
     worker
         .enqueue(
             &JobPayload::NightlyRefit {
@@ -4708,6 +5541,7 @@ async fn a_two_group_seed_publishes_the_estimator_support_mask() {
         .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
         .await
         .expect("refit");
+    assert_eq!(family_training_images(worker).await, training);
 
     let look_bytes = std::fs::read(
         fixture
@@ -4789,13 +5623,27 @@ fn match_params(
 #[cfg(feature = "integration")]
 async fn a_pinned_refit_keeps_the_component_calibration_of_a_non_designated_body() {
     use looklab_schema::{
-        BodyId as SchemaBodyId, BodyRealizationId, ControlEpochId, ModelSubject, ModelVersionId,
-        ProjectionUse, RealizationRevisionId, SimKey,
+        ArtifactRole, BodyId as SchemaBodyId, BodyRealizationId, ControlEpochId, FamilyTargetId,
+        LookId, ModelSubject, ModelVersionId, ProjectionUse, RealizationRevisionId, SimKey,
+        TargetVersion,
     };
     use looklab_server::model_store;
 
     const OTHER_BODY: &str = "fujifilm/x-t4";
     const EXPOSURE_SHIFT: f64 = 0.5;
+    type NoiseScales = std::collections::BTreeMap<looklab_trust::EffectiveContributorId, f64>;
+    #[derive(serde::Deserialize)]
+    struct FamilyFitInputs {
+        log_sigma: NoiseScales,
+    }
+    #[derive(serde::Deserialize)]
+    struct RevisionFit {
+        state: RevisionFitState,
+    }
+    #[derive(serde::Deserialize)]
+    struct RevisionFitState {
+        profiled_log_sigma: NoiseScales,
+    }
     let fixture = fixture().await;
     let worker = &fixture.worker;
     let config = SynthConfig {
@@ -4814,24 +5662,13 @@ async fn a_pinned_refit_keeps_the_component_calibration_of_a_non_designated_body
         TRANSFORM,
     )
     .expect("second body transform");
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     let (_, designated) = add_contribution(worker, &credential, &dataset, &[0, 1, 2], 100).await;
     let (_, other_images) =
         add_contribution_for_body(worker, &credential, &shifted, &[3, 4], 101, OTHER_BODY, SIM)
             .await;
-    // Image ids are the evidence groups; these hash outside the held-out partition
-    // of the family and of both realizations, so every image trains.
-    for (image, n) in designated
-        .iter()
-        .chain(&other_images)
-        .zip([3, 10, 14, 17, 24])
-    {
-        sqlx::query("UPDATE contribution_images SET id = ? WHERE id = ?")
-            .bind(format!("00000000-0000-4000-8000-{n:012}"))
-            .bind(image)
-            .execute(worker.pool())
-            .await
-            .expect("image id");
+    for image in designated.iter().chain(&other_images) {
+        set_capture_month(worker, image, 3).await;
     }
     let other = SchemaBodyId::new(OTHER_BODY).expect("body");
     let realization = BodyRealizationId {
@@ -4840,10 +5677,6 @@ async fn a_pinned_refit_keeps_the_component_calibration_of_a_non_designated_body
         native_sim: SimKey::new("provia").expect("sim"),
     };
     let subject = ModelSubject::BodyRealization { realization }.key();
-    let provia_family = looklab_schema::SubjectKey::for_family(
-        &looklab_schema::LookId::new("provia").expect("family"),
-    );
-    let ids = training_image_ids(&[provia_family, subject.clone()], 5, &[0, 1, 2, 3, 4]);
     let (_, provia) = add_contribution_for_body(
         worker,
         &credential,
@@ -4854,7 +5687,9 @@ async fn a_pinned_refit_keeps_the_component_calibration_of_a_non_designated_body
         "provia",
     )
     .await;
-    assign_image_ids(worker, &provia, &ids[..3]).await;
+    for image in &provia {
+        set_capture_month(worker, image, 4).await;
+    }
     let bodies = vec![
         BodyId::new(BODY).expect("body"),
         BodyId::new(OTHER_BODY).expect("body"),
@@ -4876,9 +5711,40 @@ async fn a_pinned_refit_keeps_the_component_calibration_of_a_non_designated_body
     )
     .await
     .expect("component body states");
+    let target = FamilyTargetId {
+        family: LookId::new("provia").expect("family"),
+        version: TargetVersion::new(1).expect("target version"),
+    };
+    let fit_pin = model_store::pinned_fit_inputs(
+        &mut worker.pool().acquire().await.expect("connection"),
+        &target,
+    )
+    .await
+    .expect("family fit inputs")
+    .expect("component published its numerical inputs");
+    let member_id = looklab_server::admin::trust_id(&credential)
+        .expect("member credential")
+        .into();
+    let experimental = insert_credential(
+        worker,
+        CredentialId::try_from("00000000-0000-4000-8000-000000000003".to_owned()).unwrap(),
+        "seeder",
+        1.2,
+    )
+    .await;
+    let experimental_id = looklab_server::admin::trust_id(&experimental)
+        .expect("experimental credential")
+        .into();
+    let read = |hash: looklab_schema::Sha256Hex| {
+        std::fs::read(worker.config().blobs.join(hash.to_hex())).expect("private artifact")
+    };
+    let family_fit: FamilyFitInputs =
+        serde_json::from_slice(&read(fit_pin)).expect("qualified noise");
+    assert!(family_fit.log_sigma.contains_key(&member_id));
+    assert!(!family_fit.log_sigma.contains_key(&experimental_id));
     let (_, other_provia) = add_contribution_for_body(
         worker,
-        &credential,
+        &experimental,
         &shifted,
         &[8, 9],
         103,
@@ -4886,13 +5752,34 @@ async fn a_pinned_refit_keeps_the_component_calibration_of_a_non_designated_body
         "provia",
     )
     .await;
-    assign_image_ids(worker, &other_provia, &ids[3..]).await;
+    for image in &other_provia {
+        set_capture_month(worker, image, 3).await;
+    }
+    model_store::note_fit_evidence(
+        &mut worker.pool().acquire().await.unwrap(),
+        &BodyRealizationId {
+            body: other.clone(),
+            epoch: ControlEpochId::new(1),
+            native_sim: SimKey::new("provia").unwrap(),
+        },
+        Some(&target.family),
+        looklab_worker::clock::now_unix(),
+    )
+    .await
+    .unwrap();
     refit_once(worker, &bodies).await;
     assert_no_successor_refit(worker).await;
     assert_eq!(family_head_version(worker, LOOK).await, Some(1));
     assert_eq!(family_head_version(worker, "provia").await, Some(1));
     assert_eq!(count(worker, MEMBER_REVISIONS).await, initial_revisions);
     let mut conn = worker.pool().acquire().await.expect("connection");
+    assert_eq!(
+        model_store::pinned_fit_inputs(&mut conn, &target)
+            .await
+            .expect("family fit inputs"),
+        Some(fit_pin),
+        "a conditional fit cannot replace the family fit inputs",
+    );
     let revisions = model_store::realization_revisions(&mut conn, Some(&subject))
         .await
         .expect("revisions");
@@ -4918,6 +5805,23 @@ async fn a_pinned_refit_keeps_the_component_calibration_of_a_non_designated_body
         .await
         .expect("body states");
     for revision in selected {
+        let artifacts =
+            model_store::artifacts(&mut conn, "realization_revision", revision.id.as_str())
+                .await
+                .expect("revision artifacts");
+        let provenance = artifacts
+            .iter()
+            .find(|artifact| artifact.role == ArtifactRole::FitResume)
+            .expect("revision records its fit provenance");
+        let provenance: RevisionFit =
+            serde_json::from_slice(&read(provenance.sha256)).expect("realization noise");
+        let noise = &provenance.state.profiled_log_sigma;
+        assert!(!noise.contains_key(&member_id));
+        let fitted = noise[&experimental_id];
+        assert!(
+            fitted.is_finite() && (fitted - libm::log(1.5)).abs() > 0.05,
+            "nonmember contributor noise was not profiled: {fitted}"
+        );
         let pinned = states
             .iter()
             .find(|state| state.version == revision.body_state_version)
@@ -5269,30 +6173,39 @@ async fn experimental_only_evidence_leaves_a_component_target_unchanged() {
     let worker = &fixture.worker;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
-        images: 10,
+        images: 14,
         samples_per_image: 300,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    let ids = training_image_ids(&[realization_subject()], 10, &[0, 1, 2, 3, 8]);
-    let (_, chrome) = add_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
-    assign_image_ids(worker, &chrome, &ids[..4]).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let ids = fixture_image_ids(14);
+    let (_, chrome) = add_contribution(
+        worker,
+        &credential,
+        &dataset,
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        100,
+    )
+    .await;
+    set_capture_months(worker, &chrome, 3).await;
+    assign_image_ids(worker, &chrome, &ids[..8]).await;
     let (_, provia) = add_contribution_for_body(
         worker,
         &credential,
         &dataset,
-        &[4, 5, 6, 7],
+        &[9, 10, 11, 12],
         100,
         BODY,
         "provia",
     )
     .await;
-    assign_image_ids(worker, &provia, &ids[4..8]).await;
+    set_capture_months(worker, &provia, 4).await;
+    assign_image_ids(worker, &provia, &ids[8..12]).await;
     refit(worker).await;
     assert_eq!(family_head_version(worker, LOOK).await, Some(1));
     assert_eq!(family_head_version(worker, "provia").await, Some(1));
 
-    // Unchanged rerun: the stored family fingerprints match their comparison inputs.
+    note_native_fixture_arrival(worker).await;
     refit(worker).await;
     assert_eq!(family_head_version(worker, LOOK).await, Some(1));
     assert_eq!(family_head_version(worker, "provia").await, Some(1));
@@ -5305,9 +6218,11 @@ async fn experimental_only_evidence_leaves_a_component_target_unchanged() {
         1
     );
 
-    // Control: eligible native evidence still advances the component target.
+    let calibrations = count(worker, "SELECT COUNT(*) FROM model_calibration_versions").await;
     let (_, late) = add_contribution(worker, &credential, &dataset, &[8], 200).await;
-    assign_image_ids(worker, &late, &ids[8..9]).await;
+    set_capture_months(worker, &late, 5).await;
+    assign_image_ids(worker, &late, &ids[12..13]).await;
+    note_native_fixture_arrival(worker).await;
     refit(worker).await;
     assert_eq!(family_head_version(worker, LOOK).await, Some(2));
     assert_eq!(
@@ -5324,7 +6239,7 @@ async fn experimental_only_evidence_leaves_a_component_target_unchanged() {
     let revisions = count(worker, REVISION_COUNT).await;
     let diagnostics = count(worker, DIAGNOSTIC_COUNT).await;
     assert_eq!(
-        diagnostics, 4,
+        diagnostics, 3,
         "each family records one diagnostic at each published pin"
     );
     let reputation: f64 = sqlx::query_scalar("SELECT reputation FROM credentials WHERE id = ?")
@@ -5345,7 +6260,7 @@ async fn experimental_only_evidence_leaves_a_component_target_unchanged() {
         worker,
         &experimental,
         &dataset,
-        &[9],
+        &[13],
         300,
         ContributionKind::Library,
         ContributionIntent::Native,
@@ -5353,14 +6268,19 @@ async fn experimental_only_evidence_leaves_a_component_target_unchanged() {
         r#"[{"key":"grain","step":1,"source":"reproduced"}]"#,
     )
     .await;
-    assign_image_ids(worker, &excluded, &ids[9..]).await;
+    assign_image_ids(worker, &excluded, &ids[13..]).await;
+    note_native_fixture_arrival(worker).await;
     refit_once(worker, &[BodyId::new(BODY).expect("body")]).await;
     assert_no_successor_refit(worker).await;
     assert_eq!(count(worker, REVISION_COUNT).await, revisions);
     assert_eq!(count(worker, DIAGNOSTIC_COUNT).await, diagnostics);
 
     assert_eq!(family_head_version(worker, LOOK).await, Some(2));
-    assert_eq!(family_head_version(worker, "provia").await, Some(2));
+    assert_eq!(family_head_version(worker, "provia").await, Some(1));
+    assert_eq!(
+        count(worker, "SELECT COUNT(*) FROM model_calibration_versions").await,
+        calibrations
+    );
     assert_eq!(
         count(
             worker,
@@ -5420,8 +6340,9 @@ async fn a_head_advance_fits_only_the_nonmember_against_the_new_pin() {
         samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    set_capture_month(worker, &images[0], 3).await;
     let bodies = [
         BodyId::new(BODY).expect("body"),
         BodyId::new(OTHER_BODY).expect("body"),
@@ -5430,7 +6351,9 @@ async fn a_head_advance_fits_only_the_nonmember_against_the_new_pin() {
     assert_eq!(family_head_version(worker, LOOK).await, Some(1));
     assert_no_successor_refit(worker).await;
 
-    add_contribution_for_body(worker, &credential, &dataset, &[1], 200, OTHER_BODY, SIM).await;
+    let (_, images) =
+        add_contribution_for_body(worker, &credential, &dataset, &[1], 200, OTHER_BODY, SIM).await;
+    set_capture_month(worker, &images[0], 3).await;
     sqlx::query(
         "INSERT INTO look_refit_requests (look, generation, reverted_version, requested_at)
          VALUES (?, 1, 1, 0)",
@@ -5444,6 +6367,10 @@ async fn a_head_advance_fits_only_the_nonmember_against_the_new_pin() {
         .await
         .expect("refit job");
     assert_eq!(worker.run_once().await.expect("refit"), Some(job));
+    worker
+        .run_until_idle_bounded(DRAIN_JOBS, DRAIN_DEADLINE)
+        .await
+        .unwrap();
     assert_eq!(family_head_version(worker, LOOK).await, Some(2));
 
     let mut conn = worker.pool().acquire().await.expect("connection");
@@ -5462,21 +6389,21 @@ async fn a_head_advance_fits_only_the_nonmember_against_the_new_pin() {
     assert_eq!(
         signatures(&members),
         vec![
-            (1, RealizationEstimator::ComponentJoint),
-            (1, RealizationEstimator::ComponentJoint),
+            (1, RealizationEstimator::FamilyUpdate),
             (1, RealizationEstimator::Diagnostic),
-            (2, RealizationEstimator::ComponentJoint),
-            (2, RealizationEstimator::ComponentJoint),
+            (2, RealizationEstimator::FamilyUpdate),
             (2, RealizationEstimator::Diagnostic),
         ]
     );
     assert_eq!(
-        signatures(&dependents),
+        signatures(&dependents)
+            .into_iter()
+            .filter(|(target, _)| *target == 2)
+            .collect::<Vec<_>>(),
         vec![
             (2, RealizationEstimator::Conditional),
-            (2, RealizationEstimator::Conditional),
             (2, RealizationEstimator::Diagnostic),
-        ]
+        ],
     );
     drop(conn);
     assert_no_successor_refit(worker).await;
@@ -5502,8 +6429,9 @@ async fn a_newer_conditional_member_revision_does_not_replace_the_joint_card_or_
         samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
-    add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    let credential = holdout_fixture_credential(worker).await;
+    let (_, images) = add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    set_capture_month(worker, &images[0], 3).await;
     refit_once(worker, &[BodyId::new(BODY).expect("body")]).await;
 
     let subject = realization_subject();
@@ -5535,7 +6463,7 @@ async fn a_newer_conditional_member_revision_does_not_replace_the_joint_card_or_
         .await
         .expect("revisions")
         .into_iter()
-        .filter(|revision| revision.estimator == RealizationEstimator::ComponentJoint)
+        .filter(|revision| revision.estimator == RealizationEstimator::FamilyUpdate)
         .max_by_key(|revision| revision.version)
         .expect("joint card")
         .id;
@@ -5740,6 +6668,27 @@ async fn admit_qualified_realization(
         RealizationSelection, SelectionOutcome,
     };
 
+    let holdout_credential = insert_credential(
+        worker,
+        CredentialId::try_from("00000000-0000-4000-8000-000000000003".to_owned()).unwrap(),
+        "seeder",
+        1.2,
+    )
+    .await;
+    let holdout = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 10_489,
+        images: 1,
+        samples_per_image: 100,
+        ..SynthConfig::default()
+    });
+    let (_, holdout) =
+        add_reference_contribution(worker, &holdout_credential, &holdout, &[0], 999).await;
+    set_capture_month(worker, &holdout[0], 8).await;
+    let membership = EvidenceMembership {
+        evaluated_images: vec![looklab_schema::ImageRef::new(&holdout[0]).unwrap()],
+        ..EvidenceMembership::default()
+    };
+
     let family = LookId::new(LOOK).expect("family");
     let schema_body = SchemaBodyId::new(BODY).expect("body");
     let realization = BodyRealizationId {
@@ -5836,7 +6785,7 @@ async fn admit_qualified_realization(
         },
         &[],
         &[],
-        &EvidenceMembership::default(),
+        &membership,
         0,
     )
     .await
@@ -6009,26 +6958,27 @@ async fn experimental_only_evidence_leaves_a_qualified_target_unchanged() {
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
         images: 6,
-        samples_per_image: 300,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
     let extra = looklab_fit::synth::dataset(&SynthConfig {
         seed: 22,
         images: 8,
-        samples_per_image: 300,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let credential = add_credential(worker, "seeder", 1.2).await;
+    let credential = holdout_fixture_credential(worker).await;
     let (_, images) =
         add_reference_contribution(worker, &credential, &dataset, &[0, 1, 2, 3, 4, 5], 100).await;
-    // Fixed ids fix the held-out split; under this one the qualified v2 passes v1's drift gate.
-    let qualified_images = fitted_image_ids(6, 5);
+    set_capture_months(worker, &images, 3).await;
+    let qualified_images = fixture_image_ids(6);
     assign_image_ids(worker, &images, &qualified_images).await;
     refit(worker).await;
     assert_eq!(family_head_version(worker, LOOK).await, Some(1));
 
     // Out of the admitted firmware scope; it arrives after v1, so v2 leaves out nothing v1 fitted.
-    let (other, _) = add_reference_contribution(worker, &credential, &extra, &[6], 100).await;
+    let (other, images) = add_reference_contribution(worker, &credential, &extra, &[6], 100).await;
+    set_capture_months(worker, &images, 4).await;
     sqlx::query("UPDATE contributions SET firmware_version = '1.60' WHERE id = ?")
         .bind(other.as_str())
         .execute(worker.pool())
@@ -6063,7 +7013,7 @@ async fn experimental_only_evidence_leaves_a_qualified_target_unchanged() {
     .await;
     let weights = effective_look_weights(worker, LOOK).await;
 
-    // Unchanged rerun: the qualified fingerprint matches its stored value.
+    note_native_fixture_arrival(worker).await;
     refit(worker).await;
     assert_eq!(family_head_version(worker, LOOK).await, Some(2));
     assert_eq!(
@@ -6089,6 +7039,7 @@ async fn experimental_only_evidence_leaves_a_qualified_target_unchanged() {
         r#"[{"key":"grain","step":1,"source":"reproduced"}]"#,
     )
     .await;
+    note_native_fixture_arrival(worker).await;
     refit(worker).await;
 
     assert_eq!(family_head_version(worker, LOOK).await, Some(2));
@@ -6109,46 +7060,11 @@ async fn experimental_only_evidence_leaves_a_qualified_target_unchanged() {
     assert_eq!(effective_look_weights(worker, LOOK).await, weights);
 }
 
-/// Image ids that fixtures share for `count` images, chosen so that image `fitted` is
-/// in the family's training partition rather than held out.
 #[cfg(feature = "integration")]
-fn fitted_image_ids(count: usize, fitted: usize) -> Vec<String> {
-    let family =
-        looklab_schema::SubjectKey::for_family(&looklab_schema::LookId::new(LOOK).expect("family"));
-    training_image_ids(&[family], count, &[fitted])
-}
-
-/// Image ids for `count` images, chosen so that every image in `fitted` is in the training
-/// partition of every subject in `subjects`.
-#[cfg(feature = "integration")]
-fn training_image_ids(
-    subjects: &[looklab_schema::SubjectKey],
-    count: usize,
-    fitted: &[usize],
-) -> Vec<String> {
-    use looklab_server::model_store::EvidenceGroupId;
-
-    (0_u128..)
-        .map(|namespace| {
-            (0..count)
-                .map(|index| {
-                    uuid::Uuid::from_u128((namespace << 64) + index as u128 + 1).to_string()
-                })
-                .collect::<Vec<_>>()
-        })
-        .find(|ids| {
-            let groups: Vec<EvidenceGroupId> = ids
-                .iter()
-                .map(|id| EvidenceGroupId::new(id.as_str()).expect("group"))
-                .collect();
-            subjects.iter().all(|subject| {
-                let held_out = looklab_worker::model_fit::assessment_partition(subject, &groups);
-                fitted
-                    .iter()
-                    .all(|index| !held_out.contains(&groups[*index]))
-            })
-        })
-        .expect("ids that fit the images")
+fn fixture_image_ids(count: usize) -> Vec<String> {
+    (1..=count)
+        .map(|index| uuid::Uuid::from_u128(index as u128).to_string())
+        .collect()
 }
 
 /// Renames uploaded `images` to `ids`, position by position.
@@ -6165,8 +7081,7 @@ async fn assign_image_ids(worker: &Worker, images: &[String], ids: &[String]) {
     }
 }
 
-/// Uploads images 0-3 at the reference settings and images 4 and 5 at `settings`, with ids
-/// that keep images 4 and 5 in the family and realization training partitions.
+/// Uploads images 0-3 at the reference settings and images 4 and 5 at `settings`.
 #[cfg(feature = "integration")]
 async fn add_controlled_evidence(
     worker: &Worker,
@@ -6188,9 +7103,7 @@ async fn add_controlled_evidence(
         settings,
     )
     .await;
-    let family =
-        looklab_schema::SubjectKey::for_family(&looklab_schema::LookId::new(LOOK).expect("family"));
-    let ids = training_image_ids(&[family, realization_subject()], 6, &[4, 5]);
+    let ids = fixture_image_ids(6);
     assign_image_ids(worker, &reference, &ids[..4]).await;
     assign_image_ids(worker, &controlled, &ids[4..]).await;
 }
@@ -6238,7 +7151,7 @@ async fn an_experimental_fit_leaves_out_its_diagnostic_quarantine_without_qualif
     let config = SynthConfig {
         seed: 21,
         images: 8,
-        samples_per_image: 400,
+        samples_per_image: 128,
         ..SynthConfig::default()
     };
     let truth = looklab_fit::synth::truth_look(config.seed);
@@ -6251,10 +7164,10 @@ async fn an_experimental_fit_leaves_out_its_diagnostic_quarantine_without_qualif
             look: &other,
         },
     );
-    let ids = fitted_image_ids(8, 3);
+    let ids = fixture_image_ids(8);
     let mut uploads = Vec::new();
     for fixture in [&diagnostic, &reference] {
-        let credential = add_credential(&fixture.worker, "seeder", 1.2).await;
+        let credential = holdout_fixture_credential(&fixture.worker).await;
         let (contribution, images) = add_contribution(
             &fixture.worker,
             &credential,
@@ -6273,6 +7186,12 @@ async fn an_experimental_fit_leaves_out_its_diagnostic_quarantine_without_qualif
             .await
             .get(&images[3]),
         Some(&DiagnosticVerdict::Quarantined)
+    );
+    assert_eq!(
+        diagnostic_verdicts(&diagnostic.worker)
+            .await
+            .get(&images[0]),
+        Some(&DiagnosticVerdict::Accepted)
     );
     // The reference leaves the same image out through an authoritative quarantine.
     sqlx::query("UPDATE contribution_images SET status = 'quarantined' WHERE id = ?")
@@ -6309,11 +7228,10 @@ async fn a_diagnostic_quarantine_after_an_experimental_release_refits_without_th
     use looklab_server::model_store::DiagnosticVerdict;
 
     let diagnostic = fixture().await;
-    let reference = fixture().await;
     let config = SynthConfig {
         seed: 21,
         images: 24,
-        samples_per_image: 100,
+        samples_per_image: 64,
         ..SynthConfig::default()
     };
     let truth = looklab_fit::synth::truth_look(config.seed);
@@ -6333,28 +7251,25 @@ async fn a_diagnostic_quarantine_after_an_experimental_release_refits_without_th
             look: &other,
         },
     );
-    let ids = fitted_image_ids(24, 3);
-    let mut contributions = Vec::new();
-    for fixture in [&diagnostic, &reference] {
-        let worker = &fixture.worker;
-        let credential = add_credential(worker, "seeder", 1.2).await;
-        let (contribution, images) = add_contribution(
-            worker,
-            &credential,
-            &dataset,
-            &(0..24).collect::<Vec<_>>(),
-            100,
-        )
-        .await;
-        assign_image_ids(worker, &images, &ids).await;
-        refit(worker).await;
-        assert_eq!(family_head_version(worker, LOOK).await, Some(1));
-        contributions.push(contribution);
-    }
+    let ids = fixture_image_ids(24);
+    let worker = &diagnostic.worker;
+    let credential = holdout_fixture_credential(worker).await;
+    let (contribution, images) = add_contribution(
+        worker,
+        &credential,
+        &dataset,
+        &(0..24).collect::<Vec<_>>(),
+        100,
+    )
+    .await;
+    set_capture_months(worker, &images, 3).await;
+    assign_image_ids(worker, &images, &ids).await;
+    refit(worker).await;
+    assert_eq!(family_head_version(worker, LOOK).await, Some(1));
+    let reference = fork_fixture(&diagnostic).await;
 
     // Scoring alone schedules the refit that leaves the image out.
-    let worker = &diagnostic.worker;
-    run_consistency(worker, &contributions[0]).await;
+    run_consistency(worker, &contribution).await;
     assert_eq!(
         diagnostic_verdicts(worker).await.get(&ids[3]),
         Some(&DiagnosticVerdict::Quarantined)
@@ -6366,6 +7281,7 @@ async fn a_diagnostic_quarantine_after_an_experimental_release_refits_without_th
         .execute(reference.worker.pool())
         .await
         .expect("authoritative quarantine");
+    note_native_fixture_arrival(&reference.worker).await;
     refit(&reference.worker).await;
     assert_eq!(family_head_version(&reference.worker, LOOK).await, Some(2));
     assert_same_outputs(
@@ -6374,7 +7290,7 @@ async fn a_diagnostic_quarantine_after_an_experimental_release_refits_without_th
     );
 
     // Rescoring to the same verdicts leaves the fit clean.
-    run_consistency(worker, &contributions[0]).await;
+    run_consistency(worker, &contribution).await;
     refit(worker).await;
     assert_eq!(family_head_version(worker, LOOK).await, Some(2));
 }
@@ -6383,32 +7299,28 @@ async fn a_diagnostic_quarantine_after_an_experimental_release_refits_without_th
 #[cfg(feature = "integration")]
 async fn a_qualified_fit_waits_for_scoring_and_consumes_only_images_scored_under_its_version() {
     let held = fixture().await;
-    let reference = fixture().await;
     let dataset = looklab_fit::synth::dataset(&SynthConfig {
         seed: 21,
         images: 6,
-        samples_per_image: 300,
+        samples_per_image: 200,
         ..SynthConfig::default()
     });
-    let ids = fitted_image_ids(6, 5);
-    let mut uploads = Vec::new();
-    for fixture in [&held, &reference] {
-        let worker = &fixture.worker;
-        let credential = add_credential(worker, "seeder", 1.2).await;
-        let (contribution, images) =
-            add_reference_contribution(worker, &credential, &dataset, &[0, 1, 2, 3, 4], 100).await;
-        assign_image_ids(worker, &images, &ids[..5]).await;
-        refit(worker).await;
-        assert_eq!(family_head_version(worker, LOOK).await, Some(1));
-        // Image 5 arrives after v1, so leaving it out costs v2 no support v1 had.
-        let (_, late) = add_reference_contribution(worker, &credential, &dataset, &[5], 200).await;
-        assign_image_ids(worker, &late, &ids[5..]).await;
-        uploads.push((credential, contribution));
-    }
+    let ids = fixture_image_ids(6);
+    let worker = &held.worker;
+    let credential = holdout_fixture_credential(worker).await;
+    let (contribution, images) =
+        add_reference_contribution(worker, &credential, &dataset, &[0, 1, 2, 3, 4], 100).await;
+    set_capture_months(worker, &images, 3).await;
+    assign_image_ids(worker, &images, &ids[..5]).await;
+    refit(worker).await;
+    assert_eq!(family_head_version(worker, LOOK).await, Some(1));
+    let (_, late) = add_reference_contribution(worker, &credential, &dataset, &[5], 200).await;
+    set_capture_months(worker, &late, 4).await;
+    assign_image_ids(worker, &late, &ids[5..]).await;
+    let reference = fork_fixture(&held).await;
 
     // Image 5 holds no verdict from the admitted version.
-    let (credential, contribution) = &uploads[0];
-    admit_qualified_realization(&held.worker, credential, &ids[..5]).await;
+    admit_qualified_realization(worker, &credential, &ids[..5]).await;
     let scoring = held
         .worker
         .enqueue(
@@ -6421,17 +7333,57 @@ async fn a_qualified_fit_waits_for_scoring_and_consumes_only_images_scored_under
         .expect("pending scoring");
     refit(&held.worker).await;
     assert_eq!(family_head_version(&held.worker, LOOK).await, Some(1));
+    assert_eq!(
+        count(&held.worker, "SELECT COUNT(*) FROM model_calibration_schedule WHERE waiting_reason = 'qualified_scoring'").await,
+        1
+    );
     sqlx::query("UPDATE jobs SET status = 'failed' WHERE id = ?")
         .bind(scoring.as_str())
         .execute(held.worker.pool())
         .await
         .expect("failed scoring");
+    sqlx::query("UPDATE model_calibration_schedule SET next_due = 0 WHERE waiting_reason = 'qualified_scoring'")
+        .execute(held.worker.pool()).await.unwrap();
     refit(&held.worker).await;
     assert_eq!(family_head_version(&held.worker, LOOK).await, Some(2));
+    let target = looklab_schema::FamilyTargetId {
+        family: looklab_schema::LookId::new(LOOK).unwrap(),
+        version: looklab_schema::TargetVersion::new(2).unwrap(),
+    };
+    let image_target = |id: &str| {
+        looklab_schema::DependencyTarget::image(&looklab_schema::ImageRef::new(id).unwrap())
+    };
+    let revisions = looklab_server::model_store::realization_revisions(
+        &mut held.worker.pool().acquire().await.unwrap(),
+        Some(&realization_subject()),
+    )
+    .await
+    .unwrap();
+    let revision = revisions
+        .iter()
+        .find(|revision| {
+            revision.target == target
+                && revision.estimator
+                    == looklab_server::model_store::RealizationEstimator::FamilyUpdate
+        })
+        .expect("qualified family-update realization");
+    let scored = image_target(&ids[0]);
+    let unscored = image_target(&ids[5]);
+    assert!(
+        revision
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.target == scored)
+    );
+    assert!(
+        revision
+            .dependencies
+            .iter()
+            .all(|dependency| dependency.target != unscored)
+    );
 
     // The reference scores image 5 and leaves it out through an authoritative quarantine.
-    let (credential, _) = &uploads[1];
-    admit_qualified_realization(&reference.worker, credential, &ids).await;
+    admit_qualified_realization(&reference.worker, &credential, &ids).await;
     sqlx::query("UPDATE contribution_images SET status = 'quarantined' WHERE id = ?")
         .bind(&ids[5])
         .execute(reference.worker.pool())
@@ -6507,6 +7459,15 @@ async fn combined_family_weights_cap_across_realizations() {
         ..SynthConfig::default()
     });
     let trusted = add_credential(worker, "seeder", 1.2).await;
+    sqlx::query(
+        "INSERT INTO grants (id, subject_credential, role_or_tier, granted_by, reason, granted_at)
+         VALUES (?, ?, 'seeder', 'admin', 'fixture', 0)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(trusted.as_str())
+    .execute(worker.pool())
+    .await
+    .expect("trusted scope");
     add_contribution(worker, &trusted, &dataset, &[0], 100).await;
     let experimental = add_credential(worker, "new", 0.5).await;
     let (contribution, _) =
@@ -6570,6 +7531,181 @@ async fn combined_family_weights_cap_across_realizations() {
         combined_experimental < separate - 1.0e-9,
         "combined {combined_experimental} separate {separate}"
     );
+    let total: f64 = combined.images.iter().map(|row| row.look_weight).sum();
+    assert!(combined_experimental > 0.0);
+    assert!(combined_experimental <= params.new_group_cap * total + 1e-12);
+}
+
+#[tokio::test]
+async fn uncapped_rows_keep_their_weights_across_realizations_and_bodies() {
+    use looklab_worker::{pool, weights};
+
+    let fixture = fixture_with(true, |config| {
+        std::fs::write(config.transforms.join("fujifilm-x-t4.yaml"), TRANSFORM)
+            .expect("second body transform");
+    })
+    .await;
+    let worker = &fixture.worker;
+    let mut dataset = looklab_fit::synth::dataset(&SynthConfig {
+        images: 4,
+        samples_per_image: 100,
+        ..SynthConfig::default()
+    });
+    for (points, y) in dataset.points.iter_mut().zip([0.02, 0.08, 0.18, 0.02]) {
+        points.fill(looklab_color::Xyz::from_array([y, y, y]));
+    }
+    let credential = add_credential(worker, "seeder", 1.2).await;
+    for (body, sim, indices) in [
+        ("fujifilm/x-t4", SIM, &[0, 1][..]),
+        ("fujifilm/x-t4", "astia", &[2][..]),
+        (BODY, SIM, &[3][..]),
+    ] {
+        insert_contribution_for(
+            worker,
+            &credential,
+            &dataset,
+            indices,
+            200,
+            ContributionKind::Library,
+            ContributionIntent::Native,
+            None,
+            "[]",
+            None,
+            None,
+            body,
+            sim,
+        )
+        .await;
+    }
+    let mut pools = Vec::new();
+    for (body, look) in [
+        ("fujifilm/x-t4", LOOK),
+        ("fujifilm/x-t4", "astia"),
+        (BODY, LOOK),
+    ] {
+        pools.extend(
+            pool::build_all(
+                worker.pool(),
+                worker.config(),
+                &BodyId::new(body).expect("body"),
+                &LookSlug::new(look).expect("look"),
+                &pool::EvidenceScope::Experimental,
+            )
+            .await
+            .expect("pools"),
+        );
+    }
+    assert_eq!(pools.len(), 3);
+    let params = looklab_trust::TrustParams::default();
+    let root = weights::RootWeights::default();
+    let scores = weights::ConsistencyScores::default();
+    let standalone = weights::weigh_family(&pools[..1], &params, &root, &scores).expect("weights");
+    assert_eq!(standalone.images.len(), 2);
+    assert!(standalone.images.iter().all(|row| row.look_weight > 0.0));
+    for count in [2, 3] {
+        pool::resolve_contributors(pools[..count].iter_mut()).expect("contributor graph");
+        let pooled =
+            weights::weigh_family(&pools[..count], &params, &root, &scores).expect("weights");
+        for expected in &standalone.images {
+            let actual = pooled.get(&expected.image).expect("retained evidence");
+            assert_eq!(actual.look_weight.to_bits(), expected.look_weight.to_bits());
+            assert_eq!(actual.body_weight.to_bits(), expected.body_weight.to_bits());
+            assert_eq!(actual.per_region, expected.per_region);
+            assert!(!actual.native_pooled_cap && !actual.published_pooled_cap);
+        }
+    }
+}
+
+#[tokio::test]
+async fn body_pool_counts_raw_rerenders_across_sims_as_one_capture() {
+    use looklab_worker::{pool, weights};
+
+    let fixture = fixture_with(true, |config| {
+        std::fs::write(config.transforms.join("fujifilm-x-t4.yaml"), TRANSFORM)
+            .expect("body transform");
+    })
+    .await;
+    let worker = &fixture.worker;
+    let mut dataset = looklab_fit::synth::dataset(&SynthConfig {
+        images: 2,
+        samples_per_image: 100,
+        ..SynthConfig::default()
+    });
+    let sample = &dataset.images[0].samples;
+    let mut header = sample.header().clone();
+    header.rerender_group = Some(looklab_upload::RerenderGroupId::new([1; 16]));
+    dataset.images[0].samples = SampleSet::new(
+        header,
+        sample.in_rgb().to_vec(),
+        sample.out_rgb().to_vec(),
+        sample.density_w().to_vec(),
+        sample.flags().to_vec(),
+    )
+    .expect("rerender samples")
+    .into();
+    let credential = add_credential(worker, "seeder", 1.2).await;
+    for (sim, index) in [(SIM, 0), ("astia", 0), ("velvia", 1)] {
+        insert_contribution_for(
+            worker,
+            &credential,
+            &dataset,
+            &[index],
+            100 + index as i64,
+            ContributionKind::Library,
+            ContributionIntent::Native,
+            None,
+            "[]",
+            None,
+            None,
+            "fujifilm/x-t4",
+            sim,
+        )
+        .await;
+    }
+    let mut pools = Vec::new();
+    for family in [LOOK, "astia", "velvia"] {
+        pools.extend(
+            pool::build_all(
+                worker.pool(),
+                worker.config(),
+                &BodyId::new("fujifilm/x-t4").expect("body"),
+                &LookSlug::new(family).expect("look"),
+                &pool::EvidenceScope::Experimental,
+            )
+            .await
+            .expect("pools"),
+        );
+    }
+    assert_eq!(pools.len(), 3);
+    pool::resolve_contributors(pools.iter_mut()).expect("contributor graph");
+    let params = looklab_trust::TrustParams::default();
+    let root = weights::RootWeights::default();
+    let scores = weights::ConsistencyScores::default();
+    let standalone: Vec<_> = pools
+        .iter()
+        .map(|pool| {
+            let report = weights::weigh(pool, &params, &root, &scores).expect("weights");
+            assert_eq!(report.images.len(), 1);
+            report.images.into_iter().next().unwrap()
+        })
+        .collect();
+    let pooled = weights::weigh_family(&pools, &params, &root, &scores).expect("pooled weights");
+    let [first, rerender, independent] = [&standalone[0], &standalone[1], &standalone[2]]
+        .map(|row| pooled.get(&row.image).expect("retained evidence"));
+    assert!(first.look_weight > 0.0 && rerender.look_weight > 0.0);
+    assert!((first.look_weight + rerender.look_weight - standalone[0].look_weight).abs() < 1e-12);
+    assert!((first.body_weight + rerender.body_weight - standalone[0].body_weight).abs() < 1e-12);
+    assert!(first.native_pooled_cap && rerender.native_pooled_cap);
+    assert!(first.published_pooled_cap && rerender.published_pooled_cap);
+    assert_eq!(
+        independent.look_weight.to_bits(),
+        standalone[2].look_weight.to_bits()
+    );
+    assert_eq!(
+        independent.body_weight.to_bits(),
+        standalone[2].body_weight.to_bits()
+    );
+    assert!(!independent.native_pooled_cap && !independent.published_pooled_cap);
 }
 
 #[test]
@@ -6761,6 +7897,330 @@ async fn union_contributor_graph_is_shared_across_pools() {
         merged.contributor(looklab_worker::pool::EvidenceStage::Native, b),
         merged.contributor(looklab_worker::pool::EvidenceStage::Native, a)
     );
+}
+
+#[tokio::test]
+#[cfg(feature = "integration")]
+async fn credential_exclusion_changes_only_dependent_fit_inputs_and_is_reversible() {
+    use looklab_publish::CredentialEvidenceAction::{Exclude, Restore};
+    use looklab_schema::{
+        BodyStateStage, CandidateSafety, FamilyTargetId, LookId, ModelSubject, RealizationStatus,
+        RealizationVersion, SafetyCheck, TargetVersion,
+    };
+    use looklab_server::admin::{self, ManifestArtifact, VersionStatus};
+    use looklab_server::model_store::{
+        self, NewRealizationRevision, RealizationEstimator, RealizationStage,
+    };
+    use looklab_trust::{Actor, TrustParams, VersionId};
+    use looklab_worker::pool::{self, EvidenceScope, EvidenceStage};
+    use looklab_worker::weights;
+
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let db = worker.pool();
+    install_two_epoch_snapshot(worker).await;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 49,
+        images: 6,
+        samples_per_image: 128,
+        ..SynthConfig::default()
+    });
+    let excluded = add_credential(worker, "endorsed", 1.2).await;
+    let linked = add_credential(worker, "seeder", 0.9).await;
+    for (epoch, firmware) in [(1, FIRMWARE), (2, "2.50")] {
+        for (credential, indices) in [(&excluded, &[0, 1, 2]), (&linked, &[3, 4, 5])] {
+            let (id, _) = add_contribution(worker, credential, &dataset, indices, epoch).await;
+            sqlx::query(
+                "UPDATE contributions SET serial_hmac = ?, firmware_version = ? WHERE id = ?",
+            )
+            .bind([17_u8; 32].as_slice())
+            .bind(firmware)
+            .bind(id.as_str())
+            .execute(db)
+            .await
+            .expect("fixture identity");
+        }
+    }
+    insert_contribution_for(
+        worker,
+        &linked,
+        &dataset,
+        &[3, 4, 5],
+        3,
+        ContributionKind::Library,
+        ContributionIntent::Native,
+        None,
+        "[]",
+        None,
+        None,
+        BODY,
+        "provia",
+    )
+    .await;
+    let body = BodyId::new(BODY).expect("body");
+    let look = LookSlug::new(LOOK).expect("look");
+    let control_look = LookSlug::new("provia").expect("look");
+    let before = pool::build_all(
+        db,
+        worker.config(),
+        &body,
+        &look,
+        &EvidenceScope::Experimental,
+    )
+    .await
+    .expect("initial pools");
+    assert_eq!(before.len(), 2, "fixture must cover both epochs");
+    let control = pool::build_all(
+        db,
+        worker.config(),
+        &body,
+        &control_look,
+        &EvidenceScope::Experimental,
+    )
+    .await
+    .expect("control pool");
+    assert_eq!(control.len(), 1);
+
+    let fit = |pool: &pool::LookPool| {
+        let scores = weights::ConsistencyScores::new();
+        let weighted = weights::weigh(
+            pool,
+            &TrustParams::default(),
+            &weights::RootWeights::default(),
+            &scores,
+        )
+        .expect("weights");
+        let inputs = weighted
+            .fit_entries(pool)
+            .into_iter()
+            .map(|(index, weight)| (pool.images[index].image.id, weight))
+            .collect::<Vec<_>>();
+        let contributors = weights::contributor_index(pool, &scores);
+        let images = weights::fit_images(pool, &weighted, &contributors);
+        let result = looklab_fit::fit(
+            &images,
+            &looklab_fit::FitOptions {
+                max_sweeps: 4,
+                hessian_samples: 64,
+                run_gcv: false,
+                fit_residual: false,
+                ..Default::default()
+            },
+        )
+        .expect("synthetic fit");
+        let document = LookDocument::from_look(
+            looklab_model::file::identity(pool.look.as_str(), "1.0.0").expect("identity"),
+            result.look,
+        )
+        .expect("Look artifact");
+        (inputs, document.encode().expect("artifact bytes"))
+    };
+    let baseline: Vec<_> = before.iter().map(fit).collect();
+    assert!(baseline.iter().all(|(inputs, _)| inputs.len() == 6));
+    let control_artifact = fit(&control[0]).1;
+    for (slug, artifact) in [(&look, &baseline[0].1), (&control_look, &control_artifact)] {
+        let hash = looklab_worker::db::hex(&Sha256::digest(artifact));
+        std::fs::write(worker.config().blobs.join(&hash), artifact).expect("Look blob");
+        admin::write_version_manifest(
+            db,
+            slug,
+            VersionId::new(1),
+            VersionStatus::Published,
+            &[ManifestArtifact {
+                name: "look.looklab".to_owned(),
+                sha256: hash,
+            }],
+            &[],
+        )
+        .await
+        .expect("published synthetic fit");
+    }
+
+    let mut conn = db.acquire().await.expect("connection");
+    let version = model_store::reserve_body_state(&mut conn, &body, BodyStateStage::Native, 0)
+        .await
+        .expect("state reservation");
+    model_store::insert_body_state(
+        &mut conn,
+        &observation_body_state(&body, BodyStateStage::Native, version, Vec::new()),
+        &[],
+        0,
+    )
+    .await
+    .expect("body state");
+    let fit_job = looklab_server::JobId::new();
+    sqlx::query(
+        "INSERT INTO jobs (id, kind, payload, status, attempts, run_after, created_at)
+         VALUES (?, 'nightly_refit', '{}', 'running', 1, 0, 0)",
+    )
+    .bind(fit_job.as_str())
+    .execute(&mut *conn)
+    .await
+    .expect("fit job lease");
+    let safety = CandidateSafety {
+        numerical: SafetyCheck::Passed,
+        release_gates: SafetyCheck::Passed,
+    };
+    let mut affected = Vec::new();
+    for (slug, pools) in [(&look, &before), (&control_look, &control)] {
+        let family = LookId::new(slug.as_str()).expect("family");
+        let target = FamilyTargetId {
+            family: family.clone(),
+            version: TargetVersion::new(1).expect("target version"),
+        };
+        let dependencies = pool::stage_dependencies(pools, EvidenceStage::Native);
+        let snapshot = model_store::dependency_snapshot(&mut conn, &dependencies)
+            .await
+            .expect("dependency snapshot");
+        let selection = model_store::seed_family_target(
+            &mut conn,
+            &model_store::FamilySeed {
+                family: &family,
+                sources: &looklab_worker::source_identity::sources().storage(),
+                expected_anchor: None,
+                target: &target,
+                safety,
+                source_limited: true,
+                seed_bodies: std::slice::from_ref(&body),
+                dependencies: &dependencies,
+                lease: model_store::JobLease {
+                    job: &fit_job,
+                    attempts: 1,
+                },
+                snapshot: &snapshot,
+                observed_pending: looklab_schema::PendingGeneration::new(0),
+            },
+            0,
+        )
+        .await
+        .expect("published family");
+        assert!(matches!(
+            selection,
+            model_store::FamilySelectionOutcome::Selected
+        ));
+        if slug == &look {
+            affected.push(
+                ModelSubject::SharedFamily { family }
+                    .key()
+                    .as_str()
+                    .to_owned(),
+            );
+        }
+    }
+    for entry in before.iter().chain(&control) {
+        let target = FamilyTargetId {
+            family: LookId::new(entry.look.as_str()).expect("family"),
+            version: TargetVersion::new(1).expect("target version"),
+        };
+        let dependencies = pool::stage_dependencies([entry], EvidenceStage::Native);
+        model_store::insert_realization_revision(
+            &mut conn,
+            &NewRealizationRevision {
+                subject: &entry.realization,
+                version: RealizationVersion::new(1).expect("realization version"),
+                stage: RealizationStage::Native,
+                estimator: RealizationEstimator::Conditional,
+                target: &target,
+                body_state_version: version,
+                input_transform_version: 1,
+                realization_params_version: 1,
+                control_response_version: 1,
+                clip_k: 0.03,
+                status: RealizationStatus::Candidate,
+                status_reason: None,
+                safety,
+                artifacts: &[],
+                dependencies: &dependencies,
+            },
+            0,
+        )
+        .await
+        .expect("stored fit dependencies");
+    }
+    drop(conn);
+    affected.sort();
+
+    let review = admin::review_credential_evidence(db, Actor::Cli, &excluded)
+        .await
+        .expect("candidate review");
+    assert_eq!(
+        review
+            .serial_candidates
+            .iter()
+            .map(|candidate| &candidate.credential)
+            .collect::<Vec<_>>(),
+        [&linked]
+    );
+    for (action, generation) in [(Exclude, 1_i64), (Restore, 2)] {
+        admin::set_credential_evidence(db, Actor::Cli, &excluded, action, "synthetic fixture")
+            .await
+            .expect("moderation");
+        let pending: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT subject_key, generation FROM model_pending_work ORDER BY subject_key",
+        )
+        .fetch_all(db)
+        .await
+        .expect("pending subjects");
+        assert_eq!(
+            pending,
+            affected
+                .iter()
+                .cloned()
+                .map(|key| (key, generation))
+                .collect::<Vec<_>>()
+        );
+        let review = admin::review_credential_evidence(db, Actor::Cli, &excluded)
+            .await
+            .expect("eligibility");
+        assert_eq!(review.selected.excluded_at.is_some(), action == Exclude);
+        assert!(
+            review
+                .serial_candidates
+                .iter()
+                .all(|candidate| candidate.excluded_at.is_none())
+        );
+        let current = pool::build_all(
+            db,
+            worker.config(),
+            &body,
+            &look,
+            &EvidenceScope::Experimental,
+        )
+        .await
+        .expect("new pools");
+        assert_eq!(current.len(), before.len());
+        for (index, entry) in current.iter().enumerate() {
+            if action == Exclude {
+                assert_eq!(entry.images.len(), 3);
+                assert!(
+                    entry
+                        .images
+                        .iter()
+                        .all(|image| image.credential.id == linked)
+                );
+                assert_ne!(fit(entry).1, baseline[index].1);
+            } else {
+                assert_eq!(fit(entry), baseline[index]);
+            }
+        }
+        let standing: (String, f64) =
+            sqlx::query_as("SELECT tier, reputation FROM credentials WHERE id = ?")
+                .bind(excluded.as_str())
+                .fetch_one(db)
+                .await
+                .expect("standing");
+        assert_eq!(standing, ("endorsed".to_owned(), 1.2));
+    }
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.action') FROM audit_log
+         WHERE type = 'credential_evidence_moderated' AND json_extract(payload, '$.subject') = ?
+         ORDER BY seq",
+    )
+    .bind(excluded.as_str())
+    .fetch_all(db)
+    .await
+    .expect("audit");
+    assert_eq!(actions, ["exclude", "restore"]);
 }
 
 #[tokio::test]

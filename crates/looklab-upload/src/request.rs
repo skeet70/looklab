@@ -20,6 +20,7 @@ pub enum RequestDomain {
     SessionRevoke,
     ContributionFeed,
     Withdraw,
+    RenewSettingsRetention,
     Grant,
     RevokeGrant,
     Endorse,
@@ -37,17 +38,20 @@ pub enum RequestDomain {
     ModDecision,
     ModLook,
     ModBlock,
+    ModCredentialEvidence,
+    ModCredentialReview,
     ModMessage,
 }
 
 impl RequestDomain {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::Session,
         Self::SessionRead,
         Self::SessionRevokeOne,
         Self::SessionRevoke,
         Self::ContributionFeed,
         Self::Withdraw,
+        Self::RenewSettingsRetention,
         Self::Grant,
         Self::RevokeGrant,
         Self::Endorse,
@@ -65,6 +69,8 @@ impl RequestDomain {
         Self::ModDecision,
         Self::ModLook,
         Self::ModBlock,
+        Self::ModCredentialEvidence,
+        Self::ModCredentialReview,
         Self::ModMessage,
     ];
 
@@ -76,6 +82,7 @@ impl RequestDomain {
             Self::SessionRevoke => "session-revoke",
             Self::ContributionFeed => "contribution-feed",
             Self::Withdraw => "withdraw",
+            Self::RenewSettingsRetention => "renew-settings-retention",
             Self::Grant => "grant",
             Self::RevokeGrant => "revoke-grant",
             Self::Endorse => "endorse",
@@ -93,6 +100,8 @@ impl RequestDomain {
             Self::ModDecision => "mod-decision",
             Self::ModLook => "mod-look",
             Self::ModBlock => "mod-block",
+            Self::ModCredentialEvidence => "mod-credential-evidence",
+            Self::ModCredentialReview => "mod-credential-review",
             Self::ModMessage => "mod-message",
         }
     }
@@ -220,8 +229,15 @@ mod tests {
         for domain in RequestDomain::ALL {
             assert!(seen.insert(domain.as_str()), "duplicate domain");
         }
-        assert_eq!(RequestDomain::ALL.len(), 24);
         assert_eq!(RequestDomain::Session.as_str(), "session");
+        assert_eq!(
+            RequestDomain::ModCredentialEvidence.as_str(),
+            "mod-credential-evidence"
+        );
+        assert_eq!(
+            RequestDomain::ModCredentialReview.as_str(),
+            "mod-credential-review"
+        );
         assert_eq!(
             RequestDomain::WithdrawManualConfirmation.as_str(),
             "withdraw-manual-confirmation"

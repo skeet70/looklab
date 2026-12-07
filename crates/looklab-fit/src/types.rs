@@ -49,6 +49,10 @@ pub enum FitError {
     Realization(#[from] looklab_model::realization::RealizationError),
     #[error("hierarchical fit: {0}")]
     Hierarchy(String),
+    #[error("conditional exposure constraint spans multiple free bodies for {target:?}")]
+    MultiBodyPinnedExposure {
+        target: looklab_schema::FamilyTargetId,
+    },
     #[error("body samples left the inverse domain")]
     BodyInverseDomain,
     #[error("the solve's entry state is outside the evaluator domain")]
@@ -67,6 +71,13 @@ pub enum FitError {
     Firmware(String),
     #[error("component gauge: {0}")]
     MissingGauge(String),
+    #[error("calibration for {body}: {cause}")]
+    CalibrationPin {
+        body: looklab_schema::BodyId,
+        cause: CalibrationPinError,
+    },
+    #[error("invalid calibrated noise for contributor {0:?}")]
+    CalibrationNoise(ContributorId),
     #[cfg(feature = "replay")]
     #[error("fit replay: {0}")]
     Replay(String),
@@ -75,6 +86,20 @@ pub enum FitError {
 }
 
 pub type Result<T, E = FitError> = core::result::Result<T, E>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CalibrationPinError {
+    #[error("body not in pin")]
+    MissingBody,
+    #[error("incompatible transform")]
+    Transform,
+    #[error("missing exposure mode {0:?}")]
+    ExposureMode(ExposureModeId),
+    #[error("missing WB class {0:?}")]
+    WbClass(crate::gauge::WbModeClass),
+    #[error("invalid or duplicate body state")]
+    InvalidBody,
+}
 
 /// The block whose warm start failed its first evaluation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +187,34 @@ impl StageImageWeights {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub struct HoldoutGroupId([u8; 32]);
+
+impl HoldoutGroupId {
+    pub const fn new(key: [u8; 32]) -> Self {
+        Self(key)
+    }
+}
+
+pub use looklab_schema::CaptureId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) enum CaptureKey {
+    Stored(CaptureId),
+    LocalGroup([u8; 16]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CaptureNuisance {
+    pub id: CaptureId,
+    pub exposure: f64,
+    pub wb_log_r: f64,
+    pub wb_log_b: f64,
+    pub covariance: [[f64; 3]; 3],
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct FitImage {
@@ -179,9 +232,26 @@ pub struct FitImage {
     /// Per-control source of `settings`; provenance only, no weight effect in v1.
     pub setting_source: std::collections::BTreeMap<ControlKey, looklab_schema::SettingSource>,
     pub intent: ImageIntent,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub capture_id: Option<CaptureId>,
+    #[cfg_attr(
+        feature = "replay",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub holdout_group: Option<HoldoutGroupId>,
 }
 
 impl FitImage {
+    pub(crate) fn capture_key(&self) -> Option<CaptureKey> {
+        self.capture_id.map(CaptureKey::Stored).or_else(|| {
+            self.capture_group()
+                .map(|group| CaptureKey::LocalGroup(*group.as_bytes()))
+        })
+    }
+    pub(crate) fn capture_group(&self) -> Option<looklab_samples::RerenderGroupId> {
+        self.samples.header().rerender_group
+    }
+
     pub fn new(samples: impl Into<Arc<SampleSet>>, transform: Mat3) -> Self {
         Self {
             samples: samples.into(),
@@ -194,7 +264,9 @@ impl FitImage {
             contributor: ContributorId::default(),
             settings: Settings::default(),
             setting_source: std::collections::BTreeMap::new(),
+            capture_id: None,
             intent: ImageIntent::Native,
+            holdout_group: None,
         }
     }
 
@@ -225,7 +297,7 @@ pub struct FitOptions {
     pub max_samples_per_image: usize,
     /// Samples per image for the warm-up stages; 0 uses the full set.
     pub early_samples_per_image: usize,
-    /// Normal-equation rows per sweep; caps the quadrature cost, not the likelihood.
+    /// Row cap for sampled curvature. Final refinement can stream all rows.
     pub hessian_samples: usize,
     pub max_sweeps: usize,
     /// Total sample evaluations allowed for the staged solve.
@@ -377,6 +449,9 @@ pub struct ProbeEstimate {
     pub ucs: Ucs,
     /// Pre-clip covariance, UCS units squared.
     pub covariance: [[f64; 3]; 3],
+    /// Prior-only predictive covariance used to bound inverse-transported discrepancy.
+    #[serde(default)]
+    pub prior_covariance: Option<[[f64; 3]; 3]>,
     /// `sqrt(tr pre covariance)`, ΔE.
     pub sigma_de: f64,
     /// Post-clip `J'a'b'` in the reference output encoding.
@@ -387,8 +462,7 @@ pub struct ProbeEstimate {
     pub post_sigma_de: f64,
     /// `|b_p|` from the prior, penalty and domain-barrier gradients, post-clip, ΔE.
     pub bias_de: f64,
-    /// Every pre-clip output channel lies inside `(0, 1)` with clip derivative at least 0.25, so
-    /// data, not the prior, determines pre-clip J′a′b′ (docs/02 §3.4).
+    /// The pre-clip J′a′b′ is identified through the clip (docs/02 §3.4 and §5).
     pub pre_clip_reliable: bool,
     /// Outermost hue-grid chroma knot (c=3), where G/R/Λ leverage is largest.
     pub gamut_edge: bool,
@@ -462,6 +536,20 @@ pub struct PlateauObjective {
     pub excluded: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum RefinementCurvature {
+    #[default]
+    Sampled,
+    WeakGain(u8),
+    Full,
+}
+
+impl RefinementCurvature {
+    fn is_initial(&self) -> bool {
+        *self == Self::Sampled
+    }
+}
+
 /// Accepted-state objective samples of the final stage, oldest first.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlateauHistory {
@@ -474,6 +562,8 @@ pub struct PlateauHistory {
     /// Whether the checkpoint state has an accepted cost not yet sampled.
     #[serde(default)]
     pub pending: bool,
+    #[serde(default, skip_serializing_if = "RefinementCurvature::is_initial")]
+    pub(crate) curvature: RefinementCurvature,
 }
 
 fn deserialize_plateau_count<'de, D>(deserializer: D) -> std::result::Result<usize, D::Error>
@@ -494,6 +584,7 @@ impl Default for PlateauHistory {
             samples: [ObjectiveNats::ZERO; PLATEAU_SAMPLES],
             count: 0,
             pending: false,
+            curvature: RefinementCurvature::default(),
         }
     }
 }
@@ -553,9 +644,8 @@ impl PlateauHistory {
 pub struct FitStateGeneration(pub u32);
 
 impl FitStateGeneration {
-    /// Tone increments `β ≥ 0` and clip `k ∈ [0.005, 0.1]` as bounded coordinates and the
-    /// tone prior in J′.
-    pub const CURRENT: Self = Self(9);
+    /// Exposure-origin ownership constrains the joint nuisance coordinates.
+    pub const CURRENT: Self = Self(11);
 }
 
 /// Everything needed to continue a fit that exhausted its budget.
@@ -598,6 +688,8 @@ pub struct FinalStageState {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeUncertainty {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_origin_sd: Option<looklab_model::file::ExposureOriginSd>,
     pub probes: Vec<ProbeEstimate>,
     pub ids: Vec<ProbeId>,
     pub supported_fraction: f64,
@@ -650,8 +742,10 @@ impl<'de> serde::Deserialize<'de> for Nats {
 pub enum CertificateOrigin {
     /// The final refinement stage certified its own linearization state.
     FinalStage,
-    /// The returned native objective was recertified after post-fit refinements.
+    /// The returned native endpoint was recertified.
     PostFitRecertification,
+    /// The recipe objective was certified with the native Look and exposure modes pinned.
+    RecipeStage,
 }
 
 /// Why a stationarity certificate could not resolve.
@@ -675,6 +769,8 @@ pub enum CertificateTermination {
     BoundNotDecisive,
     /// The refreshed objective left the evaluator's domain or was not finite.
     InvalidObjective,
+    /// Recipe refinement requires a certified native endpoint.
+    NativeEndpointUncertified,
 }
 
 impl CertificateTermination {
@@ -689,6 +785,7 @@ impl CertificateTermination {
             Self::PinViolation => "pin-violation",
             Self::BoundNotDecisive => "bound-not-decisive",
             Self::InvalidObjective => "invalid-objective",
+            Self::NativeEndpointUncertified => "native-endpoint-uncertified",
         }
     }
 }
@@ -727,8 +824,7 @@ pub struct StationarityBounds {
     pub upper: Nats,
 }
 
-/// The last stationarity certification attempt for the returned native objective.
-/// Recipe images are excluded and the Look is frozen for them.
+/// Stationarity certification at a native or recipe endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StationarityReport {
     pub origin: CertificateOrigin,
@@ -797,6 +893,8 @@ pub struct Diagnostics {
     pub converged: bool,
     /// The last stationarity certificate for the returned native objective.
     pub stationarity: Option<StationarityReport>,
+    /// The recipe certificate, conditional on the certified native endpoint.
+    pub recipe_stationarity: Option<StationarityReport>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

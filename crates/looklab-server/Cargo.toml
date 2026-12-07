@@ -27,8 +27,10 @@ looklab-schema = { workspace = true, features = ["fs"] }
 looklab-trust.workspace = true
 looklab-upload.workspace = true
 postcard.workspace = true
+rawler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true

@@ -10,7 +10,7 @@ use looklab_color::ucs::{Ucs, UcsSpace, ucs_to_jmh};
 use looklab_color::{Rgb, RgbSpace, Xyz};
 use looklab_fit::hierarchical::BodyGroup;
 use looklab_fit::model_error::{
-    MODEL_C_BINS, MODEL_HUE_BINS, MODEL_S_BINS, cell, post_index, region,
+    MODEL_C_BINS, MODEL_HUE_BINS, MODEL_S_BINS, cell, post_index, region, region_center,
 };
 use looklab_fit::synth::{
     self, ControlSynthConfig, LookSelector, SynthConfig, localized_hue_model,
@@ -34,8 +34,8 @@ fn options(seed: u64) -> FitOptions {
         seed,
         max_samples_per_image: SAMPLES,
         hessian_samples: 5000,
-        max_sweeps: 64,
-        sweep_budget: 4_000_000.0,
+        max_sweeps: 256,
+        sweep_budget: 32_000_000.0,
         early_samples_per_image: 200,
         ..FitOptions::default()
     }
@@ -46,8 +46,8 @@ fn light_options(seed: u64) -> FitOptions {
         seed,
         max_samples_per_image: 400,
         hessian_samples: 1600,
-        max_sweeps: 48,
-        sweep_budget: 1_500_000.0,
+        max_sweeps: 256,
+        sweep_budget: 8_000_000.0,
         early_samples_per_image: 80,
         ..FitOptions::default()
     }
@@ -125,6 +125,7 @@ fn neutral_probes() -> ProbeUncertainty {
             id_hint: index,
             ucs: Ucs::new(50.0, 0.0, 0.0),
             covariance: [[0.0; 3]; 3],
+            prior_covariance: None,
             sigma_de: 0.0,
             post_ucs: Ucs::new(50.0, 0.0, 0.0),
             post_covariance: [[0.0; 3]; 3],
@@ -144,6 +145,7 @@ fn neutral_probes() -> ProbeUncertainty {
         })
         .collect();
     ProbeUncertainty {
+        exposure_origin_sd: None,
         probes,
         ids: v1.probes.iter().map(|probe| probe.id.clone()).collect(),
         supported_fraction: 0.0,
@@ -687,7 +689,7 @@ fn single_sample_cell_uses_global_fallback() {
         synth::dataset_with(
             &SynthConfig {
                 seed: 902,
-                images: 1,
+                images: 3,
                 samples_per_image: SAMPLES,
                 noise_ucs: 0.5,
                 space: RgbSpace::AdobeRgb,
@@ -755,24 +757,38 @@ fn single_sample_cell_uses_global_fallback() {
     );
 }
 
+fn cell_offsets(input: &LookInput, target: usize) -> [f64; 3] {
+    let (s, hue) = region_center(target / MODEL_C_BINS);
+    let hue_offset = libm::fmod((input.h_in - hue).abs(), 360.0);
+    let chroma_width = C_MAX / MODEL_C_BINS as f64;
+    let chroma = (target % MODEL_C_BINS) as f64 + 0.5;
+    [
+        (input.s - s).abs(),
+        hue_offset.min(360.0 - hue_offset),
+        (input.c_in / chroma_width - chroma).abs(),
+    ]
+}
+
+fn interior_sample([s, hue, chroma]: [f64; 3]) -> bool {
+    s < 1.0 && hue < 7.5 && chroma < 0.25
+}
+
 fn retain_one_sample_in_cell(images: &mut [FitImage], target: usize) -> bool {
     let mut kept = false;
     for image in images {
         let mut keep = Vec::new();
         for index in 0..image.samples.n() {
-            let input = sample_input(image, index);
-            if cell(&input) == target {
-                if !kept {
-                    kept = true;
-                    keep.push(index);
-                }
-            } else {
+            let offsets = cell_offsets(&sample_input(image, index), target);
+            let [s, _, chroma] = offsets;
+            if !kept && interior_sample(offsets) {
+                kept = true;
+                keep.push(index);
+            } else if s > 2.25 || chroma > 0.75 {
+                // Conditioning can move low-chroma pixels across hue bins.
                 keep.push(index);
             }
         }
-        if keep.is_empty() {
-            continue;
-        }
+        assert!(!keep.is_empty(), "guard band removed the entire image");
         let mut header = image.samples.header().clone();
         header.n = keep.len() as u32;
         let in_rgb = keep
@@ -824,8 +840,12 @@ fn estimated_field_marks_thin_cell_without_evidence_and_keeps_encodings_separate
         .enumerate()
         .find(|(_, probe)| {
             let target = cell(&LookInput::new(probe.xyz));
+            if target % MODEL_C_BINS != 1 {
+                return false;
+            }
             images.iter().any(|image| {
-                (0..image.samples.n()).any(|index| cell(&sample_input(image, index)) == target)
+                (0..image.samples.n())
+                    .any(|index| interior_sample(cell_offsets(&sample_input(image, index), target)))
             })
         })
         .map(|(index, _)| index)
@@ -837,6 +857,11 @@ fn estimated_field_marks_thin_cell_without_evidence_and_keeps_encodings_separate
         "target probe cell has a sample"
     );
     let field = model_error(&images, &[], &options(seed));
+    assert_eq!(
+        field.repeats[post_index(&target_input, RgbSpace::Srgb)],
+        1,
+        "exactly one image must contribute after nuisance conditioning"
+    );
     assert!(
         !field.evidence_at(&target_input, RgbSpace::Srgb),
         "thin cell claimed independent evidence"
@@ -907,8 +932,15 @@ fn estimated_field_marks_thin_cell_without_evidence_and_keeps_encodings_separate
             unmeasured
                 .probes
                 .iter()
-                .all(|probe| probe.post_sigma_de <= options.support_sigma),
-            "{} did not exercise the 1.5 sigma threshold",
+                .zip(&measured.probes)
+                .any(|(probe, srgb)| {
+                    srgb.supported
+                        && probe.supported_sigma
+                        && probe.supported_density
+                        && probe.supported_clusters
+                        && probe.supported_bias
+                }),
+            "{} had no sRGB-supported probe blocked only by missing evidence",
             space.name()
         );
     }

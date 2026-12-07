@@ -248,6 +248,12 @@ impl BodyTransforms {
         self.version
     }
 
+    pub(crate) fn chart_cct(&self, multipliers: [f64; 3]) -> Option<looklab_body::Cct> {
+        let neutral = looklab_body::neutral_from_wb(multipliers).ok()?;
+        let (x, y) = self.spec.as_ref()?.neutral_to_xy(neutral).ok()?;
+        looklab_body::Cct::from_xy(x, y).ok()
+    }
+
     pub(crate) fn input_transform(
         &self,
         body: &BodyId,
@@ -302,35 +308,28 @@ impl TransformDir {
     }
 
     pub fn load(&self, body: &BodyId) -> Result<BodyTransforms> {
-        let path = self.path(body);
-        let text = std::fs::read_to_string(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                WorkerError::TransformUnavailable { path: path.clone() }
-            } else {
-                WorkerError::Io(error)
-            }
-        })?;
-        Self::parse(&text, &path, body)
+        self.load_with_bytes(body).map(|(transforms, _)| transforms)
     }
 
     /// The parsed transforms and the exact bytes they were parsed from.
     pub fn load_with_bytes(&self, body: &BodyId) -> Result<(BodyTransforms, Vec<u8>)> {
         let path = self.path(body);
-        let bytes = std::fs::read(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                WorkerError::TransformUnavailable { path: path.clone() }
-            } else {
-                WorkerError::Io(error)
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                looklab_server::pinned_transform::rawler_transform(body)?
+                    .ok_or_else(|| WorkerError::TransformUnavailable { path: path.clone() })?
+                    .into_bytes()
             }
-        })?;
+            Err(error) => return Err(error.into()),
+        };
         let text = std::str::from_utf8(&bytes)
             .map_err(|error| WorkerError::Data(format!("{}: {error}", path.display())))?;
         let transforms = Self::parse(text, &path, body)?;
         Ok((transforms, bytes))
     }
 
-    /// `None` when the body has no transform file; a file that exists but does not
-    /// parse is still an error.
+    /// `None` when neither an installed file nor a pinned camera profile exists.
     pub fn load_optional(&self, body: &BodyId) -> Result<Option<BodyTransforms>> {
         match self.load(body) {
             Ok(transforms) => Ok(Some(transforms)),
@@ -341,10 +340,7 @@ impl TransformDir {
 
     /// The body's transform file, validated for publication with its match bundles.
     pub fn snapshot(&self, body: &BodyId) -> Result<Vec<u8>> {
-        self.load(body)?;
-        let path = self.path(body);
-        std::fs::read(&path)
-            .map_err(|error| WorkerError::Data(format!("{}: {error}", path.display())))
+        self.load_with_bytes(body).map(|(_, bytes)| bytes)
     }
 
     /// Validates published installed-prior bytes for `body` and the recorded version.

@@ -3,8 +3,9 @@
 use core::fmt;
 
 use looklab_schema::{
-    DependencyGeneration, DomainId, ModelSubject, ModelVersionId, PendingGeneration,
-    QualificationCapability, RuleRevision, Sha256Hex, SourceRef,
+    CalibrationLane, CalibrationVersionId, DependencyGeneration, DomainId, FamilyTargetId, LookId,
+    ModelSubject, ModelVersionId, PendingGeneration, QualificationCapability, RuleRevision,
+    Sha256Hex, SourceRef, SubjectKey,
 };
 use looklab_server::{ContributionId, ProposalId};
 use looklab_upload::BodyId;
@@ -58,6 +59,9 @@ pub enum JobKind {
     ConsistencyScore,
     HonestDuplicateMerge,
     NightlyRefit,
+    CalibrationRelease,
+    FamilyUpdate,
+    RealizationFit,
     BlobGc,
     Bounties,
     CardVerification,
@@ -78,6 +82,9 @@ const JOB_KINDS: &[(&str, JobKind)] = &[
     ("consistency_score", JobKind::ConsistencyScore),
     ("honest_duplicate_merge", JobKind::HonestDuplicateMerge),
     ("nightly_refit", JobKind::NightlyRefit),
+    ("calibration_release", JobKind::CalibrationRelease),
+    ("family_update", JobKind::FamilyUpdate),
+    ("realization_fit", JobKind::RealizationFit),
     ("blob_gc", JobKind::BlobGc),
     ("hard_delete_blobs", JobKind::BlobGc),
     ("bounties", JobKind::Bounties),
@@ -134,7 +141,11 @@ impl JobKind {
             // Runs the consistency fitter.
             Self::ConsistencyScore => Some(Lane::Fit),
             // Runs hierarchical refits.
-            Self::NightlyRefit | Self::RevertRefit => Some(Lane::Fit),
+            Self::NightlyRefit
+            | Self::RevertRefit
+            | Self::CalibrationRelease
+            | Self::FamilyUpdate
+            | Self::RealizationFit => Some(Lane::Fit),
             // Scores every sample pool for a target; long numerical work.
             Self::Bounties => Some(Lane::Fit),
             // Evaluates fitted probes and can queue a refit.
@@ -157,6 +168,9 @@ impl JobKind {
             Self::ConsistencyScore => "consistency_score",
             Self::HonestDuplicateMerge => "honest_duplicate_merge",
             Self::NightlyRefit => "nightly_refit",
+            Self::CalibrationRelease => "calibration_release",
+            Self::FamilyUpdate => "family_update",
+            Self::RealizationFit => "realization_fit",
             Self::BlobGc => "blob_gc",
             Self::Bounties => "bounties",
             Self::CardVerification => "card_verification",
@@ -211,6 +225,37 @@ impl AssessmentJob {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalibrationJob {
+    pub body: BodyId,
+    pub lane: CalibrationLane,
+    pub scope: Sha256Hex,
+    pub request: Sha256Hex,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilyJob {
+    pub family: LookId,
+    pub calibration: CalibrationVersionId,
+    pub generation: PendingGeneration,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealizationPhase {
+    Native,
+    Recipe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealizationJob {
+    pub target: FamilyTargetId,
+    pub subject: SubjectKey,
+    pub generation: PendingGeneration,
+    pub phase: RealizationPhase,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobPayload {
     ConsistencyScore {
@@ -220,6 +265,9 @@ pub enum JobPayload {
     NightlyRefit {
         bodies: Vec<BodyId>,
     },
+    CalibrationRelease(CalibrationJob),
+    FamilyUpdate(FamilyJob),
+    RealizationFit(RealizationJob),
     BlobGc {
         contribution_id: Option<ContributionId>,
     },
@@ -264,6 +312,9 @@ impl JobPayload {
             Self::ConsistencyScore { .. } => JobKind::ConsistencyScore,
             Self::HonestDuplicateMerge => JobKind::HonestDuplicateMerge,
             Self::NightlyRefit { .. } => JobKind::NightlyRefit,
+            Self::CalibrationRelease(_) => JobKind::CalibrationRelease,
+            Self::FamilyUpdate(_) => JobKind::FamilyUpdate,
+            Self::RealizationFit(_) => JobKind::RealizationFit,
             Self::BlobGc { .. } => JobKind::BlobGc,
             Self::Bounties => JobKind::Bounties,
             Self::CardVerification => JobKind::CardVerification,
@@ -292,6 +343,9 @@ impl JobPayload {
             Self::NightlyRefit { bodies } => serde_json::to_string(&NightlyWire {
                 bodies: bodies.iter().map(|body| body.as_str().to_owned()).collect(),
             })?,
+            Self::CalibrationRelease(request) => serde_json::to_string(request)?,
+            Self::FamilyUpdate(request) => serde_json::to_string(request)?,
+            Self::RealizationFit(request) => serde_json::to_string(request)?,
             Self::BlobGc { contribution_id } => serde_json::to_string(&BlobGcWire {
                 contribution_id: contribution_id.as_ref().map(|id| id.as_str().to_owned()),
             })?,
@@ -324,6 +378,9 @@ impl JobPayload {
                     .collect::<Result<Vec<_>>>()?;
                 Self::NightlyRefit { bodies }
             }
+            JobKind::CalibrationRelease => Self::CalibrationRelease(serde_json::from_str(payload)?),
+            JobKind::FamilyUpdate => Self::FamilyUpdate(serde_json::from_str(payload)?),
+            JobKind::RealizationFit => Self::RealizationFit(serde_json::from_str(payload)?),
             JobKind::BlobGc => {
                 let wire: BlobGcWire = serde_json::from_str(payload)?;
                 let contribution_id = wire
@@ -464,6 +521,22 @@ async fn claim_scoped(
     );
     query.push_bind(now);
     query.push(")))");
+    query.push(
+        " AND (candidate.kind NOT IN ('calibration_release', 'family_update', 'realization_fit')
+              OR NOT EXISTS (
+                SELECT 1 FROM jobs writer
+                WHERE writer.kind = candidate.kind AND writer.status = 'running'
+                  AND writer.id <> candidate.id
+                  AND (writer.locked_until IS NULL OR writer.locked_until > ",
+    );
+    query.push_bind(now);
+    query.push(
+        ") AND CASE candidate.kind
+             WHEN 'calibration_release' THEN 1
+             WHEN 'family_update' THEN json_extract(writer.payload, '$.family') = json_extract(candidate.payload, '$.family')
+             WHEN 'realization_fit' THEN json_extract(writer.payload, '$.subject') = json_extract(candidate.payload, '$.subject')
+             ELSE 0 END))",
+    );
     match scope {
         ClaimScope::Lane(lane) => {
             if let Some(kinds) = lane.kinds() {
@@ -476,12 +549,12 @@ async fn claim_scoped(
             }
         }
         ClaimScope::Refits => {
-            query.push(" AND candidate.kind IN ('nightly_refit', 'revert_refit')");
+            query.push(" AND candidate.kind IN ('nightly_refit', 'revert_refit', 'calibration_release', 'family_update', 'realization_fit')");
         }
     }
     query.push(
         "
-             ORDER BY candidate.run_after, candidate.created_at, candidate.id
+             ORDER BY candidate.continuation, candidate.run_after, candidate.created_at, candidate.id
              LIMIT 1
          )
          RETURNING id, kind, payload, attempts",
@@ -636,16 +709,27 @@ pub(crate) async fn insert(
     payload: &str,
     run_after: i64,
 ) -> Result<JobId> {
+    insert_with_priority(conn, kind, payload, run_after, false).await
+}
+
+pub(crate) async fn insert_with_priority(
+    conn: &mut SqliteConnection,
+    kind: &JobKind,
+    payload: &str,
+    run_after: i64,
+    continuation: bool,
+) -> Result<JobId> {
     let id = JobId::new();
     sqlx::query(
-        "INSERT INTO jobs (id, kind, payload, status, attempts, run_after, created_at)
-         VALUES (?, ?, ?, 'queued', 0, ?, ?)",
+        "INSERT INTO jobs (id, kind, payload, status, attempts, run_after, created_at, continuation)
+         VALUES (?, ?, ?, 'queued', 0, ?, ?, ?)",
     )
     .bind(id.as_str())
     .bind(kind.as_str())
     .bind(payload)
     .bind(run_after)
     .bind(now_unix())
+    .bind(continuation)
     .execute(conn)
     .await?;
     Ok(id)
@@ -970,6 +1054,91 @@ mod tests {
             .expect("queued publisher");
         assert_eq!(second.id, publish);
         assert_eq!(second.kind, JobKind::PublishSite);
+    }
+
+    #[tokio::test]
+    async fn a_ready_publication_runs_before_an_older_fit_continuation() {
+        let (_dir, pool) = claim_fixture().await;
+        let payload = JobPayload::FamilyUpdate(FamilyJob {
+            family: LookId::new("classic-chrome").unwrap(),
+            calibration: CalibrationVersionId::from_digest([1; 32]),
+            generation: PendingGeneration::new(1),
+            force: false,
+        });
+        let (kind, payload) = payload.encode().unwrap();
+        let continuation =
+            insert_with_priority(&mut pool.acquire().await.unwrap(), &kind, &payload, 0, true)
+                .await
+                .unwrap();
+        let publish = enqueue(&pool, &JobPayload::PublishSite, 1).await.unwrap();
+        assert_eq!(
+            claim(&pool, 60, 100, Lane::All).await.unwrap().unwrap().id,
+            publish
+        );
+        assert_eq!(
+            claim(&pool, 60, 100, Lane::All).await.unwrap().unwrap().id,
+            continuation
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_fit_error_cannot_be_claimed_again_after_backoff() {
+        let (_dir, pool) = claim_fixture().await;
+        let request = FamilyJob {
+            family: LookId::new("classic-chrome").unwrap(),
+            calibration: CalibrationVersionId::from_digest([1; 32]),
+            generation: PendingGeneration::new(1),
+            force: false,
+        };
+        enqueue(&pool, &JobPayload::FamilyUpdate(request.clone()), 0)
+            .await
+            .unwrap();
+        let job = claim(&pool, 60, 0, Lane::Fit).await.unwrap().unwrap();
+        let error = crate::error::WorkerError::Fit(looklab_fit::FitError::ModelErrorFailed);
+        fail(&pool, &job.id, job.attempts, 5, 0, error.permanent())
+            .await
+            .unwrap();
+        assert!(claim(&pool, 60, 3600, Lane::Fit).await.unwrap().is_none());
+
+        let successor = enqueue(
+            &pool,
+            &JobPayload::FamilyUpdate(FamilyJob {
+                generation: PendingGeneration::new(2),
+                ..request
+            }),
+            3600,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            claim(&pool, 60, 3600, Lane::Fit).await.unwrap().unwrap().id,
+            successor
+        );
+    }
+
+    #[tokio::test]
+    async fn an_io_failure_inside_a_fit_retains_the_job_retry() {
+        let (_dir, pool) = claim_fixture().await;
+        let request = FamilyJob {
+            family: LookId::new("classic-chrome").unwrap(),
+            calibration: CalibrationVersionId::from_digest([1; 32]),
+            generation: PendingGeneration::new(1),
+            force: false,
+        };
+        enqueue(&pool, &JobPayload::FamilyUpdate(request), 0)
+            .await
+            .unwrap();
+        let job = claim(&pool, 60, 0, Lane::Fit).await.unwrap().unwrap();
+        let error = crate::error::WorkerError::Fit(looklab_fit::FitError::Model(
+            looklab_model::ModelError::Io(std::io::Error::other("read failure")),
+        ));
+        fail(&pool, &job.id, job.attempts, 5, 0, error.permanent())
+            .await
+            .unwrap();
+        assert!(claim(&pool, 60, 29, Lane::Fit).await.unwrap().is_none());
+        let retry = claim(&pool, 60, 30, Lane::Fit).await.unwrap().unwrap();
+        assert_eq!(retry.id, job.id);
+        assert_eq!(retry.attempts, job.attempts + 1);
     }
 
     #[tokio::test]

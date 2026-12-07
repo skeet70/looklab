@@ -43,6 +43,9 @@ struct Args {
     /// Job lease; a restarted process reclaims an interrupted job after at most this long.
     #[arg(long, default_value_t = 3_600)]
     lease_seconds: i64,
+    /// Maximum interval in seconds between checks for changed calibration inputs.
+    #[arg(long, default_value_t = 604_800, value_parser = clap::value_parser!(i64).range(1..=604_800))]
+    calibration_interval: i64,
     /// Drain ready jobs once instead of polling.
     #[arg(long)]
     once: bool,
@@ -73,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
     config.transforms = args.transforms;
     config.seed = args.seed;
     config.lease_seconds = args.lease_seconds;
+    config.calibration_interval = args.calibration_interval;
     if let Some(threads) = args.fit_threads {
         config.fit_threads = looklab_fit::FitThreads::new(threads);
     }
@@ -103,6 +107,14 @@ async fn main() -> anyhow::Result<()> {
 async fn schedule_startup(worker: &Worker) -> anyhow::Result<()> {
     let now = clock::now_unix();
     let lane = worker.config().lane;
+    if worker.config().native_endpoint.is_none()
+        && lane.includes(&JobKind::NightlyRefit)
+        && jobs::nightly_due(worker.pool(), now, worker.config().nightly_interval).await?
+    {
+        worker
+            .enqueue(&JobPayload::NightlyRefit { bodies: Vec::new() }, now)
+            .await?;
+    }
     if lane.includes(&JobKind::PublishSite) {
         jobs::enqueue_pending_publication(worker.pool(), now).await?;
     }

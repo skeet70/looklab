@@ -53,6 +53,9 @@ pub(crate) fn run(
         }
         let is_assessment = evidence.assessment_groups.contains(&image.group);
         if !is_assessment {
+            if !evidence.training_groups.contains(&image.group) {
+                continue;
+            }
             training.push(SettingObservation {
                 group: image.group.clone(),
                 settings: image.settings.clone(),
@@ -78,14 +81,18 @@ pub(crate) fn run(
             &image.context.wb_mode,
             &exposure_mode,
         )?;
-        let nuisance = condition_nuisances(
-            &loaded.model,
-            &realization,
-            transform,
-            &pool_image.samples,
-            &pool_image.admitted,
-            space,
-        );
+        let nuisance = loaded
+            .capture_nuisance(pool_image.capture_id())
+            .unwrap_or_else(|| {
+                condition_nuisances(
+                    &loaded.model,
+                    &realization,
+                    transform,
+                    &pool_image.samples,
+                    &pool_image.admitted,
+                    space,
+                )
+            });
         let admitted: Vec<usize> = pool_image
             .admitted
             .iter()

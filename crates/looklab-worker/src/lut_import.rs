@@ -241,6 +241,7 @@ async fn import(
                     })?;
                     let provenance = ProvenanceSummary {
                         bodies: Vec::new(),
+                        cross_body_agreement_unassessed: None,
                         root_admissions: Vec::new(),
                         anchor_version: "1.0.0".to_owned(),
                         community_snapshot_version: u64::from(snapshot_version),
@@ -356,6 +357,7 @@ async fn import(
         })?;
         let provenance = ProvenanceSummary {
             bodies: Vec::new(),
+            cross_body_agreement_unassessed: None,
             root_admissions: Vec::new(),
             anchor_version: "1.0.0".to_owned(),
             community_snapshot_version: u64::from(snapshot_version),
@@ -721,6 +723,8 @@ fn composition_release(
         anchor: 1,
         clip_k: document.file.output_clip.k,
         output_space: RgbSpace::Srgb,
+        exposure_origin_sd: document.file.uncertainty.exposure_origin_sd,
+        exposure_origin_set: document.file.uncertainty.exposure_origin_set,
         probes: candidate
             .probes
             .iter()

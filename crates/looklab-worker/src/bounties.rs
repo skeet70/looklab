@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use looklab_color::Xyz;
@@ -10,9 +10,10 @@ use looklab_match::{
 };
 use looklab_model::{LookDocument, LookInput, Target};
 use looklab_schema::{
-    ArtifactRole, BodyRealizationVersionId, DependencyGeneration, DependencyRef, LookId,
-    ModelReport, ModelReportId, ModelSubject, ModelVersionId, ProjectionUse,
-    QualificationCapability, SelectionScope, SubjectKey, TargetBasis, TargetEligibilityStatus,
+    ArtifactRole, BodyRealizationVersionId, CalibrationVersionId, DependencyGeneration,
+    DependencyRef, EvidenceRequest, EvidenceRequestKind, LookId, ModelReport, ModelReportId,
+    ModelSubject, ModelVersionId, ProjectionUse, QualificationCapability, SelectionScope,
+    SubjectKey, TargetBasis, TargetEligibilityStatus,
 };
 use looklab_server::model_store;
 use looklab_trust::{
@@ -34,7 +35,7 @@ use crate::model_assessment::artifacts::{
     LoadedRealization, load_realization, output_encoding, read_binding,
 };
 use crate::model_assessment::evidence::cell_for_scene;
-use crate::model_assessment::predict::{observed_ucs, output_space};
+use crate::model_assessment::predict::{CaptureCorrection, Nuisance, observed_ucs, output_space};
 use crate::pool::{self, EvidenceStage, LookPool, PhysicalContext, PoolImage};
 use crate::refit::LOOK_ARTIFACT;
 
@@ -50,6 +51,103 @@ pub async fn run(
 
     for (body, look) in targets(db_pool).await? {
         analyze_target(db_pool, config, &params, ownership, &body, &look).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn sync_calibration_requests(
+    conn: &mut SqliteConnection,
+    changed: impl IntoIterator<Item = CalibrationVersionId>,
+    now: i64,
+) -> Result<()> {
+    let mut bodies = BTreeSet::new();
+    for id in changed {
+        bodies.extend(
+            model_store::calibration_members(conn, id)
+                .await?
+                .into_iter()
+                .map(|member| member.realization.body),
+        );
+    }
+    let kind = EvidenceRequestKind::MissingCalibrationSource;
+    for body in bodies {
+        let current: Vec<String> = sqlx::query_scalar(
+            "SELECT calibration_id FROM model_calibration_current WHERE body = ? ORDER BY lane",
+        )
+        .bind(body.as_str())
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut families = BTreeSet::new();
+        let mut alternatives = BTreeSet::new();
+        let mut subject = None;
+        for id in current {
+            let id = CalibrationVersionId::parse(&id)
+                .map_err(|error| WorkerError::Data(error.to_string()))?;
+            let Some(evidence) = model_store::calibration_body_evidence(conn, id, &body).await?
+            else {
+                continue;
+            };
+            if subject.is_none() && evidence.limitation().is_some() {
+                subject = model_store::calibration_members(conn, id)
+                    .await?
+                    .into_iter()
+                    .find(|member| {
+                        member.realization.body == body
+                            && evidence.families.contains(&member.family)
+                    })
+                    .map(|member| ModelSubject::BodyRealization {
+                        realization: member.realization,
+                    });
+            }
+            families.extend(evidence.families);
+            alternatives.extend(evidence.alternative_sims);
+        }
+        let subject = subject.filter(|_| families.len() == 1);
+        let wanted_key = subject.as_ref().map(ModelSubject::key);
+        let previous: Vec<String> = sqlx::query_scalar(
+            "SELECT a.subject_key FROM model_active_evidence_requests a
+             JOIN model_subjects s ON s.key = a.subject_key
+             WHERE s.body = ? AND a.request_kind = ?",
+        )
+        .bind(body.as_str())
+        .bind(kind.as_str())
+        .fetch_all(&mut *conn)
+        .await?;
+        for key in previous {
+            let key = SubjectKey::new(key).map_err(|error| WorkerError::Data(error.to_string()))?;
+            if wanted_key.as_ref() != Some(&key) {
+                model_store::resolve_active_evidence_request(conn, &key, kind).await?;
+            }
+        }
+        if let Some(subject) = subject {
+            let sims = alternatives
+                .iter()
+                .map(SimKey::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let options = if sims.is_empty() {
+                String::new()
+            } else {
+                format!(" Try one of its other simulations: {sims}.")
+            };
+            let family = families.first().expect("single family");
+            let request = EvidenceRequest {
+                kind,
+                detail: format!(
+                    "Calibration for {body} rests on {family} alone. Share native renders of a few of its RAWs re-rendered in-camera in another film simulation.{options}"
+                ),
+            };
+            model_store::register_subject(conn, &subject, now).await?;
+            model_store::record_active_evidence_request(
+                conn,
+                &subject.key(),
+                QualificationCapability::NativePrediction,
+                &request,
+                None,
+                now,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -281,7 +379,9 @@ async fn analyze_target(
             {
                 continue;
             }
-            let Some(measured) = measure_recipe(&function, &target.pin, &model, image)? else {
+            let nuisance = source.loaded.capture_nuisance(image.capture_id());
+            let Some(measured) = measure_recipe(&function, &target.pin, &model, image, nuisance)?
+            else {
                 continue;
             };
             let key = (
@@ -561,11 +661,18 @@ async fn lease_owned(
 
 async fn source_pin_current(conn: &mut SqliteConnection, pin: &SourcePin) -> Result<bool> {
     let projections = model_store::current_projections(conn, &pin.subject, pin.use_).await?;
-    Ok(projections.iter().any(|projection| {
+    let selected = projections.iter().any(|projection| {
         projection.applicability.is_current()
             && projection.selected_candidate.as_ref() == Some(&pin.candidate)
             && projection.selected_report == pin.report
-    }))
+    });
+    if !selected {
+        return Ok(false);
+    }
+    match pin.report {
+        Some(report) => Ok(model_store::report_applicable(conn, &report).await?),
+        None => Ok(true),
+    }
 }
 
 struct Measured {
@@ -606,6 +713,7 @@ fn measure_recipe(
     target_pin: &OutputPin,
     model: &MatchModel,
     image: &PoolImage,
+    nuisance: Option<Nuisance>,
 ) -> Result<Option<Measured>> {
     let count = image.samples.n();
     if count == 0 {
@@ -638,6 +746,7 @@ fn measure_recipe(
     let mut total_count = 0_usize;
     let mut band_total = 0.0;
     let mut band_count = 0_usize;
+    let correction = nuisance.map(Nuisance::camera_correction);
     let stride = (count / 32).max(1);
     let mut regions: BTreeMap<SceneCell, RegionAccum> = BTreeMap::new();
     for index in 0..count {
@@ -645,7 +754,7 @@ fn measure_recipe(
             continue;
         }
         let rgb = image.samples.in_rgb()[index].map(f64::from);
-        let scene = model.scene_from_camera(rgb);
+        let scene = recipe_scene(model, rgb, correction);
         let input = LookInput::new(scene);
         let expected = target.rendered(scene, TargetAppearance::Rendered(*target_pin));
         let predicted = model.scored_ucs(metric, &realization, scene);
@@ -740,6 +849,45 @@ fn measure_recipe(
         signed_mean: signed_total.map(|value| value / total_count as f64),
         regions,
     }))
+}
+
+fn recipe_scene(model: &MatchModel, rgb: [f64; 3], correction: Option<CaptureCorrection>) -> Xyz {
+    model.scene_from_camera(correction.map_or(rgb, |correction| correction.apply(rgb)))
+}
+
+#[cfg(test)]
+#[test]
+fn pinned_capture_exposure_removes_a_scored_render_deviation() {
+    let fixture = looklab_match::synth::body_for_sim(
+        42,
+        &SimKey::new(looklab_match::synth::SYNTH_SIM).unwrap(),
+    )
+    .unwrap();
+    let model = &fixture.model;
+    let realization = model.realize_captured(&fixture.settings).unwrap();
+    let metric = ScoringMetric::RenderedPostClipV1;
+    let raw = [0.08, 0.07, 0.06];
+    let observed = model.scored_ucs(
+        metric,
+        &realization,
+        model.scene_from_camera([0.16, 0.14, 0.12]),
+    );
+    let predict =
+        |correction| model.scored_ucs(metric, &realization, recipe_scene(model, raw, correction));
+    let unpinned = delta_e_ucs(observed, predict(None));
+    let pinned = delta_e_ucs(
+        observed,
+        predict(Some(
+            Nuisance {
+                exposure: 1.0,
+                wb_r: 0.0,
+                wb_b: 0.0,
+            }
+            .camera_correction(),
+        )),
+    );
+    assert!(unpinned > 1.0);
+    assert!(pinned < 1e-9);
 }
 
 fn scatter(sum: f64, squared: f64, count: usize) -> f64 {
@@ -996,6 +1144,7 @@ async fn source_set(db_pool: &SqlitePool, pool: &LookPool) -> Result<SourceSet> 
                 }
                 if let Some(ModelVersionId::BodyRealization { realization }) =
                     projection.selected_candidate
+                    && realization.target.family.as_str() == pool.look.as_str()
                 {
                     candidates.push(SourceCandidate {
                         version: realization,
@@ -1006,6 +1155,18 @@ async fn source_set(db_pool: &SqlitePool, pool: &LookPool) -> Result<SourceSet> 
                 }
             }
         }
+        candidates.sort_by(|left, right| {
+            (left.use_ != ProjectionUse::QualifiedMatch)
+                .cmp(&(right.use_ != ProjectionUse::QualifiedMatch))
+                .then_with(|| {
+                    right
+                        .version
+                        .target
+                        .version
+                        .cmp(&left.version.target.version)
+                })
+                .then_with(|| right.version.version.cmp(&left.version.version))
+        });
     }
     Ok(SourceSet {
         subject,
@@ -1044,9 +1205,13 @@ async fn select_source(
             };
             if let std::collections::hash_map::Entry::Vacant(entry) = set.reports.entry(report_id) {
                 let mut conn = db_pool.acquire().await?;
-                let report = model_store::report(&mut conn, &report_id)
-                    .await?
-                    .map(|stored| stored.report);
+                let report = if model_store::report_applicable(&mut conn, &report_id).await? {
+                    model_store::report(&mut conn, &report_id)
+                        .await?
+                        .map(|stored| stored.report)
+                } else {
+                    None
+                };
                 entry.insert(report);
             }
             let Some(Some(report)) = set.reports.get(&report_id) else {
@@ -1066,6 +1231,11 @@ async fn select_source(
         let Some(loaded) = set.loaded.get(&candidate.version).cloned().flatten() else {
             continue;
         };
+        if !loaded.revision.selectable_candidate()
+            || loaded.revision.input_transform_version != pool.transforms.version()
+        {
+            continue;
+        }
         if !loaded.model.has_control_response() {
             continue;
         }
@@ -1106,14 +1276,17 @@ async fn select_source(
             };
             let mut covered = false;
             let mut all_covered = true;
+            let correction = loaded
+                .capture_nuisance(image.capture_id())
+                .map(Nuisance::camera_correction);
             for (sample, admitted) in image.admitted.iter().enumerate() {
                 if !admitted {
                     continue;
                 }
                 covered = true;
-                let scene = Xyz::from_array(
-                    effective.mul_vec(image.samples.in_rgb()[sample].map(f64::from)),
-                );
+                let rgb = image.samples.in_rgb()[sample].map(f64::from);
+                let rgb = correction.map_or(rgb, |correction| correction.apply(rgb));
+                let scene = Xyz::from_array(effective.mul_vec(rgb));
                 let Some(cell) = cell_for_scene(scene) else {
                     all_covered = false;
                     break;

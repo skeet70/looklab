@@ -13,6 +13,11 @@ use proptest::prelude::*;
 fn envelope_roundtrips() {
     let fixture = Fixture::new();
     let bytes = fixture.bytes();
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        "954569678485a2a34f033899dea050cae36488cf2b1d83a7052de54bf03aaf43"
+    );
     assert_eq!(peek_nonce(&bytes).expect("nonce is present"), fixture.nonce);
 
     let parsed = parse_envelope_strict(&bytes, &compact_limits()).expect("fixture parses");

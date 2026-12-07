@@ -19,6 +19,8 @@ use crate::region::{Region, RegionCoverage};
 use crate::reputation::Reputation;
 use crate::standing::Standing;
 
+pub mod shared;
+
 const MAX_CAP_ITERATIONS: usize = 128;
 
 const CAP_TOLERANCE: f64 = 1e-12;
@@ -246,7 +248,7 @@ struct Prepared<'a> {
 }
 
 type DuplicateGroups<'a> =
-    BTreeMap<(EffectiveContributorId, CaptureTuple), Vec<(&'a WeightImage, f64)>>;
+    BTreeMap<(EffectiveContributorId, &'a CaptureTuple), Vec<(&'a WeightImage, f64)>>;
 
 struct LookState<'a> {
     working: Vec<Working<'a>>,
@@ -415,7 +417,7 @@ fn build_look<'a>(
         mut working,
         recipe,
         card,
-    } = prepare(params, &input.images, false, caps);
+    } = prepare(params, &input.images, PrepareChannel::Look, Some(caps));
 
     let pool: BTreeSet<EffectiveContributorId> = working
         .iter()
@@ -451,7 +453,7 @@ fn build_body<'a>(
         mut working,
         recipe,
         card,
-    } = prepare(params, &input.images, true, caps);
+    } = prepare(params, &input.images, PrepareChannel::Body, Some(caps));
 
     let pool: BTreeSet<EffectiveContributorId> = working
         .iter()
@@ -700,43 +702,54 @@ pub fn body_contributor_cap(params: &TrustParams, contributors: usize) -> f64 {
         .max(params.contributor_cap_factor / n)
 }
 
+#[derive(PartialEq, Eq)]
+enum PrepareChannel {
+    Look,
+    Body,
+    Shared,
+}
+
 fn prepare<'a>(
     params: &TrustParams,
-    images: &'a [WeightImage],
-    include_recipe: bool,
-    caps: &mut CapReport,
+    images: impl IntoIterator<Item = &'a WeightImage>,
+    channel: PrepareChannel,
+    mut caps: Option<&mut CapReport>,
 ) -> Prepared<'a> {
     let mut groups: DuplicateGroups<'a> = BTreeMap::new();
     let mut recipe = Vec::new();
     let mut card = Vec::new();
     for image in images {
         if matches!(image.intent, Intent::Card(_)) {
-            caps.reductions.push(cap_reduction(
-                image,
-                CapReason::CardChannel,
-                None,
-                0.0,
-                image.raw_weight(params),
-                0.0,
-            ));
+            if let Some(caps) = caps.as_deref_mut() {
+                caps.reductions.push(cap_reduction(
+                    image,
+                    CapReason::CardChannel,
+                    None,
+                    0.0,
+                    image.raw_weight(params),
+                    0.0,
+                ));
+            }
             card.push(image);
             continue;
         }
-        if !include_recipe && matches!(image.intent, Intent::Recipe { .. }) {
-            caps.reductions.push(cap_reduction(
-                image,
-                CapReason::RecipeChannel,
-                None,
-                0.0,
-                image.raw_weight(params),
-                0.0,
-            ));
+        if channel == PrepareChannel::Look && matches!(image.intent, Intent::Recipe { .. }) {
+            if let Some(caps) = caps.as_deref_mut() {
+                caps.reductions.push(cap_reduction(
+                    image,
+                    CapReason::RecipeChannel,
+                    None,
+                    0.0,
+                    image.raw_weight(params),
+                    0.0,
+                ));
+            }
             recipe.push(image);
             continue;
         }
         let raw = image.raw_weight(params);
         groups
-            .entry((image.contributor, image.capture.clone()))
+            .entry((image.contributor, &image.capture))
             .or_default()
             .push((image, raw));
     }
@@ -748,8 +761,14 @@ fn prepare<'a>(
             let better = match best {
                 None => true,
                 Some((best_image, best_raw)) => {
-                    image.standing > best_image.standing
-                        || (image.standing == best_image.standing
+                    let rank = |image: &WeightImage| {
+                        (
+                            image.standing,
+                            channel == PrepareChannel::Shared && image.intent == Intent::Native,
+                        )
+                    };
+                    rank(image) > rank(best_image)
+                        || (rank(image) == rank(best_image)
                             && (raw > best_raw || (raw == best_raw && image.id < best_image.id)))
                 }
             };
@@ -760,18 +779,20 @@ fn prepare<'a>(
         let Some((representative, raw)) = best else {
             continue;
         };
-        for &(image, other_raw) in &group {
-            if image.id == representative.id {
-                continue;
+        if let Some(caps) = caps.as_deref_mut() {
+            for &(image, other_raw) in &group {
+                if image.id == representative.id {
+                    continue;
+                }
+                caps.reductions.push(cap_reduction(
+                    image,
+                    CapReason::DuplicateMerge,
+                    None,
+                    0.0,
+                    other_raw,
+                    0.0,
+                ));
             }
-            caps.reductions.push(cap_reduction(
-                image,
-                CapReason::DuplicateMerge,
-                None,
-                0.0,
-                other_raw,
-                0.0,
-            ));
         }
         working.push(Working {
             image: representative,
@@ -780,6 +801,10 @@ fn prepare<'a>(
             merge_factor: 1.0,
             contributor_factor: 1.0,
         });
+    }
+
+    if channel == PrepareChannel::Shared {
+        working.sort_by_key(|entry| entry.image.intent != Intent::Native);
     }
 
     let mut counts: BTreeMap<EffectiveContributorId, usize> = BTreeMap::new();
@@ -792,7 +817,9 @@ fn prepare<'a>(
         };
         let before = entry.raw * entry.merge_factor;
         entry.merge_factor *= factor;
-        if factor < 1.0 {
+        if factor < 1.0
+            && let Some(caps) = caps.as_deref_mut()
+        {
             caps.reductions.push(cap_reduction(
                 entry.image,
                 CapReason::DiminishingReturns {

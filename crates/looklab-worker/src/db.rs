@@ -27,6 +27,10 @@ impl ImageId {
     pub fn as_str(&self) -> String {
         self.value.hyphenated().to_string()
     }
+
+    pub fn uuid_bytes(self) -> [u8; 16] {
+        *self.value.as_bytes()
+    }
 }
 
 impl serde::Serialize for ImageId {
@@ -533,7 +537,11 @@ pub async fn body_pool_conn(
     let sql = format!(
         "SELECT {CONTRIBUTION_COLUMNS} FROM contributions c
          WHERE c.body_id = ? AND c.intent != 'card' AND c.render_class = 'colour'
-           AND c.status NOT IN ('withdrawn', 'quarantined') ORDER BY c.id"
+           AND c.deferred_until IS NULL
+           AND c.status NOT IN ('withdrawn', 'quarantined')
+           AND NOT EXISTS (SELECT 1 FROM credential_evidence_exclusions e
+                           WHERE e.credential_id = c.credential_id)
+         ORDER BY c.id"
     );
     let contributions = sqlx::query(&sql)
         .bind(body.as_str())
@@ -563,10 +571,12 @@ pub async fn deferred_serial_links_conn(
     now: i64,
 ) -> Result<Vec<(CredentialId, SerialHmac)>> {
     let rows = sqlx::query(
-        "SELECT DISTINCT credential_id, serial_hmac FROM contributions
-         WHERE body_id = ? AND intent != 'card' AND render_class = 'monochrome'
-           AND deferred_until IS NOT NULL AND deferred_until > ?
-           AND status IN ('pending', 'accepted') AND serial_hmac IS NOT NULL
+        "SELECT DISTINCT c.credential_id, c.serial_hmac FROM contributions c
+         WHERE c.body_id = ? AND c.intent != 'card' AND c.render_class = 'monochrome'
+           AND c.deferred_until IS NOT NULL AND c.deferred_until > ?
+           AND c.status IN ('pending', 'accepted') AND c.serial_hmac IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM credential_evidence_exclusions e
+                           WHERE e.credential_id = c.credential_id)
          ORDER BY credential_id",
     )
     .bind(body.as_str())
@@ -592,6 +602,9 @@ pub async fn all_contributions(pool: &SqlitePool) -> Result<Vec<ContributionRow>
         "SELECT {CONTRIBUTION_COLUMNS} FROM contributions c
          WHERE c.status NOT IN ('withdrawn', 'quarantined')
            AND c.intent != 'card' AND c.render_class = 'colour'
+           AND c.deferred_until IS NULL
+           AND NOT EXISTS (SELECT 1 FROM credential_evidence_exclusions e
+                           WHERE e.credential_id = c.credential_id)
          ORDER BY c.id"
     );
     let rows = sqlx::query(&sql).fetch_all(pool).await?;
@@ -921,18 +934,33 @@ pub async fn expire_deferred_contribution(
     pool: &SqlitePool,
     contribution: &ContributionId,
     now: i64,
-) -> Result<()> {
+) -> Result<bool> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let due: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM deferred_expiries
+                       WHERE contribution_id = ? AND status = 'pending' AND due_at <= ?)",
+    )
+    .bind(contribution.as_str())
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !due {
+        return Ok(false);
+    }
     sqlx::query(
         "UPDATE contributions SET status = 'withdrawn'
-         WHERE id = ? AND render_class = 'monochrome' AND status != 'withdrawn'",
+         WHERE id = ? AND status != 'withdrawn'",
     )
     .bind(contribution.as_str())
     .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM unmapped_contributions WHERE contribution_id = ?")
+        .bind(contribution.as_str())
+        .execute(&mut *tx)
+        .await?;
     looklab_server::contribution_identity_changed(&mut tx, contribution, now).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 pub async fn mark_deferred_expiry_deleted(

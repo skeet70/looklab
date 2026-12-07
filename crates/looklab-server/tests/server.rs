@@ -129,6 +129,16 @@ impl TestServer {
     }
 
     async fn start_in(dir: TempDir, bodies_dir: PathBuf, build: impl FnOnce(&Path)) -> Self {
+        let manuals_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/manuals");
+        Self::start_with_manuals(dir, bodies_dir, manuals_dir, build).await
+    }
+
+    async fn start_with_manuals(
+        dir: TempDir,
+        bodies_dir: PathBuf,
+        manuals_dir: PathBuf,
+        build: impl FnOnce(&Path),
+    ) -> Self {
         let _ = logs();
         let secret = dir.path().join("server-secret");
         std::fs::write(&secret, [9u8; 32]).expect("write secret");
@@ -142,7 +152,7 @@ impl TestServer {
             origin: ORIGIN.to_owned(),
             server_secret_path: secret,
             bodies_dir: bodies_dir.clone(),
-            manuals_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/manuals"),
+            manuals_dir,
             snapshot_dir: community,
             nonce_ttl: Duration::from_secs(300),
             registration_ttl: Duration::from_secs(300),
@@ -1285,6 +1295,592 @@ async fn happy_path_and_status_feed() {
     assert!(credential.counter > 0, "assertion counter was not stored");
 }
 
+async fn first_body_upload(
+    server: &mut TestServer,
+    body: &BodyId,
+    model: &str,
+) -> (BatchManifest, Vec<Vec<u8>>, Value) {
+    assert!(server.state.bodies.read().await.get(body).is_none());
+    let request = Request::builder()
+        .uri(format!("/api/body-draft/{body}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, schema) = send(&server.app, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&schema)
+    );
+    let schema: String = serde_json::from_slice(&schema).unwrap();
+    assert_eq!(
+        looklab_schema::validate_control_schema(&schema)
+            .unwrap()
+            .body,
+        *body
+    );
+    assert!(server.state.bodies.read().await.get(body).is_none());
+
+    let (mut manifest, blobs) = manifest(valid_settings());
+    manifest.body = body.clone();
+    manifest.firmware_version = FirmwareVersionString::new("1.31").unwrap();
+    for image in &mut manifest.images {
+        image.meta.model = Some(model.to_owned());
+        image.meta.firmware = Some("1.31".to_owned());
+        image.meta.software = Some(format!("{model} Ver.1.31"));
+        image.meta.look = Some(looklab_upload::LookSettings {
+            film_mode: Some(looklab_upload::Tagged {
+                raw: 0x600,
+                value: Some(looklab_upload::FilmMode::ClassicChrome),
+            }),
+            ..Default::default()
+        });
+    }
+    let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    (manifest, blobs, receipt)
+}
+
+#[tokio::test]
+async fn first_upload_registers_a_camera_and_marks_its_receipt() {
+    let mut server = TestServer::start().await;
+    let body = BodyId::new("fujifilm/x100vi").unwrap();
+    let (manifest, blobs, receipt) = first_body_upload(&mut server, &body, "X100VI").await;
+    assert!(server.state.bodies.read().await.get(&body).is_some());
+    let registration_version: i64 = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.snapshot_version')
+         FROM audit_log WHERE type = 'body_auto_registered' AND json_extract(payload, '$.body') = ?",
+    )
+    .bind(body.as_str())
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    let (status, signed_version, schema_version): (String, i64, i64) =
+        sqlx::query_as(
+            "SELECT status, community_snapshot_version, schema_snapshot_version FROM contributions WHERE id = ?",
+        )
+            .bind(receipt["contribution_id"].as_str().unwrap())
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "pending");
+    assert_eq!(signed_version, 0);
+    assert_eq!(schema_version, registration_version);
+    let feed = server.feed().await;
+    let contribution = &feed["activities"][0]["contributions"][0];
+    assert_eq!(contribution["id"], receipt["contribution_id"]);
+    assert_eq!(contribution["new_camera"], true);
+    assert!(contribution["waiting"].is_null());
+    assert_eq!(contribution["uses"], json!([]));
+    let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let feed = server.feed().await;
+    let receipts = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|activity| &activity["contributions"][0]);
+    assert_eq!(
+        receipts
+            .filter(|contribution| contribution["new_camera"] == true)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn first_upload_waits_for_a_named_missing_transform() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let manual = include_str!("../../../data/manuals/fujifilm-x100vi.yaml")
+        .replace("id: fujifilm/x100vi", "id: fujifilm/no-prior")
+        .replace("model: X100VI", "model: No Prior");
+    let manuals = dir.path().join("manuals.yaml");
+    std::fs::write(&manuals, manual).unwrap();
+    let mut server =
+        TestServer::start_with_manuals(dir, data.join("bodies"), manuals, |_| {}).await;
+    let body = BodyId::new("fujifilm/no-prior").unwrap();
+    first_body_upload(&mut server, &body, "No Prior").await;
+    assert!(server.state.bodies.read().await.get(&body).is_some());
+    let feed = server.feed().await;
+    let contribution = &feed["activities"][0]["contributions"][0];
+    assert_eq!(contribution["status"], "pending");
+    assert_eq!(contribution["waiting"]["reason"], "input_transform");
+    assert!(
+        contribution["waiting"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("pinned rawler camera database")
+    );
+    assert_eq!(contribution["uses"], json!([]));
+}
+
+#[tokio::test]
+async fn first_upload_remains_received_but_unused_after_registration_rejection() {
+    let mut server = TestServer::start().await;
+    let body = BodyId::new("fujifilm/x100vi").unwrap();
+    let (manifest, blobs, _) = first_body_upload(&mut server, &body, "X100VI").await;
+    let proposal: String = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.proposal') FROM audit_log WHERE type = 'body_auto_registered'",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    let moderator = server.moderator_token().await;
+    let (status, decision) = server
+        .decide_with(&moderator, &proposal, "reject", "incorrect camera mapping")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert!(server.state.bodies.read().await.get(&body).is_none());
+    let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let feed = server.feed().await;
+    assert_eq!(feed["activities"].as_array().unwrap().len(), 2);
+    for activity in feed["activities"].as_array().unwrap() {
+        let contribution = &activity["contributions"][0];
+        assert_eq!(activity["source"], "send");
+        assert_eq!(contribution["body_rejected"], true);
+        assert_eq!(contribution["status"], "quarantined");
+        assert_eq!(contribution["uses"], json!([]));
+        assert!(contribution["waiting"].is_null());
+        for image in contribution["images"].as_array().unwrap() {
+            assert_eq!(image["status"], "quarantined");
+            assert_eq!(image["uses"], json!([]));
+        }
+    }
+}
+
+fn unmapped_manifest(model: &str) -> (BatchManifest, Vec<Vec<u8>>) {
+    let (mut manifest, blobs) = manifest(ControlSettings::new(Vec::new()).unwrap());
+    manifest.body = looklab_schema::body_id_from_name("Fujifilm", model).unwrap();
+    manifest.sim_key = SimKey::new(looklab_upload::SimSelection::UNRESOLVED_WIRE).unwrap();
+    manifest.firmware_version = FirmwareVersionString::new("1.31").unwrap();
+    for image in &mut manifest.images {
+        image.meta.make = Some("Fujifilm".to_owned());
+        image.meta.model = Some(model.to_owned());
+        image.meta.firmware = Some("1.31".to_owned());
+        image.meta.software = Some(format!("{model} Ver.1.31"));
+        image.meta.look = Some(looklab_upload::LookSettings {
+            film_mode: Some(looklab_upload::Tagged {
+                raw: 0x600,
+                value: Some(looklab_upload::FilmMode::ClassicChrome),
+            }),
+            ..Default::default()
+        });
+    }
+    (manifest, blobs)
+}
+
+#[tokio::test]
+async fn a_gap_mapping_resolves_waiting_uploads_and_rejecting_it_repairs_them() {
+    let mut server = TestServer::start().await;
+    let (mut manifest, blobs) = unmapped_manifest("Mapping Fixture");
+    manifest.images[1].meta.software =
+        Some("Adobe Photoshop Lightroom Classic 13.2 (Windows)".to_owned());
+    let serial = RawSerial::new(SERIAL.as_bytes()).unwrap();
+    let (status, receipt) = server
+        .upload_manifest(&manifest, &blobs, Some(&serial))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let id = receipt["contribution_id"].as_str().unwrap();
+    let feed = server.feed().await;
+    let waiting = &feed["activities"][0]["contributions"][0];
+    assert_eq!(waiting["status"], "pending");
+    assert_eq!(waiting["waiting"]["reason"], "settings_mapping");
+    assert_eq!(waiting["uses"], json!([]));
+    for image in waiting["images"].as_array().unwrap() {
+        assert_eq!(image["status"], "pending");
+        assert_eq!(image["uses"], json!([]));
+        assert!(image["reason"].is_null());
+    }
+    let (score_jobs, scopes, linked): (i64, i64, bool) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM jobs WHERE kind = 'consistency_score'),
+                (SELECT COUNT(*) FROM model_photo_fit_scopes),
+                serial_hmac IS NOT NULL FROM contributions WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!((score_jobs, scopes, linked), (0, 0, false));
+    let requests = |value: &Value| value["settings_mapping_requests"].as_array().unwrap().len();
+    let request = || {
+        Request::builder()
+            .uri("/bounties.json?body=fujifilm%2Fmapping-fixture")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, _, payload) = send(&server.app, request()).await;
+    let wanted: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(status, StatusCode::OK, "{wanted}");
+    assert_eq!(requests(&wanted), 1);
+    assert_eq!(
+        wanted["settings_mapping_requests"][0]["model"],
+        "Mapping Fixture"
+    );
+
+    manifest.images[0]
+        .meta
+        .look
+        .as_mut()
+        .unwrap()
+        .film_mode
+        .as_mut()
+        .unwrap()
+        .raw = 0xffff;
+    manifest.images[1].meta.software = None;
+    manifest.images[1].meta.look = None;
+    let (status, rejected) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{rejected}");
+    let mapping = "\
+body: fujifilm/mapping-fixture
+epoch: 1
+sim_key: classic-chrome
+look: classic-chrome
+firmware_from: \"1.00\"
+makernote: { tag: FilmMode, value: 1536 }
+";
+    let (status, proposed) = server.submit_proposal("mapping", mapping, &[], true).await;
+    assert_eq!(status, StatusCode::CREATED, "{proposed}");
+    let proposal = proposed["view"]["id"].as_str().unwrap();
+    assert_eq!(proposed["view"]["experimental"], true);
+    assert_eq!(proposed["view"]["status"], "pending");
+    let (status, _, label) = server
+        .get("/api/body-proposals/fujifilm/mapping-fixture")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&label).unwrap(),
+        json!([proposal])
+    );
+    let (actor, decision): (String, String) = sqlx::query_as(
+        "SELECT json_extract(payload, '$.actor'), json_extract(payload, '$.decision')
+         FROM audit_log WHERE type = 'moderation_decision' AND json_extract(payload, '$.proposal') = ?",
+    )
+    .bind(proposal)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert_eq!(actor, server.credential_uuid().await);
+    assert_eq!(decision, "approve");
+    let feed = server.feed().await;
+    let contributions = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|activity| activity["contributions"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    let accepted = contributions
+        .iter()
+        .find(|contribution| contribution["id"] == id)
+        .unwrap();
+    assert_eq!(accepted["status"], "pending");
+    assert_eq!(accepted["sim_key"], "classic-chrome");
+    assert!(accepted["deferred_until"].is_null());
+    let images = accepted["images"].as_array().unwrap();
+    assert!(images.iter().any(|image| image["status"] == "pending"));
+    assert!(images.iter().any(|image| {
+        image["status"] == "quarantined"
+            && image["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Adobe Lightroom")
+    }));
+    let quarantined = contributions
+        .iter()
+        .find(|contribution| contribution["id"] == rejected["contribution_id"])
+        .unwrap();
+    assert_eq!(quarantined["status"], "quarantined");
+    assert!(quarantined["waiting"].is_null());
+    let reasons = quarantined["images"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|image| image["reason"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("Invalid camera settings"))
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("no camera settings"))
+    );
+    let (status, _, payload) = send(&server.app, request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(requests(&serde_json::from_slice(&payload).unwrap()), 0);
+
+    sqlx::query("DELETE FROM jobs WHERE kind = 'nightly_refit'")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let moderator = server.moderator_token().await;
+    let (status, decision) = server
+        .decide_with(
+            &moderator,
+            proposal,
+            "reject",
+            "The maker-note mapping is incorrect",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    let (status, _, body) = server.get(&format!("/api/proposals/{proposal}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let reviewed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reviewed["status"], "rejected");
+    assert_eq!(reviewed["experimental"], false);
+    let (status, _, label) = server
+        .get("/api/body-proposals/fujifilm/mapping-fixture")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&label).unwrap(), json!([]));
+    let feed = server.feed().await;
+    let restored = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|activity| activity["contributions"].as_array().unwrap())
+        .find(|contribution| contribution["id"] == id)
+        .unwrap();
+    assert_eq!(restored["waiting"]["reason"], "settings_mapping");
+    assert!(restored["sim_key"].is_null());
+    let refit: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'nightly_refit' AND status = 'queued')",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert!(refit);
+
+    let (status, reapplied) = server.submit_proposal("mapping", mapping, &[], true).await;
+    assert_eq!(status, StatusCode::CREATED, "{reapplied}");
+    assert_eq!(reapplied["view"]["experimental"], true);
+    let feed = server.feed().await;
+    let resolved_again = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|activity| activity["contributions"].as_array().unwrap())
+        .find(|contribution| contribution["id"] == id)
+        .unwrap();
+    assert_eq!(resolved_again["sim_key"], "classic-chrome");
+
+    let proposal = reapplied["view"]["id"].as_str().unwrap();
+    let corrected = mapping
+        .replace("sim_key: classic-chrome", "sim_key: chrome-corrected")
+        .replace("1.00", "1.15");
+    let reason = "Correct the simulation key and earliest firmware";
+    let (status, decision) = server.post_bound(
+        "/api/mod/decision",
+        RequestDomain::ModDecision,
+        &[proposal.as_bytes(), b"approve", reason.as_bytes(), corrected.as_bytes()],
+        json!({"proposal_id": proposal, "decision": "approve", "reason": reason, "correction": corrected}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    let feed = server.feed().await;
+    let corrected_receipt = feed["activities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|activity| activity["contributions"].as_array().unwrap())
+        .find(|contribution| contribution["id"] == id)
+        .unwrap();
+    assert_eq!(corrected_receipt["sim_key"], "chrome-corrected");
+    let (_, _, body) = server.get(&format!("/api/proposals/{proposal}")).await;
+    let reviewed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reviewed["status"], "approved");
+    assert_eq!(reviewed["experimental"], false);
+}
+
+fn experimental_mapping(body: &str, look: &str) -> String {
+    format!(
+        "body: {body}\nepoch: 1\nsim_key: classic-chrome\nlook: {look}\nfirmware_from: '1.00'\nmakernote: {{ tag: FilmMode, value: 1536 }}\n"
+    )
+}
+
+#[tokio::test]
+async fn ineligible_mappings_wait_for_moderation() {
+    let mut server = TestServer::start().await;
+    for model in [
+        "Lane Fixture",
+        "Current Lane Fixture",
+        "Seed Fixture",
+        "Label Fixture",
+        "Correction Fixture",
+        "Race Fixture",
+    ] {
+        let (manifest, blobs) = unmapped_manifest(model);
+        let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+        assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    }
+    sqlx::query(
+        "INSERT INTO model_calibration_pending (body, lane, generation)
+         VALUES ('fujifilm/lane-fixture', 'experimental', 1)",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let mut tx = server.db.begin().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO model_body_states
+             (body, version, stage, input_transform_sha256, body_params_sha256, gauge_sha256, created_at)
+         VALUES ('fujifilm/current-lane-fixture', 1, 'published', 'input', 'body', 'gauge', 1);
+         INSERT INTO model_calibration_body_states (calibration_id, body, input_transform_version, body_state_version)
+         VALUES (printf('%064x', 1), 'fujifilm/current-lane-fixture', 1, 1);
+         INSERT INTO model_calibration_versions
+             (id, lane, component_digest, input_digest, payload_sha256, fitter, evaluator, model,
+              effective_options, stationarity_nats, evidence_membership, created_at)
+         VALUES (printf('%064x', 1), 'experimental', 'component', 'input', 'payload',
+                 'fit', 'eval', 'model', '{}', 0, '[]', 1);
+         INSERT INTO model_calibration_current (body, lane, calibration_id)
+         VALUES ('fujifilm/current-lane-fixture', 'experimental', printf('%064x', 1));",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO model_cohort_revisions (family, revision, role, digest, basis, recorded_at)
+         VALUES ('seed-look', 1, 'seed', 'seed', 'seed_evidence', 1);
+         INSERT INTO model_family_cohort (family, cohort_revision, member_key, body)
+         VALUES ('seed-look', 1, 'first-member', 'fujifilm/seed-fixture');",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let installed = experimental_mapping("fujifilm/correction-fixture", "classic-chrome");
+    let (status, body) = server
+        .submit_proposal("mapping", &installed, &[], true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["view"]["experimental"], true);
+    sqlx::raw_sql(
+        "CREATE TRIGGER admit_during_mapping_publication AFTER INSERT ON experimental_proposals
+         WHEN NEW.body = 'fujifilm/race-fixture'
+         BEGIN
+           INSERT INTO model_cohort_revisions (family, revision, role, digest, basis, recorded_at)
+           VALUES ('race-look', 1, 'admitted', 'race', 'cross_body_admission', 1);
+           INSERT INTO model_family_cohort (family, cohort_revision, member_key, body)
+           VALUES ('race-look', 1, 'new-member', NEW.body);
+         END;",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let version = server.state.bodies.read().await.current_version();
+    for (name, look) in [
+        ("lane-fixture", "classic-chrome"),
+        ("current-lane-fixture", "classic-chrome"),
+        ("seed-fixture", "classic-chrome"),
+        ("label-fixture", "'https://example.org'"),
+        ("correction-fixture", "replacement-look"),
+        ("race-fixture", "classic-chrome"),
+    ] {
+        let mapping = experimental_mapping(&format!("fujifilm/{name}"), look);
+        let (status, body) = server.submit_proposal("mapping", &mapping, &[], true).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
+        assert_eq!(body["view"]["status"], "pending", "{name}");
+        assert_eq!(body["view"]["experimental"], false, "{name}");
+    }
+    assert_eq!(server.state.bodies.read().await.current_version(), version);
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM model_family_cohort WHERE body = 'fujifilm/race-fixture')",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    assert!(admitted);
+}
+
+#[tokio::test]
+async fn public_submissions_cannot_impersonate_worker_or_moderator_proposals() {
+    let mut server = TestServer::start().await;
+    let gate = "look: classic-chrome\nversion: 1\njustification: Check the release gate.\n";
+    for (kind, payload) in [
+        (
+            "epoch_split",
+            "body: fujifilm/x-t5\nfrom_epoch: 1\nnew_epoch: 2\nsplit_at: '2.00'\n",
+        ),
+        (
+            "look_split",
+            "look: classic-chrome\nnew_look: other-look\nname: Other Look\n",
+        ),
+        ("gate_override", gate),
+    ] {
+        let (status, body) = server.submit_proposal(kind, payload, &[], true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{kind}: {body}");
+    }
+    server.moderator_token().await;
+    let (status, body) = server
+        .submit_proposal("gate_override", gate, &[], true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["view"]["status"], "pending");
+    assert_eq!(body["view"]["experimental"], false);
+}
+
+#[tokio::test]
+async fn unmapped_upload_can_be_renewed_or_withdrawn_while_waiting() {
+    let mut server = TestServer::start().await;
+    let (manifest, blobs) = unmapped_manifest("Retention Fixture");
+    let (status, receipt) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let id = receipt["contribution_id"].as_str().unwrap();
+    sqlx::query("UPDATE contributions SET deferred_until = unixepoch() + 60 WHERE id = ?")
+        .bind(id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE deferred_expiries SET due_at = unixepoch() + 60 WHERE contribution_id = ?")
+        .bind(id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let body = json!({ "contribution_ids": [id] });
+    let (status, deadline) = server
+        .post_signed(
+            "/api/contributions/renew",
+            "renew-settings-retention",
+            id.as_bytes(),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deadline}");
+    let feed = server.feed().await;
+    assert_eq!(
+        feed["activities"][0]["contributions"][0]["deferred_until"],
+        deadline
+    );
+    let (status, withdrawn) = server
+        .post_signed("/api/withdraw", "withdraw", id.as_bytes(), body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{withdrawn}");
+    let feed = server.feed().await;
+    let withdrawn = &feed["activities"][0]["contributions"][0];
+    assert_eq!(withdrawn["status"], "withdrawn");
+    assert!(withdrawn["waiting"].is_null());
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM contribution_images WHERE contribution_id = ? AND json_type(meta, '$.look') IS NOT NULL",
+    ).bind(id).fetch_one(&server.db).await.unwrap();
+    assert_eq!(retained, 0);
+}
+
+#[tokio::test]
+async fn unmapped_upload_refuses_a_make_without_a_makernote_reader() {
+    let mut server = TestServer::start().await;
+    let (mut manifest, blobs) = unmapped_manifest("Unknown Make");
+    manifest.body = BodyId::new("unknown/unknown-make").unwrap();
+    for image in &mut manifest.images {
+        image.meta.make = Some("Unknown".to_owned());
+    }
+    let (status, response) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(response["error"], "BODY_UNKNOWN");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upload_without_a_session_is_rejected() {
     let server = TestServer::start().await;
@@ -1542,6 +2138,24 @@ async fn startup_quarantines_stored_excluded_images() {
     assert!(
         why.as_deref()
             .is_some_and(|reason| reason.starts_with("Exported from Adobe Lightroom."))
+    );
+    let status: String = sqlx::query_scalar("SELECT status FROM contributions WHERE id = ?")
+        .bind(contribution.as_str())
+        .fetch_one(&server.db)
+        .await
+        .expect("contribution status");
+    assert_eq!(status, "pending");
+    let revoked: Vec<(String, String)> =
+        sqlx::query_as("SELECT kind, target FROM model_revoked_dependencies ORDER BY target")
+            .fetch_all(&server.db)
+            .await
+            .expect("revoked evidence");
+    assert_eq!(
+        revoked,
+        vec![
+            ("image".to_owned(), images[0].0.to_owned()),
+            ("image".to_owned(), images[3].0.to_owned()),
+        ]
     );
 }
 
@@ -2492,6 +3106,80 @@ async fn withdrawal_marks_contribution_and_schedules_deletion() {
         .await
         .expect("withdrawals");
     assert_eq!(withdrawals, 1);
+    let pending: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT s.kind, s.family, p.generation FROM model_pending_work p
+         JOIN model_subjects s ON s.key = p.subject_key",
+    )
+    .fetch_all(&server.db)
+    .await
+    .expect("pending family update");
+    assert_eq!(
+        pending,
+        vec![("shared_family".to_owned(), "classic-chrome".to_owned(), 2)]
+    );
+    let calibration: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_calibration_pending")
+        .fetch_one(&server.db)
+        .await
+        .expect("calibration work");
+    assert_eq!(calibration, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn credential_evidence_exclusion_requires_moderation_and_is_reversible() {
+    let mut server = TestServer::start().await;
+    let credential = server.credential_uuid().await;
+    let endpoint = "/api/mod/credential/evidence";
+    let review = format!("{endpoint}/{credential}");
+    let reason = "investigate measurements";
+    let request = |action| json!({"credential": &credential, "action": action, "reason": reason});
+
+    let (status, _) = server
+        .signed_get(&review, RequestDomain::ModCredentialReview)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = server
+        .post_bound(
+            endpoint,
+            RequestDomain::ModCredentialEvidence,
+            &[credential.as_bytes(), b"exclude", reason.as_bytes()],
+            request("exclude"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    server.moderator_token().await;
+    let (status, before) = server
+        .signed_get(&review, RequestDomain::ModCredentialReview)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    assert!(before["selected"]["excluded_at"].is_null());
+
+    let (status, receipt) = server
+        .post_bound(
+            endpoint,
+            RequestDomain::ModCredentialEvidence,
+            &[credential.as_bytes(), b"exclude", reason.as_bytes()],
+            request("exclude"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert!(receipt["excluded_at"].is_i64());
+    let (status, denied) = server.upload_valid(None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied["error"], "CREDENTIAL_BLOCKED");
+
+    let (status, receipt) = server
+        .post_bound(
+            endpoint,
+            RequestDomain::ModCredentialEvidence,
+            &[credential.as_bytes(), b"restore", reason.as_bytes()],
+            request("restore"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert!(receipt["excluded_at"].is_null());
+    let (status, uploaded) = server.upload_valid(None).await;
+    assert_eq!(status, StatusCode::CREATED, "{uploaded}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5148,9 +5836,9 @@ makernote: { tag: FilmMode, value: 1792 }
         .decide(&token, &proposal, "fixture matches the label")
         .await;
     assert_eq!(status, StatusCode::OK, "decision: {decided}");
-    assert_eq!(decided["snapshot"]["version"], 1);
+    assert_eq!(decided["snapshot"]["version"], 2);
 
-    let snapshot = server.dir.path().join("community/v1");
+    let snapshot = server.dir.path().join("community/v2");
     let failures = looklab_schema::validate_snapshot_dir(&snapshot).expect("snapshot walk");
     assert!(failures.is_empty(), "{failures:?}");
     let schema = looklab_schema::validate_control_schema(
@@ -5454,6 +6142,7 @@ mapping_status: provisional
         .submit_proposal("schema_change", schema, &[], true)
         .await;
     assert_eq!(status, StatusCode::CREATED, "schema submit: {body}");
+    assert_eq!(body["view"]["experimental"], true);
     let schema_proposal = body["view"]["id"].as_str().expect("proposal id").to_owned();
     let (status, body) = server
         .decide(
@@ -5463,7 +6152,7 @@ mapping_status: provisional
         )
         .await;
     assert_eq!(status, StatusCode::OK, "schema decision: {body}");
-    assert_eq!(body["snapshot"]["version"], 2);
+    assert_eq!(body["snapshot"]["version"], 3);
     let body_id = BodyId::new("fujifilm/x-m1").expect("body id");
     assert!(
         server
@@ -5558,6 +6247,7 @@ epochs:
         .submit_proposal("schema_change", schema, &[], true)
         .await;
     assert_eq!(status, StatusCode::CREATED, "schema submit: {body}");
+    assert_eq!(body["view"]["experimental"], true);
     let schema_proposal = body["view"]["id"].as_str().expect("proposal id").to_owned();
     let (status, body) = server
         .decide(
@@ -5567,7 +6257,7 @@ epochs:
         )
         .await;
     assert_eq!(status, StatusCode::OK, "schema decision: {body}");
-    assert_eq!(body["snapshot"]["version"], 2);
+    assert_eq!(body["snapshot"]["version"], 3);
 
     let body_id = BodyId::new("fujifilm/x-m2").expect("body id");
     let v2 = server.dir.path().join("community/v2");

@@ -2,6 +2,7 @@
 
 use looklab_color::ucs::Ucs;
 use looklab_color::{Mat3, Xyz};
+use looklab_model::file::ExposureOriginSd;
 use looklab_model::realization::{
     ControlResponseModel, ControlValue, ExposureInput, ExposureStep, Realization, Settings, realize,
 };
@@ -23,6 +24,7 @@ pub struct MatchModel {
     pub transform: Mat3,
     pub(crate) inverse: Mat3,
     pub covariance: Option<ControlCovariance>,
+    pub exposure_origin_sd: Option<ExposureOriginSd>,
     pub groups: Vec<CovarianceGroup>,
     pub input_transform_version: u32,
     pub realization_params_version: u32,
@@ -66,6 +68,7 @@ impl MatchModel {
             transform,
             inverse,
             covariance,
+            exposure_origin_sd: None,
             groups,
             input_transform_version,
             realization_params_version,
@@ -75,6 +78,11 @@ impl MatchModel {
             wb_mode: None,
             firmware: None,
         })
+    }
+
+    pub fn with_exposure_origin_sd(mut self, sd: Option<ExposureOriginSd>) -> Self {
+        self.exposure_origin_sd = sd;
+        self
     }
 
     pub fn with_params(mut self, params: MatchParams) -> Result<Self> {
@@ -360,6 +368,7 @@ impl MatchModel {
             transform: self.transform,
             inverse: self.inverse,
             covariance: self.covariance.clone(),
+            exposure_origin_sd: self.exposure_origin_sd,
             groups: self.groups.clone(),
             input_transform_version: self.input_transform_version,
             realization_params_version: self.realization_params_version,
@@ -385,6 +394,7 @@ impl MatchModel {
             transform: self.transform,
             inverse: self.inverse,
             covariance: self.covariance.clone(),
+            exposure_origin_sd: self.exposure_origin_sd,
             groups,
             input_transform_version: self.input_transform_version,
             realization_params_version: self.realization_params_version,

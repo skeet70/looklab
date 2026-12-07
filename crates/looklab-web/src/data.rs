@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Fetching site data and checking every artifact against its version manifest.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gloo_net::http::Request;
@@ -157,6 +158,30 @@ pub async fn body(make: &str, model: &str) -> Result<BodyPage, String> {
     .await
 }
 
+pub(crate) async fn experimental_body_proposals(
+    body: &looklab_schema::BodyId,
+) -> Result<Vec<ProposalRef>, String> {
+    get_json(&api_url(&format!("/api/body-proposals/{body}"))).await
+}
+
+pub(crate) async fn contribution_body_draft(
+    body: &looklab_schema::BodyId,
+) -> Result<Option<String>, String> {
+    let response = Request::get(&api_url(&format!("/api/body-draft/{body}")))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    match response.status() {
+        404 => Ok(None),
+        _ if response.ok() => response
+            .json()
+            .await
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        code => Err(format!("Camera settings request failed: HTTP {code}")),
+    }
+}
+
 pub async fn body_optional(make: &str, model: &str) -> Result<Option<BodyPage>, String> {
     let id = looklab_schema::BodyId::new(&format!("{make}/{model}"))
         .map_err(|error| error.to_string())?;
@@ -257,6 +282,15 @@ pub struct WantedFile {
     pub bounties: Vec<looklab_trust::Bounty>,
     #[serde(default)]
     pub evidence_requests: Vec<looklab_schema::EvidenceRequestWire>,
+    #[serde(default)]
+    pub settings_mapping_requests: Vec<SettingsMappingRequest>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct SettingsMappingRequest {
+    pub body: looklab_schema::BodyId,
+    pub make: String,
+    pub model: String,
 }
 
 pub async fn wanted() -> Result<WantedFile, String> {
@@ -441,6 +475,12 @@ pub enum VersionContent {
 pub struct LayeredVersion {
     pub document: LookDocument,
     pub diagnostics: looklab_report::LookDiagnostics,
+}
+
+impl LayeredVersion {
+    pub fn exposure_reference_label(&self) -> String {
+        looklab_report::compare::exposure_reference_label(self.diagnostics.exposure_origin_sd)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1088,15 +1128,78 @@ pub fn realization_subject(body: &looklab_schema::BodyId, epoch: u32, sim: &SimK
     })
 }
 
+pub(crate) async fn current_realizations(
+    index: &SiteIndex,
+    page: &BodyPage,
+    epoch: u32,
+    only_sim: Option<&SimKey>,
+) -> BTreeMap<SimKey, SubjectCurrentPage> {
+    let mut pages = BTreeMap::new();
+    for card in &page.native_looks {
+        if card.epoch != epoch || only_sim.is_some_and(|sim| *sim != card.sim_key) {
+            continue;
+        }
+        let subject = realization_subject(&page.id, epoch, &card.sim_key);
+        if let Ok(page) = current(index, &subject).await {
+            pages.insert(card.sim_key.clone(), page);
+        }
+    }
+    pages
+}
+
 pub async fn bundle_modes(
     index: &SiteIndex,
     page: &BodyPage,
     epoch: u32,
 ) -> Result<(Vec<WbModeKey>, Vec<FirmwareId>), String> {
-    let Some(selection) = selected_bundle(page, epoch) else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let entry = bundle_sim_entry(index, &page.id, epoch, &selection.bundle.to_hex())
+    let mut sims_by_bundle = BTreeMap::<_, BTreeSet<_>>::new();
+    for (sim, page) in current_realizations(index, page, epoch, None).await {
+        for selection in page.bundles.iter().filter(|s| s.applicability.is_current()) {
+            sims_by_bundle
+                .entry(selection.bundle)
+                .or_default()
+                .insert(sim.clone());
+        }
+    }
+    if sims_by_bundle.is_empty()
+        && let Some(selection) = selected_bundle(page, epoch)
+    {
+        return modes_in_bundle(index, page, epoch, selection.bundle, None).await;
+    }
+    let mut wb_modes = BTreeSet::new();
+    let mut firmware = BTreeSet::new();
+    let mut error = None;
+    for (bundle, sims) in sims_by_bundle {
+        match modes_in_bundle(index, page, epoch, bundle, Some(&sims)).await {
+            Ok((wb, fw)) => {
+                wb_modes.extend(wb);
+                firmware.extend(fw);
+            }
+            Err(failed) => {
+                error.get_or_insert(failed);
+            }
+        }
+    }
+    if wb_modes.is_empty()
+        && firmware.is_empty()
+        && let Some(error) = error
+    {
+        return Err(error);
+    }
+    Ok((
+        wb_modes.into_iter().collect(),
+        firmware.into_iter().collect(),
+    ))
+}
+
+async fn modes_in_bundle(
+    index: &SiteIndex,
+    page: &BodyPage,
+    epoch: u32,
+    bundle: MatchBundleRevisionId,
+    sims: Option<&BTreeSet<SimKey>>,
+) -> Result<(Vec<WbModeKey>, Vec<FirmwareId>), String> {
+    let entry = bundle_sim_entry(index, &page.id, epoch, &bundle.to_hex())
         .ok_or_else(|| "The selected camera bundle is not listed in the site index.".to_owned())?;
     let manifest = bundle_revision(index, entry).await?;
     let Some(hash) = manifest.sims.iter().find_map(|sim| sim.body_params) else {
@@ -1115,6 +1218,9 @@ pub async fn bundle_modes(
         .map_err(|error| error.to_owned())?;
     let mut firmware = Vec::new();
     for sim in &manifest.sims {
+        if sims.is_some_and(|sims| !sims.contains(&sim.native_sim)) {
+            continue;
+        }
         let Some(hash) = sim.realization_params else {
             continue;
         };
@@ -1140,44 +1246,28 @@ pub async fn bundle_modes(
 
 pub async fn bundle_qualification(
     index: &SiteIndex,
-    body: &looklab_schema::BodyId,
-    epoch: u32,
-    sim: &SimKey,
-    bundle: &MatchBundleRevisionId,
-    mode: SelectionScope,
+    page: &SubjectCurrentPage,
+    sim: &looklab_schema::BundleSimEntry,
+    selection: &BundleSelection,
 ) -> Result<(SelectionScope, Option<PublishedReportSummary>), String> {
-    let subject = realization_subject(body, epoch, sim);
-    let Ok(page) = current(index, &subject).await else {
-        return Ok((SelectionScope::Unassessed, None));
-    };
-    let Some(selection) = page
-        .bundles
-        .iter()
-        .find(|selection| selection.bundle.to_hex() == bundle.to_hex())
-    else {
-        return Ok((SelectionScope::Unassessed, None));
-    };
-    if !selection.applicability.is_current() || selection.scope == SelectionScope::Unassessed {
-        return Ok((SelectionScope::Unassessed, None));
-    }
-    let wanted = match mode {
-        SelectionScope::Qualified => looklab_schema::ProjectionUse::QualifiedMatch,
-        _ => looklab_schema::ProjectionUse::ExperimentalMatch,
-    };
     let Some(report_id) = page
         .projections
         .iter()
         .find(|projection| {
             projection.capability == looklab_schema::QualificationCapability::ControlsMatching
-                && projection.use_ == wanted
+                && projection.use_ == looklab_schema::ProjectionUse::QualifiedMatch
+                && selection.scope == SelectionScope::Qualified
                 && projection.applicability.is_current()
+                && matches!(&projection.selected_candidate,
+                    Some(looklab_schema::ModelVersionId::BodyRealization { realization })
+                        if looklab_schema::RealizationRevisionId::for_version(realization) == sim.realization)
         })
         .and_then(|projection| projection.selected_report)
     else {
         return Ok((selection.scope, None));
     };
     let report = report(index, &report_id).await?;
-    if report_is_passing_controls(&report.summary) {
+    if report.applicability.is_current() && report_is_passing_controls(&report.summary) {
         Ok((selection.scope, Some(report.summary)))
     } else {
         Ok((selection.scope, None))
@@ -1241,6 +1331,9 @@ fn invalidation_reason_label(reason: looklab_schema::InvalidationReason) -> &'st
         InvalidationReason::RuleReinterpretation => "a rule changed",
         InvalidationReason::ModelSourceChange => "a model source changed",
         InvalidationReason::StandingReinterpretation => "contributor standing changed",
+        InvalidationReason::EvidenceEligibilityChanged => {
+            "contributor evidence eligibility changed"
+        }
         InvalidationReason::StandingRevocation => "a contributor's standing was revoked",
         InvalidationReason::CohortReinterpretation => "its evidence group changed",
         InvalidationReason::GaugeReinterpretation => "the exposure gauge changed",
@@ -1288,6 +1381,14 @@ pub struct QueueProposal {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub(crate) enum ContributionWait {
+    SettingsMapping,
+    InputTransform { source: String },
+    NumericalProgress { message: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ReviewQueue {
     pub proposals: Vec<QueueProposal>,
@@ -1296,6 +1397,8 @@ pub struct ReviewQueue {
     #[serde(default)]
     pub fit_holds: Vec<FitHold>,
     #[serde(default)]
+    pub(crate) numerical_blockers: Vec<NumericalBlocker>,
+    #[serde(default)]
     pub serial_reuse: Vec<SerialReuseFlag>,
     #[serde(default)]
     pub nominations: Vec<EndorsementNomination>,
@@ -1303,6 +1406,43 @@ pub struct ReviewQueue {
     pub manual_checks: Vec<looklab_schema::ManualCheckReview>,
     #[serde(default)]
     pub manual_conflicts: Vec<looklab_schema::ManualCheckConflict>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct NumericalBlocker {
+    pub kind: NumericalBlockerKind,
+    pub scope: NumericalBlockerScope,
+    pub body: Option<looklab_schema::BodyId>,
+    pub look: Option<looklab_upload::LookSlug>,
+    pub blocked_at: BlockedAt,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NumericalBlockerKind {
+    Calibration,
+    Family,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct NumericalBlockerScope(String);
+
+impl NumericalBlockerScope {
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct BlockedAt(i64);
+
+impl BlockedAt {
+    pub fn unix_seconds(self) -> i64 {
+        self.0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1451,6 +1591,8 @@ struct ModerationDecisionRequest<'a> {
     proposal_id: &'a str,
     decision: Decision,
     reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    correction: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -1515,6 +1657,19 @@ pub enum Restoration {
 pub struct IntakeBlockReceipt {
     pub credential: String,
     pub blocked_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CredentialEvidenceStatus {
+    pub credential: looklab_publish::CredentialRef,
+    pub display_handle: Option<String>,
+    pub excluded_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CredentialEvidenceReview {
+    pub selected: CredentialEvidenceStatus,
+    pub serial_candidates: Vec<CredentialEvidenceStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1589,22 +1744,22 @@ pub async fn decide(
     id: &ProposalRef,
     decision: Decision,
     reason: &str,
+    correction: Option<&str>,
 ) -> Result<DecisionReceipt, String> {
-    let signed = webauthn::authorized_json(
-        RequestDomain::ModDecision,
-        &bind(&[
-            id.as_str().as_bytes(),
-            decision.as_str().as_bytes(),
-            reason.as_bytes(),
-        ]),
-    )
-    .await?;
+    let mut parts = vec![
+        id.as_str().as_bytes(),
+        decision.as_str().as_bytes(),
+        reason.as_bytes(),
+    ];
+    parts.extend(correction.map(str::as_bytes));
+    let signed = webauthn::authorized_json(RequestDomain::ModDecision, &bind(&parts)).await?;
     let body = ModerationDecisionRequest {
         nonce: &signed.nonce,
         session_signature: signed.session_signature,
         proposal_id: id.as_str(),
         decision,
         reason,
+        correction,
     };
     let path = api_url("/api/mod/decision");
     let request = signed.post(&path, &body).await?;
@@ -1684,6 +1839,55 @@ pub async fn block_intake(credential: &str, reason: &str) -> Result<IntakeBlockR
         reason,
     };
     let path = api_url("/api/mod/credential/block");
+    let request = signed.post(&path, &body).await?;
+    api_send(&path, request).await
+}
+
+#[derive(Serialize)]
+struct CredentialEvidenceRequest<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
+    credential: &'a str,
+    action: looklab_publish::CredentialEvidenceAction,
+    reason: &'a str,
+}
+
+/// # Errors
+/// Reports a missing session or a server rejection.
+pub async fn review_credential_evidence(
+    credential: uuid::Uuid,
+) -> Result<CredentialEvidenceReview, String> {
+    let route = format!("/api/mod/credential/evidence/{credential}");
+    let path = api_url(&route);
+    let request = webauthn::signed_get(&route, RequestDomain::ModCredentialReview).await?;
+    api_send(&path, request).await
+}
+
+/// # Errors
+/// Reports a missing session or a server rejection.
+pub async fn set_credential_evidence(
+    credential: uuid::Uuid,
+    action: looklab_publish::CredentialEvidenceAction,
+    reason: &str,
+) -> Result<CredentialEvidenceStatus, String> {
+    let credential = credential.to_string();
+    let signed = webauthn::authorized_json(
+        RequestDomain::ModCredentialEvidence,
+        &bind(&[
+            credential.as_bytes(),
+            action.as_str().as_bytes(),
+            reason.as_bytes(),
+        ]),
+    )
+    .await?;
+    let body = CredentialEvidenceRequest {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        credential: &credential,
+        action,
+        reason,
+    };
+    let path = api_url("/api/mod/credential/evidence");
     let request = signed.post(&path, &body).await?;
     api_send(&path, request).await
 }
@@ -2236,4 +2440,45 @@ async fn api_send<T: DeserializeOwned>(path: &str, request: Request) -> Result<T
         .json()
         .await
         .map_err(|error| format!("{path}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_numerical_progress_wait() {
+        let wait = serde_json::from_str::<ContributionWait>(
+            r#"{"reason":"numerical_progress","message":"The fit could not finish with the current measurements."}"#,
+        )
+        .unwrap();
+        let ContributionWait::NumericalProgress { message } = wait else {
+            panic!("expected a numerical-progress wait");
+        };
+        assert_eq!(
+            message,
+            "The fit could not finish with the current measurements."
+        );
+    }
+
+    #[test]
+    fn decodes_blockers_with_nullable_camera_and_look() {
+        let queue: ReviewQueue = serde_json::from_str(
+            r#"{"proposals":[],"numerical_blockers":[
+                {"kind":"calibration","scope":"calibration-scope","body":"fujifilm/x-t5","look":null,"blocked_at":1700000000,"message":"Calibration has not finished."},
+                {"kind":"family","scope":"classic-chrome","body":null,"look":"classic-chrome","blocked_at":1700000001,"message":"The Look fit has not finished."}
+            ]}"#,
+        )
+        .unwrap();
+        let [calibration, family] = queue.numerical_blockers.as_slice() else {
+            panic!("expected both blockers");
+        };
+        assert_eq!(calibration.kind, NumericalBlockerKind::Calibration);
+        assert_eq!(calibration.body.as_ref().unwrap().as_str(), "fujifilm/x-t5");
+        assert_eq!(calibration.look, None);
+        assert_eq!(family.kind, NumericalBlockerKind::Family);
+        assert_eq!(family.body, None);
+        assert_eq!(family.look.as_ref().unwrap().as_str(), "classic-chrome");
+        assert_eq!(family.blocked_at.unix_seconds(), 1_700_000_001);
+    }
 }

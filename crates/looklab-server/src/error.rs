@@ -206,6 +206,7 @@ impl From<crate::admin::AdminError> for ApiError {
             E::Trust(_) => ErrorCode::MalformedEnvelope,
             E::ProposalDecided
             | E::Conflict
+            | E::ScopedGaugeReferenceChange
             | E::ManifestExists
             | E::LookState(_)
             | E::VersionNotPublished

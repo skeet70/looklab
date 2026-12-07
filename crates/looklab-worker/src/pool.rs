@@ -20,13 +20,13 @@ use looklab_server::admin::ActiveRootAdmission;
 use looklab_server::model_store;
 use looklab_trust::{
     CredentialId as TrustCredentialId, EffectiveContributorId, Region, RegionCoverage, SerialLink,
-    resolve_effective_contributors,
+    Standing, TrustParams, resolve_effective_contributors,
 };
-use looklab_upload::ManifestMetadata;
 use looklab_upload::{BodyId, CommunitySnapshotVersion, LookSlug};
+use looklab_upload::{CaptureMonth, ManifestMetadata};
 use looklab_upload::{ControlSettings, SettingSource};
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::body::{BodyResources, BodyTransforms, DataDir, TransformDir, epoch_for};
 use crate::clock::now_unix;
@@ -199,6 +199,56 @@ pub struct PoolImage {
 impl PoolImage {
     pub fn is_eligible(&self) -> bool {
         self.eligibility.is_eligible()
+    }
+
+    pub fn capture_id(&self) -> looklab_fit::CaptureId {
+        match self.samples.header().rerender_group {
+            Some(group) => looklab_fit::CaptureId::Rerender {
+                credential: *uuid::Uuid::parse_str(self.credential.id.as_str())
+                    .expect("stored credential UUID")
+                    .as_bytes(),
+                group: *group.as_bytes(),
+            },
+            None => looklab_fit::CaptureId::Image(self.image.id.uuid_bytes()),
+        }
+    }
+}
+
+pub(crate) use model_store::HoldoutUnit;
+
+#[derive(Default)]
+pub(crate) struct HoldoutIdentity(model_store::HoldoutIdentity);
+
+impl HoldoutIdentity {
+    pub(crate) async fn load(conn: &mut SqliteConnection) -> Result<Self> {
+        Ok(Self(model_store::HoldoutIdentity::load(conn).await?))
+    }
+
+    pub(crate) fn unit(&self, image: &PoolImage) -> Result<HoldoutUnit> {
+        Ok(self.0.stored_unit(
+            image.credential.trust,
+            &image.contribution.body,
+            &image.image.meta_json,
+        )?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_unit(
+        &self,
+        credential: TrustCredentialId,
+        body: &BodyId,
+        meta: &str,
+    ) -> Result<HoldoutUnit> {
+        Ok(self.0.stored_unit(credential, body, meta)?)
+    }
+
+    pub(crate) async fn read_images(
+        &self,
+        conn: &mut SqliteConnection,
+        body: &BodyId,
+        images: &BTreeSet<ImageRef>,
+    ) -> Result<BTreeMap<ImageRef, (HoldoutUnit, model_store::EvidenceGroupId)>> {
+        Ok(self.0.read_images(conn, body, images).await?)
     }
 }
 
@@ -542,12 +592,85 @@ pub struct LookPool {
     pub resources: BodyResources,
     pub transforms: BodyTransforms,
     pub images: Vec<PoolImage>,
+    pub(crate) charts: Arc<[ChartAnchor]>,
     /// The community snapshot the schemas were read from.
     pub snapshot_version: CommunitySnapshotVersion,
     /// The data root those schemas came from.
     pub data: DataDir,
     /// The metadata rows and dependency generations read with the evidence.
     pub observation: EvidenceObservation,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ChartAnchor {
+    pub(crate) session: looklab_body::ChartSession,
+    pub(crate) image: ImageRef,
+    pub(crate) samples_hash: Sha256Hex,
+    pub(crate) group: model_store::EvidenceGroupId,
+    pub(crate) contribution: ContributionRef,
+    pub(crate) standing: StandingRef,
+    pub(crate) admission: Option<RootAdmissionRef>,
+    credential: TrustCredentialId,
+    capture_month: Option<CaptureMonth>,
+}
+
+impl ChartAnchor {
+    pub(crate) fn holdout_unit(&self, identity: &HoldoutIdentity, body: &BodyId) -> HoldoutUnit {
+        identity
+            .0
+            .unit_for(self.credential, body, self.capture_month)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ChartWait {
+    Eligibility,
+    Illuminant,
+    Reference,
+}
+
+impl ChartWait {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Eligibility => "chart_waiting_for_calibration_eligibility",
+            Self::Illuminant => "chart_waiting_for_as_shot_illuminant",
+            Self::Reference => "chart_waiting_for_colorchecker24_reference",
+        }
+    }
+}
+
+fn chart_session(
+    bytes: &[u8],
+    meta: &str,
+    transforms: &BodyTransforms,
+    weight: f64,
+) -> Result<std::result::Result<looklab_body::ChartSession, ChartWait>> {
+    let table = looklab_samples::decode_patch_table(bytes)?;
+    let Some(meta) = serde_json::from_str::<ManifestMetadata>(meta)
+        .ok()
+        .filter(|meta| meta.validate().is_ok())
+    else {
+        return Ok(Err(ChartWait::Illuminant));
+    };
+    let Some(cct) = meta
+        .as_shot_wb
+        .and_then(|wb| transforms.chart_cct([wb.r, wb.g, wb.b]))
+    else {
+        return Ok(Err(ChartWait::Illuminant));
+    };
+    let reference = looklab_body::ChartReference::colorchecker24(cct);
+    if table.rows().len() != reference.len()
+        || table
+            .rows()
+            .iter()
+            .enumerate()
+            .any(|(index, row)| usize::from(row.id.get()) != index)
+    {
+        return Ok(Err(ChartWait::Reference));
+    }
+    Ok(Ok(looklab_body::ChartSession::from_patch_table(
+        &table, cct, reference, weight, true,
+    )?))
 }
 
 impl LookPool {
@@ -898,6 +1021,7 @@ pub async fn build(
     .await?;
 
     let mut images = Vec::new();
+    let mut charts = Vec::new();
     for (contribution, rows) in contributions {
         let credential = credentials
             .get(&contribution.credential)
@@ -920,12 +1044,76 @@ pub async fn build(
             .collect();
         let exposure_mode = exposure_mode(&resources.schema, epoch, &settings)?;
         for row in rows {
-            if meta::renderer(&row.meta_json)?.excluded() {
+            let metadata: ManifestMetadata = serde_json::from_str(&row.meta_json)?;
+            if looklab_server::intake::Disposition::of(&metadata).excluded() {
                 continue;
             }
             let path = db::blob_path(&config.blobs, &row.samples_hash);
             let bytes = std::fs::read(&path)
                 .map_err(|error| WorkerError::Data(format!("{}: {error}", path.display())))?;
+            if bytes.starts_with(&looklab_samples::PATCH_MAGIC) {
+                if role != EvidenceRole::Native
+                    || contribution.kind != looklab_upload::ContributionKind::Chart
+                {
+                    continue;
+                }
+                let standing =
+                    Standing::resolve(credential.tier, credential.scope.as_ref(), look, body);
+                let admission = observation
+                    .root_admissions
+                    .iter()
+                    .find(|admission| admission.contribution == contribution.id);
+                let approved = admission.is_some() || row.status == Some(ImageOutcome::Accepted);
+                let session = if standing == Standing::New || !approved {
+                    Err(ChartWait::Eligibility)
+                } else {
+                    chart_session(
+                        &bytes,
+                        &row.meta_json,
+                        &transforms,
+                        standing.factor(&TrustParams::default()) * credential.reputation.value(),
+                    )?
+                };
+                let reason = session.as_ref().err().copied().map(ChartWait::code);
+                sqlx::query("UPDATE contribution_images SET status_reason = ?
+                    WHERE id = ? AND status_reason IS NOT ? AND status != 'quarantined'
+                    AND (status_reason IS NULL OR status_reason IN (
+                        'chart_waiting_for_calibration_eligibility', 'chart_waiting_for_as_shot_illuminant',
+                        'chart_waiting_for_colorchecker24_reference'))")
+                    .bind(reason).bind(row.id.as_str()).bind(reason).execute(db_pool).await?;
+                if let Ok(session) = session {
+                    let stored_group: Option<String> = sqlx::query_scalar(
+                        "SELECT rerender_group FROM contribution_images WHERE id = ?",
+                    )
+                    .bind(row.id.as_str())
+                    .fetch_one(db_pool)
+                    .await?;
+                    let id = row.id.as_str();
+                    let group = model_store::EvidenceGroupId::new(
+                        stored_group
+                            .map_or_else(|| id.clone(), |group| format!("rerender-{group}")),
+                    )?;
+                    let id_error = |error: looklab_schema::QualificationValueError| {
+                        WorkerError::Data(error.to_string())
+                    };
+                    charts.push(ChartAnchor {
+                        session,
+                        image: ImageRef::new(&id).map_err(id_error)?,
+                        samples_hash: Sha256Hex::from_bytes(row.samples_hash),
+                        group,
+                        contribution: ContributionRef::new(contribution.id.as_str())
+                            .map_err(id_error)?,
+                        standing: StandingRef::new(credential.id.as_str()).map_err(id_error)?,
+                        admission: admission
+                            .map(|admission| RootAdmissionRef::new(admission.id.as_str()))
+                            .transpose()
+                            .map_err(id_error)?,
+                        credential: credential.trust,
+                        capture_month: metadata.capture_month,
+                    });
+                }
+                continue;
+            }
             let samples = looklab_samples::decode(&bytes)?;
             let transform = transforms.matrix_for(None, samples.header().wb_multipliers)?;
             let (axes, admitted) = axes_and_admission(&samples, &transform, scope);
@@ -983,6 +1171,7 @@ pub async fn build(
         resources,
         transforms,
         images,
+        charts: charts.into(),
         snapshot_version: CommunitySnapshotVersion::new(snapshot_version),
         data,
         observation,
@@ -1006,6 +1195,15 @@ pub fn resolve_contributors<'a>(pools: impl IntoIterator<Item = &'a mut LookPool
         }
     }
     Ok(())
+}
+
+pub(crate) fn subject_contributors(
+    pool: &LookPool,
+    stage: EvidenceStage,
+) -> BTreeMap<TrustCredentialId, EffectiveContributorId> {
+    let (credentials, links) =
+        admitted_links(std::iter::once(pool), stage == EvidenceStage::Published);
+    resolve_effective_contributors(credentials, &links)
 }
 
 fn admitted_links<'a>(

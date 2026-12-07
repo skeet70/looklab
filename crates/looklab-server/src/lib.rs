@@ -6,6 +6,7 @@ mod api;
 mod audit;
 mod blob;
 mod body_context;
+pub mod body_draft;
 pub mod body_schema;
 pub mod client_errors;
 mod config;
@@ -14,6 +15,7 @@ mod error;
 mod ids;
 pub mod intake;
 pub mod operator;
+pub mod pinned_transform;
 mod preparse;
 mod proposals;
 mod rate_limit;
@@ -40,7 +42,8 @@ pub use ids::{
     ModerationDecisionId, ProposalId, RootAdmissionId, StatusToken,
 };
 pub use proposals::{
-    AdmittedLut, LutAdmission, ProposalError, admit_lut, expire_stale_lut_uploads,
+    AdmittedLut, LutAdmission, ProposalError, RegisteredBody, admit_lut, expire_stale_lut_uploads,
+    register_body, register_body_offline,
 };
 pub use state::AppState;
 pub use store::active_snapshot_identity;
@@ -57,6 +60,7 @@ pub async fn manual_summary(
 ) -> Result<looklab_schema::ManualConfirmationSummary, sqlx::Error> {
     manual_confirm::summary(db, camera).await
 }
+pub use intake::resolve_unmapped_contributions;
 pub use looklab_upload::{RequestDomain, request_digest};
 pub use store::quarantine_excluded_images;
 
@@ -78,6 +82,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(api::passkey::register_finish),
         )
         .route("/api/upload", post(api::upload::upload))
+        .route(
+            "/api/body-draft/{make}/{model}",
+            get(api::upload::body_draft),
+        )
         .route("/api/client-errors", post(api::client_errors::report))
         .route("/api/body-context", get(api::body_context::registered))
         .route("/api/manuals/{make}/{model}", get(api::manual::page))
@@ -111,6 +119,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/session/status", get(api::session::own_status))
         .route("/api/withdraw", post(api::withdraw::withdraw))
+        .route(
+            "/api/contributions/renew",
+            post(api::withdraw::renew_settings_retention),
+        )
         .route("/api/admin/grant", post(api::admin::grant))
         .route("/api/admin/revoke-grant", post(api::admin::revoke_grant))
         .route("/api/seeder/endorse", post(api::admin::endorse))
@@ -130,6 +142,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/mod/credential/block",
             post(api::moderation::block_intake),
         )
+        .route(
+            "/api/mod/credential/evidence",
+            post(api::moderation::set_credential_evidence),
+        )
+        .route(
+            "/api/mod/credential/evidence/{credential}",
+            get(api::moderation::review_credential_evidence),
+        )
         .route("/api/proposals", post(api::proposals::submit))
         .route("/api/proposals/confirm", post(api::proposals::confirm))
         .route("/api/proposals/thread", post(api::proposals::thread))
@@ -139,6 +159,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/proposals/{id}", get(api::proposals::proposal))
         .route("/api/proposals/{id}/detail", get(api::proposals::detail))
+        .route(
+            "/api/body-proposals/{make}/{model}",
+            get(api::proposals::experimental_for_body),
+        )
         .route("/api/mod/proposal/{id}", get(api::proposals::mod_proposal))
         .route(
             "/api/mod/proposal-message",

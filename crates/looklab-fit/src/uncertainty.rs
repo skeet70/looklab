@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Image-clustered sandwich uncertainty and probe support (docs/02 §5).
 
-use looklab_model::basis::RESIDUAL_COEFS;
+use looklab_model::basis::{RESIDUAL_COEFS, RESIDUAL_GRID};
 use looklab_model::{Look, LookInput};
 
 use crate::fit::ResidualSamples;
 use crate::layout::Params;
-use crate::predict::{Jac, evaluate_probe};
+use crate::predict::{Jac, evaluate_probe, evaluate_probe_with_exposure};
 use crate::problem::{BlockAcc, Problem};
 use crate::solve::{factor_in_place, solve_four_in_place, solve_in_place};
 use crate::types::{
@@ -290,6 +290,99 @@ impl PenaltySpans {
     }
 }
 
+/// The unweighted path-graph Laplacian has the DCT-II eigenvectors and
+/// eigenvalues 2(1 - cos(πk/N)): Strang, SIAM Review 41(1), 1999, pp. 135–147.
+/// The grid precision is the Kronecker sum of three such Laplacians with a ridge.
+struct ResidualPrior {
+    basis: [[f64; RESIDUAL_GRID]; RESIDUAL_GRID],
+    variances: Vec<f64>,
+}
+
+impl ResidualPrior {
+    fn new(lambda: f64) -> Self {
+        let n = RESIDUAL_GRID as f64;
+        let basis = core::array::from_fn(|k| {
+            let normal = if k == 0 {
+                (1.0 / n).sqrt()
+            } else {
+                (2.0 / n).sqrt()
+            };
+            core::array::from_fn(|i| {
+                normal * libm::cos(core::f64::consts::PI * k as f64 * (i as f64 + 0.5) / n)
+            })
+        });
+        let eigenvalues: [f64; RESIDUAL_GRID] =
+            core::array::from_fn(|k| 2.0 * (1.0 - libm::cos(core::f64::consts::PI * k as f64 / n)));
+        let identity = crate::fit::identity_weight(crate::layout::BlockKind::Residual);
+        let mut variances = Vec::with_capacity(RESIDUAL_GRID.pow(3));
+        for x in eigenvalues {
+            for y in eigenvalues {
+                for z in eigenvalues {
+                    variances.push(1.0 / (identity + 2.0 * lambda * (0.01 + x + y + z)));
+                }
+            }
+        }
+        Self { basis, variances }
+    }
+
+    fn variance(&self, input: &LookInput) -> f64 {
+        let mut weights = [[0.0; RESIDUAL_GRID]; 3];
+        for (&node, &weight) in input.residual.indices.iter().zip(&input.residual.weights) {
+            weights[0][node / (RESIDUAL_GRID * RESIDUAL_GRID)] += weight;
+            weights[1][node / RESIDUAL_GRID % RESIDUAL_GRID] += weight;
+            weights[2][node % RESIDUAL_GRID] += weight;
+        }
+        let powers = weights.map(|axis| {
+            self.basis.map(|mode| {
+                let projection: f64 = axis.iter().zip(mode).map(|(w, b)| w * b).sum();
+                projection * projection
+            })
+        });
+        let mut variance = 0.0;
+        let mut index = 0;
+        for x in powers[0] {
+            for y in powers[1] {
+                for z in powers[2] {
+                    variance += x * y * z * self.variances[index];
+                    index += 1;
+                }
+            }
+        }
+        variance
+    }
+}
+
+pub(crate) fn exposure_origin_sd(
+    captures: impl IntoIterator<Item = (Option<crate::types::CaptureKey>, f64)>,
+    prior_sd: f64,
+) -> Option<looklab_model::file::ExposureOriginSd> {
+    let mut groups = std::collections::BTreeMap::new();
+    let mut values = Vec::new();
+    for (group, value) in captures {
+        if let Some(group) = group {
+            let (sum, count) = groups.entry(group).or_insert((0.0, 0usize));
+            *sum += value;
+            *count += 1;
+        } else {
+            values.push(value);
+        }
+    }
+    values.extend(groups.values().map(|(sum, count)| sum / *count as f64));
+    let sd = if values.len() < 2 {
+        prior_sd
+    } else {
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        libm::sqrt(
+            values
+                .iter()
+                .map(|value| (value - mean) * (value - mean))
+                .sum::<f64>()
+                / (values.len() - 1) as f64,
+        )
+    };
+    looklab_model::file::ExposureOriginSd::checked(sd / libm::sqrt(values.len().max(1) as f64))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn probe_uncertainty(
     problem: &Problem,
@@ -304,6 +397,8 @@ pub(crate) fn probe_uncertainty(
     residuals: ResidualSamples<'_>,
     options: &FitOptions,
     previous: Option<&PreviousSupport>,
+    origin_override: Option<Option<looklab_model::file::ExposureOriginSd>>,
+    reference_space: Option<looklab_color::RgbSpace>,
 ) -> Result<ProbeUncertainty> {
     let layout = &problem.layout;
     let priors = prior_diagonal(options, problem);
@@ -321,6 +416,34 @@ pub(crate) fn probe_uncertainty(
     for (local, global) in block.params.iter().enumerate() {
         h[local * n + local] += priors[*global];
     }
+    // The pre-clip prediction depends on θ, not the image nuisances or clip parameter.
+    let look_locals: Vec<_> = block
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &global)| (global < layout.residual.start).then_some(i))
+        .collect();
+    let prior_n = look_locals.len();
+    let mut prior_local = vec![usize::MAX; n];
+    for (i, &local) in look_locals.iter().enumerate() {
+        prior_local[local] = i;
+    }
+    let prior_inverse = if layout.identity_scale > 0.0 {
+        let mut precision = vec![0.0; prior_n * prior_n];
+        for (i, &local) in look_locals.iter().enumerate() {
+            for (j, &other) in look_locals.iter().enumerate() {
+                precision[i * prior_n + j] = penalty[local * n + other];
+            }
+            precision[i * prior_n + i] +=
+                crate::fit::look_identity_diagonal(layout, block.params[local]).0;
+        }
+        factor_in_place(&mut precision, prior_n).then(|| inverse_from_factor(&precision, prior_n))
+    } else {
+        None
+    };
+    let residual_prior_exact = prior_inverse
+        .as_ref()
+        .map(|_| ResidualPrior::new(lambdas.residual));
     // The posterior of a coordinate on its bound is one-sided; it is held at the bound, so
     // its row and column leave the Laplace covariance.
     let held: Vec<bool> = block
@@ -343,6 +466,44 @@ pub(crate) fn probe_uncertainty(
     let mut inverse = regularized_inverse(h, n);
     for (index, _) in held.iter().enumerate().filter(|(_, held)| **held) {
         inverse[index * n + index] = 0.0;
+    }
+    // Condition the inverse on the exposure equalities, excluding held coordinates.
+    let rows = crate::fit::exposure_rows(problem, true, |mode| {
+        block.local[layout.mode_of(mode)] != u32::MAX
+    })
+    .into_iter()
+    .map(|row| {
+        row.into_iter()
+            .filter_map(|(global, weight)| {
+                let local = block.local[global] as usize;
+                (local < n && !held[local]).then_some((local, weight))
+            })
+            .collect()
+    })
+    .collect();
+    let gauge =
+        crate::fit::ExposureGauge::new(rows, n).map_err(|_| FitError::SingularRegularization)?;
+    let mut column = vec![0.0; n];
+    for row in gauge.rows {
+        column.fill(0.0);
+        for &(local, weight) in &row {
+            for i in 0..n {
+                column[i] += inverse[i * n + local] * weight;
+            }
+        }
+        let variance: f64 = row
+            .iter()
+            .map(|&(local, weight)| weight * column[local])
+            .sum();
+        if variance <= 0.0 || !variance.is_finite() {
+            return Err(FitError::SingularRegularization);
+        }
+        for i in 0..n {
+            let scale = column[i] / variance;
+            for j in 0..n {
+                inverse[i * n + j] -= scale * column[j];
+            }
+        }
     }
     let ResidualTerms {
         inverse_diagonal: residual_diagonal,
@@ -427,10 +588,12 @@ pub(crate) fn probe_uncertainty(
     }
     let applied_k = z_clip.as_ref().map(|column| apply_prior(column));
 
-    let space = problem
-        .images
-        .first()
-        .map_or(looklab_color::RgbSpace::Srgb, |image| image.space);
+    let space = reference_space.unwrap_or_else(|| {
+        problem
+            .images
+            .first()
+            .map_or(looklab_color::RgbSpace::Srgb, |image| image.space)
+    });
     let probes = looklab_model::probes::v1();
     let cluster_samples = cluster_samples(problem, params);
     let mut jac = Jac::default();
@@ -440,9 +603,33 @@ pub(crate) fn probe_uncertainty(
     let mut entries: Vec<(usize, usize)> = Vec::with_capacity(320);
     let mut residual_written: Vec<usize> = Vec::new();
     let mut support: Vec<usize> = Vec::with_capacity(n);
+    let native = || {
+        problem.images.iter().enumerate().filter(|(_, image)| {
+            image.intent == crate::types::ImageIntent::Native && image.has_likelihood_mass()
+        })
+    };
+    let origin_sd = origin_override.unwrap_or_else(|| {
+        exposure_origin_sd(
+            native().map(|(index, image)| {
+                (
+                    image.capture_key,
+                    params.image(index)[0] - image.exposure_hint,
+                )
+            }),
+            options.exposure_prior_sd,
+        )
+    });
+    let origin_variance = origin_sd.map_or(0.0, |sd| sd.get() * sd.get());
+    let trace = std::env::var_os("LOOKLAB_SIGMA_TRACE").is_some();
+    let mut origin_trace = 0.0;
+    let mut fit_trace = 0.0;
 
     for probe in &probes.probes {
-        let pre = evaluate_probe(look, layout, probe.xyz, &mut jac);
+        let (pre, origin_slope) = if trace {
+            evaluate_probe_with_exposure(look, layout, probe.xyz, &mut jac)
+        } else {
+            (evaluate_probe(look, layout, probe.xyz, &mut jac), [0.0; 3])
+        };
         let mut masked = [false; 3];
         let degraded = if jac
             .derivs
@@ -473,6 +660,53 @@ pub(crate) fn probe_uncertainty(
                 entries.push((local as usize, deriv));
             }
         }
+        let prior_covariance = prior_inverse.as_ref().map(|prior_inverse| {
+            let mut covariance = [[0.0; 3]; 3];
+            for &(local, deriv) in &entries {
+                let i = prior_local[local];
+                if i == usize::MAX {
+                    continue;
+                }
+                for &(other, other_deriv) in &entries {
+                    let j = prior_local[other];
+                    if j == usize::MAX {
+                        continue;
+                    }
+                    let weight = prior_inverse[i * prior_n + j];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            covariance[a][b] +=
+                                weight * jac.derivs[deriv][a] * jac.derivs[other_deriv][b];
+                        }
+                    }
+                }
+            }
+            let mut residual_jacobian = [[0.0; 3]; 3];
+            for (&column, derivative) in jac.cols.iter().zip(&jac.derivs) {
+                let column = column as usize;
+                if layout.residual.contains(&column) {
+                    let channel = (column - residual_start) % 3;
+                    for a in 0..3 {
+                        residual_jacobian[channel][a] += derivative[a];
+                    }
+                }
+            }
+            let input = LookInput::new(probe.xyz);
+            let variance = residual_prior_exact
+                .as_ref()
+                .expect("prior precision present")
+                .variance(&input);
+            for a in 0..3 {
+                for b in 0..3 {
+                    covariance[a][b] += variance
+                        * residual_jacobian
+                            .iter()
+                            .map(|column| column[a] * column[b])
+                            .sum::<f64>();
+                }
+            }
+            covariance
+        });
         for i in 0..n {
             let row = &inverse[i * n..i * n + n];
             let mut sums = [0.0_f64; 3];
@@ -548,6 +782,14 @@ pub(crate) fn probe_uncertainty(
             }
         }
         let mut covariance = [[0.0_f64; 3]; 3];
+        if trace {
+            for a in 0..3 {
+                if origin_slope[a].is_finite() {
+                    origin_trace += origin_variance * origin_slope[a] * origin_slope[a];
+                }
+                fit_trace += factor * meat[a][a] + prior_cov[a][a];
+            }
+        }
         for a in 0..3 {
             for b in 0..3 {
                 covariance[a][b] = factor * meat[a][b] + prior_cov[a][b];
@@ -691,7 +933,7 @@ pub(crate) fn probe_uncertainty(
             problem.images.len(),
             estimates.len(),
         );
-        if std::env::var_os("LOOKLAB_SIGMA_TRACE").is_some()
+        if trace
             && matches!(
                 probes.probes[estimates.len()].id.as_str(),
                 "chart-red-s+1" | "chart-yellow-green-s+2"
@@ -765,6 +1007,7 @@ pub(crate) fn probe_uncertainty(
             id_hint: estimates.len(),
             ucs: pre,
             covariance,
+            prior_covariance,
             sigma_de,
             post_ucs,
             post_covariance,
@@ -783,6 +1026,9 @@ pub(crate) fn probe_uncertainty(
             clusters,
         });
     }
+    if trace {
+        eprintln!("probe covariance traces fit={fit_trace:.6} origin={origin_trace:.6}");
+    }
     let ids = probes
         .probes
         .iter()
@@ -790,6 +1036,7 @@ pub(crate) fn probe_uncertainty(
         .collect::<Vec<_>>();
     let fraction = supported as f64 / estimates.len().max(1) as f64;
     Ok(ProbeUncertainty {
+        exposure_origin_sd: origin_sd,
         probes: estimates,
         ids,
         supported_fraction: fraction,
@@ -963,6 +1210,75 @@ mod review_tests {
     use super::*;
 
     #[test]
+    fn residual_prior_matches_sparse_grid_solve() {
+        let lambda = 20.0;
+        let prior = ResidualPrior::new(lambda);
+        let n = RESIDUAL_GRID;
+        let dim = n.pow(3);
+        let identity = crate::fit::identity_weight(crate::layout::BlockKind::Residual);
+        let diagonal: Vec<_> = crate::fit::residual_penalty_diagonal()
+            .into_iter()
+            .step_by(3)
+            .map(|degree| identity + 2.0 * lambda * degree)
+            .collect();
+        let apply = |input: &[f64], output: &mut [f64]| {
+            for index in 0..dim {
+                let mut value = diagonal[index] * input[index];
+                for stride in [1, n, n * n] {
+                    let coordinate = index / stride % n;
+                    if coordinate > 0 {
+                        value -= 2.0 * lambda * input[index - stride];
+                    }
+                    if coordinate + 1 < n {
+                        value -= 2.0 * lambda * input[index + stride];
+                    }
+                }
+                output[index] = value;
+            }
+        };
+        let probes = looklab_model::probes::v1();
+        for index in [0, probes.probes.len() / 2, probes.probes.len() - 1] {
+            let input = LookInput::new(probes.probes[index].xyz);
+            let mut weights = vec![0.0; dim];
+            for (&node, &weight) in input.residual.indices.iter().zip(&input.residual.weights) {
+                weights[node] += weight;
+            }
+            let mut solution = vec![0.0; dim];
+            crate::solve::conjugate_gradient(
+                dim,
+                apply,
+                &diagonal,
+                &weights,
+                &mut solution,
+                200,
+                1e-12,
+            );
+            let expected = crate::solve::dot(&weights, &solution);
+            let actual = prior.variance(&input);
+            assert!(
+                (actual - expected).abs() <= 1e-10 * expected,
+                "{actual} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn unpenalized_residual_prior_matches_independent_coefficients() {
+        let prior = ResidualPrior::new(0.0);
+        let identity = crate::fit::identity_weight(crate::layout::BlockKind::Residual);
+        for probe in &looklab_model::probes::v1().probes {
+            let input = LookInput::new(probe.xyz);
+            let expected: f64 = input
+                .residual
+                .weights
+                .iter()
+                .map(|weight| weight * weight / identity)
+                .sum();
+            assert!((prior.variance(&input) - expected).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
     fn inverse_recovers_identity_across_batch_boundaries() {
         for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 32, 33] {
             let mut matrix = vec![0.0; n * n];
@@ -1085,6 +1401,8 @@ mod review_tests {
             &crate::types::StageLambdas::default(),
             None,
             &options,
+            None,
+            None,
         )
         .expect("probe uncertainty");
         let set = looklab_model::probes::v1();

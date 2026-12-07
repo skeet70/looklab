@@ -80,12 +80,22 @@ fn dataset(
     truth: ControlResponseModel,
     settings: Vec<Settings>,
 ) -> ControlledDataset {
-    let groups = vec![None; settings.len()];
+    dataset_with_samples(schema, truth, settings, SAMPLES, None)
+}
+
+fn dataset_with_samples(
+    schema: &ControlSchema,
+    truth: ControlResponseModel,
+    settings: Vec<Settings>,
+    samples_per_image: usize,
+    group: Option<[u8; 16]>,
+) -> ControlledDataset {
+    let groups = vec![group; settings.len()];
     controlled_dataset_with(
         &ControlSynthConfig {
             base: SynthConfig {
                 seed: SEED,
-                samples_per_image: SAMPLES,
+                samples_per_image,
                 noise_ucs: 0.4,
                 ..SynthConfig::default()
             },
@@ -280,10 +290,7 @@ fn a_realization_at_one_non_default_value_certifies_and_is_unsupported_at_refere
 
 const DR200_EV: f64 = 0.6;
 
-/// Fits `IMAGES` images at dr200 and `dr100_images` at the default dr100, with a true
-/// dr200 exposure offset of `DR200_EV` and a tone response; asserts the joint refinement
-/// certifies and the dr200 tone response leaves mid grey to ξ (docs/02 §2.1).
-fn fit_dynamic_range(dr100_images: usize) -> (HierarchicalFit, ControlledDataset) {
+fn dynamic_range_data(dr100_images: usize) -> (ControlSchema, ControlledDataset) {
     let schema = schema();
     let zero = zero_model(&schema);
     let dr200 = value_of(&zero, "dynamic_range", "dr200");
@@ -313,6 +320,13 @@ fn fit_dynamic_range(dr100_images: usize) -> (HierarchicalFit, ControlledDataset
         IMAGES
     ]);
     let data = dataset(&schema, truth, settings);
+    (schema, data)
+}
+
+fn fit_dynamic_range(dr100_images: usize) -> (HierarchicalFit, ControlledDataset) {
+    let (schema, data) = dynamic_range_data(dr100_images);
+    let zero = zero_model(&schema);
+    let dr200 = value_of(&zero, "dynamic_range", "dr200");
     let fit = fit_hierarchical(&input(&schema, &data), &options()).expect("the fit completes");
 
     assert!(
@@ -359,34 +373,44 @@ fn an_exposure_mode_control_without_default_images_is_prior_decided_at_reference
     );
 }
 
-/// The data fix each image's total exposure `ξ + x_i` up to one shift common to the body's
-/// images, which the Look tone absorbs, so the dr200 − dr100 contrast is identified and ξ
-/// alone is not (docs/02 §4).
+/// The family owns the common exposure origin and the free mode owns its nuisance mean.
 #[test]
-fn default_mode_images_identify_the_exposure_mode_contrast() {
-    let (fit, data) = fit_dynamic_range(2);
+fn calibration_release_owns_family_and_free_mode_exposure_origins() {
+    let (schema, data) = dynamic_range_data(2);
+    let input = input(&schema, &data);
+    let native = fit_native(&input, &options(), None, scoped::NativeMode::Calibration)
+        .expect("native calibration");
     assert!(
-        fitted_model(&fit)
-            .support
-            .reference_supported(&key("dynamic_range"))
+        native.post.joint_converged,
+        "{:?}",
+        native.post.joint_reports
     );
+    let body = &native.post.body_states[0];
+    let state = &native.post.realization_states[0];
     let mean_error = |mode: ExposureModeId| {
-        let xi = fit.bodies[0]
-            .exposure
-            .iter()
-            .find(|entry| entry.mode == mode)
-            .map_or(0.0, |entry| entry.offset);
+        let xi = body.xi(mode);
         let errors: Vec<f64> = data
             .images
             .iter()
-            .zip(&fit.realizations[0].images)
+            .zip(&state.nuisances)
             .zip(&data.exposures)
             .filter(|((image, _), _)| image.exposure_mode == mode)
-            .map(|((_, nuisance), truth)| xi + nuisance.exposure - truth)
+            .map(|((_, nuisance), truth)| xi + nuisance[0] - truth)
             .collect();
         errors.iter().sum::<f64>() / errors.len() as f64
     };
     let dr200 = data.images.last().expect("a dr200 image").exposure_mode;
+    for mode in [ExposureModeId(0), dr200] {
+        let displacements: Vec<_> = data
+            .images
+            .iter()
+            .zip(&state.nuisances)
+            .filter(|(image, _)| image.exposure_mode == mode)
+            .map(|(image, nuisance)| nuisance[0] - image.exposure_hint)
+            .collect();
+        let mean = displacements.iter().sum::<f64>() / displacements.len() as f64;
+        assert!(mean.abs() < 1e-10, "mode {} nuisance mean {mean}", mode.0);
+    }
     let contrast = mean_error(dr200) - mean_error(ExposureModeId(0));
     assert!(
         contrast.abs() < 0.15,
@@ -406,8 +430,7 @@ fn a_resumed_fit_reaches_the_uninterrupted_estimate() {
         .expect("color")
         .default
         .clone();
-    // Default images pin the family Look and the control selects no exposure mode, so no
-    // prior-decided direction separates the two estimates.
+    // Default images identify the control response at color +2.
     let mut settings = vec![settings_at(&zero, "color", default); 2];
     settings.extend(vec![settings_at(&zero, "color", color); IMAGES]);
     let samples_per_pass = (settings.len() * SAMPLES) as f64;
@@ -467,5 +490,214 @@ fn a_resumed_fit_reaches_the_uninterrupted_estimate() {
     assert!(
         realized_distance < 0.25,
         "realized Looks differ by {realized_distance} probe sd"
+    );
+}
+
+#[test]
+fn a_member_recovers_the_roughness_penalized_component_at_its_own_pin() {
+    let schema = schema();
+    let mut truth = zero_model(&schema);
+    let color = truth
+        .controls
+        .iter_mut()
+        .find(|control| control.key == key("color"))
+        .unwrap();
+    for (step, amount) in [(1, -0.12), (2, 0.2)] {
+        color
+            .values
+            .iter_mut()
+            .find(|value| value.value == ControlValue::Step(step))
+            .unwrap()
+            .delta
+            .add(LayerKind::Chroma, 1, amount);
+    }
+    let defaults = zero_model(&schema);
+    let settings: Vec<_> = [0, 1, 2, 0]
+        .into_iter()
+        .map(|step| settings_at(&defaults, "color", ControlValue::Step(step)))
+        .collect();
+    let data = dataset_with_samples(&schema, truth, settings, 12, Some([42; 16]));
+    let mut component = input(&schema, &data);
+    let first = &mut component.bodies[0];
+    for (index, tag) in first.realizations[0].images.iter_mut().enumerate() {
+        tag.image.trust_weight = 0.7;
+        tag.image.capture_id = Some(crate::CaptureId::Image([index as u8; 16]));
+    }
+    let mut other = first.clone();
+    other.id = BodyId::new("test/other").unwrap();
+    other.realizations[0].id.body = other.id.clone();
+    other.realizations[0].model = None;
+    other.realizations[0]
+        .images
+        .retain(|tag| tag.image.settings.get(&key("color")) == Some(&ControlValue::Step(0)));
+    for (index, tag) in other.realizations[0].images.iter_mut().enumerate() {
+        tag.firmware.body = other.id.clone();
+        tag.image.contributor = ContributorId(1);
+        tag.image.trust_weight = 0.8;
+        tag.image.capture_id = Some(crate::CaptureId::Image([128 + index as u8; 16]));
+    }
+    component.bodies.push(other);
+    let mut options = options();
+    options.fit.initial_lambdas.response_chroma = 400.0;
+    options.fit.identity_scale = 1e3;
+    options.outer_iterations = 1;
+    options.fit.max_sweeps = 24;
+    let joint = fit_hierarchical(&component, &options).expect("joint fit");
+    assert!(
+        joint
+            .diagnostics
+            .family_certificate
+            .is_some_and(|report| report.certificate.is_certified_stationary()),
+        "{:?}",
+        joint.diagnostics.family_certificate
+    );
+    let family = &joint.families[0];
+    let body = &component.bodies[0];
+    let subject = &body.realizations[0].id;
+    let joint_point = joint
+        .state
+        .realizations
+        .iter()
+        .find(|entry| &entry.id == subject)
+        .unwrap();
+    let conditional = HierInput {
+        families: vec![FamilyData::pinned(
+            family.target.clone(),
+            family.look.clone(),
+        )],
+        bodies: vec![body.clone()],
+    };
+    options.body_pin = BodyPin::Native(vec![BodyResume {
+        id: body.id.clone(),
+        state: joint.body_warm(&body.id).unwrap(),
+    }]);
+    let joint_states: Vec<_> = component
+        .bodies
+        .iter()
+        .flat_map(|body| &body.realizations)
+        .map(|realization| {
+            let warm = &joint
+                .state
+                .realizations
+                .iter()
+                .find(|entry| entry.id == realization.id)
+                .unwrap()
+                .state;
+            RealizationState::from_warm(warm, realization)
+        })
+        .collect();
+    options.pinned_native_exposures = pin_native_exposures(
+        &component,
+        &state_indices(&component.bodies),
+        &joint_states,
+        &options.fit,
+    );
+    assert!(matches!(
+        fit_realizations(
+            &HierInput {
+                families: conditional.families.clone(),
+                bodies: component.bodies.clone()
+            },
+            &options
+        ),
+        Err(FitError::MultiBodyPinnedExposure { .. })
+    ));
+    options.pinned_native_exposures.clear();
+    options.pinned_captures = body.realizations[0]
+        .images
+        .iter()
+        .zip(&joint_point.state.nuisances)
+        .map(|(tag, nuisance)| crate::CaptureNuisance {
+            id: tag.image.capture_id.unwrap(),
+            exposure: nuisance.exposure,
+            wb_log_r: nuisance.wb_log_r,
+            wb_log_b: nuisance.wb_log_b,
+            covariance: [[0.0; 3]; 3],
+        })
+        .collect();
+    options.firmware = joint.state.firmware;
+    options.pinned_sigma = joint.estimated_noise;
+    options
+        .pinned_lambdas
+        .insert(family.target.clone(), family.lambdas);
+    let own = fit_realizations(&conditional, &options).expect("conditional fit");
+    assert!(
+        own.numerically_publishable(),
+        "{:?}",
+        own.diagnostics.limitations
+    );
+    let loss = |point| {
+        realization_objective_nats(&conditional, &options, point, FitStage::Native).unwrap()
+    };
+    let joint_loss = loss(std::slice::from_ref(joint_point));
+    let own_loss = loss(&own.state.realizations);
+    assert!(
+        (joint_loss - own_loss).abs() <= fit::STATIONARY_DECREMENT_NATS,
+        "conditional objective at joint {joint_loss} and cold conditional {own_loss}, bounds {:?} and {:?}",
+        joint
+            .diagnostics
+            .family_certificate
+            .and_then(|report| report.bounds),
+        own.diagnostics
+            .native_body_certificate
+            .and_then(|report| report.bounds),
+    );
+    let fitted = &own.state.realizations[0].state;
+    let squared = |difference: f64, sd| (difference / sd) * (difference / sd);
+    let mut distance = squared(
+        joint_point.state.clip_k - fitted.clip_k,
+        options.fit.clip_prior.1,
+    );
+    for (joint, conditional) in joint_point.state.nuisances.iter().zip(&fitted.nuisances) {
+        distance += squared(
+            joint.exposure - conditional.exposure,
+            options.fit.exposure_prior_sd,
+        );
+        distance += squared(
+            joint.wb_log_r - conditional.wb_log_r,
+            options.fit.wb_prior_sd,
+        );
+        distance += squared(
+            joint.wb_log_b - conditional.wb_log_b,
+            options.fit.wb_prior_sd,
+        );
+    }
+    assert!(
+        0.5 * distance <= fit::STATIONARY_DECREMENT_NATS,
+        "clip and nuisance displacement: {distance}"
+    );
+    let differences = |fit: &RealizationFit| {
+        joint_point
+            .state
+            .coefficients
+            .iter()
+            .zip(&fit.state.realizations[0].state.coefficients)
+            .map(|(joint, own)| (joint - own).abs())
+            .fold(0.0, f64::max)
+    };
+    let roughness_on = differences(&own);
+    assert!(
+        roughness_on < 0.01,
+        "CRM difference at own pin: {roughness_on}"
+    );
+
+    let lambda = options.pinned_lambdas.get_mut(&family.target).unwrap();
+    lambda.response_chroma = 0.0;
+    options.resume = Some(own.state);
+    assert!(matches!(
+        fit_realizations(&conditional, &options),
+        Err(FitError::ResumeMismatch)
+    ));
+    options.resume = None;
+    let no_roughness = fit_realizations(&conditional, &options).expect("unpenalized response fit");
+    assert!(
+        no_roughness.numerically_publishable(),
+        "{:?}",
+        no_roughness.diagnostics.limitations
+    );
+    let roughness_off = differences(&no_roughness);
+    assert!(
+        roughness_off > 0.01 && roughness_off > 4.0 * roughness_on,
+        "CRM difference with roughness {roughness_on}, without {roughness_off}"
     );
 }

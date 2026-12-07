@@ -65,7 +65,7 @@ pub fn run(args: &CompareArgs) -> Result<()> {
     Ok(())
 }
 
-struct DocumentFunction<'a> {
+pub(crate) struct DocumentFunction<'a> {
     document: &'a LookDocument,
     target: Target<'a>,
     probes: &'a ProbeSet,
@@ -73,7 +73,7 @@ struct DocumentFunction<'a> {
 }
 
 impl<'a> DocumentFunction<'a> {
-    fn new(document: &'a LookDocument, probes: &'a ProbeSet) -> Result<Self> {
+    pub(crate) fn new(document: &'a LookDocument, probes: &'a ProbeSet) -> Result<Self> {
         let identity = &document.file.look;
         Ok(Self {
             document,
@@ -102,6 +102,14 @@ impl<'a> DocumentFunction<'a> {
 impl LookFunction for DocumentFunction<'_> {
     fn predict(&self, xyz: Xyz) -> Ucs {
         self.target.eval(xyz)
+    }
+
+    fn exposure_origin_sd(&self) -> Option<looklab_model::file::ExposureOriginSd> {
+        self.document.file.uncertainty.exposure_origin_sd
+    }
+
+    fn exposure_origin_set(&self) -> Option<looklab_model::file::ExposureOriginSetId> {
+        self.document.file.uncertainty.exposure_origin_set
     }
 
     fn covariance(&self, probe: &Probe) -> Option<Covariance3> {

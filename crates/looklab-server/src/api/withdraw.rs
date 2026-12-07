@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use looklab_upload::{RequestDomain, SessionSignature, request_digest};
 use serde::{Deserialize, Serialize};
 
-use crate::api::auth::SessionAuth;
+use crate::api::auth::{ActingCredential, SessionAuth};
 use crate::api::authorize_digest;
 use crate::db::now_unix;
 use crate::error::{ApiError, ApiResult, ErrorCode};
@@ -42,6 +42,51 @@ pub async fn withdraw(
     session: SessionAuth,
     payload: Result<Json<WithdrawRequest>, JsonRejection>,
 ) -> ApiResult<Response> {
+    let (actor, contribution_ids) =
+        authorize_contributions(&state, &session, payload, RequestDomain::Withdraw).await?;
+    let delete_after = now_unix() + i64::from(state.config.blob_retention_days) * 86_400;
+    let delete_after = store::withdraw(
+        &state.db,
+        &contribution_ids,
+        actor.credential(),
+        delete_after,
+        &state.manuals,
+    )
+    .await?
+    .ok_or_else(|| ApiError::new(ErrorCode::ContributionUnknown))?;
+
+    Ok(Json(WithdrawResponse {
+        status: WithdrawalState::Withdrawn,
+        delete_after,
+    })
+    .into_response())
+}
+
+pub async fn renew_settings_retention(
+    State(state): State<Arc<AppState>>,
+    session: SessionAuth,
+    payload: Result<Json<WithdrawRequest>, JsonRejection>,
+) -> ApiResult<Json<i64>> {
+    let (actor, contribution_ids) = authorize_contributions(
+        &state,
+        &session,
+        payload,
+        RequestDomain::RenewSettingsRetention,
+    )
+    .await?;
+    let keep_until =
+        store::renew_settings_retention(&state.db, &contribution_ids, actor.credential())
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::ContributionUnknown))?;
+    Ok(Json(keep_until))
+}
+
+async fn authorize_contributions(
+    state: &AppState,
+    session: &SessionAuth,
+    payload: Result<Json<WithdrawRequest>, JsonRejection>,
+    domain: RequestDomain,
+) -> ApiResult<(ActingCredential, Vec<ContributionId>)> {
     let Json(payload) = payload.map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
     let mut contribution_ids = payload
         .contribution_ids
@@ -67,10 +112,10 @@ pub async fn withdraw(
         }
         canonical.push_str(id.as_str());
     }
-    let digest = request_digest(RequestDomain::Withdraw, canonical.as_bytes());
+    let digest = request_digest(domain, canonical.as_bytes());
     let actor = authorize_digest(
-        &state,
-        &session,
+        state,
+        session,
         &payload.nonce,
         &payload.session_signature,
         Action::Withdraw,
@@ -78,20 +123,5 @@ pub async fn withdraw(
     )
     .await?;
 
-    let delete_after = now_unix() + i64::from(state.config.blob_retention_days) * 86_400;
-    let delete_after = store::withdraw(
-        &state.db,
-        &contribution_ids,
-        actor.credential(),
-        delete_after,
-        &state.manuals,
-    )
-    .await?
-    .ok_or_else(|| ApiError::new(ErrorCode::ContributionUnknown))?;
-
-    Ok(Json(WithdrawResponse {
-        status: WithdrawalState::Withdrawn,
-        delete_after,
-    })
-    .into_response())
+    Ok((actor, contribution_ids))
 }

@@ -117,6 +117,20 @@ pub fn summary_line(
             break;
         }
     }
+    if tone
+        .points
+        .iter()
+        .any(|point| point.delta.abs() >= crate::compare::TONE_EFFECT_FLOOR)
+        && tone
+            .points
+            .iter()
+            .all(|point| point.distinguishable_delta() == 0.0)
+    {
+        if phrases.is_empty() {
+            return format!("{b}'s tone differences from {a} are within combined uncertainty.");
+        }
+        phrases.push("tone differences within combined uncertainty".to_owned());
+    }
 
     if phrases.is_empty() {
         return format!(
@@ -168,7 +182,7 @@ fn mean_delta(tone: &ToneComparison, keep: impl Fn(f64) -> bool) -> Option<f64> 
     let mut count = 0_usize;
     for sample in &tone.points {
         if keep(sample.s) {
-            sum += sample.delta;
+            sum += sample.distinguishable_delta();
             count += 1;
         }
     }

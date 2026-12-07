@@ -406,28 +406,6 @@ pub struct ClassifiedRender {
     pub mono_filter: Option<MonoFilter>,
 }
 
-/// Rejects signed render classes and sim keys that the snapshot schema and an
-/// image's metadata contradict.
-fn metadata_monochrome(metadata: &ManifestMetadata) -> bool {
-    let Some(raw) = metadata
-        .look
-        .as_ref()
-        .and_then(|look| look.saturation.as_ref())
-        .map(|tag| tag.raw)
-    else {
-        return false;
-    };
-    let Ok(raw) = u16::try_from(raw) else {
-        return false;
-    };
-    matches!(
-        looklab_meta::ColorSaturation::from_raw(raw),
-        Some(
-            looklab_meta::ColorSaturation::Monochrome(_) | looklab_meta::ColorSaturation::Acros(_)
-        )
-    )
-}
-
 /// The signed render declaration of one upload, plus its settings-derived
 /// monochrome filter.
 pub struct RenderDeclaration<'a> {
@@ -489,7 +467,7 @@ pub fn classify_renders<'a>(
     }
     let mut out = Vec::new();
     for metadata in images {
-        if !card && signed_class == RenderClass::Colour && metadata_monochrome(metadata) {
+        if !card && signed_class == RenderClass::Colour && metadata.makernote_reports_monochrome() {
             return Err(RenderClassProblem::ClassMismatch {
                 signed: RenderClass::Colour,
                 metadata: RenderClass::Monochrome,
@@ -580,6 +558,86 @@ pub fn classify_renders<'a>(
         }
     }
     Ok(out)
+}
+
+pub(crate) fn resolve_render(
+    record: &BodyRecord,
+    firmware: &str,
+    card: bool,
+    card_family: Option<&LookId>,
+    monochrome_authorized: bool,
+    metadata: &ManifestMetadata,
+) -> Result<(ClassifiedRender, ControlSettings), String> {
+    let epoch = resolve_epoch(&record.schema, firmware)
+        .ok_or_else(|| RenderClassProblem::NoEpoch.to_string())?;
+    let values = MakernoteValues::from(metadata);
+    let native = classify_render(epoch, &values).map_err(|error| error.to_string())?;
+    let class = match card_family {
+        Some(family) => epoch
+            .family_render_class(family)
+            .ok_or_else(|| RenderClassProblem::CardFamilyUnknown.to_string())?,
+        None => native.render_class,
+    };
+    let render_class = match class {
+        looklab_schema::RenderClass::Colour => RenderClass::Colour,
+        looklab_schema::RenderClass::Monochrome => RenderClass::Monochrome,
+    };
+    let monochrome = render_class == RenderClass::Monochrome;
+    if monochrome && !monochrome_authorized {
+        return Err(
+            "B&W model development was not selected. Select it and send these photos again."
+                .to_owned(),
+        );
+    }
+    let (settings, problems) = looklab_schema::settings_from_makernote_for(
+        &record.schema,
+        epoch.id,
+        card_family.unwrap_or(&native.family),
+        &values,
+    );
+    if let Some(problem) = problems
+        .iter()
+        .find(|problem| !matches!(problem, MappingError::MissingTag { .. }))
+    {
+        return Err(problem.to_string());
+    }
+    let settings = ControlSettings::new(
+        settings
+            .entries()
+            .iter()
+            .map(|setting| {
+                looklab_upload::ControlEntry::reproduced(
+                    setting.key.clone(),
+                    looklab_upload::StepIndex::new(setting.step),
+                )
+            })
+            .collect(),
+    )
+    .map_err(|error| error.to_string())?;
+    validate_settings(
+        record,
+        firmware,
+        &native.native_sim,
+        card_family,
+        &settings,
+        card,
+        monochrome,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut classified = classify_renders(
+        record,
+        RenderDeclaration {
+            firmware,
+            sim_key: &native.native_sim,
+            signed_class: render_class,
+            card,
+            card_family,
+            setting_filter: mono_filter_setting(record, firmware, &settings),
+        },
+        [metadata],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((classified.remove(0), settings))
 }
 
 fn step_in_range(control: &Control, step: i64) -> bool {

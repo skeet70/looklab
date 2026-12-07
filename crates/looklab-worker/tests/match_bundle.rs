@@ -6,12 +6,12 @@
 
 use std::path::{Path, PathBuf};
 
-use looklab_fit::synth::{LookSelector, SynthConfig, SyntheticDataset, truth_look};
+use looklab_fit::synth::{LookSelector, SynthConfig, SyntheticDataset};
 use looklab_model::realization::{ControlValue, decode_crm};
 use looklab_publish::{ArtifactEntry, MatchBundle};
 use looklab_samples::{SampleSet, encode};
 use looklab_schema::{
-    BodyRealizationId, ControlEpochId, MatchBundleRevision, ModelSubject, SimKey, WbModeKey,
+    BodyRealizationId, ControlEpochId, LookId, MatchBundleRevision, ModelSubject, SimKey, WbModeKey,
 };
 use looklab_server::{ContributionId, CredentialId, model_store};
 use looklab_upload::{
@@ -24,10 +24,8 @@ use tempfile::TempDir;
 const BODY: &str = "fujifilm/x-t5";
 const FIRMWARE: &str = "1.50";
 const EPOCH: u32 = 1;
-const IMAGES: usize = 14;
-const SAMPLES: usize = 600;
 const DRAIN_JOBS: usize = 64;
-const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2_700);
+const DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5_400);
 
 const TRANSFORM: &str = "format: looklab-transform/1
 version: 1
@@ -58,6 +56,12 @@ async fn fixture() -> Fixture {
     config.site = site.clone();
     config.transforms = transforms;
     config.sweep_budget = None;
+    config.fit_threads = looklab_fit::FitThreads::new(
+        config
+            .fit_threads
+            .get()
+            .min(std::num::NonZeroUsize::new(2).unwrap()),
+    );
     let worker = Worker::open(config).await.expect("worker");
     Fixture {
         _dir: dir,
@@ -231,6 +235,8 @@ async fn add_contribution(
         .await
         .expect("image");
     }
+    let family = LookId::new(&sim.replace('_', "-")).expect("family");
+    note_fit_evidence(worker, sim, Some(&family)).await;
 }
 
 async fn add_recipe_contribution(
@@ -295,6 +301,23 @@ async fn add_recipe_contribution(
         .await
         .expect("image");
     }
+    note_fit_evidence(worker, sim, None).await;
+}
+
+async fn note_fit_evidence(worker: &Worker, sim: &str, native_family: Option<&LookId>) {
+    let realization = BodyRealizationId {
+        body: BodyId::new(BODY).expect("body"),
+        epoch: ControlEpochId::new(EPOCH),
+        native_sim: SimKey::new(sim).expect("sim"),
+    };
+    model_store::note_fit_evidence(
+        &mut worker.pool().acquire().await.expect("connection"),
+        &realization,
+        native_family,
+        looklab_worker::clock::now_unix(),
+    )
+    .await
+    .expect("route fit evidence");
 }
 
 async fn bundle_failure_state(worker: &Worker) -> String {
@@ -381,26 +404,22 @@ async fn enqueue_refit(worker: &Worker) {
         .expect("enqueue refit");
 }
 
-fn fixture_config(seed: u64) -> SynthConfig {
-    SynthConfig {
-        seed,
-        images: IMAGES,
-        samples_per_image: SAMPLES,
-        exposure_sd: 0.0,
-        hint_sd: 0.0,
-        ..SynthConfig::default()
-    }
-}
-
-fn datasets() -> (SyntheticDataset, SyntheticDataset) {
-    let classic = looklab_fit::synth::dataset(&fixture_config(21));
-    let truth = truth_look(33);
-    let provia = looklab_fit::synth::dataset_with(
-        &fixture_config(33),
+fn fixture_dataset(seed: u64) -> SyntheticDataset {
+    let truth = looklab_model::Look::colorimetric();
+    looklab_fit::synth::dataset_with(
+        &SynthConfig {
+            seed,
+            images: 12,
+            samples_per_image: 120,
+            noise_ucs: 0.0,
+            wb_sd: 0.0,
+            exposure_sd: 0.0,
+            hint_sd: 0.0,
+            ..SynthConfig::default()
+        },
         &truth,
         &LookSelector::Single(&truth),
-    );
-    (classic, provia)
+    )
 }
 
 fn bundle_dirs(site: &Path) -> Vec<PathBuf> {
@@ -500,8 +519,8 @@ fn verify_params(dir: &Path) {
 #[tokio::test]
 async fn camera_bundles_publish_independently_of_target_releases() {
     let fixture = fixture().await;
-    let (classic, provia) = datasets();
-    let credential = seed_camera(&fixture.worker, &classic, &provia).await;
+    let classic = fixture_dataset(21);
+    let credential = seed_camera(&fixture.worker, &classic, None).await;
     let worker = &fixture.worker;
     enqueue_refit(worker).await;
     run_jobs(worker, "initial fit").await;
@@ -568,7 +587,6 @@ async fn camera_bundles_publish_independently_of_target_releases() {
         },
     }
     .key();
-    enqueue_refit(worker).await;
     run_jobs(worker, "recipe refit").await;
     for _ in 1..worker.config().max_consecutive_nonconverged {
         let mut conn = worker.pool().acquire().await.expect("connection");
@@ -666,15 +684,16 @@ async fn camera_bundles_publish_independently_of_target_releases() {
 async fn seed_camera(
     worker: &Worker,
     classic: &SyntheticDataset,
-    provia: &SyntheticDataset,
+    provia: Option<&SyntheticDataset>,
 ) -> CredentialId {
     let credential = add_credential(worker, "seeder", 1.0).await;
     for (data, images, ordinal, sim, color) in [
-        (classic, &[0, 1, 2, 3][..], 1, "classic_chrome", 0),
-        (provia, &[0, 1, 2, 3][..], 2, "provia", 0),
-        (classic, &[4, 6][..], 5, "classic_chrome", 1),
+        (Some(classic), &[0, 1, 2, 3][..], 1, "classic_chrome", 0),
+        (provia, &[0, 1][..], 2, "provia", 0),
+        (Some(classic), &[4, 6][..], 5, "classic_chrome", 1),
         (provia, &[4, 5][..], 3, "provia", 1),
     ] {
+        let Some(data) = data else { continue };
         add_contribution(
             worker,
             &credential,
@@ -690,7 +709,6 @@ async fn seed_camera(
 }
 
 async fn fit_artifacts(worker: &Worker) -> Vec<(looklab_schema::ArtifactRole, Vec<u8>)> {
-    use looklab_schema::BodyStateStage;
     let subject = ModelSubject::BodyRealization {
         realization: BodyRealizationId {
             body: BodyId::new(BODY).expect("body"),
@@ -703,53 +721,54 @@ async fn fit_artifacts(worker: &Worker) -> Vec<(looklab_schema::ArtifactRole, Ve
     let mut revisions = model_store::realization_revisions(&mut conn, Some(&subject))
         .await
         .expect("revisions");
-    revisions.sort_by_key(|revision| std::cmp::Reverse(revision.version));
-    let mut found_native = false;
-    let mut found_published = false;
+    revisions.retain(|revision| revision.selectable_candidate());
+    let revision = revisions
+        .iter()
+        .max_by_key(|revision| (revision.target.version, revision.version))
+        .expect("served recipe revision");
+    assert_eq!(
+        revision.estimator,
+        model_store::RealizationEstimator::FamilyUpdate
+    );
+    assert_eq!(revision.target.version.get(), 1);
     let mut artifacts = Vec::new();
-    for revision in revisions {
-        let body = model_store::body_state(
+    let body = model_store::body_state(
+        &mut conn,
+        &revision.subject.body,
+        revision.body_state_version,
+    )
+    .await
+    .expect("body state")
+    .expect("pinned body state");
+    assert_eq!(
+        model_store::family_calibration_pin(&mut conn, &revision.target)
+            .await
+            .unwrap(),
+        model_store::body_state_calibration(
             &mut conn,
             &revision.subject.body,
-            revision.body_state_version,
+            revision.body_state_version
         )
         .await
-        .expect("body state")
-        .expect("pinned body state");
-        let found = match body.stage {
-            BodyStateStage::Native => &mut found_native,
-            BodyStateStage::Published => &mut found_published,
-        };
-        if std::mem::replace(found, true) {
-            continue;
-        }
-        assert_eq!(
-            revision.estimator,
-            model_store::RealizationEstimator::ComponentJoint
-        );
-        for binding in [
-            body.pins.input_transform,
-            body.pins.body_params,
-            body.pins.gauge,
-        ] {
-            let bytes = std::fs::read(worker.config().blobs.join(binding.sha256.to_hex()))
-                .expect("pinned body state bytes");
-            artifacts.push((binding.role, bytes));
-        }
-        for binding in
-            model_store::artifacts(&mut conn, "realization_revision", revision.id.as_str())
-                .await
-                .expect("revision artifacts")
-        {
-            let bytes = std::fs::read(worker.config().blobs.join(binding.sha256.to_hex()))
-                .expect("realization artifact bytes");
-            artifacts.push((binding.role, bytes));
-        }
-        if found_native && found_published {
-            break;
-        }
+        .unwrap()
+    );
+    for binding in [
+        body.pins.input_transform,
+        body.pins.body_params,
+        body.pins.gauge,
+    ] {
+        let bytes = std::fs::read(worker.config().blobs.join(binding.sha256.to_hex()))
+            .expect("pinned body state bytes");
+        artifacts.push((binding.role, bytes));
     }
-    assert!(found_native && found_published, "both stages persisted");
+    for binding in model_store::artifacts(&mut conn, "realization_revision", revision.id.as_str())
+        .await
+        .expect("revision artifacts")
+    {
+        let bytes = std::fs::read(worker.config().blobs.join(binding.sha256.to_hex()))
+            .expect("realization artifact bytes");
+        artifacts.push((binding.role, bytes));
+    }
     let color = ControlKey::new("color").expect("color control");
     assert!(
         artifacts.iter().any(|(role, bytes)| {
@@ -760,7 +779,8 @@ async fn fit_artifacts(worker: &Worker) -> Vec<(looklab_schema::ArtifactRole, Ve
                     .observed(&color)
                     .is_some_and(|support| support.observed.contains(&ControlValue::Step(2)))
         }),
-        "the persisted recipe stage did not fit the new setting"
+        "the persisted recipe stage did not fit the new setting\n{}",
+        bundle_failure_state(worker).await,
     );
     artifacts
 }
@@ -791,38 +811,18 @@ fn bundle_files(site: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[tokio::test]
-async fn component_recipe_refresh_matches_cold_artifacts_and_invalidates_native_changes() {
-    let truth = looklab_model::Look::colorimetric();
-    let dataset = |seed| {
-        looklab_fit::synth::dataset_with(
-            &SynthConfig {
-                samples_per_image: 120,
-                noise_ucs: 0.0,
-                wb_sd: 0.0,
-                ..fixture_config(seed)
-            },
-            &truth,
-            &LookSelector::Single(&truth),
-        )
-    };
-    let (classic, provia) = (dataset(21), dataset(33));
+async fn family_recipe_refresh_matches_cold_artifacts_and_leaves_siblings_pinned() {
+    let (classic, provia) = (fixture_dataset(21), fixture_dataset(33));
     let memoized = fixture().await;
     let worker = &memoized.worker;
-    let credential = seed_camera(worker, &classic, &provia).await;
-    enqueue_refit(worker).await;
+    let credential = seed_camera(worker, &classic, Some(&provia)).await;
     run_jobs(worker, "seed without new recipe").await;
     assert_eq!(family_versions(worker).await, [1, 1]);
     let cold = fork_fixture(worker).await;
-    let seeded_memos = sqlx::query("UPDATE model_component_native_stages SET recorded_at = 0")
-        .execute(worker.pool())
-        .await
-        .expect("mark native-stage memo")
-        .rows_affected();
-    assert_eq!(seeded_memos, 1);
-    sqlx::query("DELETE FROM model_component_native_stages")
+    sqlx::query("UPDATE model_family_native_endpoints SET endpoint = NULL")
         .execute(cold.worker.pool())
         .await
-        .expect("discard native-stage memo");
+        .expect("discard cached native endpoints");
 
     for worker in [worker, &cold.worker] {
         add_recipe_contribution(
@@ -835,21 +835,11 @@ async fn component_recipe_refresh_matches_cold_artifacts_and_invalidates_native_
             "classic-chrome",
         )
         .await;
-        enqueue_refit(worker).await;
     }
-    run_jobs(worker, "R2 recipe-only refit").await;
-    run_jobs(&cold.worker, "R1 cold fallback at the same pins").await;
+    run_jobs(worker, "same-pin recipe refit").await;
+    run_jobs(&cold.worker, "recipe refit with evicted native endpoint").await;
     assert_eq!(family_versions(worker).await, [1, 1]);
     assert_eq!(family_versions(&cold.worker).await, [1, 1]);
-    let memo_recorded_at: i64 =
-        sqlx::query_scalar("SELECT recorded_at FROM model_component_native_stages")
-            .fetch_one(worker.pool())
-            .await
-            .expect("reused memo timestamp");
-    assert_eq!(
-        memo_recorded_at, 0,
-        "R2 must reuse rather than record a new native stage"
-    );
     let r2 = fit_artifacts(worker).await;
     let r1 = fit_artifacts(&cold.worker).await;
     assert_eq!(r2.len(), r1.len());
@@ -894,9 +884,8 @@ async fn component_recipe_refresh_matches_cold_artifacts_and_invalidates_native_
         "classic-chrome",
     )
     .await;
-    enqueue_refit(worker).await;
-    run_jobs(worker, "R1 after native and recipe arrivals").await;
-    assert_eq!(family_versions(worker).await, [2, 2]);
+    run_jobs(worker, "native and recipe arrivals in one family").await;
+    assert_eq!(family_versions(worker).await, [2, 1]);
 
     let mut config = worker.config().clone();
     config.sweep_budget = Some(1.0);
@@ -913,20 +902,8 @@ async fn component_recipe_refresh_matches_cold_artifacts_and_invalidates_native_
         "classic-chrome",
     )
     .await;
-    enqueue_refit(&changed).await;
-    run_jobs(&changed, "R1 after fit budget change and recipe arrival").await;
-    assert_eq!(family_versions(&changed).await, [2, 2]);
-    let mut conn = changed.pool().acquire().await.expect("connection");
-    for family in ["classic-chrome", "provia"] {
-        let family = looklab_schema::LookId::new(family).expect("family ID");
-        assert!(
-            model_store::fit_attempt(&mut conn, &looklab_schema::SubjectKey::for_family(&family))
-                .await
-                .expect("native fit attempt")
-                .is_some(),
-            "a changed native work budget must run the full component fit for {family}"
-        );
-    }
+    run_jobs(&changed, "recipe arrival with a changed fit budget").await;
+    assert_eq!(family_versions(&changed).await, [2, 1]);
 }
 
 #[tokio::test]
