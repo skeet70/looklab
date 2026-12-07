@@ -264,6 +264,8 @@ At an outer output-neutral crossing with active clipping, including the deep-sat
 - **Fixed metric.** The metric an observation is measured in is fixed before the fit. A weight, chart or scale applied to a residual is a function of the data and of prior centres only, or the likelihood carries its normalizing term. With every prediction held fixed, moving a fitted coordinate leaves the loss unchanged.
 - **Interior neutrality.** A barrier or solver safeguard has zero value and zero gradient at every state a Look ordinarily occupies, and acts only within a declared margin of the boundary it guards. Its prior-attributable shift (§5) at every canonical probe is at most 0.05 ΔE *(tentative)*.
 
+The eight-seed 14×120 coverage fixture tests the mean post-clip gray J′ error across nine integer exposures from −6 to +2 EV. Average these errors within each seed; the across-seed mean must be within two standard errors of zero. Each of the nine probes must also fit a two-sided 5% Student-t bound with Bonferroni correction for nine tests (seven degrees of freedom, 3.947 standard errors). Nine integer probes bound the multiple-comparison false-alarm rate; quarter-stop probes are reported without individual assertions.
+
 Known violations, to be removed:
 
 - `log G` cannot represent `G = 0`, which monochrome needs (reachability; Q26 defers monochrome).

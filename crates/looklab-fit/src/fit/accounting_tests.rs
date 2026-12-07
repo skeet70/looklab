@@ -151,10 +151,13 @@ fn joint_probe_curvature_is_positive_on_noisy_rows() {
 }
 
 #[cfg(feature = "long-tests")]
+/// The per-seed gray-axis mean detects a coherent signed shift across exposures.
+/// Bonferroni-corrected integer-probe bounds detect localized bias at familywise 5%.
 #[test]
 fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate_spread() {
     const SEEDS: usize = 8;
     const EXPOSURES: [f64; 9] = [-6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0];
+    const PROBE_T_LIMIT: f64 = 3.946_683_866_320_812;
     use looklab_model::probes::{ProbeGroup, ProbeId, v1};
     use std::collections::BTreeMap;
     let artifact_dir = std::env::var_os("LOOKLAB_GRAY_AXIS_ARTIFACT_DIR")
@@ -341,7 +344,8 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
     }
     let required = EXPOSURES.map(|s| ProbeId::new(format!("gray-s{s:+.2}")));
     assert!(required.iter().all(|id| readings.contains_key(id)));
-    let mut unbiased = true;
+    let mut axis_errors = [0.0; SEEDS];
+    let mut probes_unbiased = true;
     for (probe, values) in &readings {
         assert_eq!(values.len(), SEEDS);
         let mean =
@@ -374,9 +378,21 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             probe.as_str()
         );
         if required.contains(probe) {
-            unbiased &= error.abs() <= 2.0 * se;
+            probes_unbiased &= error.abs() <= PROBE_T_LIMIT * se;
+            for (axis_error, value) in axis_errors.iter_mut().zip(values) {
+                *axis_error += value.error_j / EXPOSURES.len() as f64;
+            }
         }
     }
+    let axis_mean = axis_errors.iter().sum::<f64>() / SEEDS as f64;
+    let axis_se = libm::sqrt(
+        axis_errors
+            .iter()
+            .map(|error| (error - axis_mean) * (error - axis_mean))
+            .sum::<f64>()
+            / ((SEEDS - 1) * SEEDS) as f64,
+    );
+    println!("gray-axis coherent mean {axis_mean} SE {axis_se}");
     for gray in [true, false] {
         for metric in 0..2 {
             let mut count = 0;
@@ -449,7 +465,14 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
         max_bias <= 0.05,
         "maximum canonical probe barrier shift {max_bias}"
     );
-    assert!(unbiased, "gray-axis mean exceeds two standard errors");
+    assert!(
+        axis_mean.abs() <= 2.0 * axis_se,
+        "gray-axis coherent mean {axis_mean} exceeds two standard errors ({axis_se})"
+    );
+    assert!(
+        probes_unbiased,
+        "integer gray probe exceeds its corrected bound"
+    );
 }
 
 fn duplicated(image: &FitImage) -> FitImage {
