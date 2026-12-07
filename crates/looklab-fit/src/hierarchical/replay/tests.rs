@@ -6,7 +6,9 @@ use std::process::Command;
 use looklab_model::realization::{ControlResponseModel, ControlValue, Settings};
 use looklab_schema::{ControlKey, SimKey};
 
-use super::super::{BodyPin, FamilyMode, HeldOutEvidence, fit_hierarchical, fit_realizations};
+use super::super::{
+    BodyPin, FamilyMode, HeldOutEvidence, ProbeCovarianceAbsence, fit_hierarchical, fit_realizations,
+};
 use super::*;
 use crate::synth::{MultiBodyConfig, multi_body};
 use crate::types::{FitOptions, ImageIntent, ImageWeights};
@@ -102,16 +104,14 @@ fn run_originals(controlled: bool) {
     let fit = fit_hierarchical(&input, &options).unwrap();
     let elapsed = start.elapsed().as_secs_f64();
     assert_eq!(fit.families.len(), 2);
-    assert!(
-        fit.families
-            .iter()
-            .all(|family| !family.probes.probes.is_empty())
-    );
-    assert!(
-        fit.families
-            .iter()
-            .any(|family| family.held_out != HeldOutEvidence::Unavailable)
-    );
+    for family in &fit.families {
+        assert_eq!(
+            family.probe_covariance_absence,
+            Some(ProbeCovarianceAbsence::UncertifiedEndpoint)
+        );
+        assert!(family.probes.probes.is_empty());
+        assert_eq!(family.held_out, HeldOutEvidence::Unavailable);
+    }
     if controlled {
         assert!(
             fit.realizations

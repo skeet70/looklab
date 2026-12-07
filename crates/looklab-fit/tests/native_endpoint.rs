@@ -10,6 +10,65 @@ use looklab_fit::{
 use looklab_model::clip::ClipSettings;
 
 #[test]
+fn a_shared_component_endpoint_certifies_without_probe_covariance() {
+    use looklab_fit::hierarchical::ProbeCovarianceAbsence;
+
+    let input = multi_body(&MultiBodyConfig {
+        seed: 0x51e2_0018,
+        bodies: 3,
+        images_per_body: 2,
+        samples_per_image: 16,
+        look_families: 2,
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    })
+    .body_data();
+    let options = HierOptions {
+        fit: FitOptions {
+            max_samples_per_image: 16,
+            hessian_samples: 32,
+            max_sweeps: 1,
+            sweep_budget: 128.0,
+            ..FitOptions::default()
+        },
+        outer_iterations: 1,
+        body_iterations: 1,
+        ..HierOptions::default()
+    };
+    let saved = fit_hierarchical(&input, &options).expect("saved fit");
+    assert_eq!(saved.families.len(), 2);
+    assert_eq!(saved.components.len(), 1);
+    let endpoint = NativeEndpoint {
+        state: saved.state.clone(),
+        family_clips: saved
+            .families
+            .iter()
+            .map(|family| NativeEndpointFamilyClip {
+                target: family.target.clone(),
+                clip: ClipSettings {
+                    k: family.clip_k,
+                    ..ClipSettings::default_v1()
+                },
+            })
+            .collect(),
+        residual_masks: Vec::new(),
+    };
+    let result =
+        certify_native_endpoint(&input, &options, &endpoint).expect("component certification");
+    assert!(result.diagnostics.family_certificate.is_some());
+    assert_eq!(result.families.len(), 2);
+    for family in &result.families {
+        assert_eq!(
+            family.probe_covariance_absence,
+            Some(ProbeCovarianceAbsence::HistoricalCertification)
+        );
+        assert!(family.probes.probes.is_empty());
+        assert_eq!(family.probes.supported_fraction, 0.0);
+    }
+}
+
+#[test]
 fn native_endpoint_preserves_rendering_and_rejects_unbound_or_incomplete_states() {
     let data = multi_body(&MultiBodyConfig {
         seed: 0x51e2_0017,
@@ -84,7 +143,11 @@ fn native_endpoint_preserves_rendering_and_rejects_unbound_or_incomplete_states(
                 .map(|value| value.to_bits())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(after.probes.ids, before.probes.ids);
+        assert_eq!(
+            after.probe_covariance_absence,
+            Some(looklab_fit::hierarchical::ProbeCovarianceAbsence::HistoricalCertification)
+        );
+        assert!(after.probes.probes.is_empty());
         assert_eq!(after.clip_k, before.clip_k);
     }
     assert_eq!(certified.state.bodies, endpoint.state.bodies);

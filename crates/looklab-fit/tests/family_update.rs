@@ -1002,6 +1002,58 @@ fn family_update_propagates_joint_calibration_coordinates() {
     );
 }
 
+#[cfg(feature = "parallel")]
+#[test]
+fn concurrent_family_update_reproduces_serial_probe_covariance() {
+    use looklab_fit::FitThreads;
+    use std::num::NonZeroUsize;
+
+    let mut input = multi_body(&MultiBodyConfig {
+        seed: 0xea53_2452,
+        bodies: 2,
+        images_per_body: 2,
+        samples_per_image: 16,
+        look_families: 1,
+        firmware: 1,
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    })
+    .body_data();
+    let look = Look::colorimetric();
+    for body in &mut input.bodies {
+        for tag in &mut body.realizations[0].images {
+            render(tag, &look, Delta6::ZERO, 0.0, [0.0; 2]);
+        }
+    }
+    let fit = |threads| {
+        let mut options = options();
+        options.threads = threads;
+        options.fit.max_samples_per_image = 16;
+        options.fit.hessian_samples = 32;
+        options.fit.n_eff = 80.0;
+        options.fit.clip_prior = (CLIP, 0.003);
+        options.fit.run_gcv = false;
+        let NativeAttempt::Certified(calibration) =
+            fit_calibration_release(&input, &options).expect("calibration fit")
+        else {
+            panic!("calibration did not certify");
+        };
+        certified(fit_family_update(&input, &options, &calibration.pin).expect("family update"))
+    };
+    let serial = fit(FitThreads::SERIAL);
+    let concurrent = fit(FitThreads::new(NonZeroUsize::new(3).unwrap()));
+    let serial = &serial.fit.families[0];
+    let concurrent = &concurrent.fit.families[0];
+    assert_eq!(serial.probe_covariance_absence, None);
+    assert_eq!(concurrent.probe_covariance_absence, None);
+    assert!(!serial.probes.probes.is_empty());
+    assert_eq!(
+        postcard::to_allocvec(&serial.probes).unwrap(),
+        postcard::to_allocvec(&concurrent.probes).unwrap()
+    );
+}
+
 #[test]
 fn experimental_calibration_separates_sensor_from_pinned_targets() {
     let dataset = multi_body(&MultiBodyConfig {

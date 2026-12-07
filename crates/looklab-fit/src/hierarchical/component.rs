@@ -1599,6 +1599,10 @@ impl ComponentProblem {
         }
     }
 
+    pub(super) fn family_ids(&self) -> impl ExactSizeIterator<Item = &LookId> {
+        self.families.iter().map(|family| &family.id)
+    }
+
     pub(super) fn uncertainty_inverse(
         &self,
         linear: &ComponentLinearization,

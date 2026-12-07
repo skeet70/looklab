@@ -7525,6 +7525,10 @@ fn look_document(
         maker: maker.to_owned(),
         name: look.as_str().to_owned(),
     });
+    if family.probe_covariance_absence.is_some() {
+        let bytes = document.encode()?;
+        return Ok((document, bytes));
+    }
     let count = family.probes.probes.len();
     let mut covariance = Vec::with_capacity(count * 9);
     let mut covariance_post = Vec::with_capacity(count * 9);
@@ -13788,14 +13792,109 @@ epochs:
     }
 
     #[test]
-    fn a_refit_after_publication_restarts_the_same_estimation() {
+    fn an_uncertified_camera_fit_has_no_document_covariance() {
         let modes = mode_maps(&[&schema(false).epochs[0]], &physical());
-        let mut input = component_for_space(&modes, looklab_color::RgbSpace::AdobeRgb);
+        let input = component(&modes);
         let options = reduced_options(Vec::new());
+        let fit = fit_hierarchical(&input, &options).expect("camera fit");
+        let family = &fit.families[0];
+        assert_eq!(
+            family.probe_covariance_absence,
+            Some(looklab_fit::hierarchical::ProbeCovarianceAbsence::UncertifiedEndpoint)
+        );
+        let (_, bytes) = look_document(
+            &LookSlug::new("family-0").expect("slug"),
+            1,
+            family,
+            "synthetic",
+            &Provenance::empty(),
+            None,
+        )
+        .expect("diagnostic Look");
+        let document = LookDocument::decode(&bytes).expect("read diagnostic Look");
+        assert!(document.uncertainty.probe_cov.is_none());
+        assert!(document.uncertainty.probe_cov_post.is_none());
+        assert!(document.uncertainty.support.is_none());
+    }
+
+    #[test]
+    fn a_refit_after_publication_restarts_the_same_estimation() {
+        use looklab_color::ucs::{UcsSpace, ucs_to_jmh};
+        use looklab_model::clip::soft_clip;
+        use looklab_model::solve::reference_model;
+        use looklab_samples::{SampleFlags, SampleSet};
+
+        let space = looklab_color::RgbSpace::AdobeRgb;
+        let clip = 0.058;
+        let look = Look::colorimetric();
+        let mut input = multi_body(&MultiBodyConfig {
+            seed: 0xea53_2452,
+            bodies: 2,
+            images_per_body: 2,
+            samples_per_image: 16,
+            look_families: 1,
+            exposure_modes: 1,
+            wb_modes: 1,
+            space,
+            ..MultiBodyConfig::default()
+        })
+        .body_data();
+        for body in &mut input.bodies {
+            for tag in &mut body.realizations[0].images {
+                let image = &mut tag.image;
+                let samples = &image.samples;
+                let output = samples
+                    .in_rgb()
+                    .iter()
+                    .map(|rgb| {
+                        let xyz = image.transform.mul_vec(rgb.map(f64::from));
+                        let ucs = look.eval(looklab_color::Xyz::from_array(xyz));
+                        let xyz = reference_model().jmh_to_xyz(ucs_to_jmh(ucs, UcsSpace::Ucs));
+                        space
+                            .xyz_to_rgb_linear(xyz)
+                            .to_array()
+                            .map(|value| soft_clip(value, clip) as f32)
+                    })
+                    .collect();
+                image.samples = SampleSet::new(
+                    samples.header().clone(),
+                    samples.in_rgb().to_vec(),
+                    output,
+                    samples.density_w().to_vec(),
+                    vec![SampleFlags::NONE; samples.n()],
+                )
+                .expect("synthetic rendering")
+                .into();
+                image.exposure_hint = 0.0;
+            }
+        }
+        let mut options = reduced_options(Vec::new());
+        options.fit.max_samples_per_image = 16;
+        options.fit.hessian_samples = 32;
+        options.fit.max_sweeps = 44;
+        options.fit.fit_residual = false;
+        options.fit.run_gcv = false;
+        options.fit.n_eff = 80.0;
+        options.fit.clip_prior = (clip, 0.003);
+        options.fit.capture_wb_prior_sd = looklab_fit::CaptureWbPriorSd(0.006);
+        options.fit.body_wb_prior_sd = looklab_fit::BodyWbPriorSd(0.006);
+        options.fit.exposure_prior_sd = 0.035;
+        options.fit.exposure_mode_prior_sd = 0.4;
         let target = input.families[0].target.clone();
-        input.families[0] = free_family(target.clone(), None);
-        let first =
-            fit_with_checkpoint(&input, &mut options.clone(), fit_hierarchical).expect("first fit");
+        let NativeAttempt::Certified(calibration) =
+            looklab_fit::fit_calibration_release(&input, &options).expect("calibration")
+        else {
+            panic!("calibration did not certify");
+        };
+        let fit = |input: &HierInput| {
+            let NativeAttempt::Certified(fit) =
+                fit_family_update(input, &options, &calibration.pin).expect("family update")
+            else {
+                panic!("family update did not certify");
+            };
+            fit.fit
+        };
+        let first = fit(&input);
 
         let published = &first.families[0];
         let reference = first
@@ -13842,8 +13941,7 @@ epochs:
         .expect("read release record");
         assert_eq!(previous.record.clip_k, reference_clip);
         input.families[0] = free_family(target, Some(&previous.record));
-        let refit =
-            fit_with_checkpoint(&input, &mut options.clone(), fit_hierarchical).expect("refit");
+        let refit = fit(&input);
         let candidate = candidate_estimates(
             &refit.families[0].look,
             &refit.families[0].probes,

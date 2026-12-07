@@ -355,6 +355,8 @@ fn hash_native_image(digest: &mut Sha256, tag: &super::HierImage) {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FamilyPublication {
     pub probes: ProbeUncertainty,
+    #[serde(default)]
+    pub probe_covariance_absence: Option<super::ProbeCovarianceAbsence>,
     pub density: Density,
     pub output_space: RgbSpace,
     pub held_out: HeldOutEvidence,

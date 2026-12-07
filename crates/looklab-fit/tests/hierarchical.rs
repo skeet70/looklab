@@ -24,6 +24,7 @@ use looklab_fit::{
 use looklab_fit::{ComponentGauge, ExposureOffset, ImageIntent, WbModeClass};
 #[cfg(feature = "full-scale")]
 use looklab_fit::{PROJECTION_DIM, SampleProjection};
+#[cfg(feature = "full-scale")]
 use looklab_model::probes::v1 as probes_v1;
 use looklab_model::{Look, Tone};
 use looklab_schema::{
@@ -248,7 +249,7 @@ fn one_body_update_refits_exactly_its_dependent_looks() {
 #[cfg(feature = "parallel")]
 #[test]
 fn concurrent_family_solves_reproduce_the_serial_fit_bit_for_bit() {
-    use looklab_fit::{FitThreads, HeldOutEvidence, ProbeEstimate};
+    use looklab_fit::{FitThreads, HeldOutEvidence, hierarchical::ProbeCovarianceAbsence};
     use looklab_model::file::{LookDocument, LookIdentity, LookKind, WbPolicy};
     use std::num::NonZeroUsize;
 
@@ -311,24 +312,16 @@ fn concurrent_family_solves_reproduce_the_serial_fit_bit_for_bit() {
             .encode()
             .expect("look bytes")
     };
-    let probe_bits = |probe: &ProbeEstimate| {
-        probe
-            .ucs
-            .to_array()
-            .into_iter()
-            .chain(probe.covariance.into_iter().flatten())
-            .chain([probe.sigma_de])
-            .chain(probe.post_ucs.to_array())
-            .chain(probe.post_covariance.into_iter().flatten())
-            .chain([probe.post_sigma_de, probe.bias_de, probe.density])
-            .map(f64::to_bits)
-    };
 
     let serial = fit_hierarchical(&input, &options(FitThreads::SERIAL)).expect("serial fit");
     assert_eq!(serial.families.len(), 3);
     for family in &serial.families {
-        assert!(!family.probes.probes.is_empty());
-        assert_ne!(family.held_out, HeldOutEvidence::Unavailable);
+        assert_eq!(
+            family.probe_covariance_absence,
+            Some(ProbeCovarianceAbsence::MultiFamilyComponent)
+        );
+        assert!(family.probes.probes.is_empty());
+        assert_eq!(family.held_out, HeldOutEvidence::Unavailable);
     }
     for threads in [2, 8].map(|n| FitThreads::new(NonZeroUsize::new(n).unwrap())) {
         let concurrent = fit_hierarchical(&input, &options(threads)).expect("concurrent fit");
@@ -338,14 +331,11 @@ fn concurrent_family_solves_reproduce_the_serial_fit_bit_for_bit() {
             assert_eq!(serial.target, concurrent.target);
             assert_eq!(encode(&serial.look), encode(&concurrent.look));
             assert_eq!(serial.held_out, concurrent.held_out);
-            assert_eq!(serial.probes, concurrent.probes);
             assert_eq!(
-                serial.probes.supported_fraction.to_bits(),
-                concurrent.probes.supported_fraction.to_bits()
+                serial.probe_covariance_absence,
+                concurrent.probe_covariance_absence
             );
-            for (serial, concurrent) in serial.probes.probes.iter().zip(&concurrent.probes.probes) {
-                assert!(probe_bits(serial).eq(probe_bits(concurrent)));
-            }
+            assert!(concurrent.probes.probes.is_empty());
         }
     }
 }
@@ -1299,7 +1289,9 @@ fn cross_family_recipe_edges_preserve_native_gauge_pins() {
 }
 
 #[test]
-fn a_shared_family_checkpoint_resumes_with_canonical_probe_predictions() {
+fn a_shared_family_checkpoint_resumes_without_uncertified_probe_covariance() {
+    use looklab_fit::hierarchical::ProbeCovarianceAbsence;
+
     let data = multi_body(&MultiBodyConfig {
         seed: 0x51e2_0017,
         bodies: 2,
@@ -1331,12 +1323,15 @@ fn a_shared_family_checkpoint_resumes_with_canonical_probe_predictions() {
         .expect("checkpoint deserialization"),
     );
     let resumed = fit_hierarchical(&input, &options).expect("resumed shared-family fit");
-    let expected: Vec<_> = probes_v1()
-        .probes
-        .into_iter()
-        .map(|probe| probe.id)
-        .collect();
-    assert_eq!(resumed.families[0].probes.ids, expected);
+    assert_eq!(resumed.state.fingerprint, first.state.fingerprint);
+    for fit in [&first, &resumed] {
+        let family = &fit.families[0];
+        assert_eq!(
+            family.probe_covariance_absence,
+            Some(ProbeCovarianceAbsence::UncertifiedEndpoint)
+        );
+        assert!(family.probes.probes.is_empty());
+    }
 }
 
 #[cfg(feature = "long-tests")]

@@ -560,6 +560,7 @@ pub struct FamilyParameters {
     pub look: Look,
     pub firmware: Vec<(FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS])>,
     pub probes: ProbeUncertainty,
+    pub probe_covariance_absence: Option<ProbeCovarianceAbsence>,
     pub density: Density,
     /// Nominal canonical rendering clip, not a realization's fitted `k`.
     pub clip_k: f64,
@@ -574,6 +575,13 @@ pub struct FamilyParameters {
     pub lambdas: StageLambdas,
     pub held_out: HeldOutEvidence,
     pub holdout_measurements: HoldoutMeasurements,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ProbeCovarianceAbsence {
+    MultiFamilyComponent,
+    UncertifiedEndpoint,
+    HistoricalCertification,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -7459,6 +7467,7 @@ fn fit_native(
     let mut calibration_covariance = None;
     let mut probe_covariance = Vec::new();
     let mut joint_probe_moments = BTreeMap::new();
+    let mut probe_covariance_absences = BTreeMap::new();
     let mut capture_records = Vec::new();
     let mut estimated_noise = BTreeSet::new();
     let mut joint_converged = true;
@@ -7546,9 +7555,24 @@ fn fit_native(
             "joint refinement started"
         );
         let mut bind_joint_moments = |problem: &component::ComponentProblem,
-                                      linear: &component::ComponentLinearization|
+                                      linear: &component::ComponentLinearization,
+                                      certified: bool|
          -> Result<()> {
             if matches!(mode, scoped::NativeMode::Calibration) {
+                return Ok(());
+            }
+            let absence = if endpoint.is_some() {
+                Some(ProbeCovarianceAbsence::HistoricalCertification)
+            } else if problem.family_ids().len() > 1 {
+                Some(ProbeCovarianceAbsence::MultiFamilyComponent)
+            } else if !certified {
+                Some(ProbeCovarianceAbsence::UncertifiedEndpoint)
+            } else {
+                None
+            };
+            if let Some(reason) = absence {
+                probe_covariance_absences
+                    .extend(problem.family_ids().map(|id| (id.clone(), reason)));
                 return Ok(());
             }
             let inverse = problem.uncertainty_inverse(linear)?;
@@ -7593,7 +7617,7 @@ fn fit_native(
                 "endpoint component certificate"
             );
             joint_converged &= report.certificate.is_certified_stationary();
-            bind_joint_moments(&problem, &linear)?;
+            bind_joint_moments(&problem, &linear, report.certificate.is_certified_stationary())?;
             joint_reports.push(report);
             continue;
         }
@@ -7817,7 +7841,7 @@ fn fit_native(
         if (certified || !mode.strict())
             && let Some(linear) = final_linear
         {
-            bind_joint_moments(&problem, &linear)?;
+            bind_joint_moments(&problem, &linear, certified)?;
         }
         tracing::info!(
             sweeps = joint_sweeps,
@@ -7887,6 +7911,7 @@ fn fit_native(
         family_results,
         deferred_probes,
         joint_probe_moments,
+        probe_covariance_absences,
         look_map,
         completed_outer,
         last_body_decrement,
@@ -7929,6 +7954,8 @@ struct PostJoint {
     family_results: BTreeMap<LookId, fit::LookOnlyResult>,
     deferred_probes: BTreeMap<LookId, fit::DeferredProbes>,
     joint_probe_moments: BTreeMap<LookId, Vec<crate::uncertainty::JointProbeMoment>>,
+    #[cfg_attr(feature = "replay", serde(default))]
+    probe_covariance_absences: BTreeMap<LookId, ProbeCovarianceAbsence>,
     look_map: BTreeMap<LookId, Look>,
     completed_outer: usize,
     last_body_decrement: Option<f64>,
@@ -7982,6 +8009,7 @@ fn prepare_hierarchical(
         family_results,
         mut deferred_probes,
         joint_probe_moments,
+        probe_covariance_absences,
         look_map,
         completed_outer,
         last_body_decrement,
@@ -8075,6 +8103,7 @@ fn prepare_hierarchical(
                     family_id.clone(),
                     FamilyPublication {
                         probes,
+                        probe_covariance_absence: None,
                         density,
                         output_space,
                         held_out,
@@ -8095,31 +8124,44 @@ fn prepare_hierarchical(
         if publications.contains_key(family_id) {
             continue;
         }
-        if fixed_endpoint {
-            publication_error = Some(FitError::Hierarchy(
-                "native endpoint probe binding failed".to_string(),
-            ));
-            break;
-        }
-        let mut probes = match deferred_probes.remove(family_id) {
-            Some(inputs) => match inputs.compute(
-                family.previous_support.as_ref(),
-                &options.fit,
-                Some(looklab_model::output::REFERENCE_OUTPUT_PIN),
-            ) {
-                Ok(probes) => probes,
-                Err(error) => {
-                    publication_error = Some(error);
-                    break;
-                }
-            },
-            None => result.probes.clone(),
+        let absence = probe_covariance_absences.get(family_id).copied().or_else(|| {
+            if fixed_endpoint {
+                Some(ProbeCovarianceAbsence::HistoricalCertification)
+            } else if !joint_converged {
+                Some(ProbeCovarianceAbsence::UncertifiedEndpoint)
+            } else {
+                None
+            }
+        });
+        let mut probes = if absence.is_some() {
+            ProbeUncertainty {
+                exposure_origin_sd: None,
+                probes: Vec::new(),
+                ids: Vec::new(),
+                supported_fraction: 0.0,
+            }
+        } else {
+            match deferred_probes.remove(family_id) {
+                Some(inputs) => match inputs.compute(
+                    family.previous_support.as_ref(),
+                    &options.fit,
+                    Some(looklab_model::output::REFERENCE_OUTPUT_PIN),
+                ) {
+                    Ok(probes) => probes,
+                    Err(error) => {
+                        publication_error = Some(error);
+                        break;
+                    }
+                },
+                None => result.probes.clone(),
+            }
         };
         clear_published_support(&mut probes);
         publications.insert(
             family_id.clone(),
             FamilyPublication {
                 probes,
+                probe_covariance_absence: absence,
                 density: result.density.clone(),
                 output_space: looklab_model::output::REFERENCE_OUTPUT_PIN.space(),
                 held_out: HeldOutEvidence::Unavailable,
@@ -8376,6 +8418,7 @@ fn finish_recipe(
         look.clip.k = clip_k;
         let FamilyPublication {
             probes,
+            probe_covariance_absence,
             density,
             output_space,
             held_out,
@@ -8386,6 +8429,7 @@ fn finish_recipe(
             look,
             firmware: family_firmware_offsets(&pool.firmware, firmware),
             probes,
+            probe_covariance_absence,
             density,
             clip_k,
             output_space,

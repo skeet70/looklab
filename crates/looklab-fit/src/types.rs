@@ -715,7 +715,7 @@ pub struct FinalStageState {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeUncertainty {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub exposure_origin_sd: Option<looklab_model::file::ExposureOriginSd>,
     pub probes: Vec<ProbeEstimate>,
     pub ids: Vec<ProbeId>,
