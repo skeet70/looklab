@@ -184,6 +184,7 @@ fn reachability_intersects_the_assessed_cells() {
         max_delta_e: 0.0,
         sigma_band: None,
         response_covariance_absence: None,
+        response_covariance_basis: Default::default(),
         weight_basis: Default::default(),
         metric: target.metric(),
         output,
@@ -245,6 +246,93 @@ fn assessed_domain_scores_only_listed_combinations() {
     assert_eq!(winner.settings.get(&control), Some(&chosen_value));
     assert_ne!(winner.settings, assessed_plan.default);
     assert_eq!(outcome.stats.exact_evaluations, 1);
+}
+
+#[test]
+fn missing_coefficient_disables_response_term_for_entire_ranked_set() {
+    use looklab_model::file::{
+        MissingResponseCovariance, ProbeUncertaintyMethod, ResponseCovarianceAbsence,
+    };
+    let plan = synth::plan();
+    let body = synth::body(4).expect("synthetic body");
+    let probes = synth::probes();
+    let function = body.target();
+    let target = target_for(&probes, &function);
+    let ids = body.model.crm.parameter_ids();
+    let first = ids.first().expect("response parameter").clone();
+    let second = ids
+        .iter()
+        .find(|id| id.control != first.control)
+        .expect("second control")
+        .clone();
+    let combinations = [&first, &second].map(|id| {
+        let mut combination = SettingCombination::new();
+        combination.insert(id.control.clone(), setting_value(&id.value));
+        combination
+    });
+    let assessed_plan = plan.clone().with_assessed(
+        assessed(
+            &plan,
+            &report(combinations.to_vec(), false, mask_for(&probes)),
+        )
+        .unwrap(),
+    );
+    let n = ids.len();
+    let mut covariance = vec![0.0; n * n];
+    for i in 0..n {
+        covariance[i * n + i] = 0.1;
+    }
+    let model = looklab_match::MatchModel::new(
+        &synth::schema(),
+        body.model.base_look.clone(),
+        body.model.crm.clone(),
+        body.model.transform,
+        Some(looklab_match::ControlCovariance {
+            parameter_ids: ids,
+            covariance,
+            uncertainty_method: ProbeUncertaintyMethod::Joint,
+            calibration_covariance: looklab_model::file::CalibrationCovarianceState::Absent,
+            band_factor: Default::default(),
+            band_covariance: None,
+            missing: vec![MissingResponseCovariance {
+                parameter: first,
+                reason: ResponseCovarianceAbsence::InsufficientClusters,
+            }],
+        }),
+        1,
+        1,
+        body.model.output_encoding,
+    )
+    .unwrap();
+    let options = MatchOptions {
+        top_results: 2,
+        ..MatchOptions::default()
+    };
+    let actual = optimize(
+        std::slice::from_ref(&model),
+        &target,
+        &assessed_plan,
+        &options,
+    )
+    .unwrap();
+    let baseline = optimize(
+        std::slice::from_ref(&model),
+        &target,
+        &assessed_plan,
+        &MatchOptions {
+            beta: 0.0,
+            ..options
+        },
+    )
+    .unwrap();
+    assert_eq!(actual.results.len(), 2);
+    for (actual, baseline) in actual.results.iter().zip(&baseline.results) {
+        assert_eq!(actual.settings, baseline.settings);
+        assert_eq!(actual.objective, baseline.objective);
+        assert!(!actual.response_covariance_basis.applied);
+        assert_eq!(actual.response_covariance_basis.insufficient_clusters, 1);
+        assert!(actual.response_covariance_basis.assessed > 0);
+    }
 }
 
 #[test]

@@ -172,6 +172,304 @@ fn input(schema: &ControlSchema, data: &ControlledDataset) -> HierInput {
     }
 }
 
+/// At 32 replicates, stated/empirical sampling ratios on rendered probes were
+/// 1.027 (highlight), 1.132 (shadow), and 0.949 (both). The coefficient-space
+/// pooled ratio was 0.801.
+#[test]
+fn recipe_joint_covariance_tracks_rendered_capture_replication() {
+    recipe_joint_covariance_replication(8);
+}
+
+#[test]
+#[ignore = "32-replicate covariance diagnostic"]
+fn recipe_joint_covariance_render_diagnostic() {
+    recipe_joint_covariance_replication(32);
+}
+
+fn recipe_joint_covariance_replication(repetitions: u64) {
+    let schema = schema();
+    let truth = zero_model(&schema);
+    let mut settings = Vec::new();
+    for _ in 0..3 {
+        for (highlight, shadow) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let mut setting = settings_at(&truth, "highlight_tone", ControlValue::Step(highlight));
+            setting.set(key("shadow_tone"), ControlValue::Step(shadow));
+            settings.push(setting);
+        }
+    }
+    let config = ControlSynthConfig {
+        base: SynthConfig {
+            seed: SEED,
+            samples_per_image: 160,
+            noise_ucs: 0.4,
+            exposure_sd: 0.0,
+            hint_sd: 0.0,
+            wb_sd: 0.0,
+            ..SynthConfig::default()
+        },
+        schema: schema.clone(),
+        epoch: 1,
+        base_sim: sim(),
+        groups: vec![None; settings.len()],
+        settings,
+        response_scale: 0.0,
+        truth_seed: SEED,
+    };
+    let mut coefficients = Vec::new();
+    let mut covariance_sum = Vec::<f64>::new();
+    let mut sampling_sum = Vec::<f64>::new();
+    let mut parameter_ids = Vec::new();
+    let probes = looklab_model::probes::v1();
+    let probes: Vec<_> = probes.probes.iter().step_by(16).collect();
+    let mut predictions = [Vec::new(), Vec::new(), Vec::new()];
+    let mut traces = [0.0; 3];
+    for seed in 0..repetitions {
+        let mut data =
+            crate::synth::controlled_dataset_with_noise_seed(&config, truth.clone(), seed);
+        for image in &mut data.images {
+            image.intent = ImageIntent::Recipe;
+        }
+        let input = input(&schema, &data);
+        let body = &input.bodies[0];
+        let realization = &body.realizations[0];
+        let mut calibrated = BodyState::initial(body);
+        calibrated.xi = vec![(ExposureModeId(0), 0.0)];
+        calibrated.omega = vec![(WbModeClass(0), [0.0; 2])];
+        let mut body_state = calibrated.clone();
+        let gauge = ComponentGauge {
+            designated: looklab_body::BodyId::new(body.id.as_str()).unwrap(),
+            exposure_mode: body.default_mode,
+            wb_mode: body.default_wb_mode,
+            anchored_delta: true,
+        };
+        let mut states = [RealizationState::initial(realization, data.clip_k)];
+        let looks = BTreeMap::from([(realization.target.family.clone(), data.truth_look)]);
+        let firmware = BTreeMap::new();
+        let contributors = contributors_of(&input.bodies);
+        let sigma = vec![libm::log(config.base.noise_ucs); contributors.len()];
+        let mut options = options();
+        options.body_iterations = 24;
+        options.fit.sandwich_correction = true;
+        options
+            .pinned_sigma
+            .extend(contributors.iter().copied().zip(sigma.iter().copied()));
+        let lambdas = BTreeMap::from([(realization.target.clone(), StageLambdas::default())]);
+        let mut remaining = f64::MAX;
+        let mut certified = false;
+        for _ in 0..4 {
+            let outcome = fit_body_with_modes(
+                body,
+                &[0],
+                &mut states,
+                &mut body_state,
+                &looks,
+                &firmware,
+                &gauge,
+                false,
+                false,
+                &sigma,
+                &contributors,
+                &options,
+                true,
+                &mut remaining,
+                None,
+                &lambdas,
+                Some(&calibrated),
+            )
+            .unwrap();
+            let objective = build_body_objective_with_modes(
+                body,
+                &[0],
+                &mut states,
+                &mut body_state,
+                &gauge,
+                false,
+                false,
+                &options,
+                true,
+                false,
+                &lambdas,
+                Some(&calibrated),
+            )
+            .unwrap();
+            let precision = [[0.0; 6]; 6];
+            let passes = body_pass_objective(
+                &objective,
+                body,
+                &body_state,
+                |slot| &states[slot],
+                &looks,
+                &firmware,
+                &sigma,
+                &contributors,
+                &options,
+                &precision,
+                false,
+                None,
+            )
+            .unwrap();
+            let layouts: Vec<_> = objective
+                .blocks
+                .iter()
+                .map(|block| block.layout.clone())
+                .collect();
+            let (shared, local) = body_floors(&objective, &precision, &options, None);
+            let report = certify_body_pass(&passes, &layouts, &shared, &local);
+            if report.certificate.is_certified_stationary() {
+                let mut sampling = Vec::new();
+                let estimate = recipe_response_covariance(
+                    &objective,
+                    body,
+                    &body_state,
+                    &states[0],
+                    &looks,
+                    &firmware,
+                    &sigma,
+                    &contributors,
+                    &options,
+                    Some(&mut sampling),
+                )
+                .unwrap()
+                .unwrap();
+                assert!(estimate.missing.is_empty());
+                parameter_ids = objective.blocks[0].problem.parameter_ids.clone();
+                covariance_sum.resize(estimate.matrix.len(), 0.0);
+                sampling_sum.resize(sampling.len(), 0.0);
+                let base = &looks[&realization.target.family];
+                let n = parameter_ids.len();
+                for (candidate, (highlight, shadow)) in [(true, false), (false, true), (true, true)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let active: Vec<_> = parameter_ids
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, id)| {
+                            ((highlight && id.control == key("highlight_tone"))
+                                || (shadow && id.control == key("shadow_tone")))
+                            .then_some(index)
+                        })
+                        .collect();
+                    let predict = |coefficients: &[f64]| {
+                        let mut delta = Delta::default();
+                        for &index in &active {
+                            let id = &parameter_ids[index];
+                            delta.add(
+                                id.component.layer().unwrap(),
+                                id.feature,
+                                coefficients[index],
+                            );
+                        }
+                        let look = delta.apply(base).unwrap();
+                        probes
+                            .iter()
+                            .flat_map(|probe| {
+                                let ucs = looklab_model::clip::output_encode_clip(
+                                    look.eval(probe.xyz),
+                                    config.base.space,
+                                    config.base.clip_k,
+                                );
+                                let weight = probe.weight.sqrt();
+                                [ucs.j * weight, ucs.a * weight, ucs.b * weight]
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let mut coefficients = states[0].coefficients.clone();
+                    predictions[candidate].push(predict(&coefficients));
+                    let mut derivatives = Vec::with_capacity(active.len());
+                    for &index in &active {
+                        let value = coefficients[index];
+                        let step = 1e-5;
+                        coefficients[index] = value + step;
+                        let plus = predict(&coefficients);
+                        coefficients[index] = value - step;
+                        let minus = predict(&coefficients);
+                        coefficients[index] = value;
+                        derivatives.push(
+                            plus.iter()
+                                .zip(minus)
+                                .map(|(a, b)| (a - b) / (2.0 * step))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    for (i, &a) in active.iter().enumerate() {
+                        for (j, &b) in active.iter().enumerate() {
+                            traces[candidate] += sampling[a * n + b]
+                                * crate::solve::dot(&derivatives[i], &derivatives[j]);
+                        }
+                    }
+                }
+                for (sum, value) in sampling_sum.iter_mut().zip(sampling) {
+                    *sum += value;
+                }
+                for (sum, value) in covariance_sum.iter_mut().zip(estimate.matrix) {
+                    *sum += value;
+                }
+                coefficients.push(states[0].coefficients.clone());
+                certified = true;
+                break;
+            }
+            assert!(matches!(outcome.status, BodyStatus::Complete));
+        }
+        assert!(certified, "recipe replicate {seed} was not certified");
+    }
+    let n = parameter_ids.len();
+    let mean: Vec<_> = (0..n)
+        .map(|i| coefficients.iter().map(|row| row[i]).sum::<f64>() / repetitions as f64)
+        .collect();
+    let empirical = |i: usize, j: usize| {
+        coefficients
+            .iter()
+            .map(|row| (row[i] - mean[i]) * (row[j] - mean[j]))
+            .sum::<f64>()
+            / (repetitions - 1) as f64
+    };
+    let stated = |i: usize, j: usize| covariance_sum[i * n + j] / repetitions as f64;
+    let sampling = |i: usize, j: usize| sampling_sum[i * n + j] / repetitions as f64;
+    let mut pooled = (0.0, 0.0);
+    let weight: f64 = probes.iter().map(|probe| probe.weight).sum();
+    for i in 0..n {
+        let observed = empirical(i, i);
+        let estimated = sampling(i, i);
+        assert!(stated(i, i) >= estimated);
+        eprintln!(
+            "{} feature {} variance: total {}, sampling {estimated}, empirical {observed}",
+            parameter_ids[i].control,
+            parameter_ids[i].feature,
+            stated(i, i)
+        );
+        pooled.0 += estimated;
+        pooled.1 += observed;
+    }
+    let ratio = pooled.0 / pooled.1;
+    eprintln!(
+        "pooled sampling variance ratio {ratio}, stated {}, empirical {}",
+        pooled.0 / n as f64,
+        pooled.1 / n as f64
+    );
+    for (candidate, rows) in predictions.iter().enumerate() {
+        let empirical: f64 = (0..rows[0].len())
+            .map(|i| {
+                let mean = rows.iter().map(|row| row[i]).sum::<f64>() / repetitions as f64;
+                rows.iter()
+                    .map(|row| (row[i] - mean) * (row[i] - mean))
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / (repetitions - 1) as f64
+            / weight;
+        let stated = traces[candidate] / repetitions as f64 / weight;
+        let ratio = stated / empirical;
+        eprintln!(
+            "candidate {candidate} variance ratio {ratio}, stated {stated}, empirical {empirical}"
+        );
+        assert!(
+            (0.5..=2.0).contains(&ratio),
+            "candidate {candidate} response variance ratio {ratio}"
+        );
+    }
+}
+
 #[cfg(feature = "long-tests")]
 fn fitted_model(fit: &HierarchicalFit) -> &ControlResponseModel {
     fit.realizations[0]

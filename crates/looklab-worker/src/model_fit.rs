@@ -6590,6 +6590,7 @@ struct RealizationParametersView {
     firmware_reference: Option<FirmwareId>,
     clip_k: f64,
     model: Option<ControlResponseModel>,
+    response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     recipe_fitted: bool,
     images: Vec<ImageNuisances>,
     captures: Vec<looklab_fit::RealizationCaptureNuisance>,
@@ -6636,6 +6637,7 @@ impl FitOutput for looklab_fit::hierarchical::HierarchicalFit {
                 firmware_reference: realization.firmware_reference.clone(),
                 clip_k: realization.clip_k,
                 model: realization.model.clone(),
+                response_covariance: realization.response_covariance.clone(),
                 recipe_fitted: realization.recipe_fitted,
                 images: realization.images.clone(),
                 captures: realization.captures.clone(),
@@ -6684,6 +6686,7 @@ impl FitOutput for looklab_fit::hierarchical::RealizationFit {
                 firmware_reference: realization.firmware_reference.clone(),
                 clip_k: realization.clip_k,
                 model: realization.model.clone(),
+                response_covariance: realization.response_covariance.clone(),
                 recipe_fitted: realization.recipe_fitted,
                 images: realization.images.clone(),
                 captures: realization.captures.clone(),
@@ -6751,6 +6754,19 @@ async fn persist_realization<F: FitOutput>(
             !control.native.is_empty(),
         )
     };
+    let native_covariance = native_crm.as_ref().map(|crm| {
+        response_covariance_artifact(
+            crm,
+            if realization.recipe_fitted {
+                None
+            } else {
+                realization.response_covariance.as_ref()
+            },
+        )
+    });
+    let published_covariance = published_crm
+        .as_ref()
+        .map(|crm| response_covariance_artifact(crm, realization.response_covariance.as_ref()));
     let family_firmware = fit.family_firmware(target, &member.realization);
     let empty_noise = BTreeMap::new();
     let (native_sigma, published_sigma) = profiled_sigma.unwrap_or((&empty_noise, &empty_noise));
@@ -6789,6 +6805,7 @@ async fn persist_realization<F: FitOutput>(
                 target_artifacts,
                 &native_warm,
                 native_crm.as_ref(),
+                native_covariance.as_ref(),
                 native_provenance.as_ref(),
                 StoredFitState {
                     firmware: fit.firmware(),
@@ -6833,6 +6850,7 @@ async fn persist_realization<F: FitOutput>(
         target_artifacts,
         &published_warm,
         published_crm.as_ref(),
+        published_covariance.as_ref(),
         published_provenance.as_ref(),
         StoredFitState {
             firmware: fit.firmware(),
@@ -6853,6 +6871,39 @@ async fn persist_realization<F: FitOutput>(
     .await?;
     Ok((native_version, Some(recipe_version)))
 }
+fn response_covariance_artifact(
+    crm: &ControlResponseModel,
+    estimate: Option<&looklab_model::file::ResponseCovarianceEstimate>,
+) -> looklab_match::ControlCovariance {
+    use looklab_model::file::{
+        CalibrationCovarianceState, MissingResponseCovariance, ProbeUncertaintyMethod,
+        ResponseCovarianceAbsence,
+    };
+    let parameter_ids = crm.parameter_ids();
+    let (covariance, missing) = match estimate {
+        Some(estimate) => (estimate.matrix.clone(), estimate.missing.clone()),
+        None => (
+            vec![0.0; parameter_ids.len().pow(2)],
+            parameter_ids
+                .iter()
+                .cloned()
+                .map(|parameter| MissingResponseCovariance {
+                    parameter,
+                    reason: ResponseCovarianceAbsence::NotComputed,
+                })
+                .collect(),
+        ),
+    };
+    looklab_match::ControlCovariance {
+        parameter_ids,
+        covariance,
+        missing,
+        uncertainty_method: ProbeUncertaintyMethod::Joint,
+        calibration_covariance: CalibrationCovarianceState::Absent,
+        band_factor: estimate.map_or_else(Default::default, |estimate| estimate.band_factor),
+        band_covariance: estimate.and_then(|estimate| estimate.band_matrix.clone()),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn persist_one_revision(
@@ -6870,6 +6921,7 @@ async fn persist_one_revision(
     target_artifacts: &[ArtifactBinding],
     warm: &RealizationWarmStart,
     crm: Option<&ControlResponseModel>,
+    covariance: Option<&looklab_match::ControlCovariance>,
     control_response: Option<&ControlResponseProvenance>,
     state: StoredFitState<'_>,
     membership: &EvidenceMembership,
@@ -6887,6 +6939,17 @@ async fn persist_one_revision(
             &encode_crm(crm)?,
             ArtifactRole::ControlResponse,
         )?);
+        if let Some(covariance) = covariance {
+            if covariance.parameter_ids != crm.parameter_ids() {
+                return Err(WorkerError::Data(
+                    "response covariance inventory differs from CRM".to_owned(),
+                ));
+            }
+            let bytes = covariance
+                .to_json()
+                .map_err(|error| WorkerError::Data(error.to_string()))?;
+            artifacts.push(store_binding(config, &bytes, ArtifactRole::Covariance)?);
+        }
     }
     if stage == RealizationStage::Native || crm.is_some() {
         let params = realization_params(
@@ -11530,6 +11593,7 @@ camera_to_xyz:
             gauge_hash,
             std::slice::from_ref(&look_binding),
             &warm,
+            None,
             None,
             None,
             StoredFitState {

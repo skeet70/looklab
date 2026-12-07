@@ -233,6 +233,7 @@ fn a_card_labels_control_values_without_coverage_as_prior_driven() {
             max_delta_e: 0.0,
             sigma_band: None,
             response_covariance_absence: None,
+            response_covariance_basis: Default::default(),
             weight_basis: Default::default(),
             metric: target.metric(),
             output: None,
@@ -309,7 +310,10 @@ fn covariance_round_trips_and_predicts_a_band() {
     }
     let covariance = ControlCovariance {
         uncertainty_method: Default::default(),
+        calibration_covariance: Default::default(),
         missing: Vec::new(),
+        band_factor: looklab_model::file::BandFactor::new(1.5).unwrap(),
+        band_covariance: Some(covariance.iter().map(|value| 1.5 * value).collect()),
         parameter_ids: ids,
         covariance,
     };
@@ -445,6 +449,7 @@ fn residual_summary_includes_input_effects() {
         max_delta_e: 0.0,
         sigma_band: None,
         response_covariance_absence: None,
+        response_covariance_basis: Default::default(),
         weight_basis: Default::default(),
         metric: target.metric(),
         output,
@@ -510,6 +515,7 @@ fn confidence_rejects_support_that_only_covers_defaults() {
         max_delta_e: 0.0,
         sigma_band: None,
         response_covariance_absence: None,
+        response_covariance_basis: Default::default(),
         weight_basis: Default::default(),
         metric: target.metric(),
         output,
@@ -527,7 +533,10 @@ fn confidence_rejects_support_that_only_covers_defaults() {
 fn covariance_rejects_wrong_dimensions() {
     let covariance = ControlCovariance {
         uncertainty_method: Default::default(),
+        calibration_covariance: Default::default(),
         missing: Vec::new(),
+        band_factor: Default::default(),
+        band_covariance: None,
         parameter_ids: Vec::new(),
         covariance: vec![1.0],
     };
@@ -935,6 +944,7 @@ fn card_for(
         max_delta_e: 0.0,
         sigma_band: None,
         response_covariance_absence: None,
+        response_covariance_basis: Default::default(),
         weight_basis: Default::default(),
         metric: target.metric(),
         output,
@@ -987,7 +997,10 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
         body.model.transform,
         Some(ControlCovariance {
             uncertainty_method: Default::default(),
+            calibration_covariance: Default::default(),
             missing: Vec::new(),
+            band_factor: Default::default(),
+            band_covariance: None,
             parameter_ids: ids,
             covariance,
         }),
@@ -1002,6 +1015,43 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
     assert_eq!(low.weight, high.weight);
     assert!(low_card.sigma_band.is_some_and(|band| band > 0.0));
     assert_eq!(low_card.sigma_band, high_card.sigma_band);
+    assert!(
+        low_card
+            .render_text()
+            .contains("no small-cluster correction")
+    );
+    let mut joint_camera = camera.clone();
+    joint_camera.covariance.as_mut().unwrap().uncertainty_method =
+        looklab_model::file::ProbeUncertaintyMethod::Joint;
+    let narrow_card = card_for(&low, &plan, &joint_camera, &body.settings);
+    let mut wide = joint_camera.clone();
+    let covariance = wide.covariance.as_mut().unwrap();
+    covariance.band_factor = looklab_model::file::BandFactor::new(2.0).unwrap();
+    covariance.band_covariance = Some(
+        covariance
+            .covariance
+            .iter()
+            .map(|value| value * 2.5)
+            .collect(),
+    );
+    let wide_card = card_for(&low, &plan, &wide, &body.settings);
+    let ratio = wide_card.sigma_band.unwrap() / narrow_card.sigma_band.unwrap();
+    assert!((ratio - 2.5_f64.sqrt()).abs() < 1e-10);
+    assert!(
+        !wide_card
+            .render_text()
+            .contains("no small-cluster correction")
+    );
+    let trace = |model| {
+        predicted_trace(
+            model,
+            &body.settings,
+            body.appearance().metric(),
+            probes.probes[0].xyz,
+        )
+        .unwrap()
+    };
+    assert_eq!(trace(&wide), trace(&joint_camera));
     let low_sd = low_card
         .exposure_compensation_uncertainty
         .expect("EC uncertainty")
@@ -1032,6 +1082,8 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
         parameter_ids: ids.clone(),
         covariance: Some(ResponseCovarianceEstimate {
             matrix: vec![0.0; ids.len() * ids.len()],
+            band_factor: Default::default(),
+            band_matrix: None,
             missing: ids
                 .into_iter()
                 .map(|parameter| MissingResponseCovariance {
@@ -1072,6 +1124,16 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
     );
     assert!(failed_card.sigma_band.is_some_and(|band| band > 0.0));
     assert_eq!(failed_card.sigma_band, historical_card.sigma_band);
+    assert!(
+        failed_card
+            .render_text()
+            .contains("includes prior before evidence")
+    );
+    assert!(
+        historical_card
+            .render_text()
+            .contains("includes prior before evidence")
+    );
     assert_eq!(
         failed_card.exposure_compensation_uncertainty,
         historical_card.exposure_compensation_uncertainty

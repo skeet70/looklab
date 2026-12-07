@@ -52,6 +52,37 @@ pub struct LinearCache {
     pub beta: f64,
     pub support: looklab_model::realization::Support,
     pub(crate) rows: Vec<Vec<Row>>,
+    joint_covariance: Option<JointLinearTrace>,
+}
+
+#[derive(Clone, Debug)]
+struct JointLinearTrace {
+    matrix: Vec<f64>,
+    weights: Vec<Option<(usize, Vec<f64>)>>,
+}
+
+impl JointLinearTrace {
+    fn trace(&self, value: impl Fn(usize) -> usize) -> f64 {
+        let n = self.weights.len();
+        let mut trace = 0.0;
+        for (i, left) in self.weights.iter().enumerate() {
+            let Some((control, weights)) = left else {
+                continue;
+            };
+            let a = weights[value(*control)];
+            if a == 0.0 {
+                continue;
+            }
+            for (j, right) in self.weights[..=i].iter().enumerate() {
+                let Some((control, weights)) = right else {
+                    continue;
+                };
+                let b = weights[value(*control)];
+                trace += (if i == j { 1.0 } else { 2.0 }) * a * b * self.matrix[i * n + j];
+            }
+        }
+        trace.max(0.0)
+    }
 }
 
 struct Derivatives {
@@ -177,6 +208,10 @@ impl LinearCache {
         let mut contributions = vec![vec![Vec::new(); plan.domains.len()]; indices.len()];
         let mut covariance = vec![vec![Vec::new(); plan.domains.len()]; indices.len()];
         let mut valid = vec![true; indices.len()];
+        let joint = beta != 0.0
+            && model.covariance.as_ref().is_some_and(|covariance| {
+                covariance.uncertainty_method == looklab_model::file::ProbeUncertaintyMethod::Joint
+            });
         for control in 0..plan.domains.len() {
             let key = &plan.domains[control].key;
             let current_index = plan.value_index(control, settings);
@@ -217,14 +252,18 @@ impl LinearCache {
                     if let Some(render_jacobian) = &render_jacobians[probe] {
                         linear = render_jacobian.mul_vec(linear);
                     }
-                    let Some(trace) = covariance_at(
-                        model,
-                        &single_value,
-                        key,
-                        jacobian,
-                        d,
-                        render_jacobians[probe].as_ref(),
-                    ) else {
+                    let Some(trace) = (if beta == 0.0 || joint {
+                        Some(0.0)
+                    } else {
+                        covariance_at(
+                            model,
+                            &single_value,
+                            key,
+                            jacobian,
+                            d,
+                            render_jacobians[probe].as_ref(),
+                        )
+                    }) else {
                         valid[probe] = false;
                         continue;
                     };
@@ -233,6 +272,21 @@ impl LinearCache {
                 }
             }
         }
+
+        let joint_covariance = if joint {
+            Some(joint_linear_trace(
+                model,
+                plan,
+                &realization.look,
+                &jacobians,
+                &derivatives,
+                &render_jacobians,
+                &covariance_weights,
+                &mut valid,
+            ))
+        } else {
+            None
+        };
 
         let mut slot = 0;
         for (probe, keep) in valid.iter().enumerate() {
@@ -273,6 +327,7 @@ impl LinearCache {
             beta,
             support: model.crm.support.clone(),
             rows,
+            joint_covariance,
         })
     }
 
@@ -397,6 +452,12 @@ impl LinearCache {
         self.model.scored_ucs(self.metric, realization, xyz)
     }
 
+    pub(crate) fn joint_trace(&self, value: impl Fn(usize) -> usize) -> f64 {
+        self.joint_covariance
+            .as_ref()
+            .map_or(0.0, |joint| joint.trace(value))
+    }
+
     pub fn score(&self, plan: &Plan, settings: &Settings) -> f64 {
         let values: Vec<usize> = (0..plan.domains.len())
             .map(|control| plan.value_index(control, settings))
@@ -422,7 +483,7 @@ impl LinearCache {
             total +=
                 weight * squared + self.beta * self.covariance_weights[probe] * trace * inflation;
         }
-        total
+        total + self.beta * inflation * self.joint_trace(|control| values[control])
     }
 
     pub fn predicted_output(&self, plan: &Plan, settings: &Settings) -> Vec<[f64; 3]> {
@@ -497,6 +558,90 @@ fn derivatives_at(
             (exposure.b - base.b) / step,
         ],
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn joint_linear_trace(
+    model: &MatchModel,
+    plan: &Plan,
+    look: &looklab_model::Look,
+    jacobians: &[Vec<looklab_model::CoefTerm>],
+    derivatives: &[Derivatives],
+    render_jacobians: &[Option<looklab_color::Mat3>],
+    covariance_weights: &[f64],
+    valid: &mut [bool],
+) -> JointLinearTrace {
+    use looklab_model::realization::{Delta, LayerDelta, ResponseComponent};
+    let covariance = model.covariance.as_ref().expect("joint covariance present");
+    let ids = &covariance.parameter_ids;
+    let n = ids.len();
+    let weights: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let control = *plan.by_key.get(&id.control)?;
+            let weights = plan.domains[control]
+                .values
+                .iter()
+                .map(|value| {
+                    let settings = Settings::new().with(id.control.clone(), value.clone());
+                    crate::covariance::value_weight(&model.crm, &settings, &id.control, &id.value)
+                })
+                .collect();
+            Some((control, weights))
+        })
+        .collect();
+    let deltas: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            id.component.layer().map(|layer| {
+                let delta = Delta {
+                    layers: vec![LayerDelta {
+                        layer,
+                        entries: vec![(id.feature, 1.0)],
+                    }],
+                };
+                SparseDelta::from_entries(delta.coefficient_entries(look))
+            })
+        })
+        .collect();
+    let mut matrix = vec![0.0; n * n];
+    let mut vectors = vec![[0.0; 3]; n];
+    for (probe, keep) in valid.iter_mut().enumerate() {
+        if !*keep {
+            continue;
+        }
+        for (i, id) in ids.iter().enumerate() {
+            let vector = match id.component {
+                ResponseComponent::WbR => Some(derivatives[probe].d_r),
+                ResponseComponent::WbB => Some(derivatives[probe].d_b),
+                _ => deltas[i]
+                    .as_ref()
+                    .and_then(|delta| delta.project_checked(&jacobians[probe])),
+            };
+            let Some(vector) = vector else {
+                *keep = false;
+                break;
+            };
+            vectors[i] = render_jacobians[probe]
+                .as_ref()
+                .map_or(vector, |render| render.mul_vec(vector));
+        }
+        if !*keep {
+            continue;
+        }
+        for i in 0..n {
+            for j in 0..=i {
+                matrix[i * n + j] += covariance_weights[probe]
+                    * vectors[i]
+                        .iter()
+                        .zip(vectors[j])
+                        .map(|(a, b)| a * b)
+                        .sum::<f64>()
+                    * covariance.covariance[i * n + j];
+            }
+        }
+    }
+    JointLinearTrace { matrix, weights }
 }
 
 fn covariance_at(

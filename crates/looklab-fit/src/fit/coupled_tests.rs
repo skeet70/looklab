@@ -1263,28 +1263,26 @@ fn response_fixture(images: usize, samples: usize, seed: u64) -> Fixture {
 #[test]
 fn response_covariance_factorization_failure_withholds_the_estimate() {
     let f = response_fixture(2, 32, SEED);
-    let mut block = make_block(&f.problem, BlockKind::ResponseTone, ActiveColumns::ALL);
-    let m = block.len();
-    assert!(m > 0);
-    block.hessian.fill(0.0);
-    for index in 0..m {
-        block.hessian[index * m + index] = -1.0;
+    let n = f.problem.parameter_ids.len();
+    let mut bread = vec![0.0; n * n];
+    for i in 0..n {
+        bread[i * n + i] = -1.0;
     }
-    let covariance = uncertainty::response_covariance(
-        &f.problem,
-        &mut [block],
-        &[vec![0.0; m * m]],
-        &f.lambdas,
-        1.0,
-        &[],
+    let covariance = uncertainty::joint_response_covariance(
+        &f.problem.parameter_ids,
+        &(0..n).collect::<Vec<_>>(),
+        bread,
+        &vec![0.0; n * n],
+        &vec![false; n],
+        Vec::new(),
+        &[vec![0.0; n], vec![0.0; n]],
+        false,
+        None,
     );
     assert_eq!(covariance.missing.len(), f.problem.parameter_ids.len());
     assert!(covariance.missing.iter().all(|missing| missing.reason
         == looklab_model::file::ResponseCovarianceAbsence::FactorizationFailed));
-    let n = f.problem.parameter_ids.len();
-    for (index, value) in covariance.matrix.iter().enumerate() {
-        assert_eq!(*value, if index / n == index % n { 0.1 } else { 0.0 });
-    }
+    assert!(covariance.matrix.iter().all(|value| *value == 0.0));
 }
 
 fn response_joint(model: &JointModel<'_>, layout: &Layout) -> Vec<usize> {

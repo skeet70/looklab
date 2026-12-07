@@ -50,7 +50,7 @@ fn main() -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     let look_bytes = document.encode().map_err(|error| error.to_string())?;
-    let lut = looklab_publish::bake_preview_lut(&document);
+    let lut = looklab_publish::bake_preview_lut(&document).map_err(|error| error.to_string())?;
     let body_yaml = std::fs::read_to_string(root.join("data/bodies/fujifilm-x-t5.yaml"))
         .map_err(|error| error.to_string())?;
     let schema = looklab_schema::validate_control_schema(&body_yaml)
@@ -173,7 +173,10 @@ fn diagonal_covariance(
     }
     ControlCovariance {
         uncertainty_method: Default::default(),
+        calibration_covariance: Default::default(),
         missing: Vec::new(),
+        band_factor: Default::default(),
+        band_covariance: None,
         parameter_ids: ids,
         covariance,
     }

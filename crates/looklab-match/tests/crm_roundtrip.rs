@@ -35,7 +35,10 @@ fn covariance_json_preserves_coefficient_bits() {
     ];
     let covariance = ControlCovariance {
         uncertainty_method: Default::default(),
+        calibration_covariance: Default::default(),
         missing: Vec::new(),
+        band_factor: Default::default(),
+        band_covariance: None,
         parameter_ids: ids,
         covariance: (0..n * n)
             .map(|index| values[index % values.len()])
@@ -52,6 +55,7 @@ fn covariance_json_preserves_coefficient_bits() {
     )
     .unwrap();
     legacy.as_object_mut().unwrap().remove("uncertainty_method");
+    legacy.as_object_mut().unwrap().remove("band_factor");
     let legacy = ControlCovariance::from_json(&serde_json::to_vec(&legacy).unwrap()).unwrap();
     assert_eq!(legacy, covariance);
     assert_eq!(

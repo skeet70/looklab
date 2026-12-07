@@ -19,7 +19,7 @@ use crate::{
     types::{FitImage, FitStage, ImageWeights},
 };
 
-const FORMAT_VERSION: u8 = 6;
+const FORMAT_VERSION: u8 = 7;
 
 /// Bitwise identity of the input to the native stages of a component fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -505,6 +505,7 @@ impl RecipeStart {
                     nuisances,
                     clip: state.clip,
                     response: state.response.clone(),
+                    response_covariance: state.response_covariance.clone(),
                     coefficients: state.coefficients.clone(),
                     damping: state.damping,
                 }

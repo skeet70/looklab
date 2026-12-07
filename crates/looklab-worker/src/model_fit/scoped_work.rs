@@ -2515,6 +2515,9 @@ async fn fit_recipe(
     });
     let (crm, provenance) =
         published_control_response(parameters.model.clone(), &control, !control.is_empty());
+    let covariance = crm
+        .as_ref()
+        .map(|crm| response_covariance_artifact(crm, result.response_covariance.as_ref()));
     let warm = RealizationWarmStart {
         clip_k: parameters.clip_k,
         nuisances: parameters.images,
@@ -2547,6 +2550,7 @@ async fn fit_recipe(
         &target_artifact_bindings(&snapshot.document),
         &warm,
         crm.as_ref(),
+        covariance.as_ref(),
         provenance.as_ref(),
         StoredFitState {
             firmware: &pins.firmware,

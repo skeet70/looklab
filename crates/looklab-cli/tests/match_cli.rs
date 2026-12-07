@@ -122,7 +122,7 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
     let bad_permalink = temp.path().join("bad.permalink");
     std::fs::write(
         &bad_permalink,
-        permalink_text.replace("optimizer=looklab-match/3", "optimizer=other/1"),
+        permalink_text.replace("optimizer=looklab-match/4", "optimizer=other/1"),
     )
     .expect("bad permalink");
     let output = looklab()

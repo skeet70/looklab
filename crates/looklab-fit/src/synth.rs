@@ -609,6 +609,18 @@ pub fn controlled_dataset_with(
     config: &ControlSynthConfig,
     truth_model: ControlResponseModel,
 ) -> ControlledDataset {
+    controlled_dataset_with_noise_seed(
+        config,
+        truth_model,
+        config.truth_seed ^ 0x5a_11_ed_00_00_00_00_01,
+    )
+}
+
+pub(crate) fn controlled_dataset_with_noise_seed(
+    config: &ControlSynthConfig,
+    truth_model: ControlResponseModel,
+    noise_seed: u64,
+) -> ControlledDataset {
     let n = config.settings.len();
     let mut base = config.base;
     base.images = n;
@@ -624,7 +636,7 @@ pub fn controlled_dataset_with(
         }
     }
     let truth_look = truth_look(config.truth_seed);
-    let mut rng = ChaCha12Rng::seed_from_u64(config.truth_seed ^ 0x5a_11_ed_00_00_00_00_01);
+    let mut rng = ChaCha12Rng::seed_from_u64(noise_seed);
     let mut images = Vec::with_capacity(n);
     let mut exposures = Vec::with_capacity(n);
     let epoch = config
