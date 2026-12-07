@@ -28,11 +28,11 @@ use crate::solve::{factor_in_place, solve_in_place};
 use crate::types::{
     CertificateOrigin, CertificateTermination, CertificateWork, ContributorId, Density,
     ExposureModeId, ExposureOffset, FinalStageState, FitError, FitImage, FitOptions, FitStage,
-    ImageIntent, ImageNuisances, Nats, PreviousSupport, ProbeUncertainty, Result, StageLambdas,
-    StationarityBounds, StationarityCertificate, StationarityReport, WarmStartBlock,
+    ImageIntent, ImageNuisances, Nats, PreviousSupport, ProbeUncertainty, Result, SampleExclusion,
+    StageLambdas, StationarityBounds, StationarityCertificate, StationarityReport, WarmStartBlock,
 };
 
-mod component;
+pub(crate) mod component;
 mod concurrency;
 #[cfg(all(test, feature = "synth"))]
 mod control_response_tests;
@@ -349,8 +349,8 @@ fn resolved_firmware_references(
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Interior-neutral lightness walls.
-    pub const CURRENT: Self = Self(11);
+    /// Shared capture nuisance constraints.
+    pub const CURRENT: Self = Self(12);
     /// Whether a fit can resume from a state of this generation.
     pub fn resumable(self) -> bool {
         self == Self::CURRENT
@@ -373,6 +373,8 @@ pub struct RealizationResume {
     pub state: RealizationWarmStart,
     #[serde(default)]
     pub recipe_fitted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_look_exclusions: Vec<Option<Vec<usize>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -615,6 +617,8 @@ pub struct HierDiagnostics {
     pub native_body_certificate: Option<StationarityReport>,
     pub body_decrement: Option<f64>,
     pub limitations: Vec<HierLimitation>,
+    #[cfg_attr(feature = "replay", serde(skip_serializing_if = "Vec::is_empty"))]
+    pub sample_exclusions: Vec<SampleExclusion>,
 }
 
 #[derive(Clone, Debug)]
@@ -975,6 +979,9 @@ struct RealizationState {
     response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     coefficients: Vec<f64>,
     damping: f64,
+    /// Per original image, ordinals in the fixed prior-eligible row order.
+    #[serde(skip)]
+    pinned_look_exclusions: Vec<Option<Vec<usize>>>,
 }
 
 impl RealizationState {
@@ -988,6 +995,7 @@ impl RealizationState {
                 response_covariance: None,
                 coefficients: Vec::new(),
                 damping: 1e-3,
+                pinned_look_exclusions: Vec::new(),
             },
         }
     }
@@ -1013,6 +1021,7 @@ impl RealizationState {
             response_covariance: None,
             coefficients: warm.coefficients.clone(),
             damping: warm.damping,
+            pinned_look_exclusions: Vec::new(),
         }
     }
 
@@ -1038,6 +1047,15 @@ impl RealizationState {
             coefficients: self.coefficients.clone(),
         }
     }
+}
+
+fn pinned_look_exclusions(states: &[RealizationState]) -> Vec<SampleExclusion> {
+    let samples = states
+        .iter()
+        .flat_map(|state| state.pinned_look_exclusions.iter().flatten())
+        .map(Vec::len)
+        .sum();
+    SampleExclusion::pinned_look_domain(samples)
 }
 
 #[derive(Clone, Debug)]
@@ -1348,6 +1366,146 @@ fn delta_gauge_term(
     })
 }
 
+fn realized_body_look(
+    realization: &RealizationData,
+    image: usize,
+    terms: &[ResponseTerm],
+    state: &RealizationState,
+    looks: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+) -> Result<(Look, [crate::predict::ToneClamp; TONE_COEFS])> {
+    let base = looks
+        .get(&realization.target.family)
+        .cloned()
+        .unwrap_or_else(Look::colorimetric);
+    let key = realization.firmware_key(&realization.images[image].firmware);
+    let offset = firmware.get(&key).copied().unwrap_or([0.0; 2]);
+    let look = firmware_look(&base, offset);
+    let mut delta = Delta::default();
+    for term in terms {
+        if let Some(layer) = term.component.layer() {
+            let value = state.coefficients.get(term.index).copied().unwrap_or(0.0);
+            delta.add(layer, term.feature, value * term.phi);
+        }
+    }
+    let tone_clamp = match look.tone.betas() {
+        Some(beta)
+            if terms.iter().any(|term| {
+                term.component == ResponseComponent::Tone && term.feature > 0
+            }) =>
+        {
+            crate::problem::response_tone_clamp(
+                core::array::from_fn(|k| beta[k]),
+                terms,
+                &state.coefficients,
+            )
+        }
+        _ => [crate::predict::ToneClamp::Interior; TONE_COEFS],
+    };
+    Ok((delta.apply(&look)?, tone_clamp))
+}
+
+fn body_image_context(
+    tag: &HierImage,
+    nuisance: [f64; 3],
+    terms: &[ResponseTerm],
+    coefficients: &[f64],
+    body_state: &BodyState,
+    space: RgbSpace,
+    tone_clamp: [crate::predict::ToneClamp; TONE_COEFS],
+) -> ImageCtx {
+    let xi = body_state.xi(tag.image.exposure_mode);
+    let omega = body_state.omega(tag.wb_mode);
+    let mut log_r = omega[0] + nuisance[1];
+    let mut log_b = omega[1] + nuisance[2];
+    for term in terms {
+        let value = coefficients.get(term.index).copied().unwrap_or(0.0) * term.phi;
+        match term.component {
+            ResponseComponent::WbR => log_r += value,
+            ResponseComponent::WbB => log_b += value,
+            _ => {}
+        }
+    }
+    let a0 = tag.image.transform;
+    ImageCtx {
+        transform: a0.mul(&body_state.delta.transform()),
+        a0,
+        space,
+        exposure_scale: libm::pow(2.0, xi + nuisance[0]),
+        wb_r: libm::exp(log_r),
+        wb_b: libm::exp(log_b),
+        tone_clamp,
+    }
+}
+
+fn screen_pinned_body_rows(
+    objective: &mut BodyObjective,
+    body: &BodyData,
+    body_state: &BodyState,
+    states: &mut [RealizationState],
+    looks: &BTreeMap<LookId, Look>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    options: &HierOptions,
+) -> Result<()> {
+    for block in &mut objective.blocks {
+        let realization = &body.realizations[block.realization_index];
+        let state = &mut states[block.state_index];
+        if state.pinned_look_exclusions.is_empty()
+            || block
+                .active
+                .iter()
+                .all(|&index| state.pinned_look_exclusions[index].is_some())
+        {
+            continue;
+        }
+        let mut newly_excluded = vec![Vec::new(); block.active.len()];
+        for (position, &original) in block.active.iter().enumerate() {
+            if state.pinned_look_exclusions[original].is_some() {
+                continue;
+            }
+            let terms = &block.problem.terms[position];
+            let (look, clamp) =
+                realized_body_look(realization, original, terms, state, looks, firmware)?;
+            let context = body_image_context(
+                &realization.images[original],
+                state.nuisances[original],
+                terms,
+                &state.coefficients,
+                body_state,
+                block.spaces[position],
+                clamp,
+            );
+            let rows = &block.problem.samples[block.problem.images[position].samples.clone()];
+            for (ordinal, sample) in rows.iter().enumerate() {
+                if crate::predict::predict_only(
+                    &look,
+                    &context,
+                    sample.rgb,
+                    state.clip,
+                    &sample.target,
+                )
+                .is_err()
+                {
+                    newly_excluded[position].push(ordinal);
+                }
+            }
+        }
+        if newly_excluded.iter().any(|rows| !rows.is_empty()) {
+            let before = block.problem.samples.len();
+            block.problem.retain_samples(&options.fit, |position, ordinal, _| {
+                newly_excluded[position].binary_search(&ordinal).is_err()
+            });
+            objective.sample_cost -= (before - block.problem.samples.len()) as f64;
+        }
+        for (&original, rows) in block.active.iter().zip(newly_excluded) {
+            if state.pinned_look_exclusions[original].is_none() {
+                state.pinned_look_exclusions[original] = Some(rows);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn body_pass(
     body: &BodyData,
@@ -1395,43 +1553,16 @@ fn body_pass(
         contributor: usize,
         profile_noise: bool,
     }
-    let firmware_ids: Vec<FamilyFirmwareId> = active
-        .iter()
-        .map(|index| realization.firmware_key(&realization.images[*index].firmware))
-        .collect();
     let active_looks: Vec<ActiveLook> = (0..active.len())
         .map(|position| {
-            let base = looks
-                .get(&realization.target.family)
-                .cloned()
-                .unwrap_or_else(Look::colorimetric);
-            let offset = firmware
-                .get(&firmware_ids[position])
-                .copied()
-                .unwrap_or([0.0; 2]);
-            let mut look = firmware_look(&base, offset);
-            let mut delta = Delta::default();
-            for term in &terms[position] {
-                if let Some(layer) = term.component.layer() {
-                    let value = state.coefficients.get(term.index).copied().unwrap_or(0.0);
-                    delta.add(layer, term.feature, value * term.phi);
-                }
-            }
-            let tone_clamp = match look.tone.betas() {
-                Some(beta)
-                    if terms[position].iter().any(|term| {
-                        term.component == ResponseComponent::Tone && term.feature > 0
-                    }) =>
-                {
-                    crate::problem::response_tone_clamp(
-                        core::array::from_fn(|k| beta[k]),
-                        &terms[position],
-                        &state.coefficients,
-                    )
-                }
-                _ => [crate::predict::ToneClamp::Interior; TONE_COEFS],
-            };
-            look = delta.apply(&look)?;
+            let (look, tone_clamp) = realized_body_look(
+                realization,
+                active[position],
+                &terms[position],
+                state,
+                looks,
+                firmware,
+            )?;
             let id = realization.images[active[position]].image.contributor;
             Ok(ActiveLook {
                 look,
@@ -1453,33 +1584,19 @@ fn body_pass(
             .iter()
             .position(|mode| *mode == tag.image.exposure_mode);
         let wb_position = layout.wb_ids.iter().position(|mode| *mode == tag.wb_mode);
-        let xi = body_state.xi(tag.image.exposure_mode);
-        let omega = body_state.omega(tag.wb_mode);
-        let mut log_r = omega[0] + nuisance[1];
-        let mut log_b = omega[1] + nuisance[2];
-        for term in &terms[position] {
-            let value = state.coefficients.get(term.index).copied().unwrap_or(0.0) * term.phi;
-            match term.component {
-                ResponseComponent::WbR => log_r += value,
-                ResponseComponent::WbB => log_b += value,
-                _ => {}
-            }
-        }
         let active = &active_looks[position];
         let ActiveLook {
             look, tone_clamp, ..
         } = active;
-        let a0 = tag.image.transform;
-        let transform = a0.mul(&body_state.delta.transform());
-        let context = ImageCtx {
-            transform,
-            a0,
-            space: spaces[position],
-            exposure_scale: libm::pow(2.0, xi + nuisance[0]),
-            wb_r: libm::exp(log_r),
-            wb_b: libm::exp(log_b),
-            tone_clamp: *tone_clamp,
-        };
+        let context = body_image_context(
+            tag,
+            nuisance,
+            &terms[position],
+            &state.coefficients,
+            body_state,
+            spaces[position],
+            *tone_clamp,
+        );
         let columns = ColumnMap {
             mode: None,
             image: Some(layout.image[position][0] + layout.offset),
@@ -2444,7 +2561,21 @@ fn build_body_objective_with_modes(
                 }
             })
             .collect();
-        let problem = Problem::new_with_rows(&filtered, &rows, &options.fit)?;
+        let mut problem = Problem::new_with_rows(&filtered, &rows, &options.fit)?;
+        if state
+            .pinned_look_exclusions
+            .iter()
+            .flatten()
+            .any(|rows| !rows.is_empty())
+        {
+            problem.retain_samples(&options.fit, |position, ordinal, _| {
+                state
+                    .pinned_look_exclusions
+                    .get(active[position])
+                    .and_then(Option::as_ref)
+                    .is_none_or(|rows| rows.binary_search(&ordinal).is_err())
+            });
+        }
         let response_count = problem.parameter_ids.len();
         let same_parameters = state
             .response
@@ -2998,6 +3129,134 @@ fn body_exposure_feasible(objective: &BodyObjective, states: &[RealizationState]
         .all(|moment| moment.sum.abs() <= 1e-10 * moment.total_weight)
 }
 
+#[derive(Clone, Copy)]
+enum BodyHandoff {
+    Project,
+    Preserve,
+}
+
+struct RealizationHandoff {
+    clip: f64,
+    nuisances: Vec<[f64; 3]>,
+    response: BTreeMap<looklab_model::realization::ResponseParamId, f64>,
+}
+
+impl RealizationHandoff {
+    fn capture(state: &RealizationState) -> Self {
+        let response = state
+            .response
+            .as_ref()
+            .map(|model| {
+                model
+                    .parameter_ids()
+                    .into_iter()
+                    .map(|id| {
+                        let value = fit::model_value(model, &id);
+                        (id, value)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            clip: state.clip,
+            nuisances: state.nuisances.clone(),
+            response,
+        }
+    }
+}
+
+fn handoff_shift(before: f64, after: f64, coordinate: impl FnOnce() -> String) -> Result<f64> {
+    let shift = (after - before).abs();
+    if shift <= 128.0 * f64::EPSILON * before.abs().max(after.abs()).max(1.0) {
+        Ok(shift)
+    } else {
+        Err(FitError::Hierarchy(format!(
+            "family Look handoff changed {}: {before} to {after}",
+            coordinate()
+        )))
+    }
+}
+
+fn verify_family_handoff(
+    body: &BodyData,
+    before_body: &BodyState,
+    after_body: &BodyState,
+    mut before: Vec<RealizationHandoff>,
+    states: &[RealizationState],
+    objective: &BodyObjective,
+) -> Result<()> {
+    if before_body.delta != after_body.delta {
+        return Err(FitError::Hierarchy("family Look handoff changed body delta".into()));
+    }
+    let mut exposure_shift = 0.0_f64;
+    let mut wb_shift = 0.0_f64;
+    let mut clip_shift = 0.0_f64;
+    let mut response_shift = 0.0_f64;
+    let mut mode_shift = 0.0_f64;
+    for block in &objective.blocks {
+        let realization = &body.realizations[block.realization_index];
+        let old = &mut before[block.realization_index];
+        let state = &states[block.state_index];
+        if old.nuisances.len() != state.nuisances.len() {
+            return Err(FitError::Hierarchy("family Look handoff changed capture count".into()));
+        }
+        clip_shift = clip_shift.max(handoff_shift(old.clip, state.clip, || {
+            format!("{:?} clip", realization.id)
+        })?);
+        for (image, (old, new)) in old.nuisances.iter().zip(&state.nuisances).enumerate() {
+            for (channel, name) in ["exposure", "WB R", "WB B"].into_iter().enumerate() {
+                let shift = handoff_shift(old[channel], new[channel], || {
+                    format!("{:?} image {image} {name}", realization.id)
+                })?;
+                if channel == 0 {
+                    exposure_shift = exposure_shift.max(shift);
+                } else {
+                    wb_shift = wb_shift.max(shift);
+                }
+            }
+            let tag = &realization.images[image];
+            let mode = tag.image.exposure_mode;
+            mode_shift = mode_shift.max(handoff_shift(
+                before_body.xi(mode),
+                after_body.xi(mode),
+                || format!("exposure mode {mode:?}"),
+            )?);
+            let class = tag.wb_mode;
+            for (channel, (old, new)) in before_body
+                .omega(class)
+                .into_iter()
+                .zip(after_body.omega(class))
+                .enumerate()
+            {
+                mode_shift = mode_shift.max(handoff_shift(old, new, || {
+                    format!("WB mode {class:?} channel {channel}")
+                })?);
+            }
+        }
+        for (id, &new) in block.problem.parameter_ids.iter().zip(&state.coefficients) {
+            let old = old.response.remove(id).unwrap_or(0.0);
+            response_shift = response_shift.max(handoff_shift(old, new, || {
+                format!("{:?} response {id:?}", realization.id)
+            })?);
+        }
+        for (id, old) in &old.response {
+            response_shift = response_shift.max(handoff_shift(*old, 0.0, || {
+                format!("{:?} response {id:?}", realization.id)
+            })?);
+        }
+    }
+    tracing::info!(
+        body = body.id.as_str(),
+        exposure_shift,
+        wb_shift,
+        response_shift,
+        clip_shift,
+        mode_shift,
+        "family Look body handoff"
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fit_body(
     body: &BodyData,
@@ -3013,6 +3272,7 @@ fn fit_body(
     contributors: &[ContributorId],
     options: &HierOptions,
     include_recipe: bool,
+    handoff: BodyHandoff,
     remaining: &mut f64,
     delta_gauge: Option<&DeltaGaugeTerm>,
     response_lambdas: &BTreeMap<FamilyTargetId, StageLambdas>,
@@ -3031,6 +3291,7 @@ fn fit_body(
         contributors,
         options,
         include_recipe,
+        handoff,
         remaining,
         delta_gauge,
         response_lambdas,
@@ -3053,12 +3314,29 @@ fn fit_body_with_modes(
     contributors: &[ContributorId],
     options: &HierOptions,
     include_recipe: bool,
+    handoff: BodyHandoff,
     remaining: &mut f64,
     delta_gauge: Option<&DeltaGaugeTerm>,
     response_lambdas: &BTreeMap<FamilyTargetId, StageLambdas>,
     calibrated_modes: Option<&BodyState>,
 ) -> Result<BodyOutcome> {
     let fixed_body = (options.body_pin.fixed() || include_recipe) && calibrated_modes.is_none();
+    let handoff = matches!(handoff, BodyHandoff::Preserve).then(|| {
+        (
+            body_state.clone(),
+            state_indices
+                .iter()
+                .map(|&index| RealizationHandoff::capture(&realization_states[index]))
+                .collect(),
+        )
+    });
+    if include_recipe {
+        for (index, realization) in body.realizations.iter().enumerate() {
+            realization_states[state_indices[index]]
+                .pinned_look_exclusions
+                .resize_with(realization.images.len(), || None);
+        }
+    }
     let mut pairs = vec![Vec::new(); contributors.len()];
     let mut evaluations = 0usize;
     let precision = if fixed_body || calibrated_modes.is_some() {
@@ -3127,6 +3405,25 @@ fn fit_body_with_modes(
             state.nuisances[image][channel] -= weight * moment.sum / moment.squared_weight;
         }
     }
+    if let Some((before_body, before)) = handoff {
+        verify_family_handoff(
+            body,
+            &before_body,
+            body_state,
+            before,
+            realization_states,
+            &objective,
+        )?;
+    }
+    screen_pinned_body_rows(
+        &mut objective,
+        body,
+        body_state,
+        realization_states,
+        looks,
+        firmware,
+        options,
+    )?;
     let samples = objective.sample_cost;
     if *remaining < samples {
         return Ok(BodyOutcome {
@@ -3347,6 +3644,7 @@ fn fit_recipe_stage(
                     contributors,
                     options,
                     true,
+                    BodyHandoff::Project,
                     remaining,
                     None,
                     response_lambdas,
@@ -5255,7 +5553,7 @@ impl<'a> FamilyStage<'a> {
         let layout = problem.layout.clone();
         drop(problem);
         let mut deferred = None;
-        let result = fit::run_look_only_rows(
+        let result = fit::run_look_only_rows_with_capture_coordinates(
             &pool.images,
             &self.options.fit,
             initial,
@@ -5267,6 +5565,10 @@ impl<'a> FamilyStage<'a> {
             lambdas,
             radius,
             theta.is_none(),
+            Some(fit::CaptureCoordinates {
+                exposure_offsets: pool.origins.iter().map(|origin| origin.2).collect(),
+                pins: self.options.pinned_captures.clone(),
+            }),
             &scales,
             remaining,
             fit::ProbeRequest::Defer(&mut deferred),
@@ -6441,6 +6743,7 @@ fn diagnostics(
         native_body_certificate,
         body_decrement,
         limitations,
+        sample_exclusions: Vec::new(),
     }
 }
 
@@ -6562,19 +6865,21 @@ fn resume_states(
                     &resume.state,
                     &body.realizations[realization_index],
                 );
+                realization_states[state_index].pinned_look_exclusions =
+                    resume.pinned_look_exclusions.clone();
             }
         }
     }
-    // Legacy certification endpoints use pre-bounded Look coordinates and trust metrics.
-    let legacy = state.generation != HierStateGeneration::CURRENT;
+    // Generation 7 introduced bounded Look coordinates.
+    let upgrade_look = state.generation.0 < 7;
     for resume in &state.families {
         let mut theta = resume.theta.clone();
-        if legacy {
+        if upgrade_look {
             Layout::upgrade_legacy_look(&mut theta);
         }
         family_theta.insert(resume.target.family.clone(), theta);
         family_lambdas.insert(resume.target.family.clone(), resume.lambdas);
-        if !legacy && let Some(final_state) = resume.final_state {
+        if state.generation.resumable() && let Some(final_state) = resume.final_state {
             family_final_state.insert(resume.target.family.clone(), final_state);
         }
     }
@@ -6656,12 +6961,18 @@ fn build_state(
                 target: realization.target.clone(),
                 state: native_realization_states[state_index].to_warm(realization),
                 recipe_fitted: false,
+                pinned_look_exclusions: native_realization_states[state_index]
+                    .pinned_look_exclusions
+                    .clone(),
             });
             published_realizations.push(RealizationResume {
                 id: realization.id.clone(),
                 target: realization.target.clone(),
                 state: published_realization_states[state_index].to_warm(realization),
                 recipe_fitted,
+                pinned_look_exclusions: published_realization_states[state_index]
+                    .pinned_look_exclusions
+                    .clone(),
             });
             state_index += 1;
         }
@@ -7238,6 +7549,9 @@ fn fit_native(
                 &scales,
             )?;
             let look = params.look();
+            if mode.fixed() {
+                problem.report_lightness(&params, &look)?;
+            }
             let clip = endpoint
                 .family_clips
                 .iter()
@@ -7410,6 +7724,11 @@ fn fit_native(
                         &contributors,
                         options,
                         false,
+                        if mode.fixed() {
+                            BodyHandoff::Preserve
+                        } else {
+                            BodyHandoff::Project
+                        },
                         &mut remaining,
                         delta_gauge.as_ref(),
                         &response_lambdas,
@@ -8630,6 +8949,7 @@ fn finish_recipe(
         },
         true,
     );
+    diagnostics.sample_exclusions = pinned_look_exclusions(&realization_states);
     if recipe_infeasible {
         diagnostics
             .limitations
@@ -8848,6 +9168,26 @@ fn fit_realizations_native(
         }
     }
     apply_body_pin(input, options, &mut body_states)?;
+    if !options.body_pin.fixed() {
+        for (component, members) in groups.iter().enumerate() {
+            for &index in members {
+                enforce_body_gauge(
+                    &mut body_states[index],
+                    &input.bodies[index].id,
+                    &gauges[component],
+                    designated[index],
+                    options,
+                );
+            }
+        }
+    }
+    for (body_index, body) in input.bodies.iter().enumerate() {
+        for (index, realization) in body.realizations.iter().enumerate() {
+            realization_states[state_indices[body_index][index]]
+                .pinned_look_exclusions
+                .resize_with(realization.images.len(), || None);
+        }
+    }
     let warm = has_warm_start(input, options);
     let mut outer_iterations = completed_outer;
     let mut evaluations = 0usize;
@@ -8904,16 +9244,6 @@ fn fit_realizations_native(
         }
         .apply_pins(body_states, work)
     };
-    apply_gauge(
-        &mut body_states,
-        &realization_states,
-        &sigma,
-        FitStage::Native,
-        &mut TrialWork {
-            remaining: &mut remaining,
-            evaluations: &mut evaluations,
-        },
-    )?;
     let mut native_certificate = unresolved(CertificateTermination::WorkLimit);
     let mut profiled_native = BTreeSet::new();
     let mut work_limited = false;
@@ -8944,6 +9274,7 @@ fn fit_realizations_native(
                     &contributors,
                     options,
                     false,
+                    BodyHandoff::Project,
                     &mut remaining,
                     delta_gauge.as_ref(),
                     &options.pinned_lambdas,
@@ -9138,6 +9469,7 @@ fn fit_realizations_native(
         },
         false,
     );
+    diagnostics.sample_exclusions = pinned_look_exclusions(&realization_states);
     if recipe_infeasible {
         diagnostics
             .limitations
@@ -9213,16 +9545,16 @@ pub fn realization_objective_nats(
     apply_body_pin(input, options, &mut bodies)?;
     let mut states = Vec::new();
     for realization in input.bodies.iter().flat_map(|body| &body.realizations) {
-        let warm = point
+        let entry = point
             .iter()
             .find(|entry| entry.id == realization.id && entry.target == realization.target)
-            .map(|entry| &entry.state)
-            .filter(|warm| warm.nuisances.len() == realization.images.len())
+            .filter(|entry| entry.state.nuisances.len() == realization.images.len())
             .ok_or_else(|| {
                 FitError::Hierarchy("objective point has different realization rows".to_owned())
             })?;
-        let mut state = RealizationState::from_warm(warm, realization);
-        state.response.clone_from(&warm.response);
+        let mut state = RealizationState::from_warm(&entry.state, realization);
+        state.response.clone_from(&entry.state.response);
+        state.pinned_look_exclusions.clone_from(&entry.pinned_look_exclusions);
         states.push(state);
     }
     let indices = state_indices(&input.bodies);
@@ -9450,6 +9782,7 @@ mod review_tests {
             response_covariance: None,
             coefficients: Vec::new(),
             damping: 1e-3,
+            pinned_look_exclusions: Vec::new(),
         };
         let mut step = vec![0.0_f64; 4];
         step[1] = 1.0;
@@ -9613,6 +9946,10 @@ mod review_tests {
         let (theta, final_state) = restore(HierStateGeneration(5));
         assert!((theta[layout.tone_beta.start] - 0.75).abs() < 1e-12);
         assert_eq!(theta[layout.tone_beta.start + 1], 0.0);
+        assert!(!final_state);
+
+        let (theta, final_state) = restore(HierStateGeneration(11));
+        assert_eq!(theta, saved);
         assert!(!final_state);
 
         let (theta, final_state) = restore(HierStateGeneration::CURRENT);
@@ -9902,6 +10239,145 @@ mod feasibility_trial_tests {
     }
 
     #[test]
+    fn pinned_family_capture_coordinates_survive_the_body_handoff() {
+        let (mut input, shifted) = fixture(0, 0);
+        let pin = crate::CaptureNuisance {
+            id: crate::CaptureId::Image([1; 16]),
+            exposure: 0.07,
+            wb_log_r: 0.02,
+            wb_log_b: -0.01,
+            covariance: [[0.0; 3]; 3],
+        };
+        let images = &mut input.bodies[0].realizations[0].images;
+        let mut unpinned = images[1].clone();
+        unpinned.image.capture_id = Some(crate::CaptureId::Image([2; 16]));
+        images.push(unpinned);
+        images[0].image.capture_id = Some(pin.id);
+        images[1].image.capture_id = Some(pin.id);
+        images[1].image.exposure_mode = ExposureModeId(1);
+        let mut fixture = fixture_parts_from(input, shifted);
+        fixture.body_states[0].xi = vec![(ExposureModeId(0), 0.08), (ExposureModeId(1), -0.06)];
+        fixture.body_states[0].omega = vec![(WbModeClass(0), [0.01, -0.02])];
+        for nuisance in &mut fixture.realization_states[0].nuisances[..2] {
+            *nuisance = [pin.exposure, pin.wb_log_r, pin.wb_log_b];
+        }
+        let mut options = options();
+        options.fit.max_sweeps = 1;
+        options.pinned_captures = vec![pin];
+        options.body_pin = BodyPin::Native(vec![BodyResume {
+            id: fixture.input.bodies[0].id.clone(),
+            state: fixture.body_states[0].to_warm(),
+        }]);
+        let stage = FamilyStage {
+            input: &fixture.input,
+            state_indices: &fixture.state_indices,
+            groups: &fixture.groups,
+            gauges: &fixture.gauges,
+            body_states: &fixture.body_states,
+            realization_states: &fixture.realization_states,
+            firmware: &fixture.firmware,
+            contributors: &fixture.contributors,
+            sigma: &fixture.sigma,
+            options: &options,
+        };
+        let family = &fixture.input.families[0];
+        let mut remaining = options.fit.sweep_budget;
+        let solve = stage
+            .solve_look(family, None, None, None, None, &mut remaining)
+            .expect("family Look solve")
+            .expect("native sample pool");
+        let FamilySolve {
+            result,
+            layout,
+            origins,
+            deferred,
+        } = solve;
+        drop(deferred);
+        apply_family_theta(
+            &result.theta,
+            &layout,
+            &origins,
+            &mut fixture.realization_states,
+        );
+        for (index, offset) in [0.08, -0.06].into_iter().enumerate() {
+            let range = layout.image(index);
+            let expected = [pin.exposure + offset, pin.wb_log_r, pin.wb_log_b];
+            for (actual, expected) in result.theta[range].iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-12);
+            }
+        }
+        let predictions = |fixture: &Fixture| {
+            let pool = family_pool_of(fixture, false);
+            let problem = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit).unwrap();
+            let params = fit::seed_look_only_params(
+                &problem,
+                &options.fit,
+                Some(&result.look),
+                CLIP_K,
+                &pool.rows,
+                Some(&result.theta),
+                Some(&pool_nuisances(&pool, &fixture.realization_states)),
+                &sigma_pairs(&fixture.contributors, &fixture.sigma),
+            )
+            .unwrap();
+            problem
+                .samples
+                .iter()
+                .map(|sample| {
+                    let context = problem.image_ctx(&params, sample.image as usize);
+                    let (prediction, _, _) = crate::predict::predict_only(
+                        &result.look,
+                        &context,
+                        sample.rgb,
+                        CLIP_K,
+                        &sample.target,
+                    )
+                    .expect("feasible handoff");
+                    [prediction.j, prediction.a, prediction.b]
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = predictions(&fixture);
+        let looks = look_map(&fixture, result.look.clone());
+        let run_handoff = |fixture: &mut Fixture| {
+            fit_body(
+                &fixture.input.bodies[0],
+                &fixture.state_indices[0],
+                &mut fixture.realization_states,
+                &mut fixture.body_states[0],
+                &looks,
+                &fixture.firmware,
+                &fixture.gauges[0],
+                true,
+                false,
+                &fixture.sigma,
+                &fixture.contributors,
+                &options,
+                false,
+                BodyHandoff::Preserve,
+                &mut 0.0,
+                None,
+                &BTreeMap::new(),
+            )
+        };
+        let outcome = run_handoff(&mut fixture).expect("body handoff");
+        assert_eq!(outcome.status, BodyStatus::WorkLimit);
+        let after = predictions(&fixture);
+        assert!(!before.is_empty());
+        assert_eq!(before.len(), after.len());
+        for (before, after) in before.iter().zip(after) {
+            for (before, after) in before.iter().zip(after) {
+                assert!((before - after).abs() < 1e-10, "{before} vs {after}");
+            }
+        }
+        fixture.realization_states[0].nuisances[0][0] += 0.01;
+        assert!(matches!(
+            run_handoff(&mut fixture),
+            Err(FitError::Hierarchy(_))
+        ));
+    }
+
+    #[test]
     fn a_firmware_offset_inside_the_domain_is_accepted() {
         let (input, shifted) = fixture(0, 0);
         let fit = fit_hierarchical(&input, &options()).expect("the component fit completes");
@@ -9944,6 +10420,7 @@ mod feasibility_trial_tests {
                 &fixture.contributors,
                 &options,
                 false,
+                BodyHandoff::Project,
                 &mut remaining,
                 None,
                 &BTreeMap::new(),
@@ -10069,6 +10546,7 @@ mod feasibility_trial_tests {
                 &fixture.contributors,
                 &options,
                 false,
+                BodyHandoff::Project,
                 &mut remaining,
                 None,
                 &BTreeMap::new(),
@@ -10453,6 +10931,50 @@ mod feasibility_trial_tests {
             modified.samples.len() != authoritative.samples.len()
                 || modified.excluded_samples != authoritative.excluded_samples,
             "the fixture must distinguish the two eligibility probes"
+        );
+    }
+
+    #[test]
+    fn pinned_look_excludes_a_row_just_outside_the_domain() {
+        let (mut input, _) = fixture(1, 0);
+        let body = &mut input.bodies[0];
+        let realization = &mut body.realizations[0];
+        realization.images.remove(0);
+        let image = &realization.images[0].image;
+        let mut look = Look::colorimetric_spline().expect("colorimetric spline");
+        let rgb = image.samples.in_rgb().last().unwrap().map(f64::from);
+        let xyz = looklab_color::Xyz::from_array(image.transform.mul_vec(rgb));
+        let values = look.layer_values(&looklab_model::LookInput::new(xyz));
+        let Tone::Spline { c0, beta } = look.tone else {
+            unreachable!()
+        };
+        look.tone = Tone::spline(c0 - values.t - 1e-6, beta).expect("pinned tone");
+        input.families[0].mode = FamilyMode::Pinned(Box::new(look));
+        let mut options = options();
+        options.body_pin = BodyPin::Native(vec![BodyResume {
+            id: body.id.clone(),
+            state: BodyState::initial(body).to_warm(),
+        }]);
+        options.fit.max_sweeps = 20;
+        let fit = fit_realizations(&input, &options).expect("pinned Look fit");
+        assert_eq!(
+            fit.diagnostics.sample_exclusions,
+            vec![SampleExclusion {
+                reason: crate::SampleExclusionReason::PinnedLookDomain,
+                samples: 1,
+            }]
+        );
+        assert!(
+            fit.numerically_publishable(),
+            "{:?}",
+            fit.diagnostics.limitations
+        );
+        let checkpoint = serde_json::to_vec(&fit.state).expect("checkpoint");
+        options.resume = Some(serde_json::from_slice(&checkpoint).expect("resume"));
+        let resumed = fit_realizations(&input, &options).expect("resume pinned Look fit");
+        assert_eq!(
+            resumed.diagnostics.sample_exclusions,
+            fit.diagnostics.sample_exclusions
         );
     }
 }

@@ -124,6 +124,10 @@ fn lightness_limit() -> f64 {
     solve::reference_model().inverse_j_prime_limit()
 }
 
+fn lightness_margin(value: f64, limit: f64) -> f64 {
+    value.min(limit - value) / limit
+}
+
 /// `J'` anchor of the lower wall: half the smallest nonzero 8-bit sRGB code.
 static TOE_ANCHOR: LazyLock<f64> = LazyLock::new(|| {
     let floor = looklab_color::RgbSpace::Srgb.decode(0.5 / 255.0);
@@ -132,7 +136,7 @@ static TOE_ANCHOR: LazyLock<f64> = LazyLock::new(|| {
         .0
 });
 
-fn toe_anchor() -> f64 {
+pub fn toe_anchor() -> f64 {
     *TOE_ANCHOR
 }
 
@@ -193,7 +197,7 @@ fn toe_curvature(x: f64) -> f64 {
 pub fn check_reference_tone(values: &LayerValues) -> Result<(), DomainViolation> {
     let limit = lightness_limit();
     let tone = values.t;
-    let margin = (limit - tone) / limit;
+    let margin = lightness_margin(tone, limit);
     if !tone.is_finite() || !(tone > 0.0) || !(tone < limit) {
         return Err(violation(
             DomainViolationKind::ReferenceTone { tone, limit },
@@ -208,7 +212,7 @@ pub fn check_reference_tone(values: &LayerValues) -> Result<(), DomainViolation>
 /// Guard the shared output lightness.
 pub fn check_reference_lightness(lightness: f64) -> Result<(), DomainViolation> {
     let limit = lightness_limit();
-    let margin = (limit - lightness) / limit;
+    let margin = lightness_margin(lightness, limit);
     if !lightness.is_finite() || !(lightness > 0.0) || !(lightness < limit) {
         return Err(violation(
             DomainViolationKind::Lightness { lightness, limit },
@@ -446,7 +450,7 @@ pub fn evaluate(
     let limit = lightness_limit();
     let mut minimum = f64::INFINITY;
 
-    let tone_margin = (limit - values.t) / limit;
+    let tone_margin = lightness_margin(values.t, limit);
     minimum = minimum.min(tone_margin);
     if !values.t.is_finite() || !(values.t > 0.0) || !(values.t < limit) {
         return Err(violation(
@@ -461,7 +465,7 @@ pub fn evaluate(
     }
 
     let lightness = paths.ucs.j;
-    let lightness_margin = (limit - lightness) / limit;
+    let lightness_margin = lightness_margin(lightness, limit);
     minimum = minimum.min(lightness_margin);
     if !lightness.is_finite() || !(lightness > 0.0) || !(lightness < limit) {
         return Err(violation(
@@ -689,7 +693,7 @@ fn check_published_responses(
 pub fn check_published_inverse(appearance: Ucs) -> Result<PublishedInverse, DomainViolation> {
     let limit = lightness_limit();
     let lightness = appearance.j;
-    let margin = (limit - lightness) / limit;
+    let margin = lightness_margin(lightness, limit);
     if !lightness.is_finite() || !(lightness > 0.0) || !(lightness < limit) {
         return Err(violation(
             DomainViolationKind::Lightness { lightness, limit },

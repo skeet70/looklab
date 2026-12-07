@@ -126,6 +126,7 @@ pub struct NativeCalibration {
     pub captures: Vec<crate::CaptureNuisance>,
     pub origin_sets: Vec<CaptureOriginSet>,
     pub capture_gauges: Vec<crate::CaptureGauge>,
+    pub sample_exclusions: Vec<SampleExclusion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -374,6 +375,7 @@ pub struct RecipeRealizationFit {
     pub local_modes: Option<RecipeModeOffset>,
     pub certificate: Option<StationarityReport>,
     pub hold: Option<RecipeHold>,
+    pub sample_exclusions: Vec<SampleExclusion>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -736,6 +738,7 @@ pub fn fit_calibration_release(
         captures: post.captures,
         origin_sets,
         capture_gauges: options.capture_gauges,
+        sample_exclusions: Vec::new(),
     }))
 }
 
@@ -1145,6 +1148,7 @@ pub fn fit_family_recipe(
                     local_modes: None,
                     certificate: None,
                     hold: None,
+                    sample_exclusions: Vec::new(),
                 });
                 continue;
             }
@@ -1177,6 +1181,7 @@ pub fn fit_family_recipe(
                     &contributors,
                     &options,
                     true,
+                    BodyHandoff::Project,
                     &mut remaining,
                     None,
                     &lambdas,
@@ -1340,6 +1345,7 @@ pub fn fit_family_recipe(
                     local_modes: Some(RecipeModeOffset { exposure, wb }),
                     certificate,
                     hold: None,
+                    sample_exclusions: pinned_look_exclusions(&candidate_states),
                 });
             } else {
                 realizations.push(RecipeRealizationFit {
@@ -1348,6 +1354,7 @@ pub fn fit_family_recipe(
                     local_modes: None,
                     certificate,
                     hold: Some(hold),
+                    sample_exclusions: pinned_look_exclusions(&candidate_states),
                 });
             }
         }
@@ -1414,6 +1421,7 @@ pub fn fit_experimental_body_calibration(
             &options.fit,
         ),
         capture_gauges: options.capture_gauges,
+        sample_exclusions: fit.diagnostics.sample_exclusions,
     }))
 }
 
@@ -1450,7 +1458,9 @@ fn experimental_covariance(
         .map(|(realization, resume)| {
             let mut seeded = realization.clone();
             seeded.warm = Some(resume.state.clone());
-            RealizationState::initial(&seeded, options.fit.clip_prior.0)
+            let mut state = RealizationState::initial(&seeded, options.fit.clip_prior.0);
+            state.pinned_look_exclusions.clone_from(&resume.pinned_look_exclusions);
+            state
         })
         .collect();
     let mut state = state.clone();

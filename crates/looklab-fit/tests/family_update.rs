@@ -729,6 +729,7 @@ fn cold_gcv_ignores_recipe_rows_and_propagates_calibration_covariance() {
     options.fit.n_eff = 80.0;
     options.fit.clip_prior = (CLIP, 0.003);
     let native = certified(fit_family_update(&input, &options, &pin).expect("cold family update"));
+    assert!(native.fit.diagnostics.sample_exclusions.is_empty());
     let family = &native.fit.families[0];
     let realization = &mut input.bodies[0].realizations[0];
     let mut recipe = realization.images[0].clone();
@@ -752,6 +753,7 @@ fn cold_gcv_ignores_recipe_rows_and_propagates_calibration_covariance() {
     let repeated = certified(
         fit_family_update(&input, &options, &uncertain).expect("repeat cold family update"),
     );
+    assert!(repeated.fit.diagnostics.sample_exclusions.is_empty());
     let repeated_family = &repeated.fit.families[0];
     assert_eq!(family.lambdas, repeated_family.lambdas);
     assert_eq!(

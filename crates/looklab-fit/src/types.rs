@@ -425,6 +425,7 @@ pub struct ControlResponseFit {
     /// Row-major covariance over `parameter_ids`.
     pub covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
+    pub sample_exclusions: Vec<SampleExclusion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -693,8 +694,8 @@ impl PlateauHistory {
 pub struct FitStateGeneration(pub u32);
 
 impl FitStateGeneration {
-    /// Interior-neutral lightness walls.
-    pub const CURRENT: Self = Self(13);
+    /// Shared capture nuisance constraints.
+    pub const CURRENT: Self = Self(14);
 }
 
 /// Everything needed to continue a fit that exhausted its budget.
@@ -905,6 +906,30 @@ impl core::ops::AddAssign for SampleEvaluations {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SampleExclusionReason {
+    PinnedLookDomain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SampleExclusion {
+    pub reason: SampleExclusionReason,
+    pub samples: usize,
+}
+
+impl SampleExclusion {
+    pub(crate) fn pinned_look_domain(samples: usize) -> Vec<Self> {
+        if samples == 0 {
+            Vec::new()
+        } else {
+            vec![Self {
+                reason: SampleExclusionReason::PinnedLookDomain,
+                samples,
+            }]
+        }
+    }
+}
+
 /// Samples a fit dropped because they left the evaluator's domain at some permitted nuisance value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
@@ -931,6 +956,7 @@ pub struct Diagnostics {
     pub excluded_samples: usize,
     /// Excluded samples by `(s, hue, chroma)` bin; exclusions reduce coverage evidence.
     pub excluded_regions: Vec<DomainExclusion>,
+    pub sample_exclusions: Vec<SampleExclusion>,
     /// Rows the final-stage curvature operator used: all active rows when they fit the retention bound.
     pub operator_rows: usize,
     pub objective_samples: usize,

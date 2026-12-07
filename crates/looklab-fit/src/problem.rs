@@ -61,12 +61,21 @@ pub(crate) struct ImageEntry {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub capture_key: Option<crate::types::CaptureKey>,
+    #[cfg_attr(
+        feature = "replay",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    capture_mass: Option<bool>,
 }
 
 impl ImageEntry {
     /// Construction truncates an image whose retained samples all have zero weight, so the range stays valid after the samples are released.
     pub(crate) fn has_likelihood_mass(&self) -> bool {
         !self.samples.is_empty()
+    }
+
+    pub(crate) fn has_capture_mass(&self) -> bool {
+        self.capture_mass.unwrap_or_else(|| self.has_likelihood_mass())
     }
 }
 
@@ -280,6 +289,8 @@ pub(crate) struct ProblemDefinition {
     pub sigma_frozen: bool,
     #[cfg_attr(feature = "replay", serde(default))]
     pub family_exposure_pinned: bool,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub capture_coordinates: Option<crate::fit::CaptureCoordinates>,
     /// Per-image constant firmware offset on `(T, log G)`.
     pub firmware: Vec<[f64; 2]>,
     pub terms: Vec<Vec<ResponseTerm>>,
@@ -1549,6 +1560,7 @@ impl Problem {
                 samples: start..samples.len(),
                 intent: image.intent,
                 capture_key: image.capture_key(),
+                capture_mass: None,
             });
         }
         if samples.is_empty() {
@@ -1608,6 +1620,7 @@ impl Problem {
                 row_clip,
                 sigma_frozen: per_row_clip,
                 family_exposure_pinned: false,
+                capture_coordinates: None,
                 firmware,
                 terms,
                 settings,
@@ -1618,12 +1631,188 @@ impl Problem {
             cache_budget: OnceLock::new(),
         })
     }
+    pub(crate) fn retain_samples(
+        &mut self,
+        options: &FitOptions,
+        mut keep: impl FnMut(usize, usize, &Sample) -> bool,
+    ) {
+        let definition = Arc::get_mut(&mut self.definition).expect("unshared body problem");
+        let mut images = vec![(0, false); definition.images.len()];
+        definition.samples.retain(|sample| {
+            let image = sample.image as usize;
+            let (ordinal, positive) = &mut images[image];
+            let retained = keep(image, *ordinal, sample);
+            *ordinal += 1;
+            *positive |= retained && sample.weight > 0.0;
+            retained
+        });
+        if images.iter().any(|&(ordinal, positive)| ordinal > 0 && !positive) {
+            definition.samples.retain(|sample| images[sample.image as usize].1);
+        }
+        let mut end = 0;
+        for (index, image) in definition.images.iter_mut().enumerate() {
+            let start = end;
+            while definition
+                .samples
+                .get(end)
+                .is_some_and(|sample| sample.image as usize == index)
+            {
+                end += 1;
+            }
+            let had_mass = image.has_capture_mass();
+            image.samples = start..end;
+            if had_mass && image.samples.is_empty() {
+                image.capture_mass = Some(true);
+            }
+        }
+        definition.hessian =
+            hessian_subset(definition.samples.len(), options.hessian_samples, options.seed);
+        definition.hessian_set = vec![false; definition.samples.len()];
+        for &index in &definition.hessian {
+            definition.hessian_set[index as usize] = true;
+        }
+        definition.active_images = definition
+            .images
+            .iter()
+            .filter(|image| image.has_likelihood_mass())
+            .count()
+            .max(1);
+    }
+
+    pub(crate) fn screen_pinned_look(
+        &mut self,
+        params: &Params,
+        options: &FitOptions,
+    ) -> Result<usize> {
+        let base = params.look();
+        let mut excluded = Vec::new();
+        for (index, image) in self.images.iter().enumerate() {
+            if image.samples.is_empty() {
+                continue;
+            }
+            let look = self.effective_look(params, &base, index)?;
+            let context = self.image_ctx(params, index);
+            let clip = self
+                .row_clip
+                .as_ref()
+                .map_or(params.clip_k(), |clips| clips[index]);
+            for row in image.samples.clone() {
+                let sample = &self.samples[row];
+                if crate::predict::predict_only(
+                    look.as_ref(),
+                    &context,
+                    sample.rgb,
+                    clip,
+                    &sample.target,
+                )
+                .is_err()
+                {
+                    excluded.push(row);
+                }
+            }
+        }
+        if !excluded.is_empty() {
+            let mut index = 0;
+            self.retain_samples(options, |_, _, _| {
+                let keep = excluded.binary_search(&index).is_err();
+                index += 1;
+                keep
+            });
+        }
+        Ok(excluded.len())
+    }
 }
 
 impl ProblemDefinition {
     pub(crate) fn realized_look(&self, params: &Params, index: usize) -> Result<Look> {
         let base = params.look();
         Ok(self.effective_look(params, &base, index)?.into_owned())
+    }
+
+    pub(crate) fn report_lightness(&self, params: &Params, base: &Look) -> Result<()> {
+        let j_lo = looklab_model::domain_penalty::toe_anchor();
+        let mut below = 0usize;
+        let mut smallest_j = f64::INFINITY;
+        struct LightnessRow {
+            j: f64,
+            image: usize,
+            row: usize,
+            observation: crate::observation::ObservationKind,
+            t: f64,
+            reference_j: f64,
+            lambda: f64,
+            residual_j: f64,
+        }
+        let mut nearest = Vec::<LightnessRow>::with_capacity(10);
+        for (index, image) in self.images.iter().enumerate() {
+            if image.samples.is_empty() {
+                continue;
+            }
+            let look = self.effective_look(params, base, index)?;
+            let ctx = self.image_ctx(params, index);
+            for row in image.samples.clone() {
+                let sample = &self.samples[row];
+                let cam = [
+                    sample.rgb[0] * ctx.wb_r * ctx.exposure_scale,
+                    sample.rgb[1] * ctx.exposure_scale,
+                    sample.rgb[2] * ctx.wb_b * ctx.exposure_scale,
+                ];
+                let input = looklab_model::LookInput::new(looklab_color::Xyz::from_array(
+                    ctx.transform.mul_vec(cam),
+                ));
+                let values = look.layer_values(&input);
+                let j = look.chroma_paths(&input, &values).ucs.j;
+                below += usize::from(j < j_lo);
+                smallest_j = smallest_j.min(j);
+                if nearest.len() < 10 || j < nearest[9].j {
+                    let value = LightnessRow {
+                        j,
+                        image: index,
+                        row,
+                        observation: sample.observation.kind(),
+                        t: values.t,
+                        reference_j: j - values.lambda - values.residual[0],
+                        lambda: values.lambda,
+                        residual_j: values.residual[0],
+                    };
+                    if nearest.len() == 10 {
+                        nearest.pop();
+                    }
+                    let position = nearest.partition_point(|entry| entry.j.total_cmp(&j).is_le());
+                    nearest.insert(position, value);
+                }
+            }
+        }
+        tracing::info!(
+            j_lo,
+            below_j_lo = below,
+            smallest_j,
+            "family Look lightness wall"
+        );
+        for LightnessRow {
+            j,
+            image,
+            row,
+            observation,
+            t,
+            reference_j,
+            lambda,
+            residual_j,
+        } in nearest
+        {
+            tracing::info!(
+                j,
+                image,
+                row,
+                ?observation,
+                t,
+                reference_j,
+                lambda,
+                residual_j,
+                "family Look row nearest lightness wall"
+            );
+        }
+        Ok(())
     }
 
     fn effective_look<'a>(
@@ -1745,6 +1934,16 @@ impl Problem {
         Arc::get_mut(&mut self.definition)
             .expect("unshared problem definition")
             .family_exposure_pinned = true;
+        self
+    }
+
+    pub(crate) fn with_capture_coordinates(
+        mut self,
+        coordinates: crate::fit::CaptureCoordinates,
+    ) -> Self {
+        Arc::get_mut(&mut self.definition)
+            .expect("unshared problem definition")
+            .capture_coordinates = Some(coordinates);
         self
     }
 
