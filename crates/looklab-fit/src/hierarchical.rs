@@ -9294,6 +9294,7 @@ mod feasibility_trial_tests {
             }]);
         }
         let looks = look_map(&fixture, Look::colorimetric_spline().unwrap());
+        let mut remaining = f64::MAX;
         certify_bodies(
             &fixture.input,
             &fixture.state_indices,
@@ -9308,7 +9309,7 @@ mod feasibility_trial_tests {
             &fixture.contributors,
             &options,
             false,
-            &mut f64::MAX,
+            &mut remaining,
             &BTreeMap::new(),
         )
     }
