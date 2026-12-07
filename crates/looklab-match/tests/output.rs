@@ -996,7 +996,7 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
         body.model.crm.clone(),
         body.model.transform,
         Some(ControlCovariance {
-            uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::Joint,
+            uncertainty_method: Default::default(),
             calibration_covariance: Default::default(),
             missing: Vec::new(),
             band_factor: Default::default(),
@@ -1020,7 +1020,11 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
             .render_text()
             .contains("no small-cluster correction")
     );
-    let mut wide = camera.clone();
+    let mut joint_camera = camera.clone();
+    joint_camera.covariance.as_mut().unwrap().uncertainty_method =
+        looklab_model::file::ProbeUncertaintyMethod::Joint;
+    let narrow_card = card_for(&low, &plan, &joint_camera, &body.settings);
+    let mut wide = joint_camera.clone();
     let covariance = wide.covariance.as_mut().unwrap();
     covariance.band_factor = looklab_model::file::BandFactor::new(2.0).unwrap();
     covariance.band_covariance = Some(
@@ -1031,7 +1035,7 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
             .collect(),
     );
     let wide_card = card_for(&low, &plan, &wide, &body.settings);
-    let ratio = wide_card.sigma_band.unwrap() / low_card.sigma_band.unwrap();
+    let ratio = wide_card.sigma_band.unwrap() / narrow_card.sigma_band.unwrap();
     assert!((ratio - 2.5_f64.sqrt()).abs() < 1e-10);
     assert!(
         !wide_card
@@ -1047,7 +1051,7 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
         )
         .unwrap()
     };
-    assert_eq!(trace(&wide), trace(&camera));
+    assert_eq!(trace(&wide), trace(&joint_camera));
     let low_sd = low_card
         .exposure_compensation_uncertainty
         .expect("EC uncertainty")
