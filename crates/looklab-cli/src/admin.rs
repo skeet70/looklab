@@ -166,6 +166,9 @@ struct DesignateGaugeArgs {
     /// Family approved for re-anchoring under the existing reference. Repeat for each family; omit to approve the component.
     #[arg(long = "family", value_parser = LookSlug::new)]
     families: Option<Vec<LookSlug>>,
+    /// Supersede this scoped designation, preserving continuously listed families' approval state.
+    #[arg(long)]
+    supersedes: Option<looklab_server::admin::GaugeDesignationId>,
     #[arg(long)]
     reason: String,
 }
@@ -596,6 +599,7 @@ async fn designate_gauge(args: &DesignateGaugeArgs) -> Result<()> {
         Actor::Cli,
         &reference,
         families.as_ref(),
+        args.supersedes,
         &args.reason,
     )
     .await?;

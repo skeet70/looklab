@@ -1877,21 +1877,6 @@ pub(super) async fn fan_out_family(
     Ok(())
 }
 
-pub(super) async fn has_historical_predecessor(
-    db_pool: &SqlitePool,
-    plan: &FamilyPlan,
-) -> Result<bool> {
-    let Some(previous) = &plan.head else {
-        return Ok(false);
-    };
-    let mut conn = db_pool.acquire().await?;
-    Ok(
-        model_store::family_calibration_pin(&mut conn, &previous.target)
-            .await?
-            .is_none(),
-    )
-}
-
 pub(super) async fn family_gauge_shift(
     db_pool: &SqlitePool,
     config: &WorkerConfig,

@@ -1481,17 +1481,22 @@ async fn fit_pinned_family(
             })?;
         (observed, release, payload)
     };
+    let designation_history =
+        if release_calibration.lane == looklab_schema::CalibrationLane::Experimental {
+            Vec::new()
+        } else {
+            let mut conn = db_pool.acquire().await?;
+            admin::gauge_designations(&mut conn).await?
+        };
     let designation = if release_calibration.lane == looklab_schema::CalibrationLane::Experimental {
         None
     } else {
-        let mut conn = db_pool.acquire().await?;
-        let designations = admin::gauge_designations(&mut conn).await?;
-        let designation = designations.iter().rev().find(|designation| {
+        let designation = designation_history.iter().rev().find(|designation| {
             stored_calibration
                 .modes
                 .contains_key(&designation.reference.body)
         });
-        let pinned = designations.iter().find(|designation| {
+        let pinned = designation_history.iter().find(|designation| {
             Some(designation.id) == release_calibration.provenance.gauge_designation
         });
         if designation.map(|designation| &designation.reference)
@@ -1752,38 +1757,14 @@ async fn fit_pinned_family(
             Vec::new(),
         ));
     }
-    let mut reanchor = reanchor_pending(designation.as_ref(), &plan.family, previous.as_ref());
-    if reanchor && let (Some(designation), Some(previous)) = (&designation, &previous) {
-        let anchor = if previous.record.anchor == previous.record.version {
-            None
-        } else {
-            Some(
-                load_target_snapshot(
-                    db_pool,
-                    config,
-                    &plan.family,
-                    TargetVersion::new(previous.record.anchor).ok_or_else(|| {
-                        WorkerError::Data("anchor target version is zero".to_owned())
-                    })?,
-                )
-                .await?,
-            )
-        };
-        let anchor = anchor.as_ref().unwrap_or(previous);
-        if let Some(used) = &anchor.record.gauge_designation
-            && let Some(reanchored) = &used.reanchor
-            && reanchored.reference == designation.reference
-        {
-            let mut conn = db_pool.acquire().await?;
-            let history = admin::gauge_designations(&mut conn).await?;
-            reanchor = history.iter().any(|entry| {
-                entry.id > used.designation
-                    && entry.id <= designation.id
-                    && stored_calibration.modes.contains_key(&entry.reference.body)
-                    && entry.reference != designation.reference
-            });
-        }
-    }
+    let reanchor = reanchor_pending(
+        db_pool,
+        designation.as_ref(),
+        &designation_history,
+        &plan.family,
+        previous.as_ref(),
+    )
+    .await?;
     let shift = if reanchor {
         scoped_work::family_gauge_shift(db_pool, config, plan, designation.as_ref()).await?
     } else {
@@ -2118,10 +2099,6 @@ async fn fit_pinned_family(
             (gate, anchor_id, published_gated, gauge_use)
         }
     };
-    let mut gate = gate;
-    if !gate.passed && scoped_work::has_historical_predecessor(db_pool, plan).await? {
-        gate.kind = GateKind::ReAnchor;
-    }
     tracing::info!(
         family = %plan.family,
         version = target.version.get(),
@@ -2132,6 +2109,11 @@ async fn fit_pinned_family(
     if !gate.passed {
         let mut tx = model_store::begin_immediate(db_pool).await?;
         if scoped_work::family_pin(&mut tx, plan).await? != Some(calibration)
+            || (release_calibration.lane != looklab_schema::CalibrationLane::Experimental
+                && component_designation_conn(&mut tx, stored_calibration.modes.keys())
+                    .await?
+                    .map(|current| current.id)
+                    != designation.as_ref().map(|current| current.id))
             || model_store::family_head(&mut tx, &plan.family_id)
                 .await?
                 .as_ref()
@@ -2262,7 +2244,13 @@ async fn fit_pinned_family(
     let mut touched = Vec::new();
     let mut candidates: Vec<(ModelSubject, ModelVersionId)> = Vec::new();
     let mut tx = model_store::begin_immediate(db_pool).await?;
-    if scoped_work::family_pin(&mut tx, plan).await? != Some(calibration) {
+    if scoped_work::family_pin(&mut tx, plan).await? != Some(calibration)
+        || (release_calibration.lane != looklab_schema::CalibrationLane::Experimental
+            && component_designation_conn(&mut tx, stored_calibration.modes.keys())
+                .await?
+                .map(|current| current.id)
+                != designation.as_ref().map(|current| current.id))
+    {
         return Ok((Vec::new(), Vec::new()));
     }
     let published = match publish_target(
@@ -5258,27 +5246,54 @@ async fn component_designation_conn<'a>(
         .find(|designation| bodies.contains(&designation.reference.body)))
 }
 
-/// A family's first release under `designation` re-anchors it when it has a previous release.
-fn reanchor_pending(
+/// A published native fit consumes the approval, even if later reverted.
+async fn reanchor_pending(
+    db_pool: &SqlitePool,
     designation: Option<&admin::GaugeDesignation>,
+    history: &[admin::GaugeDesignation],
     family: &LookSlug,
     previous: Option<&TargetSnapshot>,
-) -> bool {
-    match (designation, previous) {
-        (Some(designation), Some(previous)) => {
-            designation
-                .families
-                .as_ref()
-                .is_none_or(|families| families.contains(family))
-                && previous
-                    .record
-                    .gauge_designation
-                    .as_ref()
-                    .map(|used| used.designation)
-                    != Some(designation.id)
-        }
-        _ => false,
+) -> Result<bool> {
+    let (Some(current), Some(previous)) = (designation, previous) else {
+        return Ok(false);
+    };
+    let mut approval = current;
+    let includes = |designation: &admin::GaugeDesignation| {
+        designation
+            .families
+            .as_ref()
+            .is_none_or(|families| families.contains(family))
+    };
+    if !includes(approval) {
+        return Ok(false);
     }
+    while let Some(parent) = approval
+        .supersedes
+        .and_then(|id| history.iter().find(|entry| entry.id == id))
+    {
+        if !includes(parent) {
+            break;
+        }
+        approval = parent;
+    }
+    // A family's initial publication establishes its anchor without a re-anchor audit.
+    if previous.record.gauge_designation.as_ref().is_some_and(|used| {
+        used.reanchor.is_none() && used.designation >= approval.id
+    })
+    {
+        return Ok(false);
+    }
+    let consumed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log
+         WHERE type = 're_anchor' AND json_extract(payload, '$.look') = ?
+           AND json_extract(payload, '$.gauge_designation') BETWEEN ? AND ?)",
+    )
+    .bind(family.as_str())
+    .bind(approval.id.get())
+    .bind(current.id.get())
+    .fetch_one(db_pool)
+    .await?;
+    Ok(!consumed)
 }
 
 /// Exposure conversion for the previous Look in the re-anchor gate.
@@ -14219,19 +14234,77 @@ epochs:
         }
     }
 
-    #[test]
-    fn a_reanchor_release_passes_when_only_unrooted_colour_moves() {
-        let (previous, mut candidate, roots) = reanchor_inputs();
+    #[tokio::test]
+    async fn a_reanchor_release_passes_when_only_unrooted_colour_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = looklab_server::open_database(&dir.path().join("looklab.sqlite3"))
+            .await
+            .unwrap();
+        let (mut previous, mut candidate, roots) = reanchor_inputs();
         shifted(&mut candidate, &roots, false, 3.0);
-        let designation = designation(&UploadBodyId::new("fujifilm/x-t4").expect("body"), "Custom");
-        for family in ["provia", "classic-negative"] {
-            let family = LookSlug::new(family).unwrap();
+        let mut original = designation(&UploadBodyId::new("fujifilm/x-t4").unwrap(), "Custom");
+        original.id = "43".parse().unwrap();
+        previous.record.gauge_designation = Some(GaugeDesignationUse {
+            designation: original.id,
+            reanchor: Some(GaugeReanchor {
+                reference: original.reference.clone(),
+                previous_reference: None,
+                previous_version: previous.record.version - 1,
+                delta_xi: 0.0,
+            }),
+        });
+        let original_use = previous.record.gauge_designation.clone();
+        let families: BTreeSet<_> = [
+            "astia",
+            "classic-chrome",
+            "classic-negative",
+            "eterna",
+            "eterna-bleach-bypass",
+            "pro-neg-hi",
+            "pro-neg-std",
+            "provia",
+            "velvia",
+        ]
+        .into_iter()
+        .map(|family| LookSlug::new(family).unwrap())
+        .collect();
+        let mut migration = original.clone();
+        migration.id = "66".parse().unwrap();
+        migration.families = Some(families.clone());
+        for family in &families {
             assert!(reanchor_pending(
-                Some(&designation),
-                &family,
+                &db,
+                Some(&migration),
+                std::slice::from_ref(&original),
+                family,
                 Some(&previous)
-            ));
+            ).await.unwrap());
         }
+        let chrome = LookSlug::new("classic-chrome").unwrap();
+        let provia = LookSlug::new("provia").unwrap();
+        let mut designation = migration.clone();
+        designation.id = "68".parse().unwrap();
+        designation.families.as_mut().unwrap().remove(&provia);
+        let mut widened = migration.clone();
+        widened.id = "69".parse().unwrap();
+        widened.supersedes = Some(designation.id);
+        let history = [original, migration, designation.clone(), widened.clone()];
+        for family in &families {
+            assert!(reanchor_pending(
+                &db,
+                Some(&widened),
+                &history,
+                family,
+                Some(&previous)
+            ).await.unwrap());
+        }
+        assert!(!reanchor_pending(
+            &db,
+            Some(&designation),
+            &history,
+            &provia,
+            Some(&previous)
+        ).await.unwrap());
         let params = TrustParams::default();
         let (gate, published_gated, gauge) = reanchor_release(
             &params,
@@ -14245,12 +14318,48 @@ epochs:
         .expect("gate");
         assert!(gate.passed, "{:?}", gate.violations);
         assert_eq!(gate.kind, GateKind::ReAnchor);
+        assert!(!gate.drift_previous.pass);
+        assert!(!gate.drift_previous.over_ceiling.is_empty());
+        assert!(gate.violations.is_empty());
         assert_eq!(published_gated, GatedUnion::at_anchor(&candidate));
         assert_eq!(gauge.designation, designation.id);
         assert_eq!(
-            gauge.reanchor.map(|reanchor| reanchor.previous_version),
+            gauge.reanchor.as_ref().map(|reanchor| reanchor.previous_version),
             Some(4)
         );
+        previous.record.gauge_designation = Some(gauge);
+        sqlx::query("INSERT INTO audit_log (type, payload, ts) VALUES ('re_anchor', ?, 1)")
+            .bind(serde_json::json!({
+                "event": "re_anchor",
+                "look": chrome,
+                "version": 5,
+                "gauge_designation": designation.id,
+            }).to_string())
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!reanchor_pending(
+            &db,
+            Some(&widened),
+            &history,
+            &chrome,
+            Some(&previous)
+        ).await.unwrap());
+        assert!(reanchor_pending(
+            &db,
+            Some(&widened),
+            &history,
+            &provia,
+            Some(&previous)
+        ).await.unwrap());
+        previous.record.gauge_designation = original_use;
+        assert!(!reanchor_pending(
+            &db,
+            Some(&widened),
+            &history,
+            &chrome,
+            Some(&previous)
+        ).await.unwrap());
         let ordinary = gate_release(
             &params,
             &GateInput {
@@ -14274,6 +14383,8 @@ epochs:
             },
         );
         assert!(!ordinary.passed);
+        assert_eq!(ordinary.kind, GateKind::Release);
+        assert!(!ordinary.violations.is_empty());
         assert!(!ordinary.drift_previous.over_ceiling.is_empty());
     }
 

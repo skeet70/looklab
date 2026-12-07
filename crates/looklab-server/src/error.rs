@@ -207,6 +207,7 @@ impl From<crate::admin::AdminError> for ApiError {
             E::ProposalDecided
             | E::Conflict
             | E::ScopedGaugeReferenceChange
+            | E::InvalidGaugeSupersession
             | E::ManifestExists
             | E::LookState(_)
             | E::VersionNotPublished

@@ -1322,6 +1322,7 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
         looklab_trust::Actor::Cli,
         &reference,
         None,
+        None,
         "Establish the component reference before the first release",
     )
     .await
@@ -1340,6 +1341,26 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
         .await
         .expect("first release");
     assert_eq!(family_head_version(worker, LOOK).await, Some(1));
+
+    // The predecessor predates immutable calibration pins.
+    let mut conn = worker.pool().acquire().await.unwrap();
+    let trigger: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_schema WHERE name = 'model_family_calibration_pins_no_delete'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql("DROP TRIGGER model_family_calibration_pins_no_delete")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM model_family_calibration_pins WHERE family = ? AND target_version = 1")
+        .bind(LOOK)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&trigger).execute(&mut *conn).await.unwrap();
+    drop(conn);
 
     sqlx::query("UPDATE contributions SET status = 'withdrawn' WHERE id = ?")
         .bind(first_id.as_str())
@@ -1372,6 +1393,7 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
                 .into_iter()
                 .collect(),
         ),
+        None,
         "Approve the Astia numerical-source change",
     )
     .await
@@ -1447,6 +1469,7 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
         looklab_trust::Actor::Cli,
         &reference,
         Some(&[LookSlug::new(LOOK).unwrap()].into_iter().collect()),
+        None,
         "Approve the Classic Chrome numerical-source change after reviewing drift",
     )
     .await
@@ -1460,6 +1483,25 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
     let reanchor = used.reanchor.expect("approved family re-anchored");
     assert_eq!(reanchor.previous_version, 1);
     assert_eq!(reanchor.reference, reference);
+
+    let reapproved = looklab_server::admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        Some(&[LookSlug::new(LOOK).unwrap()].into_iter().collect()),
+        None,
+        "Approve a separate same-reference re-anchor",
+    )
+    .await
+    .unwrap();
+    refit(worker).await;
+    assert_eq!(family_head_version(worker, LOOK).await, Some(3));
+    let release = read_release(&fixture, 3);
+    assert_eq!(release.anchor, 3);
+    let used = release.gauge_designation.unwrap();
+    assert_eq!(used.designation, reapproved.id);
+    assert_eq!(used.reanchor.unwrap().previous_version, 2);
 }
 
 #[tokio::test]
@@ -1514,6 +1556,7 @@ async fn widening_designation_scope_reanchors_only_the_added_family_on_the_curre
         looklab_trust::Actor::Cli,
         &reference,
         None,
+        None,
         "Set reference",
     )
     .await
@@ -1545,16 +1588,18 @@ async fn widening_designation_scope_reanchors_only_the_added_family_on_the_curre
         looklab_trust::Actor::Cli,
         &reference,
         Some(&scope(&[])),
+        None,
         "Limit re-anchor scope",
     )
     .await
     .unwrap();
-    admin::designate_gauge(
+    let chrome_approval = admin::designate_gauge(
         worker.pool(),
         &bodies,
         looklab_trust::Actor::Cli,
         &reference,
         Some(&scope(&[LOOK])),
+        None,
         "Approve Classic Chrome",
     )
     .await
@@ -1576,6 +1621,7 @@ async fn widening_designation_scope_reanchors_only_the_added_family_on_the_curre
         looklab_trust::Actor::Cli,
         &reference,
         Some(&scope(&[LOOK, "provia"])),
+        Some(chrome_approval.id),
         "Approve Provia",
     )
     .await
@@ -1612,6 +1658,48 @@ async fn widening_designation_scope_reanchors_only_the_added_family_on_the_curre
     assert!(queued > prior_jobs);
     let reanchored: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE type = 're_anchor' AND json_extract(payload, '$.look') = 'provia' AND json_extract(payload, '$.version') = 2 AND json_extract(payload, '$.gauge_designation') = ?)")
         .bind(widened.id.get()).fetch_one(worker.pool()).await.unwrap();
+    assert!(reanchored);
+
+    let narrowed = admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        Some(&scope(&["provia"])),
+        Some(widened.id),
+        "Remove Classic Chrome from scope",
+    )
+    .await
+    .unwrap();
+    let readded = admin::designate_gauge(
+        worker.pool(),
+        &bodies,
+        looklab_trust::Actor::Cli,
+        &reference,
+        Some(&scope(&[LOOK, "provia"])),
+        Some(narrowed.id),
+        "Approve another Classic Chrome re-anchor",
+    )
+    .await
+    .unwrap();
+    refit(worker).await;
+    assert_eq!(family_head_version(worker, LOOK).await, Some(3));
+    assert_eq!(family_head_version(worker, "provia").await, Some(2));
+    let release = read_release(&fixture, 3);
+    assert_eq!(release.anchor, 3);
+    let used = release.gauge_designation.unwrap();
+    assert_eq!(used.designation, readded.id);
+    assert_eq!(used.reanchor.unwrap().previous_version, 2);
+    let reanchored: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE type = 're_anchor'
+         AND json_extract(payload, '$.look') = ? AND json_extract(payload, '$.version') = 3
+         AND json_extract(payload, '$.gauge_designation') = ?)",
+    )
+    .bind(LOOK)
+    .bind(readded.id.get())
+    .fetch_one(worker.pool())
+    .await
+    .unwrap();
     assert!(reanchored);
 }
 
@@ -2490,6 +2578,7 @@ async fn a_legacy_component_joint_head_reanchors_on_its_native_body_state() {
         &bodies,
         looklab_trust::Actor::Cli,
         &reference,
+        None,
         None,
         "Roll out the designated calibration reference",
     )
