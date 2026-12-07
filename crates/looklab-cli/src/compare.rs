@@ -125,6 +125,30 @@ impl LookFunction for DocumentFunction<'_> {
             .map(|_| self.document.file.uncertainty.calibration_covariance)
     }
 
+    fn fit_covariance_state(&self) -> Option<looklab_model::file::FitCovarianceState> {
+        self.probe_uncertainty_method()
+            .map(|_| self.document.file.uncertainty.fit_covariance)
+    }
+
+    fn band_covariance(&self, probe: &Probe) -> Option<Covariance3> {
+        let covariance = self.covariance(probe)?;
+        let index = self.probe_index(probe)?;
+        let Some(sampling) = self
+            .document
+            .uncertainty
+            .probe_sampling_covariance
+            .get(index)
+        else {
+            return Some(covariance);
+        };
+        let meat = if self.document.uncertainty.probe_cov_post.is_some() {
+            sampling.post
+        } else {
+            sampling.pre
+        };
+        Some(covariance.with_sampling_band(self.document.file.uncertainty.band_factor, meat))
+    }
+
     fn covariance(&self, probe: &Probe) -> Option<Covariance3> {
         let uncertainty = &self.document.uncertainty;
         let covariance = uncertainty
@@ -144,6 +168,9 @@ impl LookFunction for DocumentFunction<'_> {
     }
 
     fn support(&self, probe: &Probe) -> Support {
+        if !self.document.file.uncertainty.fit_covariance.is_complete() {
+            return Support::Unsupported;
+        }
         let Some(index) = self.probe_index(probe) else {
             return Support::Supported;
         };

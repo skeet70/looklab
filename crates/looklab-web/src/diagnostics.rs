@@ -65,6 +65,30 @@ impl LookFunction for DocumentLook<'_> {
             .map(|_| self.document.file.uncertainty.calibration_covariance)
     }
 
+    fn fit_covariance_state(&self) -> Option<looklab_model::file::FitCovarianceState> {
+        self.probe_uncertainty_method()
+            .map(|_| self.document.file.uncertainty.fit_covariance)
+    }
+
+    fn band_covariance(&self, probe: &Probe) -> Option<Covariance3> {
+        let covariance = self.covariance(probe)?;
+        let index = self.probe_position(probe)?;
+        let Some(sampling) = self
+            .document
+            .uncertainty
+            .probe_sampling_covariance
+            .get(index)
+        else {
+            return Some(covariance);
+        };
+        let meat = if self.document.uncertainty.probe_cov_post.is_some() {
+            sampling.post
+        } else {
+            sampling.pre
+        };
+        Some(covariance.with_sampling_band(self.document.file.uncertainty.band_factor, meat))
+    }
+
     fn covariance(&self, probe: &Probe) -> Option<Covariance3> {
         let position = self.probe_position(probe)?;
         let uncertainty = &self.document.uncertainty;
@@ -84,6 +108,9 @@ impl LookFunction for DocumentLook<'_> {
     }
 
     fn support(&self, probe: &Probe) -> Support {
+        if !self.document.file.uncertainty.fit_covariance.is_complete() {
+            return Support::Unsupported;
+        }
         let Some(position) = self.probe_position(probe) else {
             return Support::Supported;
         };
@@ -108,7 +135,7 @@ impl LookFunction for DocumentLook<'_> {
             .and_then(|density| density.values.get(position))
             .copied()
             .unwrap_or(f64::INFINITY);
-        let sigma = self.covariance(probe).map_or(0.0, Covariance3::sigma);
+        let sigma = self.band_covariance(probe).map_or(0.0, Covariance3::sigma);
         if sigma <= SUPPORT_SIGMA && density > 0.0 {
             Support::Supported
         } else {

@@ -1001,6 +1001,8 @@ fn ComparisonMeasurements(comparison: Arc<Comparison>) -> impl IntoView {
             {comparison.mixed_uncertainty_methods.then(|| view! { <p>"Mixed uncertainty methods; the comparison is descriptive."</p> })}
             {comparison.calibration_covariance[0].filter(|state| !state.is_complete()).map(|state| view! { <p>{format!("{}: {}", comparison.a, state.label())}</p> })}
             {comparison.calibration_covariance[1].filter(|state| !state.is_complete()).map(|state| view! { <p>{format!("{}: {}", comparison.b, state.label())}</p> })}
+            {comparison.fit_covariance[0].filter(|state| !state.is_complete()).map(|state| view! { <p>{format!("{}: {}", comparison.a, state.label())}</p> })}
+            {comparison.fit_covariance[1].filter(|state| !state.is_complete()).map(|state| view! { <p>{format!("{}: {}", comparison.b, state.label())}</p> })}
             <div class="compare-measurements-table" hidden=!has_measurements><table class="data-table"><caption>"Difference measurements"</caption>
                 <thead><tr><th>"Metric"</th><th>"Median"</th><th>"p95"</th><th>"Max"</th><th>"Weighted mean"</th><th>"Samples"</th></tr></thead>
                 <tbody>{measurement_rows}</tbody>

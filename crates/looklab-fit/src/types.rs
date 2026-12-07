@@ -469,6 +469,12 @@ pub struct ProbeEstimate {
     #[serde(default)]
     pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     #[serde(default)]
+    pub fit_covariance: looklab_model::file::FitCovarianceState,
+    #[serde(default)]
+    pub band_factor: looklab_model::file::BandFactor,
+    #[serde(default)]
+    pub sampling_covariance: looklab_model::file::ProbeSamplingCovariance,
+    #[serde(default)]
     pub post_covariance_state: looklab_model::file::PostCovarianceState,
     /// Pre-clip `J'a'b'` the Look defines.
     pub ucs: Ucs,
@@ -507,6 +513,18 @@ pub struct ProbeEstimate {
     pub clusters: usize,
 }
 
+impl ProbeEstimate {
+    pub fn band_sigma(&self) -> f64 {
+        self.band_factor
+            .sigma(self.sigma_de, &self.sampling_covariance.pre)
+    }
+
+    pub fn post_band_sigma(&self) -> f64 {
+        self.band_factor
+            .sigma(self.post_sigma_de, &self.sampling_covariance.post)
+    }
+}
+
 /// Previous published state, for support hysteresis (docs/02 §5).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PreviousSupport {
@@ -514,6 +532,8 @@ pub struct PreviousSupport {
     pub uncertainty_method: looklab_model::file::ProbeUncertaintyMethod,
     #[serde(default)]
     pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
+    #[serde(default)]
+    pub fit_covariance: looklab_model::file::FitCovarianceState,
     pub sigma: Vec<bool>,
     pub bias: Vec<bool>,
 }

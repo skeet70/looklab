@@ -23,6 +23,12 @@ pub struct StoredProbe {
     #[serde(default)]
     pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     #[serde(default)]
+    pub fit_covariance: looklab_model::file::FitCovarianceState,
+    #[serde(default)]
+    pub band_factor: looklab_model::file::BandFactor,
+    #[serde(default)]
+    pub sampling_covariance: looklab_model::file::ProbeSamplingCovariance,
+    #[serde(default)]
     pub post_covariance_state: looklab_model::file::PostCovarianceState,
     /// Pre-clip `σ_ΔE`.
     pub sigma: f64,

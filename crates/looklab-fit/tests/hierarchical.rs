@@ -593,9 +593,8 @@ fn published_uncertainty_covers_held_out_bodies() {
                 .map(|channel| fit_covariance[channel][channel] + disagreement[channel][channel])
                 .sum();
             before_sums[bin] += before_variance;
-            after_sums[bin] += published.probes.probes[index].covariance[0][0]
-                + published.probes.probes[index].covariance[1][1]
-                + published.probes.probes[index].covariance[2][2];
+            let band = published.probes.probes[index].band_sigma();
+            after_sums[bin] += band * band;
             probe_counts[bin] += 1.0;
         }
         let (held, held_counts) =
@@ -684,9 +683,8 @@ fn write_known_reference_workload() {
         for (index, probe) in probes.probes.iter().enumerate() {
             let input = looklab_model::LookInput::new(probe.xyz);
             let bin = looklab_fit::model_error::region(input.s, input.h_in);
-            after_sums[bin] += published.probes.probes[index].covariance[0][0]
-                + published.probes.probes[index].covariance[1][1]
-                + published.probes.probes[index].covariance[2][2];
+            let band = published.probes.probes[index].band_sigma();
+            after_sums[bin] += band * band;
             probe_counts[bin] += 1.0;
         }
         let (held, held_counts) =
@@ -732,7 +730,7 @@ fn write_known_reference_workload() {
                 "body": held_body.as_str(),
                 "cell": format!("cell-{}", looklab_fit::model_error::cell(&looklab_model::LookInput::new(probe.xyz))),
                 "true_error_de": delta_e_ucs(predicted, target_ucs),
-                "band_90_de": 2.5002 * estimate.post_sigma_de,
+                "band_90_de": 2.5002 * estimate.post_band_sigma(),
                 "recovered": true,
                 "training_bodies": &training,
                 "held_out_body": true,

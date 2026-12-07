@@ -57,6 +57,12 @@ pub struct ProbeEstimate {
     #[serde(default)]
     pub calibration_covariance: looklab_model::file::CalibrationCovarianceState,
     #[serde(default)]
+    pub fit_covariance: looklab_model::file::FitCovarianceState,
+    #[serde(default)]
+    pub band_factor: looklab_model::file::BandFactor,
+    #[serde(default)]
+    pub sampling_covariance: looklab_model::file::ProbeSamplingCovariance,
+    #[serde(default)]
     pub post_covariance_state: looklab_model::file::PostCovarianceState,
     /// Pre-clip `J'a'b'` the Look defines.
     pub pre_clip: [f64; 3],
@@ -82,8 +88,19 @@ pub struct ProbeEstimate {
 impl ProbeEstimate {
     pub fn supported(&self) -> bool {
         self.calibration_covariance.is_complete()
+            && self.fit_covariance.is_complete()
             && self.post_covariance_state == looklab_model::file::PostCovarianceState::Estimated
             && self.support.supported()
+    }
+
+    pub fn post_band_sigma(&self) -> f64 {
+        self.band_factor
+            .sigma(self.sigma_post_clip, &self.sampling_covariance.post)
+    }
+
+    pub fn pre_band_sigma(&self) -> f64 {
+        self.band_factor
+            .sigma(self.sigma_pre_clip, &self.sampling_covariance.pre)
     }
 }
 
@@ -144,7 +161,9 @@ impl GatedUnion {
                     (self.contains(&probe.id)
                         && probe.uncertainty_method == reference.uncertainty_method
                         && probe.calibration_covariance.is_complete()
-                        && reference.calibration_covariance.is_complete())
+                        && reference.calibration_covariance.is_complete()
+                        && probe.fit_covariance.is_complete()
+                        && reference.fit_covariance.is_complete())
                     .then(|| probe.id.clone())
                 })
                 .collect(),
@@ -212,6 +231,11 @@ pub enum SigmaBoundSkip {
         probe: ProbeId,
         candidate: looklab_model::file::CalibrationCovarianceState,
         reference: looklab_model::file::CalibrationCovarianceState,
+    },
+    IncompleteFitCovariance {
+        probe: ProbeId,
+        candidate: looklab_model::file::FitCovarianceState,
+        reference: looklab_model::file::FitCovarianceState,
     },
     PartlyClipped {
         probe: ProbeId,
@@ -568,7 +592,10 @@ fn support_changes(
     let mut regressions: Vec<SupportRegression> = Vec::new();
     let threshold_scale = 1.0 + params.gate_support_margin;
     for (id, probe) in candidate {
-        if probe.supported() || !probe.calibration_covariance.is_complete() {
+        if probe.supported()
+            || !probe.calibration_covariance.is_complete()
+            || !probe.fit_covariance.is_complete()
+        {
             continue;
         }
         let sigma_reference = references
@@ -576,13 +603,14 @@ fn support_changes(
             .filter_map(|reference| reference.get(id))
             .filter(|estimate| estimate.supported())
             .filter(|estimate| estimate.uncertainty_method == probe.uncertainty_method)
-            .map(|estimate| estimate.sigma_post_clip)
+            .map(|estimate| estimate.post_band_sigma())
             .max_by(f64::total_cmp);
         let Some(sigma_reference) = sigma_reference else {
             if gated.contains(id)
                 && references.iter().any(|reference| {
                     reference.get(id).is_some_and(|estimate| {
                         estimate.calibration_covariance.is_complete()
+                            && estimate.fit_covariance.is_complete()
                             && estimate.uncertainty_method == probe.uncertainty_method
                     })
                 })
@@ -597,10 +625,9 @@ fn support_changes(
         }
         if !probe.support.sigma {
             let threshold = threshold_scale * sigma_reference;
-            if probe.sigma_post_clip > params.support_sigma_exit
-                && probe.sigma_post_clip > threshold
-            {
-                regressions.push((id.clone(), probe.sigma_post_clip, threshold));
+            let sigma = probe.post_band_sigma();
+            if sigma > params.support_sigma_exit && sigma > threshold {
+                regressions.push((id.clone(), sigma, threshold));
                 continue;
             }
         }
@@ -767,6 +794,8 @@ fn drift_gate(
         let same_method = candidate_probe.uncertainty_method == reference_probe.uncertainty_method;
         let complete = candidate_probe.calibration_covariance.is_complete()
             && reference_probe.calibration_covariance.is_complete();
+        let fit_complete = candidate_probe.fit_covariance.is_complete()
+            && reference_probe.fit_covariance.is_complete();
         let supported = candidate_probe.supported() || reference_probe.supported();
         let candidate_known = candidate_probe.post_covariance_state
             != looklab_model::file::PostCovarianceState::PartlyClipped;
@@ -778,6 +807,7 @@ fn drift_gate(
                 != looklab_model::file::ProbeUncertaintyMethod::Joint;
         let bounded = same_method
             && complete
+            && fit_complete
             && (candidate_known || reference_known)
             && !legacy_single
             && (supported || sticky.contains(probe_id));
@@ -788,7 +818,7 @@ fn drift_gate(
                 reference: reference_probe.post_covariance_state,
             });
         }
-        if legacy_single && complete {
+        if legacy_single && complete && fit_complete {
             sigma_bound_skips.push(SigmaBoundSkip::LegacySingleVersionSigma {
                 probe: probe_id.clone(),
                 method: candidate_probe.uncertainty_method,
@@ -818,6 +848,13 @@ fn drift_gate(
                 reference: reference_probe.calibration_covariance,
             });
         }
+        if !fit_complete {
+            sigma_bound_skips.push(SigmaBoundSkip::IncompleteFitCovariance {
+                probe: probe_id.clone(),
+                candidate: candidate_probe.fit_covariance,
+                reference: reference_probe.fit_covariance,
+            });
+        }
         if bounded {
             gated += 1;
             if !supported {
@@ -838,7 +875,10 @@ fn drift_gate(
             ]
             .into_iter()
             .filter(|(_, known)| *known)
-            .map(|(probe, _)| probe.sigma_post_clip * probe.sigma_post_clip)
+            .map(|(probe, _)| {
+                let sigma = probe.post_band_sigma();
+                sigma * sigma
+            })
             .sum::<f64>();
             let shared_origin = candidate_probe.exposure_origin_set.is_some()
                 && candidate_probe.exposure_origin_set == reference_probe.exposure_origin_set;

@@ -1662,12 +1662,17 @@ impl ComponentProblem {
                 },
             )
             .ok_or(crate::FitError::UncertaintySolve)?;
-        let factor = if self.options.fit.sandwich_correction {
-            crate::uncertainty::small_cluster_factor(
-                active.into_iter().filter(|&active| active).count(),
-            )
+        let clusters = active.into_iter().filter(|&active| active).count();
+        let fit_covariance = crate::uncertainty::fit_covariance_state(clusters);
+        let factor = if self.options.fit.sandwich_correction || !fit_covariance.is_complete() {
+            crate::uncertainty::small_cluster_factor(clusters)
         } else {
             1.0
+        };
+        let band_factor = if self.options.fit.sandwich_correction {
+            crate::uncertainty::small_cluster_band_factor(clusters)
+        } else {
+            Default::default()
         };
         let mut prior_gradient: Vec<_> = linear.model.rhs.iter().map(|&value| -value).collect();
         for score in &scores {
@@ -1735,6 +1740,7 @@ impl ComponentProblem {
                         }
                     }
                 }
+                let sampling = covariance;
                 if self.options.fit.prior_floor {
                     for b in 0..4 {
                         linear.model.uncertainty_prior_action(&z[b], &mut applied);
@@ -1746,6 +1752,9 @@ impl ComponentProblem {
                 let bias: [f64; 4] =
                     core::array::from_fn(|a| crate::solve::dot(&z[a], &prior_gradient));
                 family_moments.push(JointProbeMoment {
+                    fit_covariance,
+                    band_factor,
+                    sampling,
                     covariance: core::array::from_fn(|a| {
                         core::array::from_fn(|b| covariance[a][b])
                     }),

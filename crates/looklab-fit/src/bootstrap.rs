@@ -176,12 +176,19 @@ pub fn published_uncertainty(
     let sandwich_trace: f64 = sandwich
         .probes
         .iter()
-        .map(|probe| trace(&probe.covariance))
+        .map(|probe| {
+            let sigma = probe.band_sigma();
+            sigma * sigma
+        })
         .sum();
     // A prior-dominated pool makes every resample land on the same Look, so the
     // bootstrap collapses to zero while the prior floor still carries variance.
-    let use_bootstrap =
-        boot.len() == predictions(look).len() && boot_trace >= 0.05 * sandwich_trace.max(1e-12);
+    let use_bootstrap = sandwich
+        .probes
+        .first()
+        .is_some_and(|probe| probe.fit_covariance.is_complete())
+        && boot.len() == predictions(look).len()
+        && boot_trace >= 0.05 * sandwich_trace.max(1e-12);
     let (fit_method, fit_covariance) = if use_bootstrap {
         (UncertaintyMethod::Bootstrap, boot)
     } else {
@@ -216,6 +223,15 @@ pub fn published_uncertainty(
         let prediction = look.eval(probe.xyz);
         let chain = crate::predict::clip_jacobian(prediction, space, clip_k);
         let mut post_covariance = [[0.0_f64; 3]; 3];
+        let mut sampling_covariance = looklab_model::file::ProbeSamplingCovariance::default();
+        let band_factor = if use_bootstrap {
+            Default::default()
+        } else if let Some(estimate) = sandwich.probes.get(index) {
+            sampling_covariance.pre = estimate.sampling_covariance.pre;
+            estimate.band_factor
+        } else {
+            Default::default()
+        };
         for a in 0..3 {
             for b in 0..3 {
                 let mut sum = 0.0;
@@ -225,6 +241,12 @@ pub fn published_uncertainty(
                     }
                 }
                 post_covariance[a][b] = sum;
+                for c in 0..3 {
+                    for d in 0..3 {
+                        sampling_covariance.post[a][b] +=
+                            chain.0[a][c] * sampling_covariance.pre[c][d] * chain.0[b][d];
+                    }
+                }
             }
         }
         let post_sigma_de = (post_covariance[0][0] + post_covariance[1][1] + post_covariance[2][2])
@@ -249,6 +271,12 @@ pub fn published_uncertainty(
                 .probes
                 .get(index)
                 .map_or_else(Default::default, |probe| probe.calibration_covariance),
+            fit_covariance: sandwich
+                .probes
+                .get(index)
+                .map_or_else(Default::default, |probe| probe.fit_covariance),
+            band_factor,
+            sampling_covariance,
             post_covariance_state: Default::default(),
             ucs: prediction,
             covariance,

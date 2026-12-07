@@ -94,7 +94,7 @@ fn metrics(
         let predicted = looklab_fit::post_clip(&result.look, probe.xyz.scale(shift), space, clip);
         let error = delta_e_ucs(predicted, truth);
         bias.push(error);
-        if error <= 2.0 * estimate.post_sigma_de {
+        if error <= 2.0 * estimate.post_band_sigma() {
             covered += 1;
         }
     }
@@ -595,7 +595,7 @@ fn thin_coverage_diagnostic() {
         ] {
             let mut inside = 0usize;
             for index in indices {
-                if errors[*index] <= 2.0 * result.probes.probes[*index].post_sigma_de {
+                if errors[*index] <= 2.0 * result.probes.probes[*index].post_band_sigma() {
                     inside += 1;
                 }
             }
@@ -775,7 +775,7 @@ fn bias_threshold_diagnostic() {
                     continue;
                 }
                 selected.push(errors[*index]);
-                if errors[*index] <= 2.0 * estimate.post_sigma_de {
+                if errors[*index] <= 2.0 * estimate.post_band_sigma() {
                     inside += 1;
                 }
             }
