@@ -585,6 +585,43 @@ fn tone_and_lightness_guards_are_separate() {
 }
 
 #[test]
+fn tone_and_lightness_margins_are_signed_at_both_walls() {
+    let limit = looklab_model::solve::reference_model().inverse_j_prime_limit();
+    let epsilon = 1e-6;
+    for (value, expected) in [
+        (-epsilon, -epsilon / limit),
+        (0.0, 0.0),
+        (limit, 0.0),
+        (limit + epsilon, -epsilon / limit),
+    ] {
+        let tone = LayerValues {
+            t: value,
+            ..layer_values()
+        };
+        let paths = ChromaPaths {
+            ucs: Ucs::new(value, 0.0, 0.0),
+            ..chroma_paths()
+        };
+        for violation in [
+            check_reference_tone(&tone).expect_err("tone boundary"),
+            evaluate(&tone, &chroma_paths()).expect_err("tone boundary"),
+            check_reference_lightness(value).expect_err("lightness boundary"),
+            evaluate(&layer_values(), &paths).expect_err("lightness boundary"),
+            check_published_inverse(paths.ucs).expect_err("published boundary"),
+        ] {
+            assert!((violation.minimum_margin - expected).abs() < 1e-14);
+        }
+    }
+
+    let tone = LayerValues {
+        t: epsilon,
+        ..layer_values()
+    };
+    let penalty = evaluate(&tone, &chroma_paths()).expect("interior tone");
+    assert!((penalty.minimum_margin - epsilon / limit).abs() < 1e-14);
+}
+
+#[test]
 fn zero_weight_paths_keep_hard_checks_and_no_soft_curvature() {
     let values = layer_values();
     let mut paths = chroma_paths();
