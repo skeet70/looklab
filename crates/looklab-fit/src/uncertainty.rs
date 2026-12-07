@@ -13,7 +13,7 @@ use crate::types::{
 };
 
 #[cfg(all(test, feature = "long-tests"))]
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GrayPriorShift {
     pub tone_identity: f64,
     pub tone_smoothness: f64,
@@ -88,20 +88,6 @@ fn record_prior_bias(
 
 /// Variance stored for a probe whose covariance is a finite fallback; support stays off.
 const UNKNOWN_VARIANCE: f64 = 1.0e30;
-
-/// Keep post-clip variance at least `(0.25)²` times the pre-clip trace, the clip
-/// derivative below which the pre-clip value is not identifiable.
-pub(crate) fn floor_post_covariance(pre: &[[f64; 3]; 3], post: &mut [[f64; 3]; 3]) {
-    let pre_trace = pre[0][0] + pre[1][1] + pre[2][2];
-    let post_trace = post[0][0] + post[1][1] + post[2][2];
-    let floor = 0.0625 * pre_trace;
-    if post_trace < floor {
-        let extra = (floor - post_trace) / 3.0;
-        for (channel, row) in post.iter_mut().enumerate() {
-            row[channel] += extra;
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SupportFlags {
@@ -633,7 +619,6 @@ pub(crate) fn publish_joint_probes(
                 post_covariance[a][b] += dk[a] * dk[b] * moment.clip_variance;
             }
         }
-        floor_post_covariance(&covariance, &mut post_covariance);
         let mut withheld = false;
         for a in 0..3 {
             if moment.masked[a] {
@@ -1352,7 +1337,6 @@ pub(crate) fn probe_uncertainty(
                 }
             },
         );
-        floor_post_covariance(&covariance, &mut post_covariance);
         let post_unknown = inverse.masked(
             entries
                 .iter()
@@ -1830,16 +1814,6 @@ mod review_tests {
         assert!(fresh.sigma);
         let held = mark_support(0.2, 0.52, 10.0, 5, 0.0, false, true, &options);
         assert!(held.bias);
-    }
-
-    #[test]
-    fn post_clip_covariance_keeps_a_pre_clip_floor() {
-        let pre = [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]];
-        let mut post = [[0.0; 3]; 3];
-        floor_post_covariance(&pre, &mut post);
-        let trace = post[0][0] + post[1][1] + post[2][2];
-        assert!((trace - 0.0625 * 12.0).abs() < 1e-12);
-        assert!((post[0][0] - trace / 3.0).abs() < 1e-12);
     }
 
     #[test]
