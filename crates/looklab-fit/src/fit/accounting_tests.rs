@@ -153,6 +153,7 @@ fn joint_probe_curvature_is_positive_on_noisy_rows() {
 #[cfg(feature = "long-tests")]
 /// The per-seed gray-axis mean detects a coherent signed shift across exposures.
 /// Bonferroni-corrected integer-probe bounds detect localized bias at familywise 5%.
+/// Neutral fixture rows span −4 to +2 EV; −5 and −6 probe the extrapolated toe.
 #[test]
 fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate_spread() {
     const SEEDS: usize = 8;
