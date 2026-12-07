@@ -4382,6 +4382,9 @@ pub struct NumericalBlockerNotice {
     pub scope: NumericalBlockerScope,
     pub body: Option<looklab_upload::BodyId>,
     pub look: Option<LookSlug>,
+    pub input_digest: Sha256Hex,
+    pub failure: Option<looklab_schema::NumericalFailure>,
+    pub added_evidence: Vec<looklab_schema::NumericalEvidence>,
     pub blocked_at: i64,
     pub message: &'static str,
 }
@@ -4483,7 +4486,7 @@ pub async fn mod_queue(
     .collect::<Result<Vec<_>, AdminError>>()?;
 
     let numerical_blockers = sqlx::query(
-        "SELECT DISTINCT b.kind, b.scope, s.body, s.family, b.blocked_at
+        "SELECT DISTINCT b.kind, b.scope, s.body, s.family, b.blocked_at, b.input_digest, b.failure, b.added_evidence
          FROM model_numerical_blockers b
          JOIN model_subjects s ON s.key = b.subject_key
          LEFT JOIN model_calibration_schedule cs ON b.kind = 'calibration' AND cs.scope = b.scope
@@ -4517,6 +4520,15 @@ pub async fn mod_queue(
                 .get::<Option<String>, _>("family")
                 .map(LookSlug::try_from)
                 .transpose()
+                .map_err(|_| AdminError::Corrupt)?,
+            input_digest: Sha256Hex::parse(row.get("input_digest"))
+                .map_err(|_| AdminError::Corrupt)?,
+            failure: row.get::<Option<String>, _>("failure")
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| AdminError::Corrupt)?,
+            added_evidence: serde_json::from_str(row.get("added_evidence"))
                 .map_err(|_| AdminError::Corrupt)?,
             blocked_at: row.get("blocked_at"),
             message: kind.message(),

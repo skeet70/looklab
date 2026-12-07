@@ -271,6 +271,31 @@ fn calibration_hash(domain: &[u8], content: &impl Serialize) -> Result<[u8; 32]>
     Ok(hasher.finalize().into())
 }
 
+fn calibration_component(
+    lane: CalibrationLane,
+    members: &BTreeSet<CalibrationMember>,
+) -> Result<CalibrationComponentId> {
+    Ok(CalibrationComponentId(Sha256Hex::from_bytes(
+        calibration_hash(b"looklab/calibration-component/v1\0", &(lane, members))?,
+    )))
+}
+
+pub async fn latest_certified_calibration(
+    conn: &mut SqliteConnection,
+    lane: CalibrationLane,
+    members: &BTreeSet<CalibrationMember>,
+) -> Result<Option<CalibrationVersionId>> {
+    let component = calibration_component(lane, members)?;
+    let version: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM model_calibration_versions WHERE component_digest = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(component.0.to_hex())
+    .fetch_optional(conn)
+    .await?;
+    version.as_deref().map(parse_calibration_id).transpose()
+}
+
 pub async fn create_calibration_version(
     conn: &mut SqliteConnection,
     write: &NewCalibrationVersion<'_>,
@@ -342,10 +367,7 @@ pub async fn create_calibration_version(
                 })
         })
         .collect::<Result<Vec<_>>>()?;
-    let component = CalibrationComponentId(Sha256Hex::from_bytes(calibration_hash(
-        b"looklab/calibration-component/v1\0",
-        &(write.lane, write.members),
-    )?));
+    let component = calibration_component(write.lane, write.members)?;
     let id = CalibrationVersionId::from_digest(calibration_hash(
         b"looklab/calibration-version/v3\0",
         &(

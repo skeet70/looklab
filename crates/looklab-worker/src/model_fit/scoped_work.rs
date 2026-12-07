@@ -4,7 +4,7 @@ use looklab_fit::hierarchical::{
     CalibrationPin, FamilyNativeEndpoint, NativeAttempt, fit_calibration_release,
     fit_experimental_body_calibration, fit_family_recipe,
 };
-use looklab_schema::{CalibrationLane, CalibrationVersionId};
+use looklab_schema::{CalibrationLane, CalibrationVersionId, NumericalFailure};
 use looklab_server::model_store::{
     CalibrationBodyPins, CalibrationInputDigest, CalibrationMember, CalibrationPayloadHash,
     CalibrationPinHealth, CalibrationProvenance, NewCalibrationVersion, StationarityUpperNats,
@@ -18,6 +18,12 @@ const FIT_RETRY_DELAY_SECONDS: i64 = 60;
 enum NumericalScope<'a> {
     Calibration(Sha256Hex),
     Family(&'a LookId),
+}
+
+struct BlockerDetails<'a> {
+    failure: Option<&'a NumericalFailure>,
+    dependencies: &'a [DependencyRef],
+    previous_calibration: Option<CalibrationVersionId>,
 }
 
 impl NumericalScope<'_> {
@@ -61,14 +67,54 @@ impl NumericalScope<'_> {
         conn: &mut sqlx::SqliteConnection,
         digest: Sha256Hex,
         subjects: impl IntoIterator<Item = SubjectKey>,
+        details: BlockerDetails<'_>,
         now: i64,
     ) -> Result<()> {
         let key = self.key();
+        let failure = details.failure.map(serde_json::to_string).transpose()?;
+        let contribution_ids: BTreeSet<_> = details
+            .dependencies
+            .iter()
+            .filter(|dependency| dependency.kind == DependencyKind::Contribution)
+            .map(|dependency| dependency.target.as_str())
+            .collect();
+        let (owner, previous) = match self {
+            Self::Calibration(_) => (
+                "calibration_version",
+                details.previous_calibration.map(|version| version.to_hex()),
+            ),
+            Self::Family(family) => {
+                let previous: Option<String> = sqlx::query_scalar(
+                    "SELECT look || '@' || version FROM look_versions
+                     WHERE look = ? AND status = 'published' ORDER BY version DESC LIMIT 1",
+                )
+                .bind(family.as_str())
+                .fetch_optional(&mut *conn)
+                .await?;
+                ("family_head", previous)
+            }
+        };
+        let added_evidence: String = sqlx::query_scalar(
+            "SELECT json_group_array(json_object('id', id, 'body', body_id, 'uploaded_at', created_at))
+             FROM (SELECT id, body_id, created_at FROM contributions
+                   WHERE id IN (SELECT value FROM json_each(?))
+                     AND NOT EXISTS (
+                         SELECT 1 FROM model_dependencies
+                         WHERE owner_kind = ? AND owner_id = ? AND kind = 'contribution' AND target = contributions.id
+                     )
+                   ORDER BY created_at, id)",
+        )
+        .bind(serde_json::to_string(&contribution_ids)?)
+        .bind(owner)
+        .bind(previous)
+        .fetch_one(&mut *conn)
+        .await?;
         for subject in subjects {
-            sqlx::query("INSERT INTO model_numerical_blockers (kind, scope, subject_key, input_digest, blocked_at)
-                         VALUES (?, ?, ?, ?, ?)")
+            sqlx::query("INSERT INTO model_numerical_blockers (kind, scope, subject_key, input_digest, blocked_at, failure, added_evidence)
+                         VALUES (?, ?, ?, ?, ?, ?, ?)")
                 .bind(self.kind().as_str()).bind(key.as_ref()).bind(subject.as_str())
-                .bind(digest.to_hex()).bind(now).execute(&mut *conn).await?;
+                .bind(digest.to_hex()).bind(now).bind(&failure).bind(&added_evidence)
+                .execute(&mut *conn).await?;
         }
         Ok(())
     }
@@ -1352,6 +1398,12 @@ pub(crate) async fn calibrate(
                 && current(&mut tx, scope, &bodies).await? == expected
             {
                 numerical_scope.clear(&mut tx).await?;
+                let previous = model_store::latest_certified_calibration(
+                    &mut tx,
+                    scope.lane,
+                    &scope.members(),
+                )
+                .await?;
                 numerical_scope
                     .record(
                         &mut tx,
@@ -1359,6 +1411,11 @@ pub(crate) async fn calibrate(
                         scope.members.values().flat_map(|(_, members)| {
                             members.iter().map(|member| member_key(member))
                         }),
+                        BlockerDetails {
+                            failure: None,
+                            dependencies: &dependencies,
+                            previous_calibration: previous,
+                        },
                         now,
                     )
                     .await?;
@@ -1396,7 +1453,13 @@ pub(crate) async fn calibrate(
                     )
                     .await?;
                 }
-                CheckpointProgress::Stalled => {
+                CheckpointProgress::Stalled(failure) => {
+                    let previous = model_store::latest_certified_calibration(
+                        &mut tx,
+                        scope.lane,
+                        &scope.members(),
+                    )
+                    .await?;
                     numerical_scope
                         .record(
                             &mut tx,
@@ -1404,6 +1467,11 @@ pub(crate) async fn calibrate(
                             scope.members.values().flat_map(|(_, members)| {
                                 members.iter().map(|member| member_key(member))
                             }),
+                            BlockerDetails {
+                                failure: Some(&failure),
+                                dependencies: &dependencies,
+                                previous_calibration: previous,
+                            },
                             now,
                         )
                         .await?;
@@ -1951,6 +2019,7 @@ pub(super) async fn clear_family_blocker(
     NumericalScope::Family(family).clear(conn).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn record_family_checkpoint(
     db_pool: &SqlitePool,
     ownership: &JobOwnership,
@@ -1958,6 +2027,7 @@ pub(super) async fn record_family_checkpoint(
     request: &FamilyJob,
     state: HierState,
     progress: CheckpointProgress,
+    dependencies: &[DependencyRef],
     fingerprint: Sha256Hex,
 ) -> Result<()> {
     let now = now_unix();
@@ -2001,13 +2071,18 @@ pub(super) async fn record_family_checkpoint(
                 .await?;
             }
         }
-        CheckpointProgress::Stalled => {
+        CheckpointProgress::Stalled(failure) => {
             model_store::clear_fit_attempt(&mut tx, &subject).await?;
             scope
                 .record(
                     &mut tx,
                     fingerprint,
                     std::iter::once(subject.clone()).chain(plan.members.iter().map(member_key)),
+                    BlockerDetails {
+                        failure: Some(&failure),
+                        dependencies,
+                        previous_calibration: None,
+                    },
                     now,
                 )
                 .await?;
@@ -2852,6 +2927,126 @@ mod tests {
             pool,
             family,
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_family_reports_only_added_input_evidence() {
+        use looklab_schema::{
+            CertificateOrigin, CertificateTermination, Nats, NumericalBlock, StationarityBounds,
+            StationarityCertificate, StationarityReport,
+        };
+        let PinnedFamilyFixture {
+            _dir, pool, family, ..
+        } = pinned_family_fixture().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let credential = looklab_server::CredentialId::new();
+        sqlx::query(
+            "INSERT INTO credentials (id, credential_id, webauthn_credential, created_at)
+             VALUES (?, ?, '{}', 0)",
+        )
+        .bind(credential.as_str())
+        .bind(credential.as_str().as_bytes())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let old = looklab_server::ContributionId::new();
+        let new = looklab_server::ContributionId::new();
+        let unrelated = looklab_server::ContributionId::new();
+        for (id, uploaded_at) in [(&old, 10), (&new, 20), (&unrelated, 30)] {
+            sqlx::query(
+                "INSERT INTO contributions
+                 (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent,
+                  body_id, firmware_version, sim_key, settings, status, created_at)
+                 VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native',
+                         'fujifilm/x-t5', '1.50', 'classic_chrome', '{}', 'accepted', ?)",
+            )
+            .bind(id.as_str())
+            .bind(credential.as_str())
+            .bind(uploaded_at)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO look_versions (id, look, version, status, created_at)
+             VALUES ('classic-chrome-1', 'classic-chrome', 1, 'published', 15)",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO model_dependencies (owner_kind, owner_id, kind, target, required, generation)
+             VALUES ('family_head', 'classic-chrome@1', 'contribution', ?, 1, 0)",
+        )
+        .bind(old.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let dependencies = [&old, &new].map(|id| {
+            DependencyRef::required(
+                DependencyKind::Contribution,
+                DependencyTarget::contribution(
+                    &looklab_schema::ContributionRef::new(id.as_str()).unwrap(),
+                ),
+            )
+        });
+        let failure = NumericalFailure {
+            block: NumericalBlock::Family(family.clone()),
+            report: StationarityReport {
+                origin: CertificateOrigin::FinalStage,
+                certificate: StationarityCertificate::Unresolved {
+                    termination: CertificateTermination::BoundNotDecisive,
+                },
+                bounds: Some(StationarityBounds {
+                    lower: Nats::checked(0.0005).unwrap(),
+                    upper: Nats::checked(0.002).unwrap(),
+                }),
+                work: None,
+            },
+        };
+        let digest = Sha256Hex::from_bytes([42; 32]);
+        let audit_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        NumericalScope::Family(&family)
+            .record(
+                &mut conn,
+                digest,
+                [SubjectKey::for_family(&family)],
+                BlockerDetails {
+                    failure: Some(&failure),
+                    dependencies: &dependencies,
+                    previous_calibration: None,
+                },
+                40,
+            )
+            .await
+            .unwrap();
+        let audit_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(audit_before, audit_after);
+        drop(conn);
+        let catalog = looklab_schema::ManualCatalog {
+            catalog_version: looklab_schema::MANUAL_CATALOG_VERSION,
+            cameras: Vec::new(),
+        };
+        let queue = admin::mod_queue(&pool, looklab_server::Tier::Seeder, &catalog)
+            .await
+            .unwrap();
+        let [notice] = queue.numerical_blockers.as_slice() else {
+            panic!("expected one family blocker");
+        };
+        assert_eq!(notice.failure.as_ref(), Some(&failure));
+        assert_eq!(notice.input_digest, digest);
+        let [evidence] = notice.added_evidence.as_slice() else {
+            panic!("expected only the added contribution");
+        };
+        assert_eq!(evidence.id.as_str(), new.as_str());
+        assert_eq!(evidence.body.as_str(), "fujifilm/x-t5");
+        assert_eq!(evidence.uploaded_at, 20);
     }
 
     #[tokio::test]

@@ -767,6 +767,8 @@ pub(crate) struct LookOnlyResult {
     pub lambdas: StageLambdas,
     /// Final-refinement state, carried only when the visit certified.
     pub final_state: Option<FinalStageState>,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub certificate: Option<StationarityReport>,
 }
 
 /// Whether a Look-only solve computes its published probe uncertainty now or hands
@@ -1575,6 +1577,7 @@ fn run_look_only_rows_impl(
         theta,
         lambdas,
         final_state,
+        certificate: Some(certificate),
     })
 }
 

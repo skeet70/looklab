@@ -1207,6 +1207,18 @@ fn numerical_blockers(
                                 {row.camera.map(|camera| view! { <p>{camera}</p> })}
                                 {row.look.map(|look| view! { <p>{look}</p> })}
                                 <p>"Scope: " <code>{row.scope}</code></p>
+                                <p>"Input digest: " <code>{row.input_digest}</code></p>
+                                {if let Some((block, certificate)) = row.failure {
+                                    view! { <p>{block}</p><p>{certificate}</p> }.into_any()
+                                } else {
+                                    view! { <p>"Failing block and certificate not recorded."</p> }.into_any()
+                                }}
+                                <h3>"Evidence added since the last certified or published version"</h3>
+                                {if row.added_evidence.is_empty() {
+                                    view! { <p>"None recorded."</p> }.into_any()
+                                } else {
+                                    view! { <ul>{row.added_evidence.into_iter().map(|evidence| view! { <li>{evidence}</li> }).collect_view()}</ul> }.into_any()
+                                }}
                                 <small>"Blocked " <time datetime=datetime>{row.relative} " (" {row.absolute} ")"</time></small>
                                 <p>{row.message}</p>
                             </li>
@@ -1223,6 +1235,9 @@ struct NumericalBlockerRow {
     camera: Option<String>,
     look: Option<String>,
     scope: String,
+    input_digest: String,
+    failure: Option<(String, String)>,
+    added_evidence: Vec<String>,
     relative: String,
     absolute: String,
     message: String,
@@ -1245,6 +1260,53 @@ fn numerical_blocker_rows(
                 camera: blocker.body.map(|body| format!("Camera: {body}")),
                 look: blocker.look.map(|look| format!("Look: {look}")),
                 scope: blocker.scope.into_inner(),
+                input_digest: blocker.input_digest.to_hex(),
+                failure: blocker.failure.map(|failure| {
+                    use looklab_schema::{NumericalBlock, StationarityCertificate};
+                    let block = match failure.block {
+                        NumericalBlock::Body(body) => format!("Failing block: camera {body}"),
+                        NumericalBlock::Family(family) => format!("Failing block: Look {family}"),
+                        NumericalBlock::Joint => "Failing block: joint component".to_owned(),
+                    };
+                    let report = failure.report;
+                    let (termination, lower, upper) = match report.certificate {
+                        StationarityCertificate::CertifiedStationary { upper } => {
+                            ("certified stationary", None, Some(upper))
+                        }
+                        StationarityCertificate::CertifiedNonstationary { lower } => {
+                            ("certified nonstationary", Some(lower), None)
+                        }
+                        StationarityCertificate::Unresolved { termination } => {
+                            (termination.label(), None, None)
+                        }
+                    };
+                    let (lower, upper) = report.bounds.map_or((lower, upper), |bounds| {
+                        (Some(bounds.lower), Some(bounds.upper))
+                    });
+                    let display_bound = |bound: Option<looklab_schema::Nats>| {
+                        bound.map_or_else(|| "unavailable".into(), |value| value.get().to_string())
+                    };
+                    (
+                        block,
+                        format!(
+                            "Certificate: {termination}; lower {} nats, upper {} nats",
+                            display_bound(lower),
+                            display_bound(upper)
+                        ),
+                    )
+                }),
+                added_evidence: blocker
+                    .added_evidence
+                    .into_iter()
+                    .map(|evidence| {
+                        format!(
+                            "{} · {} · {}",
+                            evidence.id,
+                            evidence.body,
+                            timestamp(evidence.uploaded_at)
+                        )
+                    })
+                    .collect(),
                 relative: time_blocked(now.saturating_sub(blocked_at)),
                 absolute: timestamp(blocked_at),
                 message: blocker.message,
@@ -1337,8 +1399,8 @@ mod tests {
     fn queue_lists_blockers_with_their_subjects_and_times() {
         let queue: ReviewQueue = serde_json::from_str(
             r#"{"proposals":[],"numerical_blockers":[
-                {"kind":"calibration","scope":"calibration-scope","body":"fujifilm/x-t5","look":null,"blocked_at":1700000000,"message":"Calibration has not finished."},
-                {"kind":"family","scope":"classic-chrome-family","body":null,"look":"classic-chrome","blocked_at":1700002700,"message":"The Look fit has not finished."}
+                {"kind":"calibration","scope":"calibration-scope","body":"fujifilm/x-t5","look":null,"blocked_at":1700000000,"input_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","failure":null,"added_evidence":[],"message":"Calibration has not finished."},
+                {"kind":"family","scope":"classic-chrome-family","body":null,"look":"classic-chrome","blocked_at":1700002700,"input_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","failure":{"block":{"family":"classic-chrome"},"report":{"origin":"FinalStage","certificate":{"Unresolved":{"termination":"BoundNotDecisive"}},"work":null,"bounds":{"lower":0.0005,"upper":0.002}}},"added_evidence":[{"id":"new-upload","body":"fujifilm/x-t5","uploaded_at":1700000000}],"message":"The Look fit has not finished."}
             ]}"#,
         )
         .unwrap();
@@ -1368,6 +1430,19 @@ mod tests {
         assert_eq!(family.relative, "15 minutes ago");
         assert_eq!(family.absolute, "2023-11-14T22:58:20.000Z");
         assert_eq!(family.message, "The Look fit has not finished.");
+        assert_eq!(family.input_digest, "b".repeat(64));
+        assert_eq!(
+            family.failure.as_ref().unwrap().0,
+            "Failing block: Look classic-chrome"
+        );
+        assert_eq!(
+            family.failure.as_ref().unwrap().1,
+            "Certificate: bound-not-decisive; lower 0.0005 nats, upper 0.002 nats"
+        );
+        assert_eq!(
+            family.added_evidence,
+            ["new-upload · fujifilm/x-t5 · 2023-11-14T22:13:20.000Z"]
+        );
         assert!(rows.next().is_none());
     }
 

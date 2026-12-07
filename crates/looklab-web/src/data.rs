@@ -1408,13 +1408,16 @@ pub struct ReviewQueue {
     pub manual_conflicts: Vec<looklab_schema::ManualCheckConflict>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct NumericalBlocker {
     pub kind: NumericalBlockerKind,
     pub scope: NumericalBlockerScope,
     pub body: Option<looklab_schema::BodyId>,
     pub look: Option<looklab_upload::LookSlug>,
     pub blocked_at: BlockedAt,
+    pub input_digest: looklab_schema::Sha256Hex,
+    pub failure: Option<looklab_schema::NumericalFailure>,
+    pub added_evidence: Vec<looklab_schema::NumericalEvidence>,
     pub message: String,
 }
 
@@ -2465,8 +2468,8 @@ mod tests {
     fn decodes_blockers_with_nullable_camera_and_look() {
         let queue: ReviewQueue = serde_json::from_str(
             r#"{"proposals":[],"numerical_blockers":[
-                {"kind":"calibration","scope":"calibration-scope","body":"fujifilm/x-t5","look":null,"blocked_at":1700000000,"message":"Calibration has not finished."},
-                {"kind":"family","scope":"classic-chrome","body":null,"look":"classic-chrome","blocked_at":1700000001,"message":"The Look fit has not finished."}
+                {"kind":"calibration","scope":"calibration-scope","body":"fujifilm/x-t5","look":null,"blocked_at":1700000000,"input_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","failure":null,"added_evidence":[],"message":"Calibration has not finished."},
+                {"kind":"family","scope":"classic-chrome","body":null,"look":"classic-chrome","blocked_at":1700000001,"input_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","failure":null,"added_evidence":[],"message":"The Look fit has not finished."}
             ]}"#,
         )
         .unwrap();

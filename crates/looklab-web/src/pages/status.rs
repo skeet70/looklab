@@ -774,7 +774,7 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                         } else if let Some(ContributionWait::InputTransform { source }) = &contribution.waiting {
                             format!("Received, waiting for {source}")
                         } else if let Some(ContributionWait::NumericalProgress { message }) = &contribution.waiting {
-                            format!("{}: waiting for the model fit. {message}", contribution.status.as_str())
+                            message.clone()
                         } else if deferred {
                             "received, awaiting monochrome analysis".to_owned()
                         } else {
