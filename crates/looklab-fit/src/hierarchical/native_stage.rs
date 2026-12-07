@@ -508,6 +508,7 @@ impl RecipeStart {
                     response_covariance: state.response_covariance.clone(),
                     coefficients: state.coefficients.clone(),
                     damping: state.damping,
+                    pinned_look_exclusions: Vec::new(),
                 }
             })
             .collect();

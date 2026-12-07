@@ -61,12 +61,21 @@ pub(crate) struct ImageEntry {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub capture_key: Option<crate::types::CaptureKey>,
+    #[cfg_attr(
+        feature = "replay",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    capture_mass: Option<bool>,
 }
 
 impl ImageEntry {
     /// Construction truncates an image whose retained samples all have zero weight, so the range stays valid after the samples are released.
     pub(crate) fn has_likelihood_mass(&self) -> bool {
         !self.samples.is_empty()
+    }
+
+    pub(crate) fn has_capture_mass(&self) -> bool {
+        self.capture_mass.unwrap_or_else(|| self.has_likelihood_mass())
     }
 }
 
@@ -1549,6 +1558,7 @@ impl Problem {
                 samples: start..samples.len(),
                 intent: image.intent,
                 capture_key: image.capture_key(),
+                capture_mass: None,
             });
         }
         if samples.is_empty() {
@@ -1617,6 +1627,96 @@ impl Problem {
             }),
             cache_budget: OnceLock::new(),
         })
+    }
+    pub(crate) fn retain_samples(
+        &mut self,
+        options: &FitOptions,
+        mut keep: impl FnMut(usize, usize, &Sample) -> bool,
+    ) {
+        let definition = Arc::get_mut(&mut self.definition).expect("unshared body problem");
+        let mut images = vec![(0, false); definition.images.len()];
+        definition.samples.retain(|sample| {
+            let image = sample.image as usize;
+            let (ordinal, positive) = &mut images[image];
+            let retained = keep(image, *ordinal, sample);
+            *ordinal += 1;
+            *positive |= retained && sample.weight > 0.0;
+            retained
+        });
+        if images.iter().any(|&(ordinal, positive)| ordinal > 0 && !positive) {
+            definition.samples.retain(|sample| images[sample.image as usize].1);
+        }
+        let mut end = 0;
+        for (index, image) in definition.images.iter_mut().enumerate() {
+            let start = end;
+            while definition
+                .samples
+                .get(end)
+                .is_some_and(|sample| sample.image as usize == index)
+            {
+                end += 1;
+            }
+            let had_mass = image.has_capture_mass();
+            image.samples = start..end;
+            if had_mass && image.samples.is_empty() {
+                image.capture_mass = Some(true);
+            }
+        }
+        definition.hessian =
+            hessian_subset(definition.samples.len(), options.hessian_samples, options.seed);
+        definition.hessian_set = vec![false; definition.samples.len()];
+        for &index in &definition.hessian {
+            definition.hessian_set[index as usize] = true;
+        }
+        definition.active_images = definition
+            .images
+            .iter()
+            .filter(|image| image.has_likelihood_mass())
+            .count()
+            .max(1);
+    }
+
+    pub(crate) fn screen_pinned_look(
+        &mut self,
+        params: &Params,
+        options: &FitOptions,
+    ) -> Result<usize> {
+        let base = params.look();
+        let mut excluded = Vec::new();
+        for (index, image) in self.images.iter().enumerate() {
+            if image.samples.is_empty() {
+                continue;
+            }
+            let look = self.effective_look(params, &base, index)?;
+            let context = self.image_ctx(params, index);
+            let clip = self
+                .row_clip
+                .as_ref()
+                .map_or(params.clip_k(), |clips| clips[index]);
+            for row in image.samples.clone() {
+                let sample = &self.samples[row];
+                if crate::predict::predict_only(
+                    look.as_ref(),
+                    &context,
+                    sample.rgb,
+                    clip,
+                    &sample.target,
+                )
+                .is_err()
+                {
+                    excluded.push(row);
+                }
+            }
+        }
+        if !excluded.is_empty() {
+            let mut index = 0;
+            self.retain_samples(options, |_, _, _| {
+                let keep = excluded.binary_search(&index).is_err();
+                index += 1;
+                keep
+            });
+        }
+        Ok(excluded.len())
     }
 }
 

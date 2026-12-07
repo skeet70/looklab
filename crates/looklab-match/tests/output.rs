@@ -1093,6 +1093,7 @@ fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_ban
                 .collect(),
         }),
         uncertainty_method: Default::default(),
+        sample_exclusions: Vec::new(),
     };
     let encoded = ControlCovariance::from_fit(failed)
         .unwrap()

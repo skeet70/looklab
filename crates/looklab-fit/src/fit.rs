@@ -28,7 +28,8 @@ use crate::types::{
     Diagnostics, ExcludeReason, ExcludedImage, ExposureOffset, FinalStageState, FitError, FitImage,
     FitOptions, FitResult, FitState, FitStateGeneration, ImageIntent, ImageNuisances, Nats,
     PLATEAU_SAMPLES, PlateauHistory, PlateauObjective, PreviousSupport, ProbeUncertainty,
-    Realization, RefinementCurvature, Result, SampleEvaluations, StageLambdas, StationarityBounds,
+    Realization, RefinementCurvature, Result, SampleEvaluations, SampleExclusion, StageLambdas,
+    StationarityBounds,
     StationarityCertificate, StationarityReport, Verdict,
 };
 use crate::uncertainty;
@@ -3192,8 +3193,9 @@ fn run_inner_impl(
         certificate = Some(report);
     }
 
+    let mut sample_exclusions = Vec::new();
     let recipe_result = if has_recipe {
-        let all_problem = Problem::new_with(images, model.as_ref(), options)?
+        let mut all_problem = Problem::new_with(images, model.as_ref(), options)?
             .with_frozen_sigma()
             .with_pinned_family_exposure()
             .with_cache_budget_of(&problem);
@@ -3201,6 +3203,8 @@ fn run_inner_impl(
             carry_params(&problem, &params, &all_problem, &native_positions, images);
         let report =
             if certificate.is_some_and(|report| report.certificate.is_certified_stationary()) {
+                let excluded = all_problem.screen_pinned_look(&all_params, options)?;
+                sample_exclusions = SampleExclusion::pinned_look_domain(excluded);
                 refine_recipe(
                     &all_problem,
                     &mut all_params,
@@ -3576,6 +3580,7 @@ fn run_inner_impl(
         hessian_samples: problem.hessian.len(),
         excluded_samples: problem.excluded_samples,
         excluded_regions: problem.excluded_regions.clone(),
+        sample_exclusions,
         operator_rows,
         objective_samples: problem.samples.len(),
         quarantined: image_stats
@@ -6188,7 +6193,7 @@ pub(crate) fn run_responses(
     options: &FitOptions,
 ) -> Result<ControlResponseFit> {
     let template = ControlResponseModel::zeroed(schema, epoch, base_sim, model.version)?;
-    let problem = Problem::new_with(images, Some(&template), options)?;
+    let mut problem = Problem::new_with(images, Some(&template), options)?;
     let layout = problem.layout.clone();
     let mut params = params_from_look(&problem, look);
     seed_response_params(&problem, &mut params, model);
@@ -6207,6 +6212,7 @@ pub(crate) fn run_responses(
             }
         }
     }
+    let excluded = problem.screen_pinned_look(&params, options)?;
     let kinds = [
         BlockKind::Nuisance,
         BlockKind::ResponseTone,
@@ -6260,13 +6266,15 @@ pub(crate) fn run_responses(
         damping = (damping * 0.3).max(1e-6);
     }
     let covariance = response_uncertainty_at(&problem, &params, active, &lambdas, options)?;
-    Ok(build_control_response(
+    let mut result = build_control_response(
         template,
         &problem,
         &params,
         problem.parameter_ids.clone(),
         Some(covariance),
-    ))
+    );
+    result.sample_exclusions = SampleExclusion::pinned_look_domain(excluded);
+    Ok(result)
 }
 
 pub(crate) fn params_from_look(problem: &Problem, look: &looklab_model::Look) -> Params {
@@ -6490,6 +6498,7 @@ pub(crate) fn build_control_response(
         parameter_ids,
         covariance,
         uncertainty_method: looklab_model::file::ProbeUncertaintyMethod::Joint,
+        sample_exclusions: Vec::new(),
     }
 }
 

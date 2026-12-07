@@ -1038,6 +1038,7 @@ fn a_member_recovers_the_roughness_penalized_component_at_its_own_pin() {
         "{:?}",
         own.diagnostics.limitations
     );
+    assert!(own.diagnostics.sample_exclusions.is_empty());
     let loss = |point| {
         realization_objective_nats(&conditional, &options, point, FitStage::Native).unwrap()
     };

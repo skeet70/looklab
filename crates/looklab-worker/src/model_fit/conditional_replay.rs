@@ -260,7 +260,7 @@ async fn replay_member(
             .firmware_references
             .insert(member.realization.clone(), reference);
     }
-    let joint_point = RealizationResume {
+    let mut joint_point = RealizationResume {
         id: member.realization.clone(),
         target: target.clone(),
         state: RealizationWarmStart {
@@ -271,6 +271,7 @@ async fn replay_member(
             coefficients: provenance.state.response_coefficients,
         },
         recipe_fitted: false,
+        pinned_look_exclusions: Vec::new(),
     };
     let realization = input
         .bodies
@@ -303,6 +304,9 @@ async fn replay_member(
             "{subject} has different CRM coordinates at the two endpoints"
         )));
     }
+    joint_point
+        .pinned_look_exclusions
+        .clone_from(&point.pinned_look_exclusions);
     let conditional_at_joint_nats = realization_objective_nats(
         &input,
         &options,
