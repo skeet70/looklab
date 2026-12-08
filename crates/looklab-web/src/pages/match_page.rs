@@ -1535,6 +1535,24 @@ pub fn MatchResultPage() -> impl IntoView {
     }
 }
 
+#[component]
+fn NoSupportedProbes() -> impl IntoView {
+    view! {
+        <div role="status">
+            <p>"This Look does not yet have enough reliable colour measurements to recommend settings."</p>
+            <p class="field-row">
+                <a href=crate::base::site_url("/contribute")>"Share photos to help check this Look"</a>
+            </p>
+        </div>
+    }
+}
+
+fn no_supported_probes(message: &str) -> bool {
+    message
+        == looklab_wasm::FacadeError::Match(looklab_match::MatchError::NoSupportedProbes)
+            .to_string()
+}
+
 async fn match_worker(inputs: &MatchInputs) -> Result<MatchReply, String> {
     let request = encode_match_request(&looklab_wasm::MatchRequest {
         inputs: inputs.clone(),
