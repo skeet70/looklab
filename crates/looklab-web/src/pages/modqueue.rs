@@ -709,7 +709,7 @@ pub fn ModQueuePage() -> impl IntoView {
             match queue.get() {
                 Load::Loading => ui::loading().into_any(),
                 Load::Failed(error) => ui::failure(&error).into_any(),
-                Load::Ready(queue) if queue.proposals.is_empty() && queue.failed_gates.is_empty() && queue.fit_holds.is_empty() && queue.numerical_blockers.is_empty() && queue.serial_reuse.is_empty() && pending_manual_check_count(&queue) == 0 => {
+                Load::Ready(queue) if queue.proposals.is_empty() && queue.failed_gates.is_empty() && queue.fit_holds.is_empty() && queue.numerical_blockers.is_empty() && queue.fit_sample_notices.is_empty() && queue.serial_reuse.is_empty() && pending_manual_check_count(&queue) == 0 => {
                     view! { <p class="muted">"Nothing is waiting for moderation."</p> }.into_any()
                 }
                 Load::Ready(queue) => {
@@ -841,6 +841,16 @@ pub fn ModQueuePage() -> impl IntoView {
                             }).collect_view()}
                         </ul>
                         {numerical_blockers(queue.numerical_blockers, || (js_sys::Date::now() / 1000.0) as i64, ui::timestamp)}
+                        {(!queue.fit_sample_notices.is_empty()).then(|| view! {
+                            <section aria-labelledby="fit-sample-notices-heading">
+                                <h2 id="fit-sample-notices-heading">"Fit sample exclusions"</h2>
+                                <ul class="activity-list">
+                                    {queue.fit_sample_notices.into_iter().map(|notice| {
+                                        view! { <li>{crate::data::fit_sample_notice_label(&notice)}</li> }
+                                    }).collect_view()}
+                                </ul>
+                            </section>
+                        })}
                         </div>
                     }
                         .into_any()

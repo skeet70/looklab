@@ -791,29 +791,7 @@ impl core::ops::AddAssign for SampleEvaluations {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum SampleExclusionReason {
-    PinnedLookDomain,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SampleExclusion {
-    pub reason: SampleExclusionReason,
-    pub samples: usize,
-}
-
-impl SampleExclusion {
-    pub(crate) fn pinned_look_domain(samples: usize) -> Vec<Self> {
-        if samples == 0 {
-            Vec::new()
-        } else {
-            vec![Self {
-                reason: SampleExclusionReason::PinnedLookDomain,
-                samples,
-            }]
-        }
-    }
-}
+pub use looklab_schema::{SampleExclusion, SampleExclusionReason};
 
 /// Samples a fit dropped because they left the evaluator's domain at some permitted nuisance value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

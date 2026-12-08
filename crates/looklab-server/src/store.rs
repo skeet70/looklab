@@ -1233,6 +1233,7 @@ pub struct ContributionFeed {
     pub images: Vec<ImageFeed>,
     #[serde(default)]
     pub uses: Vec<ScopedUse>,
+    pub fit_sample_notices: Vec<looklab_schema::FitSampleNotice>,
     #[serde(skip)]
     send_nonce: Option<Nonce>,
 }
@@ -1402,6 +1403,7 @@ pub async fn status_feed(
                     },
                     images: Vec::new(),
                     uses: Vec::new(),
+                    fit_sample_notices: Vec::new(),
                     send_nonce: row
                         .send_nonce
                         .as_deref()
@@ -1433,6 +1435,10 @@ pub async fn status_feed(
         let target = looklab_schema::ContributionRef::new(contribution.id.as_str())
             .map_err(|_| sqlx::Error::Protocol("contribution id is invalid".to_owned()))?;
         contribution.uses = scoped_uses(db, ScopedTarget::Contribution(&target)).await?;
+        contribution.fit_sample_notices =
+            crate::model_store::realization_fit_notices(db, Some(&target))
+                .await
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
         for image in &mut contribution.images {
             let target = looklab_schema::ImageRef::new(image.id.as_str())
                 .map_err(|_| sqlx::Error::Protocol("image id is invalid".to_owned()))?;
@@ -2214,6 +2220,143 @@ mod tests {
             entry.uses[0].applicability,
             looklab_schema::Applicability::Unassessed
         );
+    }
+
+    #[tokio::test]
+    async fn fit_sample_counts_are_visible_to_training_contributors_only() {
+        use crate::model_store::{self, EvidenceMembership, EvidenceRole, EvidenceRoleAssignment,
+            NewRealizationRevision, RealizationEstimator, RealizationStage};
+        use looklab_schema::{BodyRealizationId, BodyRealizationVersionId, BodyStateVersion,
+            CandidateSafety, ControlEpochId, ContributionRef, FamilyTargetId, FitSampleCounts,
+            FitSampleNotice, LookId, RealizationRevisionId, RealizationStatus, RealizationVersion,
+            SafetyCheck, Sha256Hex, SimKey, TargetVersion};
+
+        let (_dir, db, credential) = database().await;
+        let other = CredentialId::new();
+        let mut tx = db.begin().await.unwrap();
+        insert_credential(&mut tx, &other, &[5, 6, 7, 8], &passkey(0, false), None)
+            .await
+            .unwrap();
+        let training = ContributionId::new();
+        let assessment = ContributionId::new();
+        for (id, owner) in [(&training, &credential), (&assessment, &other)] {
+            sqlx::query(
+                "INSERT INTO contributions
+                 (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent,
+                  body_id, firmware_version, sim_key, settings, status, created_at)
+                 VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5',
+                         '1.0', 'classic_chrome', '[]', 'accepted', 0)",
+            )
+            .bind(id.as_str())
+            .bind(owner.as_str())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        let realization = BodyRealizationId {
+            body: BodyId::new("fujifilm/x-t5").unwrap(),
+            epoch: ControlEpochId::new(1),
+            native_sim: SimKey::new("classic_chrome").unwrap(),
+        };
+        let target = FamilyTargetId {
+            family: LookId::new("classic-chrome").unwrap(),
+            version: TargetVersion::new(1).unwrap(),
+        };
+        sqlx::query(
+            "INSERT INTO look_versions (id, look, version, status, created_at)
+             VALUES ('classic-chrome-1', 'classic-chrome', 1, 'published', 0)",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let hash = Sha256Hex::from_bytes([0; 32]).to_hex();
+        sqlx::query(
+            "INSERT INTO model_body_states (body, version, stage, input_transform_sha256,
+             body_params_sha256, gauge_sha256, created_at)
+             VALUES (?, 1, 'native', ?, ?, ?, 0)",
+        )
+        .bind(realization.body.as_str())
+        .bind(&hash)
+        .bind(&hash)
+        .bind(&hash)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let membership = EvidenceMembership {
+            roles: vec![
+                EvidenceRoleAssignment {
+                    contribution: ContributionRef::new(training.as_str()).unwrap(),
+                    role: EvidenceRole::Training,
+                },
+                EvidenceRoleAssignment {
+                    contribution: ContributionRef::new(assessment.as_str()).unwrap(),
+                    role: EvidenceRole::Assessment,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut notices = Vec::new();
+        for (ordinal, counts) in [
+            (1, Some(FitSampleCounts::pinned_look_domain(24, 1))),
+            (2, Some(FitSampleCounts::pinned_look_domain(25, 0))),
+            (3, None),
+        ] {
+            let version = RealizationVersion::new(ordinal).unwrap();
+            model_store::insert_realization_revision(
+                &mut tx,
+                &NewRealizationRevision {
+                    subject: &realization,
+                    version,
+                    stage: RealizationStage::Native,
+                    estimator: RealizationEstimator::Conditional,
+                    target: &target,
+                    body_state_version: BodyStateVersion::new(1).unwrap(),
+                    input_transform_version: 1,
+                    realization_params_version: 1,
+                    control_response_version: 1,
+                    clip_k: 0.03,
+                    fit_sample_counts: counts,
+                    status: RealizationStatus::Candidate,
+                    status_reason: None,
+                    safety: CandidateSafety {
+                        numerical: SafetyCheck::Passed,
+                        release_gates: SafetyCheck::Passed,
+                    },
+                    artifacts: &[],
+                    dependencies: &[],
+                },
+                0,
+            )
+            .await
+            .unwrap();
+            let fit = BodyRealizationVersionId {
+                realization: realization.clone(),
+                version,
+                target: target.clone(),
+            };
+            let id = RealizationRevisionId::for_version(&fit);
+            model_store::record_realization_fit_contributions(
+                &mut tx, &id, RealizationStage::Native, &membership,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                model_store::realization_revision(&mut tx, &id)
+                    .await.unwrap().unwrap().fit_sample_counts,
+                counts,
+            );
+            if let Some(counts) = counts.filter(|counts| counts.excluded.samples > 0) {
+                notices.push(FitSampleNotice { fit, counts });
+            }
+        }
+        tx.commit().await.unwrap();
+        let feed = status_feed(&db, &credential).await.unwrap();
+        let contribution = &feed[0].contributions[0];
+        assert_eq!(contribution.status, ContributionStatus::Accepted);
+        assert_eq!(contribution.fit_sample_notices, notices);
+        let other_feed = status_feed(&db, &other).await.unwrap();
+        assert!(other_feed[0].contributions[0].fit_sample_notices.is_empty());
+        assert_eq!(model_store::realization_fit_notices(&db, None).await.unwrap(), notices);
     }
 
     #[tokio::test]
