@@ -372,6 +372,8 @@ fn family_update_binds_capture_pin_and_estimates_new_capture() {
     input.bodies[0].realizations[0].images[1].image.capture_id = Some(fresh);
     let mut options = options();
     options.pinned_captures = vec![pinned];
+    // Holding capture pins during the Look stage changes the joint starting point.
+    options.outer_iterations = HierOptions::default().outer_iterations;
     let sd = looklab_model::file::ExposureOriginSd::checked(0.012).unwrap();
     options.pinned_origin_sd = Some(sd);
     let fit = certified(fit_family_update(&input, &options, &calibration).unwrap()).fit;
@@ -384,6 +386,12 @@ fn family_update_binds_capture_pin_and_estimates_new_capture() {
         .iter()
         .find(|record| record.id == fresh)
         .expect("fresh capture estimate");
+    assert!(
+        found.exposure.abs() < 0.035
+            && found.wb_log_r.abs() < 0.006
+            && found.wb_log_b.abs() < 0.006,
+        "fresh capture estimate {found:?}"
+    );
     assert!(
         found
             .covariance
