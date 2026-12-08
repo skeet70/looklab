@@ -572,6 +572,7 @@ fn published_uncertainty_covers_held_out_bodies() {
             None,
         )
         .expect("published uncertainty");
+        assert_eq!(published.disagreement_absence, None);
         let probes = probes_v1();
         let mut before_sums = vec![0.0_f64; bins];
         let mut after_sums = vec![0.0_f64; bins];
@@ -579,16 +580,8 @@ fn published_uncertainty_covers_held_out_bodies() {
         for (index, probe) in probes.probes.iter().enumerate() {
             let input = looklab_model::LookInput::new(probe.xyz);
             let bin = looklab_fit::model_error::region(input.s, input.h_in);
-            let fit_covariance = published
-                .fit_covariance
-                .get(index)
-                .copied()
-                .unwrap_or([[0.0; 3]; 3]);
-            let disagreement = published
-                .disagreement
-                .get(index)
-                .copied()
-                .unwrap_or([[0.0; 3]; 3]);
+            let fit_covariance = published.fit_covariance[index];
+            let disagreement = published.disagreement[index];
             let before_variance: f64 = (0..3)
                 .map(|channel| fit_covariance[channel][channel] + disagreement[channel][channel])
                 .sum();
@@ -675,6 +668,7 @@ fn write_known_reference_workload() {
             None,
         )
         .expect("published uncertainty");
+        assert_eq!(published.disagreement_absence, None);
         let bins =
             looklab_fit::model_error::MODEL_HUE_BINS * looklab_fit::model_error::MODEL_S_BINS;
         let probes = probes_v1();
@@ -1623,7 +1617,16 @@ fn single_body_bootstrap_draws_images() {
         samples_per_image: 300,
         ..looklab_fit::synth::SynthConfig::default()
     });
-    let result = looklab_fit::fit(&data.images, &fit_options()).expect("fit");
+    let options = FitOptions {
+        max_sweeps: 256,
+        ..fit_options()
+    };
+    let result = looklab_fit::fit(&data.images, &options).expect("fit");
+    let stationarity = result.diagnostics.stationarity.expect("main certificate");
+    assert!(
+        stationarity.certificate.is_certified_stationary(),
+        "{stationarity:?}"
+    );
     let group = looklab_fit::BodyGroup {
         body: BodyId::new("test/one").expect("id"),
         images: (0..data.images.len()).collect(),
@@ -1634,10 +1637,7 @@ fn single_body_bootstrap_draws_images() {
         &[group],
         &result.probes,
         &result.density,
-        &FitOptions {
-            max_sweeps: 256,
-            ..fit_options()
-        },
+        &options,
         &BootstrapOptions {
             resamples: 8,
             seed: 0x5eed,
@@ -1650,7 +1650,9 @@ fn single_body_bootstrap_draws_images() {
     .expect("published");
     assert_eq!(
         published.fit_method,
-        looklab_fit::bootstrap::UncertaintyMethod::Bootstrap
+        looklab_fit::bootstrap::UncertaintyMethod::Bootstrap,
+        "{:?}",
+        published.bootstrap_absence,
     );
     let trace: f64 = published
         .fit_covariance

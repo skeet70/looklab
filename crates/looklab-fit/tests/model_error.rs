@@ -1422,6 +1422,14 @@ fn controlled_folds_without_reference_return_unassessed() {
         Some(&template),
     )
     .expect("unassessed published uncertainty");
+    assert_eq!(
+        published.bootstrap_absence,
+        Some(looklab_fit::BootstrapAbsence::NotRequested)
+    );
+    assert_eq!(
+        published.disagreement_absence,
+        Some(looklab_fit::DisagreementAbsence::NotRequested)
+    );
     assert_eq!(published.model, field);
     assert_eq!(published.probes.supported_fraction, 0.0);
     for probe in &published.probes.probes {
