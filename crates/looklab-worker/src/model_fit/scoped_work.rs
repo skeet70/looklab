@@ -1102,7 +1102,7 @@ pub(crate) async fn calibrate(
         bodies: mut data,
         mut modes,
         admitted,
-        ..
+        control,
     } = build_bodies(
         &pools,
         &weighted,
@@ -1391,6 +1391,51 @@ pub(crate) async fn calibrate(
     };
     let fit = match fit {
         Ok(NativeAttempt::Certified(fit)) => fit,
+        Ok(NativeAttempt::NotFitted(not_fitted)) => {
+            let mut tx = model_store::begin_immediate(db_pool).await?;
+            let now = now_unix();
+            if !lease_current(&mut tx, ownership, now).await?
+                || current(&mut tx, scope, &bodies).await? != expected
+                || !model_store::execution_current(
+                    &mut tx,
+                    lease(ownership, &ownership.server_id()),
+                    &source_identity::sources().storage(),
+                    &dependencies,
+                    &generations,
+                )
+                .await?
+            {
+                return Ok(());
+            }
+            for parameters in &not_fitted.realizations {
+                record_pinned_eligibility(
+                    &mut tx,
+                    model_store::PinnedFitOutcome {
+                        subject: &parameters.id,
+                        target: &parameters.target,
+                        scope: looklab_schema::PinnedFitScope::ExperimentalCalibration,
+                        fit_digest: fingerprint,
+                        waiting: Some(not_fitted.reason),
+                        completed: true,
+                        created_at: now,
+                    },
+                    &control,
+                    &parameters.capture_eligibility,
+                )
+                .await?;
+            }
+            numerical_scope.clear(&mut tx).await?;
+            record_calibration_schedule(
+                &mut tx,
+                request,
+                &generation,
+                due,
+                CalibrationSettlement::NotFitted(&fingerprint_hex),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
         Err(error) if crate::error::terminal_fit_error(&error) => {
             let mut tx = model_store::begin_immediate(db_pool).await?;
             let now = now_unix();
@@ -1439,6 +1484,27 @@ pub(crate) async fn calibrate(
                 || current(&mut tx, scope, &bodies).await? != expected
             {
                 return Ok(());
+            }
+            if experimental {
+                for parameters in
+                    looklab_fit::experimental_checkpoint_eligibility(&input, &options.fit, &state)
+                {
+                    record_pinned_eligibility(
+                        &mut tx,
+                        model_store::PinnedFitOutcome {
+                            subject: &parameters.id,
+                            target: &parameters.target,
+                            scope: looklab_schema::PinnedFitScope::ExperimentalCalibration,
+                            fit_digest: fingerprint,
+                            waiting: None,
+                            completed: false,
+                            created_at: now,
+                        },
+                        &control,
+                        &parameters.capture_eligibility,
+                    )
+                    .await?;
+                }
             }
             numerical_scope.clear(&mut tx).await?;
             match progress {
@@ -1627,6 +1693,25 @@ pub(crate) async fn calibrate(
     {
         return Ok(());
     }
+    if experimental {
+        for parameters in &fit.realizations {
+            record_pinned_eligibility(
+                &mut tx,
+                model_store::PinnedFitOutcome {
+                    subject: &parameters.id,
+                    target: &parameters.target,
+                    scope: looklab_schema::PinnedFitScope::ExperimentalCalibration,
+                    fit_digest: fingerprint,
+                    waiting: None,
+                    completed: true,
+                    created_at: now,
+                },
+                &control,
+                &parameters.capture_eligibility,
+            )
+            .await?;
+        }
+    }
     let id = model_store::create_calibration_version(&mut tx, &write, &snapshot, now).await?;
     numerical_scope.clear(&mut tx).await?;
     record_calibration_schedule(
@@ -1784,6 +1869,7 @@ enum CalibrationSettlement<'a> {
     Waiting(CalibrationWait),
     Uncertified(&'a str, &'a [u8]),
     Stalled(&'a str),
+    NotFitted(&'a str),
     Certified(&'a str),
 }
 
@@ -1810,7 +1896,10 @@ async fn record_calibration_schedule(
     due: i64,
     settlement: CalibrationSettlement<'_>,
 ) -> Result<()> {
-    let due = if matches!(settlement, CalibrationSettlement::Stalled(_)) {
+    let due = if matches!(
+        settlement,
+        CalibrationSettlement::Stalled(_) | CalibrationSettlement::NotFitted(_)
+    ) {
         i64::MAX
     } else {
         due
@@ -1830,6 +1919,7 @@ async fn record_calibration_schedule(
             (Some(digest), Some(checkpoint), Some("uncertified"))
         }
         CalibrationSettlement::Stalled(digest) => (Some(digest), None, Some("uncertified")),
+        CalibrationSettlement::NotFitted(digest) => (Some(digest), None, Some("native_evidence")),
         CalibrationSettlement::Certified(digest) => (Some(digest), None, None),
     };
     sqlx::query("INSERT INTO model_calibration_schedule (scope, input_digest, next_due, checkpoint, waiting_reason)
@@ -2451,7 +2541,7 @@ async fn fit_recipe(
         Some(endpoint) => FamilyNativeEndpoint::from_bytes(&endpoint).map(Some),
         None => fit_family_update(&input, &options, &stored.pin).map(|fit| match fit {
             NativeAttempt::Certified(fit) => Some(fit.endpoint),
-            NativeAttempt::Unfinished(_, _) => None,
+            NativeAttempt::Unfinished(_, _) | NativeAttempt::NotFitted(_) => None,
         }),
     };
     let endpoint = match endpoint {
@@ -2485,16 +2575,6 @@ async fn fit_recipe(
         return Ok((RefitOutcome::Skipped, Vec::new()));
     };
     let now = now_unix();
-    if result.hold.is_some() || !result.parameters.recipe_fitted {
-        tracing::debug!(
-            target = %target.to_key(),
-            hold = ?result.hold,
-            certificate = ?result.certificate,
-            "recipe fit not published"
-        );
-        settle_terminal().await?;
-        return Ok((RefitOutcome::Skipped, Vec::new()));
-    }
     let snapshot = load_target_snapshot(db_pool, config, &plan.family, target.version).await?;
     let partition = &partitions[&(member.body.clone(), member.realization.clone())];
     let membership = membership(recipe_pool, partition)?;
@@ -2536,6 +2616,43 @@ async fn fit_recipe(
             == CalibrationPinHealth::Unusable
     {
         return Ok((RefitOutcome::Skipped, Vec::new()));
+    }
+    let digest = Sha256Hex::parse(&recipe_fingerprint)
+        .map_err(|error| WorkerError::Data(error.to_string()))?;
+    let waiting = match &result.hold {
+        Some(looklab_fit::hierarchical::RecipeHold::NotFitted(reason)) => Some(*reason),
+        _ => None,
+    };
+    record_pinned_eligibility(
+        &mut tx,
+        model_store::PinnedFitOutcome {
+            subject: &result.parameters.id,
+            target: &result.parameters.target,
+            scope: looklab_schema::PinnedFitScope::Recipe,
+            fit_digest: digest,
+            waiting,
+            completed: waiting.is_some()
+                || (result.hold.is_none() && result.parameters.recipe_fitted),
+            created_at: now,
+        },
+        &control,
+        &result.parameters.capture_eligibility,
+    )
+    .await?;
+    if result.hold.is_some() || !result.parameters.recipe_fitted {
+        tracing::debug!(
+            target = %target.to_key(),
+            hold = ?result.hold,
+            certificate = ?result.certificate,
+            "recipe fit not published"
+        );
+        model_store::record_pool_fingerprint(&mut tx, &subject, &recipe_fingerprint, now).await?;
+        ack_pending(&mut tx, &subject, generation, now).await?;
+        tx.commit().await?;
+        return Ok((
+            waiting.map_or(RefitOutcome::Skipped, RefitOutcome::NotFitted),
+            Vec::new(),
+        ));
     }
     let body_versions = body_versions(&mut tx, release.id, [&member.body]).await?;
     let body = &body_versions[&member.body];
@@ -2621,6 +2738,7 @@ async fn fit_recipe(
             pooled_cap: control.published_pooled_cap,
             recipe_local_modes: local_modes.as_ref(),
             capture_nuisances: &parameters.captures,
+            native_not_fitted: parameters.native_not_fitted,
         },
         &membership,
         &dependencies,
@@ -2628,6 +2746,18 @@ async fn fit_recipe(
         &firmware,
         parameters.sample_counts,
         now,
+    )
+    .await?;
+    model_store::record_pinned_fit_publication(
+        &mut tx,
+        &subject,
+        looklab_schema::PinnedFitScope::Recipe,
+        digest,
+        &RealizationRevisionId::for_version(&looklab_schema::BodyRealizationVersionId {
+            realization: member.realization.clone(),
+            version: revision,
+            target: target.clone(),
+        }),
     )
     .await?;
     let model_subject = ModelSubject::BodyRealization {
@@ -2824,6 +2954,153 @@ async fn mark_dispatched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pinned_waiting_outcome_maps_original_recipe_image_without_publishing() {
+        use looklab_schema::{
+            CaptureEligibility, CaptureUnusableReason, FitSampleCounts, NotFittedReason,
+            PinnedFitScope, SampleExclusion, SampleExclusionReason, StartingNuisances,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pool = looklab_server::open_database(&dir.path().join("db.sqlite"))
+            .await
+            .unwrap();
+        let credential = CredentialId::new();
+        let contribution = ContributionId::new();
+        let images = [
+            ImageId::parse(&uuid::Uuid::new_v4().to_string()).unwrap(),
+            ImageId::parse(&uuid::Uuid::new_v4().to_string()).unwrap(),
+        ];
+        let realization = BodyRealizationId {
+            body: UploadBodyId::new("fujifilm/x-t5").unwrap(),
+            epoch: ControlEpochId::new(1),
+            native_sim: looklab_schema::SimKey::new("classic_chrome").unwrap(),
+        };
+        let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO credentials
+             (id, credential_id, webauthn_credential, tier, roles, reputation, created_at, status)
+             VALUES (?, ?, '{}', 'seeder', '[]', 1.2, 0, 'active')",
+        )
+        .bind(credential.as_str())
+        .bind(credential.as_str().as_bytes())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO contributions
+             (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent,
+              body_id, firmware_version, sim_key, settings, status, created_at)
+             VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5',
+                     '1.0', 'classic_chrome', '[]', 'accepted', 0)",
+        )
+        .bind(contribution.as_str())
+        .bind(credential.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        for image in images {
+            sqlx::query(
+                "INSERT INTO contribution_images
+                 (id, contribution_id, samples_hash, n_samples, meta, status)
+                 VALUES (?, ?, ?, 2, '{}', 'accepted')",
+            )
+            .bind(image.as_str())
+            .bind(contribution.as_str())
+            .bind([1u8; 32].as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        let reason = NotFittedReason::NoUsableCapture;
+        let eligibility = CaptureEligibility {
+            image: 1,
+            offered: 2,
+            used: 0,
+            excluded: SampleExclusion {
+                reason: SampleExclusionReason::PinnedLookDomain,
+                samples: 2,
+            },
+            unusable: Some(CaptureUnusableReason::StartingStateOutsidePinnedLookDomain),
+            starting_nuisances: StartingNuisances {
+                exposure: 0.5,
+                wb_log_r: 0.0,
+                wb_log_b: 0.0,
+            },
+        };
+        let parameters = looklab_fit::hierarchical::RealizationParameters {
+            id: realization.clone(),
+            target: FamilyTargetId {
+                family: LookId::new("classic-chrome").unwrap(),
+                version: TargetVersion::new(1).unwrap(),
+            },
+            firmware_reference: None,
+            clip_k: 0.03,
+            images: vec![],
+            captures: vec![],
+            model: None,
+            response_covariance: None,
+            recipe_fitted: false,
+            native_sample_counts: FitSampleCounts::pinned_look_domain(2, 0),
+            sample_counts: FitSampleCounts::pinned_look_domain(2, 2),
+            capture_eligibility: vec![
+                CaptureEligibility {
+                    image: 0,
+                    used: 2,
+                    unusable: None,
+                    excluded: SampleExclusion {
+                        samples: 0,
+                        ..eligibility.excluded
+                    },
+                    ..eligibility.clone()
+                },
+                eligibility.clone(),
+            ],
+            not_fitted: Some(reason),
+            native_not_fitted: None,
+            damping: 0.0,
+        };
+        let control = BTreeMap::from([(
+            realization,
+            ControlEvidence {
+                fit_rows: images.to_vec(),
+                native_fit_rows: BTreeSet::from([images[0]]),
+                ..Default::default()
+            },
+        )]);
+        let digest = Sha256Hex::from_bytes([2; 32]);
+        record_pinned_eligibility(
+            &mut tx,
+            model_store::PinnedFitOutcome {
+                subject: &parameters.id,
+                target: &parameters.target,
+                scope: PinnedFitScope::Recipe,
+                fit_digest: digest,
+                waiting: Some(reason),
+                completed: true,
+                created_at: 1,
+            },
+            &control,
+            &parameters.capture_eligibility,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let notices = model_store::pinned_capture_notices(&pool, None)
+            .await
+            .unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].image.as_str(), images[1].as_str());
+        assert_eq!(notices[0].eligibility, eligibility);
+        assert_eq!(notices[0].waiting, Some(reason));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM model_realization_revisions")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
 
     struct PinnedFamilyFixture {
         _dir: tempfile::TempDir,

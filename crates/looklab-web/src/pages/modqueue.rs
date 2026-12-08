@@ -709,7 +709,7 @@ pub fn ModQueuePage() -> impl IntoView {
             match queue.get() {
                 Load::Loading => ui::loading().into_any(),
                 Load::Failed(error) => ui::failure(&error).into_any(),
-                Load::Ready(queue) if queue.proposals.is_empty() && queue.failed_gates.is_empty() && queue.fit_holds.is_empty() && queue.numerical_blockers.is_empty() && queue.fit_sample_notices.is_empty() && queue.serial_reuse.is_empty() && pending_manual_check_count(&queue) == 0 => {
+                Load::Ready(queue) if queue.proposals.is_empty() && queue.failed_gates.is_empty() && queue.fit_holds.is_empty() && queue.numerical_blockers.is_empty() && queue.fit_sample_notices.is_empty() && queue.pinned_capture_notices.is_empty() && queue.serial_reuse.is_empty() && pending_manual_check_count(&queue) == 0 => {
                     view! { <p class="muted">"Nothing is waiting for moderation."</p> }.into_any()
                 }
                 Load::Ready(queue) => {
@@ -847,6 +847,16 @@ pub fn ModQueuePage() -> impl IntoView {
                                 <ul class="activity-list">
                                     {queue.fit_sample_notices.into_iter().map(|notice| {
                                         view! { <li>{crate::data::fit_sample_notice_label(&notice)}</li> }
+                                    }).collect_view()}
+                                </ul>
+                            </section>
+                        })}
+                        {(!queue.pinned_capture_notices.is_empty()).then(|| view! {
+                            <section aria-labelledby="pinned-capture-notices-heading">
+                                <h2 id="pinned-capture-notices-heading">"Pinned Look capture eligibility"</h2>
+                                <ul class="activity-list">
+                                    {queue.pinned_capture_notices.into_iter().map(|notice| {
+                                        view! { <li>{crate::data::pinned_capture_admin_label(&notice)}</li> }
                                     }).collect_view()}
                                 </ul>
                             </section>

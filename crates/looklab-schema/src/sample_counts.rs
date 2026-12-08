@@ -76,3 +76,45 @@ pub struct CaptureEligibility {
     pub unusable: Option<CaptureUnusableReason>,
     pub starting_nuisances: StartingNuisances,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinnedFitScope {
+    Realization,
+    Recipe,
+    ExperimentalCalibration,
+}
+
+impl PinnedFitScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Realization => "realization",
+            Self::Recipe => "recipe",
+            Self::ExperimentalCalibration => "experimental_calibration",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PinnedCaptureNotice {
+    pub subject: crate::BodyRealizationId,
+    pub target: crate::FamilyTargetId,
+    pub scope: PinnedFitScope,
+    pub fit_digest: crate::Sha256Hex,
+    pub waiting: Option<NotFittedReason>,
+    pub completed: bool,
+    pub published_revision: Option<crate::RealizationRevisionId>,
+    pub complementary_waiting: Option<NotFittedReason>,
+    pub complementary_published_revision: Option<crate::RealizationRevisionId>,
+    pub contribution: crate::ContributionRef,
+    pub image: crate::ImageRef,
+    pub eligibility: CaptureEligibility,
+}
+
+impl PinnedCaptureNotice {
+    pub fn used_while_other_stage_waits(&self) -> bool {
+        self.published_revision.is_some()
+            && self.complementary_waiting.is_some()
+            && self.eligibility.used > 0
+    }
+}

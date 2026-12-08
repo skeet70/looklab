@@ -1234,6 +1234,7 @@ pub struct ContributionFeed {
     #[serde(default)]
     pub uses: Vec<ScopedUse>,
     pub fit_sample_notices: Vec<looklab_schema::FitSampleNotice>,
+    pub pinned_capture_notices: Vec<looklab_schema::PinnedCaptureNotice>,
     #[serde(skip)]
     send_nonce: Option<Nonce>,
 }
@@ -1404,6 +1405,7 @@ pub async fn status_feed(
                     images: Vec::new(),
                     uses: Vec::new(),
                     fit_sample_notices: Vec::new(),
+                    pinned_capture_notices: Vec::new(),
                     send_nonce: row
                         .send_nonce
                         .as_deref()
@@ -1439,6 +1441,20 @@ pub async fn status_feed(
             crate::model_store::realization_fit_notices(db, Some(&target))
                 .await
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        if contribution.status == ContributionStatus::Accepted {
+            contribution.pinned_capture_notices =
+                crate::model_store::pinned_capture_notices(db, Some(&target))
+                    .await
+                    .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+                    .into_iter()
+                    .filter(|notice| {
+                        notice.completed
+                            && (notice.waiting.is_some()
+                                || notice.eligibility.unusable.is_some()
+                                || notice.used_while_other_stage_waits())
+                    })
+                    .collect();
+        }
         for image in &mut contribution.images {
             let target = looklab_schema::ImageRef::new(image.id.as_str())
                 .map_err(|_| sqlx::Error::Protocol("image id is invalid".to_owned()))?;
@@ -2371,6 +2387,164 @@ mod tests {
                 .await
                 .unwrap(),
             notices
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_fit_waiting_outcomes_retain_uploads_without_revisions() {
+        use looklab_schema::{
+            BodyRealizationId, CaptureEligibility, CaptureUnusableReason, ControlEpochId,
+            FamilyTargetId, ImageRef, LookId, NotFittedReason, PinnedFitScope, SampleExclusion,
+            SampleExclusionReason, Sha256Hex, StartingNuisances, TargetVersion,
+        };
+        let (_dir, db, credential) = database().await;
+        let contribution = ContributionId::new();
+        let image = ContributionImageId::new();
+        let realization = BodyRealizationId {
+            body: BodyId::new("fujifilm/x-t5").unwrap(),
+            epoch: ControlEpochId::new(1),
+            native_sim: SimKey::new("classic_chrome").unwrap(),
+        };
+        let target = FamilyTargetId {
+            family: LookId::new("classic-chrome").unwrap(),
+            version: TargetVersion::new(1).unwrap(),
+        };
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO contributions
+             (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, intent,
+              body_id, firmware_version, sim_key, settings, status, created_at)
+             VALUES (?, ?, x'00', x'00', 'pow', 'library', 'native', 'fujifilm/x-t5',
+                     '1.0', 'classic_chrome', '[]', 'accepted', 0)",
+        )
+        .bind(contribution.as_str())
+        .bind(credential.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO contribution_images
+             (id, contribution_id, samples_hash, n_samples, meta, status)
+             VALUES (?, ?, ?, 5, '{}', 'accepted')",
+        )
+        .bind(image.as_str())
+        .bind(contribution.as_str())
+        .bind([1u8; 32].as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let reason = NotFittedReason::NoUsableCapture;
+        let eligibility = CaptureEligibility {
+            image: 0,
+            offered: 5,
+            used: 0,
+            excluded: SampleExclusion {
+                reason: SampleExclusionReason::PinnedLookDomain,
+                samples: 3,
+            },
+            unusable: Some(CaptureUnusableReason::StartingStateOutsidePinnedLookDomain),
+            starting_nuisances: StartingNuisances {
+                exposure: 0.5,
+                wb_log_r: 0.0,
+                wb_log_b: -0.5,
+            },
+        };
+        let digest = Sha256Hex::from_bytes([42; 32]);
+        for scope in [
+            PinnedFitScope::Realization,
+            PinnedFitScope::Recipe,
+            PinnedFitScope::ExperimentalCalibration,
+        ] {
+            crate::model_store::record_pinned_fit_outcome(
+                &mut tx,
+                crate::model_store::PinnedFitOutcome {
+                    subject: &realization,
+                    target: &target,
+                    scope,
+                    fit_digest: digest,
+                    waiting: Some(reason),
+                    completed: true,
+                    created_at: 1,
+                },
+                [(ImageRef::new(image.as_str()).unwrap(), &eligibility)],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let feed = status_feed(&db, &credential).await.unwrap();
+        let item = &feed[0].contributions[0];
+        assert_eq!(item.status, ContributionStatus::Accepted);
+        assert_eq!(item.images[0].status, ImageStatus::Accepted);
+        assert_eq!(item.pinned_capture_notices.len(), 3);
+        assert!(
+            item.pinned_capture_notices
+                .iter()
+                .all(|notice| notice.waiting == Some(reason)
+                    && notice.eligibility == eligibility
+                    && notice.fit_digest == digest)
+        );
+        let queue = crate::admin::mod_queue(
+            &db,
+            Tier::Seeder,
+            &looklab_schema::ManualCatalog {
+                catalog_version: looklab_schema::MANUAL_CATALOG_VERSION,
+                cameras: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(queue.pinned_capture_notices, item.pinned_capture_notices);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM model_realization_revisions")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        let zero = CaptureEligibility {
+            offered: 0,
+            used: 0,
+            excluded: SampleExclusion {
+                samples: 0,
+                ..eligibility.excluded
+            },
+            unusable: None,
+            ..eligibility
+        };
+        let mut tx = db.begin().await.unwrap();
+        crate::model_store::record_pinned_fit_outcome(
+            &mut tx,
+            crate::model_store::PinnedFitOutcome {
+                subject: &realization,
+                target: &target,
+                scope: PinnedFitScope::Realization,
+                fit_digest: Sha256Hex::from_bytes([43; 32]),
+                waiting: None,
+                completed: false,
+                created_at: 2,
+            },
+            [(ImageRef::new(image.as_str()).unwrap(), &zero)],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let notices = crate::model_store::pinned_capture_notices(&db, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            notices
+                .iter()
+                .find(|notice| notice.scope == PinnedFitScope::Realization)
+                .unwrap()
+                .eligibility,
+            zero
+        );
+        assert_eq!(
+            status_feed(&db, &credential).await.unwrap()[0].contributions[0]
+                .pinned_capture_notices
+                .len(),
+            2
         );
     }
 
