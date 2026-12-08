@@ -914,8 +914,7 @@ fn load_camera_bundle(
     )?;
     let params: looklab_schema::MatchParams = serde_json::from_slice(&params_bytes)
         .with_context(|| format!("decoding {}", params_path.display()))?;
-    params
-        .validate_bundle(&manifest)
+    looklab_publish::validate_bundle_body_params(&params, &manifest)
         .map_err(|error| anyhow::anyhow!("{}: {error}", params_path.display()))?;
     for entry in &manifest.sims {
         let Some(hash) = entry.body_params else {
@@ -1003,8 +1002,7 @@ fn load_camera_bundle(
                 check_inventory(&inventory, inventory_verified, &hash.to_hex(), &bytes)?;
                 let params: looklab_schema::MatchRealizationParams = serde_json::from_slice(&bytes)
                     .with_context(|| format!("decoding {}", path.display()))?;
-                params
-                    .validate_bundle_entry(&manifest, entry)
+                looklab_publish::validate_bundle_realization_params(&params, &manifest, entry)
                     .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
                 params
             }
