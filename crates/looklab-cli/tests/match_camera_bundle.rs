@@ -283,17 +283,16 @@ fn camera_fixture() -> CameraFixture {
     let target = temp.path().join("target.looklab");
     std::fs::write(&target, target_document(&records[1])).expect("target look");
 
-    let transform = looklab_cli::TransformFile {
-        format: "looklab-transform/1".to_owned(),
-        version: 1,
-        body: None,
-        cct: None,
-        camera_to_xyz: Some(synth::transform()),
-        color_matrices: Vec::new(),
-        forward_matrices: Vec::new(),
-        per_image: Vec::new(),
-    };
-    let transform_bytes = transform.to_yaml().expect("transform yaml").into_bytes();
+    let transform = looklab_body::InputTransform::prior(
+        looklab_body::BodyId::new(BODY).expect("body"),
+        looklab_body::TransformVersion::new(1),
+        looklab_body::BodyPrior {
+            source: looklab_body::A0Source::Dng,
+            a0_a: synth::transform(),
+            a0_d65: synth::transform(),
+        },
+    );
+    let transform_bytes = serde_json::to_vec(&transform).expect("transform json");
     let body_bytes = std::fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bodies/fujifilm-x-t5.yaml"),
     )
