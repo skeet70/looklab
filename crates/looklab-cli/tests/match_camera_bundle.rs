@@ -422,6 +422,42 @@ fn camera_fixture_with_stamp(stamp: Option<u32>) -> CameraFixture {
     std::fs::write(bundle.join(MANIFEST_NAME), &manifest_text).expect("manifest");
 
     let target_bytes = std::fs::read(&target).expect("target bytes");
+    let document = LookDocument::decode(&target_bytes).expect("target document");
+    let card_bytes = looklab_export::card::write_card(
+        &document,
+        &looklab_export::card::CardMeta::new("Target", "Target"),
+        &looklab_export::card::CardOptions::with_grid(None),
+    )
+    .expect("target card");
+    let card = ArtifactEntry {
+        name: ArtifactName::new("card.llk").expect("artifact name"),
+        sha256: ArtifactHash::of(&card_bytes),
+        bytes: card_bytes.len() as u64,
+    };
+    let target_manifest = looklab_publish::VersionManifest {
+        look: Slug::new("target").expect("slug"),
+        version: LookVersion::new("1.0.0").expect("version"),
+        artifacts: vec![
+            card.clone(),
+            ArtifactEntry {
+                name: ArtifactName::new("look.looklab").expect("artifact name"),
+                sha256: ArtifactHash::of(&target_bytes),
+                bytes: target_bytes.len() as u64,
+            },
+        ],
+        status: LookStatus::Published,
+        gate_summary: Default::default(),
+        provenance: Default::default(),
+    };
+    let target_manifest_bytes = serde_json::to_vec(&target_manifest).expect("target manifest");
+    let target_manifest_path =
+        SitePath::new("data/looks/target/1.0.0/manifest.json").expect("manifest path");
+    let target_manifest_file = site.join(target_manifest_path.as_str());
+    let target_dir = target_manifest_file.parent().expect("target dir");
+    std::fs::create_dir_all(target_dir).expect("target dir");
+    std::fs::write(&target_manifest_file, &target_manifest_bytes).expect("target manifest");
+    std::fs::write(target_dir.join("look.looklab"), &target_bytes).expect("published target");
+    std::fs::write(target_dir.join("card.llk"), &card_bytes).expect("published card");
     let target_family = FamilyTargetId {
         family: LookId::new("target").expect("target family"),
         version: TargetVersion::new(1).expect("target version"),
@@ -545,18 +581,17 @@ fn camera_fixture_with_stamp(stamp: Option<u32>) -> CameraFixture {
                 version: LookVersion::new("1.0.0").expect("version"),
                 status: LookStatus::Published,
                 matchable: true,
-                card_eligible: false,
+                card_eligible: true,
                 approximated: false,
                 applicability: Applicability::Current,
                 eligibility_status: None,
-                card: None,
-                manifest: SitePath::new("data/looks/target/1.0.0/manifest.json")
-                    .expect("manifest path"),
-                manifest_sha256: ArtifactHash::of(b""),
-                manifest_bytes: 0,
-                artifact: ArtifactName::new("target.looklab").expect("artifact name"),
-                sha256: ArtifactHash::of(&target_bytes),
-                bytes: target_bytes.len() as u64,
+                card: Some(card.clone()),
+                manifest: target_manifest_path,
+                manifest_sha256: ArtifactHash::of(&target_manifest_bytes),
+                manifest_bytes: target_manifest_bytes.len() as u64,
+                artifact: card.name,
+                sha256: card.sha256,
+                bytes: card.bytes,
             }],
         }],
         scenes: Vec::new(),
@@ -693,6 +728,30 @@ fn unselected_camera_matching_records_the_winners_revision() {
         .expect("winner is a listed sim");
     assert_eq!(permalink.realization_params_version, winner.params_version);
     assert!(permalink.selection.is_none());
+}
+
+#[test]
+fn selected_match_rejects_a_tampered_target_manifest_or_look() {
+    let fixture = camera_fixture();
+    let manifest = fixture.site.join("data/looks/target/1.0.0/manifest.json");
+    let original = std::fs::read(&manifest).expect("target manifest");
+    let mut changed = original.clone();
+    changed.push(b'\n');
+    std::fs::write(&manifest, changed).expect("tampered manifest");
+    let stderr = rejected(qualified_match(&fixture).output().expect("run"));
+    assert!(
+        stderr.contains("does not match the published target manifest"),
+        "{stderr}"
+    );
+
+    std::fs::write(&manifest, original).expect("restore manifest");
+    // A different valid ZIP with the same target identity must not authenticate.
+    std::fs::write(&fixture.target, target_document(&fixture.sims[0])).expect("tampered target");
+    let stderr = rejected(qualified_match(&fixture).output().expect("run"));
+    assert!(
+        stderr.contains("does not match the published target artifact"),
+        "{stderr}"
+    );
 }
 
 #[test]

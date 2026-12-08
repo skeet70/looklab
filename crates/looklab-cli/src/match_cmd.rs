@@ -2322,7 +2322,11 @@ fn match_transform(
                     file.version().get()
                 } else {
                     let file = TransformFile::parse(text)?;
-                    if file.body.as_deref().is_some_and(|body| body != params.body.as_str()) {
+                    if file
+                        .body
+                        .as_deref()
+                        .is_some_and(|body| body != params.body.as_str())
+                    {
                         bail!("input transform names another body");
                     }
                     file.version
