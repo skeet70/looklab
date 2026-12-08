@@ -216,6 +216,33 @@ impl ResponseBandBasis {
     }
 }
 
+/// The response component is not an interval on the match's median error.
+pub const OVERALL_MATCH_UNCERTAINTY_UNMEASURED: &str =
+    "Overall match uncertainty has not been measured.";
+
+/// Describe only the propagated uncertainty from fitted setting adjustments.
+/// A missing term is unassessed, while an exactly zero term is a valid result.
+pub fn setting_adjustment_uncertainty_text(
+    band: Option<f64>,
+    basis: Option<ResponseBandBasis>,
+) -> String {
+    match band {
+        None => "Uncertainty from setting adjustments is unassessed.".to_owned(),
+        Some(0.0) => {
+            "No fitted setting adjustment contributes uncertainty at these settings.".to_owned()
+        }
+        Some(band) => {
+            let value = if band < 0.005 {
+                "<0.01".to_owned()
+            } else {
+                format!("{band:.2}")
+            };
+            let suffix = basis.map_or("", ResponseBandBasis::suffix);
+            format!("Estimated uncertainty from setting adjustments: {value} ΔE{suffix}.")
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsCard {
     pub sim: SimKey,
@@ -280,19 +307,13 @@ impl SettingsCard {
         if let Some(note) = &self.exposure_note {
             out.push_str(&format!("  {note}\n"));
         }
-        match self.sigma_band {
-            Some(band) => out.push_str(&format!(
-                "predicted ΔE: median {:.2}, p95 {:.2}, band ±{:.2}{}\n",
-                self.median_delta_e,
-                self.p95_delta_e,
-                band,
-                self.response_band_basis.suffix(),
-            )),
-            None => out.push_str(&format!(
-                "predicted ΔE: median {:.2}, p95 {:.2}, band unavailable\n",
-                self.median_delta_e, self.p95_delta_e
-            )),
-        }
+        out.push_str(&format!(
+            "predicted ΔE: median {:.2}, p95 {:.2}\n{}\n{}\n",
+            self.median_delta_e,
+            self.p95_delta_e,
+            setting_adjustment_uncertainty_text(self.sigma_band, Some(self.response_band_basis)),
+            OVERALL_MATCH_UNCERTAINTY_UNMEASURED,
+        ));
         out.push_str(&format!("camera discrepancy: {}\n", self.weight_basis));
         let basis = self.response_covariance_basis;
         out.push_str(&format!(

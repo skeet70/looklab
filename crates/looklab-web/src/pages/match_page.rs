@@ -8,7 +8,10 @@ use crate::{match_data, ui};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_params_map, use_query_map};
-use looklab_match::{AssessmentStatus, Permalink, ReachabilityStatus, SettingsSupport};
+use looklab_match::{
+    AssessmentStatus, OVERALL_MATCH_UNCERTAINTY_UNMEASURED, Permalink, ReachabilityStatus,
+    ResponseBandBasis, SettingsSupport, setting_adjustment_uncertainty_text,
+};
 use looklab_schema::BodyId;
 use looklab_wasm::{MatchInputs, MatchReply, decode_match_reply, encode_match_request};
 use std::sync::Arc;
@@ -1136,6 +1139,14 @@ fn menu_name(key: &str) -> String {
     .to_owned()
 }
 
+fn score_uncertainty_text(card: &looklab_wasm::dto::CardDto) -> String {
+    format!(
+        "{} {}",
+        setting_adjustment_uncertainty_text(card.sigma_band, Some(card.response_band_basis)),
+        OVERALL_MATCH_UNCERTAINTY_UNMEASURED,
+    )
+}
+
 fn recipe_text(
     card: &looklab_wasm::dto::CardDto,
     body: Option<&looklab_publish::BodyPage>,
@@ -1165,19 +1176,14 @@ fn recipe_text(
         "Reachability: {}\n",
         reachability_text(&card.reachability)
     ));
-    match card.sigma_band {
-        Some(band) => text.push_str(&format!(
-            "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band ±{:.2}{}.\n",
-            card.median_delta_e,
-            card.p95_delta_e,
-            band,
-            card.response_band_basis.suffix()
-        )),
-        None => text.push_str(&format!(
-            "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band unavailable.\n",
-            card.median_delta_e, card.p95_delta_e
-        )),
-    }
+    text.push_str(&format!(
+        "Predicted median ΔE {:.2}; p95 {:.2}.\n{}\nIndependently assessed: {} of {} declared points.\n",
+        card.median_delta_e,
+        card.p95_delta_e,
+        score_uncertainty_text(card),
+        card.reachability.assessed,
+        card.reachability.declared,
+    ));
     text.push_str(&format!("Camera discrepancy: {}.\n", card.weight_basis));
     text.push_str(joint_uncertainty_text(card.joint_uncertainty));
     text.push('\n');
@@ -1244,23 +1250,15 @@ pub fn Card(
     settings: looklab_model::realization::Settings,
     #[prop(optional)] newer_experimental: Option<RwSignal<bool>>,
 ) -> impl IntoView {
-    let estimate = card.sigma_band.and_then(|band| {
-        ui::ClosenessEstimate::new(
-            card.median_delta_e,
-            [
-                (card.median_delta_e - band).max(0.0),
-                card.median_delta_e + band,
-            ],
-            card.p95_delta_e.max(card.median_delta_e),
-            if card.confidence == looklab_wasm::dto::ConfidenceDto::Low
-                || card.experimental.is_some()
-            {
-                ui::EstimateConfidence::EarlyEstimate
-            } else {
-                ui::EstimateConfidence::Established
-            },
-        )
-    });
+    let estimate = ui::ClosenessEstimate::point(
+        card.median_delta_e,
+        card.p95_delta_e.max(card.median_delta_e),
+        if card.confidence == looklab_wasm::dto::ConfidenceDto::Low || card.experimental.is_some() {
+            ui::EstimateConfidence::EarlyEstimate
+        } else {
+            ui::EstimateConfidence::Established
+        },
+    );
     let entries = card.entries.clone();
     let settings = StoredValue::new(settings);
     let exposure = card
@@ -1289,19 +1287,8 @@ pub fn Card(
     };
     let reachability = reachability_text(&card.reachability);
     let metric = card.metric.identity();
-    let band_text = match card.sigma_band {
-        Some(band) => format!(
-            "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band ±{:.2}{}.",
-            card.median_delta_e,
-            card.p95_delta_e,
-            band,
-            card.response_band_basis.suffix()
-        ),
-        None => format!(
-            "Predicted median ΔE {:.2}; p95 {:.2}; mean-model marginal band unavailable.",
-            card.median_delta_e, card.p95_delta_e
-        ),
-    };
+    let uncertainty_text = score_uncertainty_text(&card);
+    let score_detail = uncertainty_text.clone();
     let output = match card.output {
         Some(context) => format!(
             "Target {} at clip {:.3}; camera {} at clip {:.3}.",
@@ -1334,7 +1321,7 @@ pub fn Card(
                     None => "Historical pre-clip recipe: no camera output encoding was recorded.".to_owned(),
                 }}</p>
                 <h3>"Take this recipe shooting"</h3>
-                {estimate.map(|estimate| view! { <ui::Closeness estimate/> })}
+                {estimate.map(|estimate| view! { <ui::Closeness estimate additional_detail=score_detail/> })}
                 {card.experimental.map(|images| view! {
                     <p class="notice" role="note">
                         {format!(
@@ -1400,7 +1387,9 @@ pub fn Card(
             <ui::Disclosure summary="Details".to_owned()>
                 <p>{format!("Scoring metric: {metric}.")}</p>
                 <p>{output}</p>
-                <p>{band_text}</p>
+                <p>{format!("Predicted median ΔE {:.2}; p95 {:.2}.", card.median_delta_e, card.p95_delta_e)}</p>
+                <p>{uncertainty_text}</p>
+                <p>{format!("Independently assessed: {} of {} declared points.", card.reachability.assessed, card.reachability.declared)}</p>
                 <p>{format!("Camera discrepancy: {}.", card.weight_basis)}</p>
                 <p>{joint_uncertainty_text(card.joint_uncertainty)}</p>
                 <p>{card.residual_summary}</p>
@@ -1627,10 +1616,10 @@ fn InlineVerification(inputs: MatchInputs) -> impl IntoView {
                 }
             };
             let metric = reply.first_measured.metric.identity();
-            let prediction_band = match reply.first.sigma_band {
-                Some(band) => format!("mean-model marginal ±{band:.2}{}", if reply.first.response_covariance_absence.is_some() { " (includes prior before evidence)" } else { "" }),
-                None => "mean-model marginal unavailable".to_owned(),
-            };
+            let prediction_adjustment = setting_adjustment_uncertainty_text(
+                reply.first.sigma_band,
+                reply.first.response_covariance_absence.is_some().then_some(ResponseBandBasis::PriorBeforeEvidence),
+            );
             let output = match reply.first.output {
                 Some(context) => format!(
                     "Camera output encoding: {}.",
@@ -1645,12 +1634,13 @@ fn InlineVerification(inputs: MatchInputs) -> impl IntoView {
                     <p>{format!("Scoring metric: {metric}.")}</p>
                     <p>{output}</p>
                     <p>{format!(
-                        "Measured median ΔE {:.2}, p95 {:.2}, from {} color samples. The original prediction was {:.2} with {prediction_band}. These photos may not cover every color or lighting condition.",
+                        "Measured median ΔE {:.2}, p95 {:.2}, from {} color samples. The original predicted median was {:.2}. These photos may not cover every color or lighting condition.",
                         reply.first_measured.median,
                         reply.first_measured.p95,
                         reply.first_measured.count,
                         reply.first.median_delta_e,
                     )}</p>
+                    <p>{prediction_adjustment} " " {OVERALL_MATCH_UNCERTAINTY_UNMEASURED}</p>
                 </ui::Disclosure>
                 <Card card=reply.card settings=reply.second.settings/>
             }
@@ -2047,6 +2037,75 @@ mod tests {
         assert_eq!(pinned.recipe, Some(settings));
         assert_eq!(replay_notice(&pinned, true, &pinned_text), Ok(None));
         assert!(replay_notice(&pinned, true, &current).is_err());
+    }
+
+    #[test]
+    fn copied_match_score_preserves_adjustment_uncertainty_states() {
+        let plan = synth::plan();
+        let probes = synth::probes();
+        let body = synth::body(4).expect("synthetic body");
+        let function = body.target();
+        let target = PreparedTarget::new(TargetSpec {
+            probes: &probes,
+            function: &function,
+            uncertainty: None,
+            emphasis: Emphasis::Balanced,
+            tau: 1.0,
+            support_sigma: 1.5,
+            density_floor: None,
+            appearance: body.appearance(),
+        })
+        .expect("target");
+        let mut card = looklab_wasm::dto::CardDto::from_card(
+            &settings_card(
+                &target,
+                &plan,
+                &body.model,
+                &Suggestion {
+                    sim: body.model.sim().clone(),
+                    settings: plan.default.clone(),
+                    objective: 0.0,
+                    median_delta_e: 0.0,
+                    p95_delta_e: 0.0,
+                    max_delta_e: 0.0,
+                    sigma_band: None,
+                    response_covariance_absence: None,
+                    response_covariance_basis: Default::default(),
+                    weight_basis: Default::default(),
+                    metric: target.metric(),
+                    output: None,
+                },
+            )
+            .expect("card"),
+        );
+        let scores = format!(
+            "Predicted median ΔE {:.2}; p95 {:.2}.",
+            card.median_delta_e, card.p95_delta_e
+        );
+        let assessment = format!(
+            "Independently assessed: 0 of {} declared points.",
+            card.reachability.declared
+        );
+        for (band, expected) in [
+            (
+                Some(0.0),
+                "No fitted setting adjustment contributes uncertainty at these settings.",
+            ),
+            (
+                Some(1.25),
+                "Estimated uncertainty from setting adjustments: 1.25 ΔE.",
+            ),
+            (None, "Uncertainty from setting adjustments is unassessed."),
+        ] {
+            card.sigma_band = band;
+            card.response_band_basis = ResponseBandBasis::ClusterCorrected;
+            let copied = recipe_text(&card, None, &plan.default);
+            assert!(copied.contains(&format!("{scores}\n{expected} Overall match uncertainty has not been measured.\n{assessment}")), "{copied}");
+            assert!(
+                !copied.contains("90% band") && !copied.contains("marginal band"),
+                "{copied}"
+            );
+        }
     }
 
     #[test]

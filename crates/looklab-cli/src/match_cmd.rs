@@ -9,9 +9,9 @@ use looklab_color::Mat3;
 use looklab_match::{
     Calibration, ControlCovariance, Emphasis, FitObservedOptions, ImageCount, MatchModel,
     MatchOptions, ObservedRender, OutputPin, Permalink, PermalinkSources, Plan, PreparedTarget,
-    QualificationRef, ReportPin, ReportSubject, ScaleFitter, ScoringMetric, SelectionContext,
-    SelectionMode, TargetAppearance, TargetSpec, measure_target_error, optimize, optimize_scoped,
-    settings_card_with_support,
+    QualificationRef, ReportPin, ReportSubject, ResponseBandBasis, ScaleFitter, ScoringMetric,
+    SelectionContext, SelectionMode, TargetAppearance, TargetSpec, measure_target_error, optimize,
+    optimize_scoped, setting_adjustment_uncertainty_text, settings_card_with_support,
 };
 use looklab_model::ProbeSetVersion;
 use looklab_model::file::{LookDocument, MatchRefusal};
@@ -293,12 +293,15 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
         outcome.stats.probe_subset
     );
     for (index, suggestion) in outcome.results.iter().enumerate() {
-        let band = match suggestion.sigma_band {
-            Some(band) => format!("band ±{band:.2}"),
-            None => "band unavailable".to_owned(),
-        };
+        let adjustment = setting_adjustment_uncertainty_text(
+            suggestion.sigma_band,
+            suggestion
+                .response_covariance_absence
+                .is_some()
+                .then_some(ResponseBandBasis::PriorBeforeEvidence),
+        );
         println!(
-            "  #{}. {}: median ΔE {:.2}, p95 {:.2}, {band}",
+            "  #{}. {}: median ΔE {:.2}, p95 {:.2}. {adjustment}",
             index + 1,
             suggestion.sim,
             suggestion.median_delta_e,

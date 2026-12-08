@@ -16,7 +16,7 @@ fn looklab() -> Command {
     Command::cargo_bin("looklab").expect("built binary")
 }
 
-fn ok(mut command: Command) {
+fn ok(mut command: Command) -> std::process::Output {
     let output = command.output().expect("run");
     assert!(
         output.status.success(),
@@ -24,6 +24,7 @@ fn ok(mut command: Command) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+    output
 }
 
 fn write_document(path: &Path, slug: &str, look: &looklab_model::Look) {
@@ -105,7 +106,13 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
         "--realization-version",
         "1",
     ]);
-    ok(command);
+    let match_output = ok(command);
+    let match_text = String::from_utf8(match_output.stdout).expect("match output");
+    assert!(
+        match_text.contains("Overall match uncertainty has not been measured."),
+        "{match_text}"
+    );
+    assert!(!match_text.contains("band ±"), "{match_text}");
     let permalink_text = std::fs::read_to_string(&permalink_path).expect("permalink");
     let permalink = looklab_match::Permalink::parse(&permalink_text).expect("permalink");
     assert_eq!(permalink.seed, looklab_match::PERMALINK_SEED);
@@ -150,7 +157,7 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
         .expect("run");
     assert!(!output.status.success());
 
-    ok({
+    let verify_output = ok({
         let mut command = looklab();
         command
             .arg("verify")
@@ -170,6 +177,12 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
             .arg(&transform_path);
         command
     });
+    let verify_text = String::from_utf8(verify_output.stdout).expect("verify output");
+    assert!(
+        verify_text.contains("Overall match uncertainty has not been measured."),
+        "{verify_text}"
+    );
+    assert!(!verify_text.contains("band ±"), "{verify_text}");
     let updated_permalink = temp.path().join("match.updated.permalink");
     let updated_result = temp.path().join("match.updated.result.json");
 

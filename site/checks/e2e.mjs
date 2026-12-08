@@ -371,6 +371,9 @@ async function match(size) {
     check(!(await recipe.locator('.closeness-details').isVisible()), `${size}: closeness numbers wait to be asked for`);
     await closeness.click();
     check(await recipe.locator('.closeness-details').isVisible(), `${size}: closeness numbers appear on demand`);
+    const scoreDetails = await recipe.locator('.closeness-details').innerText();
+    check(scoreDetails.includes('Overall match uncertainty has not been measured.'), `${size}: a match never presents the setting-adjustment component as an overall interval`);
+    check(!scoreDetails.includes('90% band'), `${size}: the match score has no invented endpoints`);
     const settings = await recipe.locator('dl').innerText();
     const share = page.getByRole('link', { name: 'Share link', exact: true });
     const href = await share.getAttribute('href');
@@ -381,6 +384,8 @@ async function match(size) {
       await page.getByRole('status').filter({ hasText: 'Settings copied' }).waitFor();
       const copied = await page.evaluate(() => navigator.clipboard.readText());
       check(copied.includes('Film simulation:'), `${size}: copied settings are readable`);
+      check(copied.includes('Overall match uncertainty has not been measured.'), `${size}: copied scores preserve missing overall uncertainty`);
+      check(copied.includes('Independently assessed:'), `${size}: copied scores separate independent assessment`);
       const exposure = copied.split('\n').find(line => line.startsWith('Exposure compensation:'));
       check(/^Exposure compensation: [+-](?:\d+|\d+\/3) EV$/.test(exposure ?? ''), `${size}: exposure compensation uses exact thirds: ${exposure}`);
     }
