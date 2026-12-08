@@ -240,7 +240,7 @@ fn an_unassessed_value_is_never_recommended() {
         assert_eq!(entry.coverage, ControlCoverage::Unassessed);
         assert!(
             card.render_text()
-                .contains("no non-default evidence; response uncertainty unassessed")
+                .contains("No non-default evidence; uncertainty unassessed")
         );
         checked += 1;
     }
