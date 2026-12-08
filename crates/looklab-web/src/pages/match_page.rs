@@ -677,7 +677,9 @@ pub fn MatchPage() -> impl IntoView {
             }
         } }}
         {move || running.get().then(|| view! { <p role="status">"Finding your camera’s closest match…"</p> })}
-        {move || error.get().map(|message| view! {
+        {move || error.get().map(|message| if no_supported_probes(&message) {
+            view! { <NoSupportedProbes/> }.into_any()
+        } else { view! {
             <div class="error" role="alert">
                 <strong>"No recipe found for these choices."</strong>
                 <p>{message}</p>
@@ -697,7 +699,7 @@ pub fn MatchPage() -> impl IntoView {
                     })}
                 </p>
             </div>
-        })}
+        }.into_any() })}
         </div>
     }
 }
@@ -1516,6 +1518,9 @@ pub fn MatchResultPage() -> impl IntoView {
                         <p>"Target look. Your camera’s result will appear when the calculation finishes."</p>
                     })}
                 }.into_any(),
+                Load::Failed(error) if no_supported_probes(&error) => view! {
+                    <NoSupportedProbes/>
+                }.into_any(),
                 Load::Failed(error) => view! {
                     <div class="error" role="alert">
                         <strong>"This recipe could not be replayed."</strong>
@@ -1528,6 +1533,24 @@ pub fn MatchResultPage() -> impl IntoView {
             }}
         </div>
     }
+}
+
+#[component]
+fn NoSupportedProbes() -> impl IntoView {
+    view! {
+        <div role="status">
+            <p>"This Look does not yet have enough reliable colour measurements to recommend settings."</p>
+            <p class="field-row">
+                <a href=crate::base::site_url("/contribute")>"Share photos to help check this Look"</a>
+            </p>
+        </div>
+    }
+}
+
+fn no_supported_probes(message: &str) -> bool {
+    message
+        == looklab_wasm::FacadeError::Match(looklab_match::MatchError::NoSupportedProbes)
+            .to_string()
 }
 
 async fn match_worker(inputs: &MatchInputs) -> Result<MatchReply, String> {

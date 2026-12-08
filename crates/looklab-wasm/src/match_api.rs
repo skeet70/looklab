@@ -276,10 +276,18 @@ impl Case {
         if target.file.probe_set != ProbeSetVersion::V1 {
             return Err(FacadeError::Input("unsupported probe set".to_owned()));
         }
-        let transform = match &inputs.transform_yaml {
-            Some(yaml) => parse_transform(yaml)?,
-            None => Mat3::IDENTITY,
-        };
+        let transform = inputs
+            .transform_yaml
+            .as_deref()
+            .map(|yaml| {
+                parse_transform(
+                    yaml,
+                    &schema.body,
+                    inputs.input_transform_version,
+                    inputs.sims.iter().any(|input| input.params.is_some()),
+                )
+            })
+            .transpose()?;
         let emphasis = Emphasis::parse(&inputs.emphasis)
             .ok_or_else(|| FacadeError::Input(format!("unknown emphasis {}", inputs.emphasis)))?;
         let mut sims = Vec::with_capacity(inputs.sims.len());
@@ -315,9 +323,26 @@ impl Case {
                     params.validate(&schema.body).map_err(|error| {
                         FacadeError::Input(format!("match params for {}: {error}", input.sim))
                     })?;
+                    if params.transform.version != inputs.input_transform_version {
+                        return Err(FacadeError::Input(format!(
+                            "match params for {} pin transform version {}, not {}",
+                            input.sim, params.transform.version, inputs.input_transform_version
+                        )));
+                    }
                     Some(params)
                 }
                 None => None,
+            };
+            let matrix = match (&params, &transform) {
+                (Some(params), _) => Mat3(params.transform.camera_to_xyz),
+                (None, Some(TransformSource::Legacy(matrix))) => *matrix,
+                (None, Some(TransformSource::Modern)) => {
+                    return Err(FacadeError::Input(format!(
+                        "no pinned body parameters for {}",
+                        input.sim
+                    )));
+                }
+                (None, None) => Mat3::IDENTITY,
             };
             let realization = match &input.realization_params {
                 Some(bytes) => {
@@ -337,6 +362,17 @@ impl Case {
                     {
                         return Err(FacadeError::Input(format!(
                             "realization params for {} name another realization",
+                            input.sim
+                        )));
+                    }
+                    if params.version != params.realization.version.get()
+                        || params.family != params.realization.target
+                        || input
+                            .realization_version
+                            .is_some_and(|version| version != params.version)
+                    {
+                        return Err(FacadeError::Input(format!(
+                            "realization params for {} do not match their pinned revision",
                             input.sim
                         )));
                     }
@@ -368,7 +404,7 @@ impl Case {
                     FacadeError::Input(format!("the base Look of {} has no layers", input.sim))
                 })?,
                 crm,
-                transform,
+                matrix,
                 covariance,
                 inputs.input_transform_version,
                 realization.as_ref().map_or(
@@ -951,7 +987,17 @@ pub fn transform_version(yaml: &str) -> Option<u32> {
     (file.version > 0).then_some(file.version)
 }
 
-fn parse_transform(yaml: &str) -> Result<Mat3, FacadeError> {
+enum TransformSource {
+    Legacy(Mat3),
+    Modern,
+}
+
+fn parse_transform(
+    yaml: &str,
+    body: &looklab_schema::BodyId,
+    version: u32,
+    has_params: bool,
+) -> Result<TransformSource, FacadeError> {
     let file: TransformWire =
         serde_norway::from_str(yaml).map_err(|error| FacadeError::Input(error.to_string()))?;
     if !file.format.is_empty() && file.format != TRANSFORM_FORMAT {
@@ -963,14 +1009,37 @@ fn parse_transform(yaml: &str) -> Result<Mat3, FacadeError> {
     if file.version == 0 {
         return Err(FacadeError::Input("transform version is zero".to_owned()));
     }
-    file.camera_to_xyz
-        .or_else(|| {
-            file.forward_matrices
-                .first()
-                .map(|entry| entry.camera_to_xyz)
-        })
-        .or_else(|| file.per_image.first().map(|entry| entry.camera_to_xyz))
-        .ok_or_else(|| FacadeError::Input("transform file has no camera-to-XYZ matrix".to_owned()))
+    let modern = file.a0_a.is_some() || file.a0_d65.is_some();
+    if (modern || has_params) && file.version != version {
+        return Err(FacadeError::Input(format!(
+            "transform file version {}, not {version}",
+            file.version
+        )));
+    }
+    if !modern {
+        return file
+            .camera_to_xyz
+            .or_else(|| {
+                file.forward_matrices
+                    .first()
+                    .map(|entry| entry.camera_to_xyz)
+            })
+            .or_else(|| file.per_image.first().map(|entry| entry.camera_to_xyz))
+            .map(TransformSource::Legacy)
+            .ok_or_else(|| {
+                FacadeError::Input("transform file has no camera-to-XYZ matrix".to_owned())
+            });
+    }
+    // The published body transform pins the priors and anchor, not the
+    // effective camera-to-XYZ matrix. Only the matching body params supply it.
+    let modern: ModernTransformWire = serde_norway::from_str(yaml)
+        .map_err(|error| FacadeError::Input(format!("invalid modern input transform: {error}")))?;
+    if &modern.body != body {
+        return Err(FacadeError::Input(
+            "input transform names another body".to_owned(),
+        ));
+    }
+    Ok(TransformSource::Modern)
 }
 
 #[derive(Debug, Deserialize)]
@@ -980,11 +1049,41 @@ struct TransformWire {
     #[serde(default)]
     version: u32,
     #[serde(default)]
+    a0_a: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    a0_d65: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
     camera_to_xyz: Option<Mat3>,
     #[serde(default)]
     forward_matrices: Vec<CameraToXyzWire>,
     #[serde(default)]
     per_image: Vec<PerImageWire>,
+}
+
+// The worker only needs the body/version binding. Deserialize the complete
+// published InputTransform shape without deriving a matrix from its priors.
+#[derive(Debug, Deserialize)]
+struct ModernTransformWire {
+    body: looklab_schema::BodyId,
+    #[serde(rename = "a0_a")]
+    _a0_a: Mat3,
+    #[serde(rename = "a0_d65")]
+    _a0_d65: Mat3,
+    #[serde(rename = "a0_source")]
+    _a0_source: A0SourceWire,
+    #[serde(rename = "delta")]
+    _delta: [f64; 6],
+    #[serde(rename = "covariance")]
+    _covariance: [[f64; 6]; 6],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum A0SourceWire {
+    Ssf,
+    Dng,
+    Db,
+    Chart,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1091,6 +1190,141 @@ mod tests {
             },
         };
         (request, document)
+    }
+
+    const PINNED_MATRIX: [[f64; 3]; 3] = [[0.8, 0.2, 0.0], [0.1, 0.9, 0.0], [0.0, 0.1, 0.9]];
+
+    fn modern_transform_request() -> MatchRequest {
+        let body = synth::body(9).expect("synthetic body");
+        let (mut message, _) = request(
+            body.model.base_look.clone(),
+            vec![sim_input(body.model.base_look.clone(), &body.model.crm)],
+        );
+        let schema =
+            looklab_schema::validate_control_schema(&message.inputs.body_yaml).expect("schema");
+        let identity = looklab_color::Mat3::IDENTITY.0;
+        let delta = [0.01, 0.02, 0.03, 0.04, 0.05, 0.06];
+        let covariance = [[0.0; 6]; 6];
+        message.inputs.transform_yaml = Some(
+            serde_json::json!({
+                "body": schema.body,
+                "version": 3,
+                "a0_a": identity,
+                "a0_d65": identity,
+                "a0_source": "dng",
+                "delta": delta,
+                "covariance": covariance,
+            })
+            .to_string(),
+        );
+        message.inputs.input_transform_version = 3;
+        message.inputs.sims[0].params = Some(
+            serde_json::to_vec(&MatchParams {
+                format: MatchParamsFormat::V1,
+                stage: MatchStage::Published,
+                body: schema.body,
+                transform: MatchTransform {
+                    version: 3,
+                    camera_to_xyz: PINNED_MATRIX,
+                    delta,
+                },
+                exposure: Vec::new(),
+                wb: Vec::new(),
+            })
+            .expect("body params"),
+        );
+        message
+    }
+
+    #[test]
+    fn modern_transform_uses_pinned_matrix_not_priors() {
+        let message = round_trip(&modern_transform_request());
+        let case = super::Case::new(&message.inputs).expect("published input transform");
+        assert_eq!(case.sims[0].model.transform.0, PINNED_MATRIX);
+    }
+
+    #[test]
+    fn modern_transform_rejects_missing_or_mismatched_params() {
+        let mut message = modern_transform_request();
+        let original = message.inputs.sims[0].params.take().expect("body params");
+        let error = super::Case::new(&message.inputs)
+            .err()
+            .expect("missing params");
+        assert!(error.to_string().contains("no pinned body parameters"));
+
+        let params: MatchParams = serde_json::from_slice(&original).expect("body params");
+        for (invalid, expected) in [
+            (
+                MatchParams {
+                    body: BodyId::new("fujifilm/x-m1").expect("body"),
+                    ..params.clone()
+                },
+                "another body",
+            ),
+            (
+                MatchParams {
+                    transform: MatchTransform {
+                        version: 2,
+                        ..params.transform.clone()
+                    },
+                    ..params.clone()
+                },
+                "pin transform version",
+            ),
+            (
+                MatchParams {
+                    transform: MatchTransform {
+                        camera_to_xyz: [[0.0; 3]; 3],
+                        ..params.transform.clone()
+                    },
+                    ..params
+                },
+                "singular",
+            ),
+        ] {
+            message.inputs.sims[0].params = Some(serde_json::to_vec(&invalid).expect("params"));
+            let error = super::Case::new(&message.inputs)
+                .err()
+                .expect("invalid params");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn modern_transform_rejects_artifact_binding_mismatch() {
+        let mut message = modern_transform_request();
+        let mut artifact: serde_json::Value =
+            serde_json::from_str(message.inputs.transform_yaml.as_ref().expect("artifact"))
+                .expect("JSON");
+        artifact["version"] = serde_json::json!(2);
+        message.inputs.transform_yaml = Some(artifact.to_string());
+        let error = super::Case::new(&message.inputs)
+            .err()
+            .expect("version mismatch");
+        assert!(error.to_string().contains("transform file version"));
+        artifact["version"] = serde_json::json!(3);
+        artifact["body"] = serde_json::json!("fujifilm/x-m1");
+        message.inputs.transform_yaml = Some(artifact.to_string());
+        let error = super::Case::new(&message.inputs)
+            .err()
+            .expect("body mismatch");
+        assert!(error.to_string().contains("another body"));
+    }
+
+    #[test]
+    fn legacy_transform_without_params_uses_legacy_matrix() {
+        let mut message = modern_transform_request();
+        message.inputs.sims[0].params = None;
+        message.inputs.transform_yaml = Some(
+            serde_json::json!({
+                "format": "looklab-transform/1",
+                "version": 3,
+                "camera_to_xyz": PINNED_MATRIX,
+            })
+            .to_string(),
+        );
+        let case = super::Case::new(&message.inputs).expect("legacy transform");
+        assert_eq!(case.sims[0].model.transform.0, PINNED_MATRIX);
     }
 
     #[test]
@@ -1294,7 +1528,7 @@ mod tests {
         let summary = controls_summary(&candidate, points, mask.clone());
         let controls = vec![ControlsReport::from_summary(&summary).expect("controls report")];
         let mut sim_input = sim_input(body.model.base_look.clone(), &body.model.crm);
-        sim_input.realization_version = Some(candidate.version.get() + 1);
+        sim_input.realization_version = Some(candidate.version.get());
         sim_input.params = Some(
             serde_json::to_vec(&MatchParams {
                 format: MatchParamsFormat::V1,

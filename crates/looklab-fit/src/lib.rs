@@ -30,8 +30,8 @@ pub mod synth;
 pub use fit::{PreconditionerChoice, PreconditionerGroupChoice};
 
 pub use bootstrap::{
-    BOOTSTRAP_RESAMPLES, BootstrapOptions, Cov3, PublishedUncertainty, UncertaintyMethod,
-    published_uncertainty,
+    BOOTSTRAP_RESAMPLES, BootstrapAbsence, BootstrapOptions, Cov3, DisagreementAbsence,
+    PublishedUncertainty, UncertaintyMethod, published_uncertainty,
 };
 pub use density::sample_density;
 pub use epoch::{

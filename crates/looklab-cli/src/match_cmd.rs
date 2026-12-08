@@ -22,8 +22,7 @@ use looklab_publish::{
     verify_artifact,
 };
 use looklab_schema::{
-    ControlSchema, OutputEncoding, RealizationRevisionId, Sha256Hex, TargetEligibilityStatus,
-    TargetVersion,
+    ControlSchema, OutputEncoding, Sha256Hex, TargetEligibilityStatus, TargetVersion,
 };
 use same_file::is_same_file;
 
@@ -763,13 +762,6 @@ fn load_match_inputs(
         Some(path) => util::load_document(path)?,
         None => document.clone(),
     };
-    let (transform, input_transform_version) = match &args.transform {
-        Some(path) => {
-            let file = TransformFile::load(path)?;
-            (body_transform(&file)?, file.version)
-        }
-        None => (Mat3::IDENTITY, args.input_transform_version),
-    };
     let covariance = match &args.covariance {
         Some(path) => Some(load_covariance(path)?),
         None => None,
@@ -787,6 +779,11 @@ fn load_match_inputs(
         }
         None => None,
     };
+    let (transform, input_transform_version) = load_match_transform(
+        args.transform.as_deref(),
+        params.as_ref(),
+        args.input_transform_version,
+    )?;
     let realization_version = pinned_realization_version(args)?;
     let mut model = MatchModel::new(
         &schema,
@@ -911,18 +908,6 @@ fn load_camera_bundle(
         &transform_bytes,
     )?;
     let transform_hash = ArtifactHash::of(&transform_bytes);
-    let transform_file = TransformFile::parse(
-        std::str::from_utf8(&transform_bytes).context("the transform is not UTF-8")?,
-    )?;
-    if transform_file.version != manifest.input_transform_version {
-        bail!(
-            "the bundle transform version {} does not match its manifest {}",
-            transform_file.version,
-            manifest.input_transform_version
-        );
-    }
-    let transform = body_transform(&transform_file)?;
-    let input_transform_version = transform_file.version;
     let params_path = dir.join("body_params.json");
     let params_bytes = std::fs::read(&params_path)
         .with_context(|| format!("reading {}", params_path.display()))?;
@@ -934,8 +919,7 @@ fn load_camera_bundle(
     )?;
     let params: looklab_schema::MatchParams = serde_json::from_slice(&params_bytes)
         .with_context(|| format!("decoding {}", params_path.display()))?;
-    params
-        .validate(&manifest.body)
+    looklab_publish::validate_bundle_body_params(&params, &manifest)
         .map_err(|error| anyhow::anyhow!("{}: {error}", params_path.display()))?;
     for entry in &manifest.sims {
         let Some(hash) = entry.body_params else {
@@ -952,6 +936,18 @@ fn load_camera_bundle(
                 entry.native_sim
             );
         }
+    }
+    let (transform, input_transform_version) = match_transform(
+        Some(std::str::from_utf8(&transform_bytes).context("the transform is not UTF-8")?),
+        Some(&params),
+        manifest.input_transform_version,
+    )?;
+    if input_transform_version != manifest.input_transform_version {
+        bail!(
+            "the bundle transform version {} does not match its manifest {}",
+            input_transform_version,
+            manifest.input_transform_version
+        );
     }
     let wb_mode = wb_mode
         .map(looklab_schema::WbModeKey::new)
@@ -1011,20 +1007,9 @@ fn load_camera_bundle(
                 check_inventory(&inventory, inventory_verified, &hash.to_hex(), &bytes)?;
                 let params: looklab_schema::MatchRealizationParams = serde_json::from_slice(&bytes)
                     .with_context(|| format!("decoding {}", path.display()))?;
-                params
-                    .validate()
+                looklab_publish::validate_bundle_realization_params(&params, &manifest, entry)
                     .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
-                if params.realization.realization.native_sim != entry.native_sim
-                    || params.realization.realization.body != manifest.body
-                    || params.realization.realization.epoch.get() != epoch
-                    || RealizationRevisionId::for_version(&params.realization) != entry.realization
-                    || params.realization.target != entry.family_version
-                    || params.family != entry.family_version
-                    || params.version != entry.realization_params_version
-                {
-                    bail!("{} names another realization", path.display());
-                }
-                Some(params)
+                params
             }
             None => bail!(
                 "{} pins no realization parameters for {}",
@@ -1032,32 +1017,22 @@ fn load_camera_bundle(
                 entry.native_sim
             ),
         };
-        let mut model = MatchModel::new(
+        let model = MatchModel::new(
             &schema,
             base_layers(&base_document)?,
             crm,
             transform,
             covariance,
             input_transform_version,
-            entry.realization_params_version,
+            realization_params.version,
             output_encoding,
         )?
         .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
         .with_exposure_origin_set(base_document.file.uncertainty.exposure_origin_set)
         .with_weights(entry.weights.clone())?
         .with_params(params.clone())?
-        .with_modes(wb_mode.clone(), firmware.clone());
-        if let Some(realization) = realization_params {
-            if realization.control_response_version != model.version() {
-                bail!(
-                    "{} pins control-response version {}, not {}",
-                    crm_path.display(),
-                    realization.control_response_version,
-                    model.version()
-                );
-            }
-            model = model.with_realization(realization);
-        }
+        .with_modes(wb_mode.clone(), firmware.clone())
+        .with_realization(realization_params);
         sims.push(LoadedSim {
             base_document,
             model,
@@ -2160,19 +2135,6 @@ fn load_single_context(
         &permalink.base_version,
         "base Look",
     )?;
-    let (transform, transform_version) = match &transform_path {
-        Some(path) => {
-            let file = TransformFile::load(path)?;
-            (body_transform(&file)?, file.version)
-        }
-        None => (Mat3::IDENTITY, permalink.input_transform_version),
-    };
-    if transform_version != permalink.input_transform_version {
-        bail!(
-            "input transform version {transform_version} does not match the permalink {}",
-            permalink.input_transform_version
-        );
-    }
     let covariance = match &covariance_path {
         Some(path) => Some(load_covariance(path)?),
         None => None,
@@ -2190,6 +2152,17 @@ fn load_single_context(
         }
         None => None,
     };
+    let (transform, transform_version) = load_match_transform(
+        transform_path.as_deref(),
+        params.as_ref(),
+        permalink.input_transform_version,
+    )?;
+    if transform_version != permalink.input_transform_version {
+        bail!(
+            "input transform version {transform_version} does not match the permalink {}",
+            permalink.input_transform_version
+        );
+    }
     let output_encoding = match &permalink.output {
         Some(context) => context.camera.encoding,
         None => LEGACY_REPLAY_OUTPUT,
@@ -2312,6 +2285,70 @@ fn target_appearance(permalink: &Permalink, document: &LookDocument) -> Result<T
     Ok(TargetAppearance::Rendered(output.target))
 }
 
+fn load_match_transform(
+    path: Option<&Path>,
+    params: Option<&looklab_schema::MatchParams>,
+    default_version: u32,
+) -> Result<(Mat3, u32)> {
+    match path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            match_transform(Some(&text), params, default_version)
+                .with_context(|| format!("parsing {}", path.display()))
+        }
+        None => match_transform(None, params, default_version),
+    }
+}
+
+/// The fitted parameters pin the effective matrix, including delta. The
+/// transform artifact supplies its identity, not a second estimate of it.
+fn match_transform(
+    text: Option<&str>,
+    params: Option<&looklab_schema::MatchParams>,
+    default_version: u32,
+) -> Result<(Mat3, u32)> {
+    if let Some(params) = params {
+        let version = match text {
+            Some(text) => {
+                // Historical bundles with parameters may still carry a legacy
+                // transform file. Accept either schema but use neither matrix.
+                if let Ok(file) = serde_json::from_str::<looklab_body::InputTransform>(text) {
+                    if file.body().as_str() != params.body.as_str() {
+                        bail!("input transform names another body");
+                    }
+                    file.version().get()
+                } else {
+                    let file = TransformFile::parse(text)?;
+                    if file
+                        .body
+                        .as_deref()
+                        .is_some_and(|body| body != params.body.as_str())
+                    {
+                        bail!("input transform names another body");
+                    }
+                    file.version
+                }
+            }
+            None => default_version,
+        };
+        if version != params.transform.version {
+            bail!(
+                "input transform version {version} does not match the body parameters {}",
+                params.transform.version
+            );
+        }
+        return Ok((Mat3(params.transform.camera_to_xyz), version));
+    }
+    match text {
+        Some(text) => {
+            let file = TransformFile::parse(text)?;
+            Ok((body_transform(&file)?, file.version))
+        }
+        None => Ok((Mat3::IDENTITY, default_version)),
+    }
+}
+
 fn body_transform(file: &TransformFile) -> Result<Mat3> {
     file.camera_to_xyz
         .or_else(|| {
@@ -2419,6 +2456,57 @@ mod tests {
     use super::{VerificationRecord, check_pinned_source, ensure_output_is_not_a_pinned_crm};
     use looklab_publish::ArtifactHash;
     use std::path::Path;
+
+    #[test]
+    fn pinned_transform_matrix_is_authoritative_and_versioned() {
+        use looklab_color::Mat3;
+        use looklab_schema::{BodyId, MatchParams, MatchParamsFormat, MatchStage, MatchTransform};
+
+        let matrix = Mat3([[0.9, 0.1, 0.0], [0.0, 1.0, 0.0], [0.0, 0.1, 0.9]]);
+        let mut params = MatchParams {
+            format: MatchParamsFormat::V1,
+            stage: MatchStage::Native,
+            body: BodyId::new("fujifilm/x-t5").expect("body"),
+            transform: MatchTransform {
+                version: 2,
+                camera_to_xyz: matrix.0,
+                delta: [0.01; 6],
+            },
+            exposure: Vec::new(),
+            wb: Vec::new(),
+        };
+        params.validate(&params.body).expect("valid params");
+        let transform = looklab_body::InputTransform::prior(
+            looklab_body::BodyId::new("fujifilm/x-t5").expect("body"),
+            looklab_body::TransformVersion::new(2),
+            looklab_body::BodyPrior {
+                source: looklab_body::A0Source::Dng,
+                a0_a: Mat3::IDENTITY,
+                a0_d65: Mat3::IDENTITY,
+            },
+        );
+        let modern = serde_json::to_string(&transform).expect("modern transform");
+        assert_eq!(
+            super::match_transform(Some(&modern), Some(&params), 1).expect("pinned transform"),
+            (matrix, 2)
+        );
+        assert!(super::match_transform(Some(&modern), None, 2).is_err());
+        params.transform.version = 3;
+        assert!(super::match_transform(Some(&modern), Some(&params), 2).is_err());
+        params.transform.version = 2;
+        params.body = BodyId::new("nikon/z8").expect("other body");
+        assert!(super::match_transform(Some(&modern), Some(&params), 2).is_err());
+
+        let legacy = "version: 2\ncamera_to_xyz: [[1,0,0],[0,1,0],[0,0,1]]";
+        assert_eq!(
+            super::match_transform(Some(legacy), None, 1).expect("legacy transform"),
+            (Mat3::IDENTITY, 2)
+        );
+        assert_eq!(
+            super::match_transform(Some(legacy), Some(&params), 1).expect("pinned legacy"),
+            (matrix, 2)
+        );
+    }
 
     #[test]
     fn a_verification_record_from_the_superseded_search_still_loads() {

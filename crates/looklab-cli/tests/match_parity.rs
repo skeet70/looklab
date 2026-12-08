@@ -471,7 +471,7 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
         schema_snapshot_version: 1,
         input_transform_version: 1,
         body_state_version: BodyStateVersion::new(1).expect("body state"),
-        body_realization_params_version: REALIZATION_VERSION,
+        body_realization_params_version: 1,
         sims: vec![BundleSimEntry {
             native_sim: sim.clone(),
             realization: RealizationRevisionId::for_version(&realization),
@@ -521,6 +521,28 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
     std::fs::write(bundle.join(MANIFEST_NAME), &manifest_text).expect("manifest");
 
     let target_bytes = std::fs::read(&target).expect("target bytes");
+    let target_artifact = ArtifactEntry {
+        name: ArtifactName::new("look.looklab").expect("artifact"),
+        sha256: ArtifactHash::of(&target_bytes),
+        bytes: target_bytes.len() as u64,
+    };
+    let target_manifest = looklab_publish::VersionManifest {
+        look: document.file.look.slug.clone(),
+        version: document.file.look.version.clone(),
+        artifacts: vec![target_artifact.clone()],
+        status: looklab_publish::LookStatus::Published,
+        gate_summary: Default::default(),
+        provenance: Default::default(),
+    };
+    let target_manifest_bytes = serde_json::to_vec(&target_manifest).expect("target manifest");
+    let target_manifest_path =
+        looklab_publish::SitePath::new("data/looks/target/1.0.0/manifest.json")
+            .expect("manifest path");
+    let target_manifest_file = site.join(target_manifest_path.as_str());
+    let target_dir = target_manifest_file.parent().expect("target dir");
+    std::fs::create_dir_all(target_dir).expect("target dir");
+    std::fs::write(&target_manifest_file, &target_manifest_bytes).expect("target manifest");
+    std::fs::write(target_dir.join("look.looklab"), &target_bytes).expect("published target");
     let index = looklab_publish::SiteIndex {
         format: looklab_publish::SITE_FORMAT.to_owned(),
         community_snapshot_version: 0,
@@ -546,13 +568,12 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
                 applicability: looklab_schema::Applicability::Current,
                 eligibility_status: None,
                 card: None,
-                manifest: looklab_publish::SitePath::new("data/looks/target/1.0.0/manifest.json")
-                    .expect("manifest path"),
-                manifest_sha256: looklab_publish::ArtifactHash::of(b""),
-                manifest_bytes: 0,
-                artifact: looklab_publish::ArtifactName::new("look.looklab").expect("artifact"),
-                sha256: looklab_publish::ArtifactHash::of(&target_bytes),
-                bytes: target_bytes.len() as u64,
+                manifest: target_manifest_path,
+                manifest_sha256: ArtifactHash::of(&target_manifest_bytes),
+                manifest_bytes: target_manifest_bytes.len() as u64,
+                artifact: target_artifact.name,
+                sha256: target_artifact.sha256,
+                bytes: target_artifact.bytes,
             }],
         }],
         scenes: Vec::new(),

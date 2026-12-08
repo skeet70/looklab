@@ -3320,7 +3320,7 @@ async fn persist_diagnostic(
         target: &record.target,
         body_state_version,
         input_transform_version: transform_version,
-        realization_params_version: body_state_version.get(),
+        realization_params_version: version.get(),
         control_response_version,
         clip_k: if clip_k.is_finite() && clip_k > 0.0 {
             clip_k
@@ -7297,7 +7297,7 @@ async fn persist_one_revision(
         target,
         body_state_version,
         input_transform_version,
-        realization_params_version: body_state_version.get(),
+        realization_params_version: version.get(),
         control_response_version: crm.map_or(0, |crm| crm.version),
         clip_k: if clip_k.is_finite() && clip_k > 0.0 {
             clip_k

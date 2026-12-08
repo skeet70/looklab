@@ -11,7 +11,7 @@ use crate::model_error::{ModelErrorField, estimate_model_error};
 use crate::problem::Xorshift;
 use crate::types::{
     Density, FitImage, FitOptions, FitResult, ImageIntent, PreviousSupport, ProbeEstimate,
-    ProbeUncertainty, Result,
+    ProbeUncertainty, Result, StationarityCertificate,
 };
 
 pub const BOOTSTRAP_RESAMPLES: usize = 32;
@@ -22,6 +22,36 @@ pub type Cov3 = [[f64; 3]; 3];
 pub enum UncertaintyMethod {
     Bootstrap,
     Sandwich,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BootstrapAbsence {
+    NotRequested,
+    InsufficientDraws,
+    EmptyDraw {
+        index: usize,
+    },
+    UncertifiedDraw {
+        index: usize,
+        certificate: Option<StationarityCertificate>,
+    },
+    IncompleteSandwich,
+    InvalidCovariance,
+    BelowSandwichTraceFloor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DisagreementAbsence {
+    NotRequested,
+    InsufficientBodies,
+    EmptyFold {
+        index: usize,
+    },
+    UncertifiedFold {
+        index: usize,
+        certificate: Option<StationarityCertificate>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,8 +75,10 @@ impl Default for BootstrapOptions {
 pub struct PublishedUncertainty {
     pub probes: ProbeUncertainty,
     pub fit_method: UncertaintyMethod,
+    pub bootstrap_absence: Option<BootstrapAbsence>,
     pub fit_covariance: Vec<Cov3>,
     pub disagreement: Vec<Cov3>,
+    pub disagreement_absence: Option<DisagreementAbsence>,
     pub model: ModelErrorField,
 }
 
@@ -111,6 +143,22 @@ fn refit(
     crate::fit::run_quick(images, options, None, model)
 }
 
+fn certified_predictions(
+    result: &FitResult,
+) -> std::result::Result<Vec<looklab_color::ucs::Ucs>, Option<StationarityCertificate>> {
+    let certificate = result
+        .diagnostics
+        .stationarity
+        .map(|report| report.certificate);
+    if result.diagnostics.converged
+        && certificate.is_some_and(StationarityCertificate::is_certified_stationary)
+    {
+        Ok(predictions(&result.look))
+    } else {
+        Err(certificate)
+    }
+}
+
 /// `Σ_fit` is the bootstrap covariance when available, else the sandwich; `Σ_total` adds the leave-one-body-out disagreement.
 #[allow(clippy::too_many_arguments)]
 pub fn published_uncertainty(
@@ -128,9 +176,51 @@ pub fn published_uncertainty(
     let space = images.first().map_or(RgbSpace::Srgb, |image| {
         space_of(image.samples.header().output_space)
     });
+    let covariances =
+        estimate_refit_covariances(look, images, groups, sandwich, options, bootstrap, model)?;
+    let model = estimate_model_error(images, groups, model, options, clip_k)?;
+    Ok(compose_published_uncertainty(
+        covariances,
+        look,
+        sandwich,
+        density,
+        options,
+        space,
+        clip_k,
+        previous,
+        model,
+    ))
+}
+
+struct RefitCovariances {
+    fit_method: UncertaintyMethod,
+    bootstrap_absence: Option<BootstrapAbsence>,
+    fit_covariance: Vec<Cov3>,
+    disagreement: Vec<Cov3>,
+    disagreement_absence: Option<DisagreementAbsence>,
+}
+
+fn estimate_refit_covariances(
+    look: &Look,
+    images: &[FitImage],
+    groups: &[BodyGroup],
+    sandwich: &ProbeUncertainty,
+    options: &FitOptions,
+    bootstrap: &BootstrapOptions,
+    model: Option<&ControlResponseModel>,
+) -> Result<RefitCovariances> {
     let mut rng = Xorshift::new(bootstrap.seed ^ 0x6d5a_56b1_1c37_9f03);
     let mut bootstrap_rows = Vec::new();
-    for _ in 0..bootstrap.resamples {
+    let mut bootstrap_absence = match bootstrap.resamples {
+        0 => Some(BootstrapAbsence::NotRequested),
+        _ if sandwich.probes.is_empty() => Some(BootstrapAbsence::IncompleteSandwich),
+        1 => Some(BootstrapAbsence::InsufficientDraws),
+        _ => None,
+    };
+    for index in 0..bootstrap.resamples {
+        if bootstrap_absence.is_some() {
+            break;
+        }
         let mut sample = Vec::with_capacity(images.len());
         if groups.len() >= 2 {
             for _ in 0..groups.len() {
@@ -145,16 +235,35 @@ pub fn published_uncertainty(
             }
         }
         if sample.is_empty() {
-            continue;
+            bootstrap_absence = Some(BootstrapAbsence::EmptyDraw { index });
+            break;
         }
         let result = refit(look, &sample, options, model)?;
-        bootstrap_rows.push(predictions(&result.look));
+        match certified_predictions(&result) {
+            Ok(row) => bootstrap_rows.push(row),
+            Err(certificate) => {
+                bootstrap_absence = Some(BootstrapAbsence::UncertifiedDraw { index, certificate });
+                break;
+            }
+        }
     }
-    let boot = covariance(&bootstrap_rows);
+    let boot = if bootstrap_absence.is_none() {
+        covariance(&bootstrap_rows)
+    } else {
+        Vec::new()
+    };
 
     let mut leave_one_out_rows = Vec::new();
-    if bootstrap.leave_one_body_out && groups.len() > 1 {
-        for group in groups {
+    let require_disagreement = bootstrap.leave_one_body_out && groups.len() > 1;
+    let mut disagreement_absence = if !bootstrap.leave_one_body_out {
+        Some(DisagreementAbsence::NotRequested)
+    } else if groups.len() < 2 {
+        Some(DisagreementAbsence::InsufficientBodies)
+    } else {
+        None
+    };
+    if require_disagreement {
+        for (index, group) in groups.iter().enumerate() {
             let kept: Vec<FitImage> = images
                 .iter()
                 .enumerate()
@@ -163,13 +272,25 @@ pub fn published_uncertainty(
                 .filter(|image| image.intent == ImageIntent::Native)
                 .collect();
             if kept.is_empty() {
-                continue;
+                disagreement_absence = Some(DisagreementAbsence::EmptyFold { index });
+                break;
             }
             let result = refit(look, &kept, options, model)?;
-            leave_one_out_rows.push(predictions(&result.look));
+            match certified_predictions(&result) {
+                Ok(row) => leave_one_out_rows.push(row),
+                Err(certificate) => {
+                    disagreement_absence =
+                        Some(DisagreementAbsence::UncertifiedFold { index, certificate });
+                    break;
+                }
+            }
         }
     }
-    let disagreement = covariance(&leave_one_out_rows);
+    let disagreement = if disagreement_absence.is_none() {
+        covariance(&leave_one_out_rows)
+    } else {
+        Vec::new()
+    };
 
     let trace = |covariance: &Cov3| covariance[0][0] + covariance[1][1] + covariance[2][2];
     let boot_trace: f64 = boot.iter().map(trace).sum();
@@ -183,14 +304,29 @@ pub fn published_uncertainty(
         .sum();
     // A prior-dominated pool makes every resample land on the same Look, so the
     // bootstrap collapses to zero while the prior floor still carries variance.
-    let use_bootstrap = sandwich
-        .probes
-        .first()
-        .is_some_and(|probe| probe.fit_covariance.is_complete())
-        && boot.len() == predictions(look).len()
-        && boot_trace >= 0.05 * sandwich_trace.max(1e-12);
+    if bootstrap_absence.is_none() {
+        bootstrap_absence = if !sandwich
+            .probes
+            .first()
+            .is_some_and(|probe| probe.fit_covariance.is_complete())
+        {
+            Some(BootstrapAbsence::IncompleteSandwich)
+        } else if boot.len() != predictions(look).len()
+            || !boot_trace.is_finite()
+            || !sandwich_trace.is_finite()
+        {
+            Some(BootstrapAbsence::InvalidCovariance)
+        } else if boot_trace < 0.05 * sandwich_trace.max(1e-12) {
+            Some(BootstrapAbsence::BelowSandwichTraceFloor)
+        } else {
+            None
+        };
+    }
+    let use_bootstrap = bootstrap_absence.is_none();
     let (fit_method, fit_covariance) = if use_bootstrap {
         (UncertaintyMethod::Bootstrap, boot)
+    } else if sandwich.probes.is_empty() {
+        (UncertaintyMethod::Unavailable, Vec::new())
     } else {
         (
             UncertaintyMethod::Sandwich,
@@ -202,9 +338,55 @@ pub fn published_uncertainty(
         )
     };
 
-    let probes_v1 = looklab_model::probes::v1();
-    let model = estimate_model_error(images, groups, model, options, clip_k)?;
+    Ok(RefitCovariances {
+        fit_method,
+        bootstrap_absence,
+        fit_covariance,
+        disagreement,
+        disagreement_absence,
+    })
+}
 
+#[allow(clippy::too_many_arguments)]
+fn compose_published_uncertainty(
+    covariances: RefitCovariances,
+    look: &Look,
+    sandwich: &ProbeUncertainty,
+    density: &Density,
+    options: &FitOptions,
+    space: RgbSpace,
+    clip_k: f64,
+    previous: Option<&PreviousSupport>,
+    model: ModelErrorField,
+) -> PublishedUncertainty {
+    let RefitCovariances {
+        fit_method,
+        bootstrap_absence,
+        fit_covariance,
+        disagreement,
+        disagreement_absence,
+    } = covariances;
+    let use_bootstrap = fit_method == UncertaintyMethod::Bootstrap;
+    let missing_disagreement = matches!(
+        disagreement_absence,
+        Some(DisagreementAbsence::EmptyFold { .. } | DisagreementAbsence::UncertifiedFold { .. })
+    );
+
+    // An uncertified main endpoint omits its probes. Do not turn that absence
+    // into estimated zero-variance probes.
+    if fit_method == UncertaintyMethod::Unavailable {
+        return PublishedUncertainty {
+            probes: sandwich.clone(),
+            fit_method,
+            bootstrap_absence,
+            fit_covariance,
+            disagreement,
+            disagreement_absence,
+            model,
+        };
+    }
+
+    let probes_v1 = looklab_model::probes::v1();
     let mut probes = Vec::with_capacity(probes_v1.probes.len());
     for (index, probe) in probes_v1.probes.iter().enumerate() {
         let fit = fit_covariance.get(index).copied().unwrap_or([[0.0; 3]; 3]);
@@ -298,10 +480,11 @@ pub fn published_uncertainty(
             supported_bias: false,
             supported_evidence: false,
             supported: false,
-            support_withheld: sandwich
-                .probes
-                .get(index)
-                .is_some_and(|estimate| estimate.support_withheld),
+            support_withheld: missing_disagreement
+                || sandwich
+                    .probes
+                    .get(index)
+                    .is_some_and(|estimate| estimate.support_withheld),
             clusters,
         });
     }
@@ -325,11 +508,175 @@ pub fn published_uncertainty(
         clip_k,
         previous,
     );
-    Ok(PublishedUncertainty {
+    PublishedUncertainty {
         probes: published,
         fit_method,
+        bootstrap_absence,
         fit_covariance,
         disagreement,
+        disagreement_absence,
         model,
-    })
+    }
+}
+
+#[cfg(all(test, feature = "long-tests"))]
+mod tests {
+    use super::*;
+    use looklab_schema::BodyId;
+
+    #[test]
+    fn uncertified_refits_preserve_only_available_uncertainty() {
+        let data = crate::synth::dataset(&crate::synth::SynthConfig {
+            seed: 0x51e2_0014,
+            images: 8,
+            samples_per_image: 300,
+            ..Default::default()
+        });
+        let options = FitOptions {
+            seed: 11,
+            max_samples_per_image: 1200,
+            hessian_samples: 6000,
+            max_sweeps: 256,
+            sweep_budget: 2_000_000.0,
+            exposure_prior_sd: 0.04,
+            exposure_mode_prior_sd: 0.2,
+            capture_wb_prior_sd: crate::CaptureWbPriorSd(0.008),
+            body_wb_prior_sd: crate::BodyWbPriorSd(0.008),
+            ..Default::default()
+        };
+        let result = crate::fit(&data.images, &options).expect("certified main fit");
+        assert!(result.diagnostics.converged);
+        assert!(
+            result
+                .probes
+                .probes
+                .first()
+                .is_some_and(|probe| probe.fit_covariance.is_complete())
+        );
+        let model = estimate_model_error(
+            &data.images,
+            &[BodyGroup {
+                body: BodyId::new("test/one").expect("id"),
+                images: (0..8).collect(),
+            }],
+            None,
+            &options,
+            result.realization.clip_k,
+        )
+        .expect("valid model discrepancy");
+
+        let groups = [
+            BodyGroup {
+                body: BodyId::new("test/first").expect("id"),
+                images: (0..4).collect(),
+            },
+            BodyGroup {
+                body: BodyId::new("test/second").expect("id"),
+                images: (4..8).collect(),
+            },
+        ];
+        let fallback_options = FitOptions {
+            max_sweeps: 1,
+            ..options
+        };
+        let bootstrap = BootstrapOptions {
+            resamples: 2,
+            seed: 0x5eed,
+            leave_one_body_out: true,
+        };
+        let covariances = estimate_refit_covariances(
+            &result.look,
+            &data.images,
+            &groups,
+            &result.probes,
+            &fallback_options,
+            &bootstrap,
+            None,
+        )
+        .expect("refits");
+        let fallback = compose_published_uncertainty(
+            covariances,
+            &result.look,
+            &result.probes,
+            &result.density,
+            &options,
+            result.output_space,
+            result.realization.clip_k,
+            None,
+            model.clone(),
+        );
+        assert_eq!(fallback.fit_method, UncertaintyMethod::Sandwich);
+        assert!(
+            matches!(
+                fallback.bootstrap_absence,
+                Some(BootstrapAbsence::UncertifiedDraw { index: 0, certificate })
+                    if !certificate.is_some_and(StationarityCertificate::is_certified_stationary)
+            ),
+            "{:?}",
+            fallback.bootstrap_absence
+        );
+        assert!(
+            matches!(
+                fallback.disagreement_absence,
+                Some(DisagreementAbsence::UncertifiedFold { index: 0, certificate })
+                    if !certificate.is_some_and(StationarityCertificate::is_certified_stationary)
+            ),
+            "{:?}",
+            fallback.disagreement_absence
+        );
+        assert_eq!(
+            fallback.fit_covariance,
+            result
+                .probes
+                .probes
+                .iter()
+                .map(|probe| probe.covariance)
+                .collect::<Vec<_>>()
+        );
+        assert!(fallback.disagreement.is_empty());
+        assert_eq!(fallback.probes.probes.len(), result.probes.probes.len());
+        assert!(
+            fallback
+                .probes
+                .probes
+                .iter()
+                .all(|probe| probe.support_withheld && !probe.supported)
+        );
+
+        let unresolved = crate::fit(&data.images, &fallback_options).expect("uncertified fit");
+        assert!(!unresolved.diagnostics.converged);
+        assert!(unresolved.probes.probes.is_empty());
+        let covariances = estimate_refit_covariances(
+            &unresolved.look,
+            &data.images,
+            &groups,
+            &unresolved.probes,
+            &fallback_options,
+            &BootstrapOptions {
+                leave_one_body_out: false,
+                ..bootstrap
+            },
+            None,
+        )
+        .expect("unavailable refits");
+        let unavailable = compose_published_uncertainty(
+            covariances,
+            &unresolved.look,
+            &unresolved.probes,
+            &unresolved.density,
+            &options,
+            unresolved.output_space,
+            unresolved.realization.clip_k,
+            None,
+            model,
+        );
+        assert_eq!(unavailable.fit_method, UncertaintyMethod::Unavailable);
+        assert_eq!(
+            unavailable.bootstrap_absence,
+            Some(BootstrapAbsence::IncompleteSandwich)
+        );
+        assert!(unavailable.probes.probes.is_empty());
+        assert!(unavailable.fit_covariance.is_empty());
+        assert_eq!(unavailable.probes.supported_fraction, 0.0);
+    }
 }
