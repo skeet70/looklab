@@ -1294,6 +1294,9 @@ async fn a_revert_republishes_the_target_and_the_refit_drops_the_rejected_contri
 #[tokio::test]
 #[cfg(feature = "integration")]
 async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
+    use looklab_schema::{BodyStateStage, MatchParams, MatchStage, Sha256Hex};
+    use looklab_server::model_store::{self, RealizationStage};
+
     let fixture = fixture().await;
     let worker = &fixture.worker;
     let first = looklab_fit::synth::dataset(&SynthConfig {
@@ -1342,27 +1345,91 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
         .expect("first release");
     assert_eq!(family_head_version(worker, LOOK).await, Some(1));
 
-    // The predecessor predates immutable calibration pins.
-    let mut conn = worker.pool().acquire().await.unwrap();
-    let trigger: String = sqlx::query_scalar(
-        "SELECT sql FROM sqlite_schema WHERE name = 'model_family_calibration_pins_no_delete'",
+    // Restore the predecessor's historical representation before calibration pins
+    // and scoped native endpoints existed. Keep its native body state available
+    // to the legacy gauge lookup for the subsequently approved re-anchor.
+    let native = pinned_body_params(worker, looklab_schema::TargetVersion::new(1).unwrap())
+        .await
+        .into_iter()
+        .find(|pin| pin.stage == RealizationStage::Native)
+        .unwrap();
+    let now = looklab_worker::clock::now_unix();
+    let mut tx = model_store::begin_immediate(worker.pool()).await.unwrap();
+    let revision = model_store::realization_revision(&mut tx, &native.revision)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut state = model_store::body_state(&mut tx, &reference.body, revision.body_state_version)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut params: MatchParams = serde_json::from_slice(
+        &std::fs::read(
+            worker
+                .config()
+                .blobs
+                .join(state.pins.body_params.sha256.to_hex()),
+        )
+        .unwrap(),
     )
-    .fetch_one(&mut *conn)
-    .await
     .unwrap();
-    sqlx::raw_sql("DROP TRIGGER model_family_calibration_pins_no_delete")
-        .execute(&mut *conn)
+    params.stage = MatchStage::Native;
+    let bytes = serde_json::to_vec(&params).unwrap();
+    let hash = Sha256Hex::from_bytes(Sha256::digest(&bytes).into());
+    std::fs::write(worker.config().blobs.join(hash.to_hex()), bytes).unwrap();
+    let snapshot = model_store::observe_dependency_snapshot(&mut tx, &state.dependencies, now)
         .await
         .unwrap();
+    state.stage = BodyStateStage::Native;
+    state.version = model_store::reserve_body_state(&mut tx, &reference.body, state.stage, now)
+        .await
+        .unwrap();
+    state.pins.body_params.sha256 = hash;
+    model_store::insert_body_state(&mut tx, &state, &snapshot, now)
+        .await
+        .unwrap();
+    let triggers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND name IN (
+            'model_family_calibration_pins_no_delete', 'model_realization_revisions_no_update')",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(triggers.len(), 2);
+    for (name, _) in &triggers {
+        sqlx::raw_sql(&format!("DROP TRIGGER {name}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "DELETE FROM model_family_native_endpoints WHERE family = ? AND target_version = 1",
+    )
+    .bind(LOOK)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     sqlx::query(
         "DELETE FROM model_family_calibration_pins WHERE family = ? AND target_version = 1",
     )
     .bind(LOOK)
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await
     .unwrap();
-    sqlx::raw_sql(&trigger).execute(&mut *conn).await.unwrap();
-    drop(conn);
+    let legacy = sqlx::query(
+        "UPDATE model_realization_revisions SET estimator = 'component_joint', body_state_version = ?
+         WHERE id = ? AND estimator = 'family_update'",
+    )
+    .bind(i64::from(state.version.get()))
+    .bind(native.revision.as_str())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(legacy.rows_affected(), 1);
+    for (_, sql) in &triggers {
+        sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
 
     sqlx::query("UPDATE contributions SET status = 'withdrawn' WHERE id = ?")
         .bind(first_id.as_str())
