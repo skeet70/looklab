@@ -2057,6 +2057,15 @@ pub struct BundleSimEntry {
     pub weights: Option<BundleWeights>,
 }
 
+impl BundleSimEntry {
+    /// Older manifests stamped the shared body state version on each sim.
+    pub fn version_stamp_matches(&self, manifest: &MatchBundleRevision, actual: u32) -> bool {
+        self.realization_params_version == actual
+            || (self.realization_params_version == manifest.body_realization_params_version
+                && manifest.body_realization_params_version == manifest.body_state_version.get())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleExclusion {
     pub native_sim: SimKey,
