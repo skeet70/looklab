@@ -163,7 +163,7 @@ jobs:
             target/release/build
             target/release/.fingerprint
       - name: Long model error contracts A
-        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --test model_error -E 'binary(model_error) & (test(image_copies_do_not_add_confidence) | test(opposite_body_bias_does_not_dilute_with_more_bodies) | test(held_nuisance_offsets_do_not_become_model_error))' --no-fail-fast --ignore-default-filter
+        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --test model_error -E 'binary(model_error) & (test(=image_copies_do_not_add_confidence) | test(=targeted_opposite_body_bias_does_not_dilute) | test(=targeted_held_nuisance_offsets_do_not_become_model_error))' --no-fail-fast --ignore-default-filter
       - uses: ./.github/actions/cache
         if: ${{ !cancelled() }}
         with:
@@ -196,7 +196,7 @@ jobs:
             target/release/build
             target/release/.fingerprint
       - name: Long model error contracts B
-        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --test model_error -E 'binary(model_error) & not (test(image_copies_do_not_add_confidence) | test(opposite_body_bias_does_not_dilute_with_more_bodies) | test(held_nuisance_offsets_do_not_become_model_error))' --no-fail-fast --ignore-default-filter
+        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --test model_error -E 'binary(model_error) & not (test(=image_copies_do_not_add_confidence) | test(=targeted_opposite_body_bias_does_not_dilute) | test(=targeted_held_nuisance_offsets_do_not_become_model_error) | test(=coherent_underfit_survives_growing_sigma_v) | test(=held_nuisance_offsets_do_not_become_model_error) | test(=opposite_body_bias_does_not_dilute_with_more_bodies) | test(=more_independent_bodies_reduce_mean_response_uncertainty))' --no-fail-fast --ignore-default-filter
       - uses: ./.github/actions/cache
         if: ${{ !cancelled() }}
         with:
