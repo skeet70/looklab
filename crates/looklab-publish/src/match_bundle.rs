@@ -250,7 +250,7 @@ pub fn sim_artifacts(
 mod tests {
     use super::{
         ExcludedSim, MATCH_BUNDLE_FORMAT, MatchBundle, MatchBundleFormat, MatchSim, SimExclusion,
-        bundle_artifact, sim_artifacts,
+        bundle_artifact, sim_artifacts, validate_bundle_realization_params,
     };
     use crate::ArtifactName;
     use looklab_schema::{BodyId, SimKey};
@@ -384,8 +384,9 @@ mod tests {
     #[test]
     fn bundle_accepts_only_the_actual_or_historical_body_version_stamp() {
         use looklab_schema::{
-            BodyRealizationId, BodyRealizationVersionId, BodyStateVersion, ControlEpochId,
-            FamilyTargetId, LookId, MatchBundleRevisionId, MatchParamsFormat, RealizationVersion,
+            BodyRealizationId, BodyRealizationVersionId, BodyStateVersion, BundleSimEntry,
+            ControlEpochId, FamilyTargetId, LookId, MatchBundleRevision, MatchBundleRevisionId,
+            MatchParamsFormat, MatchRealizationParams, RealizationRevisionId, RealizationVersion,
             Sha256Hex, SourceRef, TargetVersion,
         };
         let body = BodyId::new("fujifilm/x-m1").unwrap();
