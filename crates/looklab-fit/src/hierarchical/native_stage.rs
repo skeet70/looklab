@@ -941,7 +941,7 @@ mod tests {
                             response_covariance: Some(covariance.clone()),
                             coefficients: vec![0.25],
                             damping: 0.125,
-                            pinned_look_exclusions: Vec::new(),
+                            pinned_look_exclusions: vec![Some(vec![1])],
                         },
                         RealizationState {
                             clip: 0.5,
@@ -1036,6 +1036,7 @@ mod tests {
                 decoded.start.realization_states[0].response,
                 Some(response_model())
             );
+            assert!(decoded.start.realization_states[0].pinned_look_exclusions.is_empty());
             assert_eq!(decoded.to_bytes(), bytes);
             let start = Arc::get_mut(&mut memo.start).unwrap();
             let mut report = StationarityReport {
