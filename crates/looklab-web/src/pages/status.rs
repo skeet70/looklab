@@ -92,6 +92,8 @@ struct ContributionView {
     uses: Vec<ScopedUseView>,
     #[serde(default)]
     fit_sample_notices: Vec<looklab_schema::FitSampleNotice>,
+    #[serde(default)]
+    pinned_capture_notices: Vec<looklab_schema::PinnedCaptureNotice>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -442,6 +444,7 @@ struct ActivitySummary {
     waiting: usize,
     waiting_settings: usize,
     waiting_for_fit: usize,
+    pinned_unused: usize,
     used_fits: Vec<String>,
     measured_uses: usize,
     experimental_uses: usize,
@@ -460,6 +463,8 @@ impl ActivitySummary {
 
     fn of(activity: &ActivityView) -> Self {
         let mut summary = Self::default();
+        let mut pinned_used_reasons = Vec::new();
+        let mut pinned_unused_reasons = Vec::new();
         for contribution in &activity.contributions {
             summary.contributions += 1;
             summary.photos += contribution.images.len();
@@ -527,6 +532,17 @@ impl ActivitySummary {
                     crate::data::fit_sample_notice_label(notice),
                 );
             }
+            for notice in &contribution.pinned_capture_notices {
+                let reasons = if notice.used_while_other_stage_waits() {
+                    &mut pinned_used_reasons
+                } else {
+                    &mut pinned_unused_reasons
+                };
+                push_unique(
+                    reasons,
+                    crate::data::pinned_capture_status(notice).to_owned(),
+                );
+            }
             if contribution.deferred() {
                 summary.deferred += contribution.images.len();
                 summary.deferred_until = summary.deferred_until.max(contribution.deferred_until);
@@ -536,13 +552,21 @@ impl ActivitySummary {
                 for use_ in &image.uses {
                     summary.note_use(use_);
                 }
+                let pinned_unused = contribution.pinned_capture_notices.iter().any(|notice| {
+                    notice.eligibility.unusable.is_some() && notice.image.as_str() == image.id
+                });
                 match image.status {
+                    ImageStatus::Accepted | ImageStatus::DownWeighted if pinned_unused => {
+                        summary.pinned_unused += 1
+                    }
                     ImageStatus::Accepted => summary.accepted += 1,
                     ImageStatus::DownWeighted => summary.down_weighted += 1,
                     ImageStatus::Quarantined => summary.quarantined += 1,
                     ImageStatus::Pending => {
                         if contribution.status == ContributionStatus::Quarantined {
                             summary.quarantined += 1;
+                        } else if pinned_unused {
+                            summary.pinned_unused += 1;
                         } else if !waiting_for_fit {
                             summary.pending += 1;
                         }
@@ -560,6 +584,8 @@ impl ActivitySummary {
                 }
             }
         }
+        summary.reasons.extend(pinned_used_reasons);
+        summary.reasons.extend(pinned_unused_reasons);
         summary
     }
 
@@ -631,6 +657,12 @@ impl ActivitySummary {
                 self.waiting_for_fit
             ));
         }
+        if self.pinned_unused > 0 {
+            counts.push(format!(
+                "{} received, not used for this fit",
+                self.pinned_unused
+            ));
+        }
         let pending = self.pending.saturating_sub(self.waiting);
         if pending > 0 {
             counts.push(format!("{pending} awaiting a fit"));
@@ -655,6 +687,7 @@ impl ActivitySummary {
             || self.body_rejected > 0
             || self.waiting_settings > 0
             || self.waiting_for_fit > 0
+            || self.pinned_unused > 0
         {
             "Received"
         } else if self.quarantined > 0 {
@@ -798,9 +831,12 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                             }
                         };
                         let contribution_uses = contribution.uses.clone();
-                        let fit_notices = contribution.fit_sample_notices.iter()
+                        let mut fit_notices = contribution.fit_sample_notices.iter()
                             .map(crate::data::fit_sample_notice_label)
                             .collect::<Vec<_>>();
+                        for notice in &contribution.pinned_capture_notices {
+                            push_unique(&mut fit_notices, crate::data::pinned_capture_status(notice).to_owned());
+                        }
                         let kept = if deferred || waiting_settings {
                             contribution
                                 .deferred_until
@@ -1064,5 +1100,72 @@ mod tests {
         assert!(notice.contains("1 sample fell outside the Look's range and wasn't used"));
         assert!(notice.contains("80 samples used"));
         assert!(notice.contains("revision 2"));
+    }
+
+    #[test]
+    fn unusable_capture_is_an_informational_wait_for_an_accepted_upload() {
+        let mut activity: ActivityView = serde_json::from_str(
+            r#"{"source":"send","created_at":1700000000,"contributions":[
+                {"id":"sample","status":"accepted","render_class":"colour","created_at":1700000000,
+                  "body_id":"fujifilm/x-t5","intent":"native",
+                  "images":[{"id":"a92a305e-86ec-44de-af91-03789e348084","status":"accepted"}],
+                  "pinned_capture_notices":[{
+                    "subject":{"body":"fujifilm/x-t5","epoch":1,"native_sim":"classic_chrome"},
+                    "target":{"family":"classic-chrome","version":1},
+                    "scope":"realization","fit_digest":"0000000000000000000000000000000000000000000000000000000000000000",
+                    "waiting":"NoUsableCapture","completed":true,"contribution":"b92a305e-86ec-44de-af91-03789e348084",
+                    "image":"a92a305e-86ec-44de-af91-03789e348084",
+                    "eligibility":{"image":0,"offered":5,"used":0,"excluded":{"reason":"PinnedLookDomain","samples":3},
+                      "unusable":"StartingStateOutsidePinnedLookDomain","starting_nuisances":{"exposure":1.0,"wb_log_r":0.0,"wb_log_b":0.0}}
+                }]}
+            ]}"#,
+        ).unwrap();
+        let feedback = ActivitySummary::of(&activity).into_feedback();
+        assert_eq!(feedback.label, "Received");
+        assert!(
+            feedback
+                .detail
+                .contains("1 received, not used for this fit")
+        );
+        assert_eq!(
+            feedback.reasons,
+            [
+                "Your upload is kept. This fit couldn't be run yet: the photos' starting exposure or white balance fall outside the range the Look covers. A moderator can see the details."
+            ]
+        );
+
+        use looklab_schema::{PinnedFitScope, RealizationRevisionId};
+        let revision = RealizationRevisionId::new("published-recipe").unwrap();
+        let waiting = &mut activity.contributions[0].pinned_capture_notices[0];
+        waiting.complementary_published_revision = Some(revision.clone());
+        let mut used = activity.contributions[0].clone();
+        used.intent = IntentView::Recipe;
+        let notice = &mut used.pinned_capture_notices[0];
+        notice.scope = PinnedFitScope::Recipe;
+        notice.published_revision = Some(revision);
+        notice.complementary_waiting = notice.waiting.take();
+        notice.complementary_published_revision = None;
+        notice.eligibility.used = 5;
+        notice.eligibility.excluded.samples = 0;
+        notice.eligibility.unusable = None;
+        activity.contributions.push(used);
+        let feedback = ActivitySummary::of(&activity).into_feedback();
+        assert_eq!(
+            feedback.reasons,
+            [
+                "Your recipe renders were used.",
+                "Your built-in look photos with default settings are kept but couldn't be used for this fit yet: their starting exposure or white balance falls outside the range the Look covers.",
+            ]
+        );
+        activity.contributions[0].pinned_capture_notices[0].scope = PinnedFitScope::Recipe;
+        activity.contributions[1].pinned_capture_notices[0].scope = PinnedFitScope::Realization;
+        let feedback = ActivitySummary::of(&activity).into_feedback();
+        assert_eq!(
+            feedback.reasons,
+            [
+                "Your built-in look photos with default settings were used.",
+                "Your recipe renders are kept but couldn't be used for this fit yet: their starting exposure or white balance falls outside the range the Look covers.",
+            ]
+        );
     }
 }

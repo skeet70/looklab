@@ -1593,6 +1593,178 @@ pub async fn record_realization_fit_contributions(
     Ok(())
 }
 
+pub struct PinnedFitOutcome<'a> {
+    pub subject: &'a BodyRealizationId,
+    pub target: &'a FamilyTargetId,
+    pub scope: looklab_schema::PinnedFitScope,
+    pub fit_digest: Sha256Hex,
+    pub waiting: Option<looklab_schema::NotFittedReason>,
+    pub completed: bool,
+    pub created_at: i64,
+}
+
+pub async fn record_pinned_fit_outcome<'a>(
+    conn: &mut SqliteConnection,
+    outcome: PinnedFitOutcome<'_>,
+    captures: impl IntoIterator<Item = (ImageRef, &'a looklab_schema::CaptureEligibility)>,
+) -> Result<()> {
+    let key = ModelSubject::BodyRealization {
+        realization: outcome.subject.clone(),
+    }
+    .key();
+    let digest = outcome.fit_digest.to_hex();
+    sqlx::query(
+        "INSERT OR REPLACE INTO model_pinned_fit_outcomes
+          (subject_key, target, scope, fit_digest, waiting_reason, completed, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(key.as_str())
+    .bind(serde_json::to_string(outcome.target)?)
+    .bind(outcome.scope.as_str())
+    .bind(&digest)
+    .bind(
+        outcome
+            .waiting
+            .map(|reason| serde_json::to_string(&reason))
+            .transpose()?,
+    )
+    .bind(outcome.completed)
+    .bind(outcome.created_at)
+    .execute(&mut *conn)
+    .await?;
+    for (image, eligibility) in captures {
+        sqlx::query(
+            "INSERT INTO model_pinned_fit_captures
+                (subject_key, scope, fit_digest, contribution_id, image_id, eligibility)
+             SELECT ?, ?, ?, contribution_id, id, ? FROM contribution_images WHERE id = ?",
+        )
+        .bind(key.as_str())
+        .bind(outcome.scope.as_str())
+        .bind(&digest)
+        .bind(serde_json::to_string(eligibility)?)
+        .bind(image.as_str())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn pinned_native_waiting(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    target: &FamilyTargetId,
+) -> Result<bool> {
+    let waiting: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT CASE WHEN completed THEN waiting_reason END FROM model_pinned_fit_outcomes
+         WHERE subject_key = ? AND target = ? AND scope = 'realization'
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(subject.as_str())
+    .bind(serde_json::to_string(target)?)
+    .fetch_optional(conn)
+    .await?;
+    Ok(waiting.flatten().is_some())
+}
+
+pub async fn record_pinned_fit_publication(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    scope: looklab_schema::PinnedFitScope,
+    digest: Sha256Hex,
+    revision: &RealizationRevisionId,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE model_pinned_fit_outcomes SET published_revision = ?
+         WHERE subject_key = ? AND scope = ? AND fit_digest = ? AND waiting_reason IS NULL",
+    )
+    .bind(revision.as_str())
+    .bind(subject.as_str())
+    .bind(scope.as_str())
+    .bind(digest.to_hex())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn pinned_capture_notices(
+    db: &SqlitePool,
+    contribution: Option<&ContributionRef>,
+) -> Result<Vec<looklab_schema::PinnedCaptureNotice>> {
+    let rows = sqlx::query(
+        "SELECT o.subject_key, o.target, o.scope, o.fit_digest, o.waiting_reason, o.completed, o.published_revision,
+                sibling.waiting_reason AS complementary_waiting,
+                sibling.published_revision AS complementary_published_revision,
+                c.contribution_id, c.image_id, c.eligibility
+         FROM model_pinned_fit_captures c
+         JOIN model_pinned_fit_outcomes o USING (subject_key, scope, fit_digest)
+         LEFT JOIN model_pinned_fit_outcomes sibling
+           ON sibling.subject_key = o.subject_key AND sibling.fit_digest = o.fit_digest
+           AND ((o.scope = 'realization' AND sibling.scope = 'recipe')
+             OR (o.scope = 'recipe' AND sibling.scope = 'realization'))
+         WHERE (? IS NULL OR c.contribution_id = ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM model_pinned_fit_outcomes newer
+             WHERE newer.subject_key = o.subject_key AND newer.scope = o.scope
+               AND (newer.created_at, newer.rowid) > (o.created_at, o.rowid)
+           )
+         ORDER BY o.subject_key, o.scope, c.image_id",
+    )
+    .bind(contribution.map(ContributionRef::as_str))
+    .bind(contribution.map(ContributionRef::as_str))
+    .fetch_all(db)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            let ModelSubject::BodyRealization { realization } =
+                parse_subject(row.try_get("subject_key")?)?
+            else {
+                return Err(StoreError::InvalidInput(
+                    "pinned fit subject is not a body realization".to_owned(),
+                ));
+            };
+            let scope = match row.try_get::<&str, _>("scope")? {
+                "realization" => looklab_schema::PinnedFitScope::Realization,
+                "recipe" => looklab_schema::PinnedFitScope::Recipe,
+                "experimental_calibration" => {
+                    looklab_schema::PinnedFitScope::ExperimentalCalibration
+                }
+                _ => {
+                    return Err(StoreError::InvalidInput(
+                        "invalid pinned fit scope".to_owned(),
+                    ));
+                }
+            };
+            Ok(looklab_schema::PinnedCaptureNotice {
+                subject: realization,
+                target: serde_json::from_str(row.try_get("target")?)?,
+                scope,
+                fit_digest: Sha256Hex::parse(row.try_get("fit_digest")?)
+                    .map_err(|error| StoreError::InvalidInput(error.to_string()))?,
+                waiting: row
+                    .try_get::<Option<&str>, _>("waiting_reason")?
+                    .map(serde_json::from_str)
+                    .transpose()?,
+                completed: row.try_get("completed")?,
+                published_revision: row
+                    .try_get::<Option<String>, _>("published_revision")?
+                    .map(RealizationRevisionId::new)
+                    .transpose()?,
+                complementary_waiting: row
+                    .try_get::<Option<&str>, _>("complementary_waiting")?
+                    .map(serde_json::from_str)
+                    .transpose()?,
+                complementary_published_revision: row
+                    .try_get::<Option<String>, _>("complementary_published_revision")?
+                    .map(RealizationRevisionId::new)
+                    .transpose()?,
+                contribution: ContributionRef::new(row.try_get::<String, _>("contribution_id")?)?,
+                image: ImageRef::new(row.try_get::<String, _>("image_id")?)?,
+                eligibility: serde_json::from_str(row.try_get("eligibility")?)?,
+            })
+        })
+        .collect()
+}
+
 pub async fn realization_fit_notices(
     db: &SqlitePool,
     contribution: Option<&ContributionRef>,

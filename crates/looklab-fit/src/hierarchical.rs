@@ -53,9 +53,10 @@ pub use native_stage::{
 pub use scoped::{
     CalibrationCoordinate, CalibrationJointCovariance, CalibrationPin, CaptureAxis,
     CaptureOriginSet, CheckpointProgress, DeltaAxis, FamilyNativeEndpoint, FamilyNativeFit,
-    NativeAttempt, NativeCalibration, RecipeFit, RecipeHold, RecipeModeOffset,
-    RecipeRealizationFit, WbAxis, fit_calibration_release, fit_experimental_body_calibration,
-    fit_family_recipe, fit_family_update,
+    NativeAttempt, NativeCalibration, NotFitted, RealizationEligibility, RecipeFit, RecipeHold,
+    RecipeModeOffset, RecipeRealizationFit, WbAxis, experimental_checkpoint_eligibility,
+    fit_calibration_release, fit_experimental_body_calibration, fit_family_recipe,
+    fit_family_update,
 };
 
 /// Two firmware offset coordinates: a constant `T` shift and a constant `log G` shift.
@@ -353,7 +354,7 @@ pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
     /// Shared capture nuisance constraints.
-    pub const CURRENT: Self = Self(12);
+    pub const CURRENT: Self = Self(13);
     /// Whether a fit can resume from a state of this generation.
     pub fn resumable(self) -> bool {
         self == Self::CURRENT
@@ -377,7 +378,43 @@ pub struct RealizationResume {
     #[serde(default)]
     pub recipe_fitted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_look_exclusions: Vec<Option<Vec<usize>>>,
+    pub pinned_look_exclusions: Vec<Option<PinnedLookEligibility>>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PinnedLookEligibility {
+    rows: Vec<usize>,
+    record: looklab_schema::CaptureEligibility,
+}
+
+const UNUSABLE_CAPTURE_EXCLUDED_DENOMINATOR: usize = 2;
+
+impl PinnedLookEligibility {
+    fn new(image: usize, offered: usize, rows: Vec<usize>, nuisance: [f64; 3]) -> Self {
+        use looklab_schema::{CaptureEligibility, CaptureUnusableReason, StartingNuisances};
+        let excluded = rows.len();
+        let unusable = (excluded > offered / UNUSABLE_CAPTURE_EXCLUDED_DENOMINATOR)
+            .then_some(CaptureUnusableReason::StartingStateOutsidePinnedLookDomain);
+        Self {
+            rows,
+            record: CaptureEligibility {
+                image,
+                offered,
+                used: if unusable.is_some() {
+                    0
+                } else {
+                    offered - excluded
+                },
+                excluded: looklab_schema::FitSampleCounts::pinned_look_domain(0, excluded).excluded,
+                unusable,
+                starting_nuisances: StartingNuisances {
+                    exposure: nuisance[0],
+                    wb_log_r: nuisance[1],
+                    wb_log_b: nuisance[2],
+                },
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -463,6 +500,8 @@ pub struct HierOptions {
     #[cfg_attr(feature = "replay", serde(default))]
     pub pinned_native_exposures: Vec<PinnedNativeExposure>,
     #[cfg_attr(feature = "replay", serde(default))]
+    pub native_recipe_fallbacks: Vec<NativeRecipeFallback>,
+    #[cfg_attr(feature = "replay", serde(default))]
     pub pinned_captures: Vec<crate::CaptureNuisance>,
     #[cfg_attr(feature = "replay", serde(default))]
     pub pinned_origin_sd: Option<looklab_model::file::ExposureOriginSd>,
@@ -475,6 +514,13 @@ pub struct HierOptions {
     pub resume: Option<HierState>,
     /// Does not affect results.
     pub threads: FitThreads,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NativeRecipeFallback {
+    pub id: BodyRealizationId,
+    pub target: FamilyTargetId,
+    pub state: RealizationWarmStart,
 }
 
 impl Default for HierOptions {
@@ -492,6 +538,7 @@ impl Default for HierOptions {
             pinned_sigma: BTreeMap::new(),
             pinned_lambdas: BTreeMap::new(),
             pinned_native_exposures: Vec::new(),
+            native_recipe_fallbacks: Vec::new(),
             pinned_captures: Vec::new(),
             pinned_origin_sd: None,
             reserved_holdouts: Vec::new(),
@@ -535,6 +582,9 @@ pub struct RealizationParameters {
     pub recipe_fitted: bool,
     pub native_sample_counts: looklab_schema::FitSampleCounts,
     pub sample_counts: looklab_schema::FitSampleCounts,
+    pub capture_eligibility: Vec<looklab_schema::CaptureEligibility>,
+    pub not_fitted: Option<looklab_schema::NotFittedReason>,
+    pub native_not_fitted: Option<looklab_schema::NotFittedReason>,
     /// LM damping at the returned state, for subject-bound resume.
     pub damping: f64,
 }
@@ -634,6 +684,8 @@ pub struct HierDiagnostics {
     pub limitations: Vec<HierLimitation>,
     #[cfg_attr(feature = "replay", serde(skip_serializing_if = "Vec::is_empty"))]
     pub sample_exclusions: Vec<SampleExclusion>,
+    pub not_fitted: Option<looklab_schema::NotFittedReason>,
+    pub native_not_fitted: Option<looklab_schema::NotFittedReason>,
 }
 
 #[derive(Clone, Debug)]
@@ -868,11 +920,33 @@ impl RealizationFit {
         self.diagnostics.converged
             && self
                 .diagnostics
-                .body_certificate
+                .native_body_certificate
                 .is_some_and(|report| report.certificate.is_certified_stationary())
             && self
                 .diagnostics
+                .body_certificate
+                .is_some_and(|report| report.certificate.is_certified_stationary())
+    }
+
+    pub fn native_publishable(&self) -> bool {
+        self.diagnostics.native_not_fitted.is_none()
+            && self
+                .realizations
+                .iter()
+                .any(|realization| realization.native_sample_counts.used > 0)
+            && self
+                .diagnostics
                 .native_body_certificate
+                .is_some_and(|report| report.certificate.is_certified_stationary())
+    }
+
+    pub fn recipe_publishable(&self) -> bool {
+        self.realizations
+            .iter()
+            .any(|realization| realization.recipe_fitted)
+            && self
+                .diagnostics
+                .body_certificate
                 .is_some_and(|report| report.certificate.is_certified_stationary())
     }
 }
@@ -997,7 +1071,7 @@ struct RealizationState {
     damping: f64,
     /// Per original image, ordinals in the fixed prior-eligible row order.
     #[serde(skip)]
-    pinned_look_exclusions: Vec<Option<Vec<usize>>>,
+    pinned_look_exclusions: Vec<Option<PinnedLookEligibility>>,
 }
 
 impl RealizationState {
@@ -1069,9 +1143,57 @@ fn pinned_look_exclusions(states: &[RealizationState]) -> Vec<SampleExclusion> {
     let samples = states
         .iter()
         .flat_map(|state| state.pinned_look_exclusions.iter().flatten())
-        .map(Vec::len)
+        .map(|eligibility| eligibility.rows.len())
         .sum();
     SampleExclusion::pinned_look_domain(samples)
+}
+
+fn no_usable_capture(states: &[RealizationState]) -> bool {
+    let mut records = states
+        .iter()
+        .flat_map(|state| state.pinned_look_exclusions.iter().flatten());
+    records.next().is_some_and(|first| {
+        first.record.unusable.is_some() && records.all(|record| record.record.unusable.is_some())
+    })
+}
+
+fn stage_not_fitted(
+    realization: &RealizationData,
+    state: &RealizationState,
+    intent: ImageIntent,
+) -> bool {
+    let mut records = state
+        .pinned_look_exclusions
+        .iter()
+        .flatten()
+        .filter(|entry| realization.images[entry.record.image].image.intent == intent);
+    records.next().is_some_and(|first| {
+        first.record.unusable.is_some() && records.all(|entry| entry.record.unusable.is_some())
+    })
+}
+
+fn recipe_not_fitted(realization: &RealizationData, state: &RealizationState) -> bool {
+    stage_not_fitted(realization, state, ImageIntent::Recipe)
+}
+
+fn all_recipe_captures_unusable(input: &HierInput, states: &[RealizationState]) -> bool {
+    let mut records = input
+        .bodies
+        .iter()
+        .flat_map(|body| &body.realizations)
+        .zip(states)
+        .flat_map(|(realization, state)| {
+            state
+                .pinned_look_exclusions
+                .iter()
+                .flatten()
+                .filter(move |entry| {
+                    realization.images[entry.record.image].image.intent == ImageIntent::Recipe
+                })
+        });
+    records.next().is_some_and(|first| {
+        first.record.unusable.is_some() && records.all(|entry| entry.record.unusable.is_some())
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1455,15 +1577,15 @@ fn body_image_context(
 }
 
 fn screen_pinned_body_rows(
-    objective: &mut BodyObjective,
+    objective: &BodyObjective,
     body: &BodyData,
     body_state: &BodyState,
     states: &mut [RealizationState],
     looks: &BTreeMap<LookId, Look>,
     firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
-    options: &HierOptions,
-) -> Result<()> {
-    for block in &mut objective.blocks {
+) -> Result<bool> {
+    let mut changed = false;
+    for block in &objective.blocks {
         let realization = &body.realizations[block.realization_index];
         let state = &mut states[block.state_index];
         if state.pinned_look_exclusions.is_empty()
@@ -1474,7 +1596,6 @@ fn screen_pinned_body_rows(
         {
             continue;
         }
-        let mut newly_excluded = vec![Vec::new(); block.active.len()];
         for (position, &original) in block.active.iter().enumerate() {
             if state.pinned_look_exclusions[original].is_some() {
                 continue;
@@ -1492,6 +1613,7 @@ fn screen_pinned_body_rows(
                 clamp,
             );
             let rows = &block.problem.samples[block.problem.images[position].samples.clone()];
+            let mut excluded = Vec::new();
             for (ordinal, sample) in rows.iter().enumerate() {
                 if crate::predict::predict_only(
                     &look,
@@ -1502,26 +1624,19 @@ fn screen_pinned_body_rows(
                 )
                 .is_err()
                 {
-                    newly_excluded[position].push(ordinal);
+                    excluded.push(ordinal);
                 }
             }
-        }
-        if newly_excluded.iter().any(|rows| !rows.is_empty()) {
-            let before = block.problem.samples.len();
-            block
-                .problem
-                .retain_samples(&options.fit, |position, ordinal, _| {
-                    newly_excluded[position].binary_search(&ordinal).is_err()
-                });
-            objective.sample_cost -= (before - block.problem.samples.len()) as f64;
-        }
-        for (&original, rows) in block.active.iter().zip(newly_excluded) {
-            if state.pinned_look_exclusions[original].is_none() {
-                state.pinned_look_exclusions[original] = Some(rows);
-            }
+            changed |= !excluded.is_empty();
+            state.pinned_look_exclusions[original] = Some(PinnedLookEligibility::new(
+                original,
+                rows.len(),
+                excluded,
+                state.nuisances[original],
+            ));
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2501,13 +2616,20 @@ fn build_body_objective_with_modes(
     let actives: Vec<Vec<usize>> = body
         .realizations
         .iter()
-        .map(|realization| {
+        .enumerate()
+        .map(|(realization_index, realization)| {
+            let state = &realization_states[state_indices[realization_index]];
             realization
                 .images
                 .iter()
                 .enumerate()
-                .filter(|(_, tag)| {
+                .filter(|(index, tag)| {
                     (include_recipe || tag.image.intent == ImageIntent::Native)
+                        && state
+                            .pinned_look_exclusions
+                            .get(*index)
+                            .and_then(Option::as_ref)
+                            .is_none_or(|eligibility| eligibility.record.unusable.is_none())
                         && crate::problem::has_likelihood_mass(
                             &tag.image,
                             tag.image.stage_weights.body(stage),
@@ -2584,14 +2706,14 @@ fn build_body_objective_with_modes(
             .pinned_look_exclusions
             .iter()
             .flatten()
-            .any(|rows| !rows.is_empty())
+            .any(|eligibility| !eligibility.rows.is_empty())
         {
             problem.retain_samples(&options.fit, |position, ordinal, _| {
                 state
                     .pinned_look_exclusions
                     .get(active[position])
                     .and_then(Option::as_ref)
-                    .is_none_or(|rows| rows.binary_search(&ordinal).is_err())
+                    .is_none_or(|eligibility| eligibility.rows.binary_search(&ordinal).is_err())
             });
         }
         let response_count = problem.parameter_ids.len();
@@ -2641,9 +2763,12 @@ fn build_body_objective_with_modes(
         });
     }
     let native_captures = include_recipe.then(|| {
-        body.realizations
+        blocks
             .iter()
-            .flat_map(|realization| &realization.images)
+            .flat_map(|block| {
+                let realization = &body.realizations[block.realization_index];
+                block.active.iter().map(|&index| &realization.images[index])
+            })
             .filter(|tag| tag.image.intent == ImageIntent::Native)
             .filter_map(|tag| tag.image.capture_key())
             .collect::<BTreeSet<_>>()
@@ -3156,6 +3281,30 @@ fn body_exposure_feasible(objective: &BodyObjective, states: &[RealizationState]
         .all(|moment| moment.sum.abs() <= 1e-10 * moment.total_weight)
 }
 
+fn project_body_exposure(objective: &BodyObjective, states: &mut [RealizationState]) {
+    let moments = body_exposure_moments(objective, states);
+    for block in &objective.blocks {
+        let state = &mut states[block.state_index];
+        for &BodyExposureWeight {
+            mode,
+            slot,
+            image,
+            weight,
+            ..
+        } in &block.layout.exposure_weights
+        {
+            let moment = moments[mode];
+            let position = block
+                .active
+                .iter()
+                .position(|&original| original == image)
+                .expect("active nuisance");
+            let channel = slot - block.layout.image[position][0];
+            state.nuisances[image][channel] -= weight * moment.sum / moment.squared_weight;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum BodyHandoff {
     Project,
@@ -3378,6 +3527,7 @@ fn fit_body_with_modes(
             .precision()
             .map_err(|error| FitError::Hierarchy(format!("delta prior: {error}")))?
     };
+    let starting_modes = (body_state.xi.len(), body_state.omega.len());
     let mut objective = build_body_objective_with_modes(
         body,
         state_indices,
@@ -3410,32 +3560,7 @@ fn fit_body_with_modes(
             progressed: false,
         });
     }
-    let layouts: Vec<BodyLayout> = objective
-        .blocks
-        .iter()
-        .map(|block| block.layout.clone())
-        .collect();
-    let moments = body_exposure_moments(&objective, realization_states);
-    for block in &objective.blocks {
-        let state = &mut realization_states[block.state_index];
-        for &BodyExposureWeight {
-            mode,
-            slot,
-            image,
-            weight,
-            ..
-        } in &block.layout.exposure_weights
-        {
-            let moment = moments[mode];
-            let position = block
-                .active
-                .iter()
-                .position(|&original| original == image)
-                .expect("active nuisance");
-            let channel = slot - block.layout.image[position][0];
-            state.nuisances[image][channel] -= weight * moment.sum / moment.squared_weight;
-        }
-    }
+    project_body_exposure(&objective, realization_states);
     if let Some((before_body, before)) = handoff {
         verify_family_handoff(
             body,
@@ -3446,15 +3571,83 @@ fn fit_body_with_modes(
             &objective,
         )?;
     }
-    screen_pinned_body_rows(
-        &mut objective,
+    let screened = screen_pinned_body_rows(
+        &objective,
         body,
         body_state,
         realization_states,
         looks,
         firmware,
-        options,
     )?;
+    if screened {
+        body_state.xi.truncate(starting_modes.0);
+        body_state.omega.truncate(starting_modes.1);
+        objective = build_body_objective_with_modes(
+            body,
+            state_indices,
+            realization_states,
+            body_state,
+            gauge,
+            designated,
+            delta_free,
+            options,
+            include_recipe,
+            fixed_body,
+            response_lambdas,
+            calibrated_modes,
+        )?;
+        for block in &mut objective.blocks {
+            let lower = response_lower(block, body, looks);
+            let state = &mut realization_states[block.state_index];
+            for (value, lower) in state.coefficients.iter_mut().zip(&lower) {
+                *value = value.max(*lower);
+            }
+            block.layout.response_lower = lower;
+        }
+        if objective.blocks.is_empty() {
+            return Ok(BodyOutcome {
+                pairs,
+                evaluations,
+                decrement: None,
+                status: BodyStatus::Complete,
+                plateau: true,
+                progressed: false,
+            });
+        }
+        project_body_exposure(&objective, realization_states);
+    }
+    if include_recipe
+        && body
+            .realizations
+            .iter()
+            .zip(state_indices)
+            .any(|(realization, slot)| recipe_not_fitted(realization, &realization_states[*slot]))
+        && body
+            .realizations
+            .iter()
+            .zip(state_indices)
+            .all(|(realization, slot)| {
+                !realization
+                    .images
+                    .iter()
+                    .any(|image| image.image.intent == ImageIntent::Recipe)
+                    || recipe_not_fitted(realization, &realization_states[*slot])
+            })
+    {
+        return Ok(BodyOutcome {
+            pairs,
+            evaluations,
+            decrement: None,
+            status: BodyStatus::Complete,
+            plateau: true,
+            progressed: false,
+        });
+    }
+    let layouts: Vec<BodyLayout> = objective
+        .blocks
+        .iter()
+        .map(|block| block.layout.clone())
+        .collect();
     let samples = objective.sample_cost;
     if *remaining < samples {
         return Ok(BodyOutcome {
@@ -3713,6 +3906,9 @@ fn fit_recipe_stage(
             }
         }
         decrement = pass;
+        if all_recipe_captures_unusable(input, realization_states) {
+            break;
+        }
         if let (Some(rows), Some(profiled)) = (&noise_rows, &mut profiled_noise) {
             profiled.extend(profiled_ids(contributors, rows));
             update_sigma(sigma, rows, &options.fit);
@@ -4820,6 +5016,20 @@ impl TrialContext<'_> {
             if pool.images.is_empty() {
                 continue;
             }
+            let row_exclusions: Vec<&[usize]> = if matches!(family.mode, FamilyMode::Pinned(_)) {
+                pool.origins
+                    .iter()
+                    .map(|&(state, image, _)| {
+                        self.realization_states[state]
+                            .pinned_look_exclusions
+                            .get(image)
+                            .and_then(Option::as_ref)
+                            .map_or(&[][..], |eligibility| eligibility.rows.as_slice())
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let feasible = fit::look_rows_feasible(
                 &pool.images,
                 &pool.rows,
@@ -4827,6 +5037,7 @@ impl TrialContext<'_> {
                 look,
                 &self.options.fit,
                 &sigma_pairs(self.contributors, self.sigma),
+                &row_exclusions,
                 work.remaining,
                 work.evaluations,
             )?;
@@ -5150,6 +5361,11 @@ fn family_pool<'a>(
             let mut included = false;
             for (index, tag) in realization.images.iter().enumerate() {
                 if (!include_recipe && tag.image.intent != ImageIntent::Native)
+                    || state
+                        .pinned_look_exclusions
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|eligibility| eligibility.record.unusable.is_some())
                     || !crate::problem::has_likelihood_mass(
                         &tag.image,
                         tag.image.stage_weights.look(),
@@ -6128,6 +6344,7 @@ fn firmware_offset_feasible(
         look,
         options,
         sigma,
+        &[],
         remaining,
         evaluations,
     );
@@ -6386,14 +6603,23 @@ fn realization_sample_counts(
         if stage == FitStage::Native && tag.image.intent != ImageIntent::Native {
             continue;
         }
+        if let Some(eligibility) = state
+            .pinned_look_exclusions
+            .get(index)
+            .and_then(Option::as_ref)
+        {
+            used += eligibility.record.used;
+            excluded += eligibility.record.excluded.samples;
+            continue;
+        }
         let counts = crate::problem::retained_sample_counts(
             &tag.image,
             tag.image.stage_weights.body(stage),
             state
                 .pinned_look_exclusions
                 .get(index)
-                .and_then(Option::as_deref)
-                .unwrap_or_default(),
+                .and_then(Option::as_ref)
+                .map_or(&[], |eligibility| eligibility.rows.as_slice()),
             &options.fit,
         );
         used += counts.used;
@@ -6408,6 +6634,19 @@ fn realization_parameters(
     recipe_fitted: bool,
     options: &HierOptions,
 ) -> RealizationParameters {
+    let native_not_fitted = stage_not_fitted(realization, state, ImageIntent::Native)
+        .then_some(looklab_schema::NotFittedReason::NoUsableCapture);
+    let has_recipe = realization
+        .images
+        .iter()
+        .any(|image| image.image.intent == ImageIntent::Recipe);
+    let not_fitted = if has_recipe {
+        recipe_not_fitted(realization, state)
+            .then_some(looklab_schema::NotFittedReason::NoUsableCapture)
+    } else {
+        native_not_fitted
+    };
+    let recipe_fitted = recipe_fitted && has_recipe && not_fitted.is_none();
     let images = realization
         .images
         .iter()
@@ -6428,6 +6667,11 @@ fn realization_parameters(
     for (index, tag) in realization.images.iter().enumerate() {
         if (!recipe_fitted && tag.image.intent != ImageIntent::Native)
             || tag.image.capture_id.is_none()
+            || state
+                .pinned_look_exclusions
+                .get(index)
+                .and_then(Option::as_ref)
+                .is_some_and(|eligibility| eligibility.record.unusable.is_some())
         {
             continue;
         }
@@ -6479,6 +6723,14 @@ fn realization_parameters(
         recipe_fitted,
         native_sample_counts,
         sample_counts,
+        capture_eligibility: state
+            .pinned_look_exclusions
+            .iter()
+            .flatten()
+            .map(|eligibility| eligibility.record.clone())
+            .collect(),
+        not_fitted,
+        native_not_fitted,
         damping: state.damping,
     }
 }
@@ -6751,6 +7003,9 @@ fn fingerprint_for_generation(
         pinned.weight.to_bits().hash(&mut hasher);
         pinned.exposure.to_bits().hash(&mut hasher);
     }
+    if generation.0 >= 13 {
+        format!("{:?}", options.native_recipe_fallbacks).hash(&mut hasher);
+    }
     if generation.0 >= 8 {
         postcard::to_allocvec(&(
             &options.pinned_captures,
@@ -6829,6 +7084,8 @@ fn diagnostics(
         body_decrement,
         limitations,
         sample_exclusions: Vec::new(),
+        not_fitted: None,
+        native_not_fitted: None,
     }
 }
 
@@ -7056,7 +7313,12 @@ fn build_state(
                 id: realization.id.clone(),
                 target: realization.target.clone(),
                 state: published_realization_states[state_index].to_warm(realization),
-                recipe_fitted,
+                recipe_fitted: recipe_fitted
+                    && realization
+                        .images
+                        .iter()
+                        .any(|image| image.image.intent == ImageIntent::Recipe)
+                    && !recipe_not_fitted(realization, &published_realization_states[state_index]),
                 pinned_look_exclusions: published_realization_states[state_index]
                     .pinned_look_exclusions
                     .clone(),
@@ -7370,6 +7632,12 @@ fn realization_endpoint_state(fit: &RealizationFit) -> RealizationEndpointState<
 }
 
 fn realization_outcome(fit: &RealizationFit) -> &'static str {
+    if fit.diagnostics.not_fitted.is_some() {
+        return "not-fitted-no-usable-capture";
+    }
+    if fit.diagnostics.native_not_fitted.is_some() && fit.recipe_publishable() {
+        return "recipe-certified-native-not-fitted";
+    }
     if fit.diagnostics.converged {
         return "certified-stationary";
     }
@@ -9482,6 +9750,9 @@ fn fit_realizations_native(
             }
         }
         last_body_decrement = body_decrement;
+        if !work_limited && no_usable_capture(&realization_states) {
+            break;
+        }
         if work_limited {
             native_certificate = unresolved(CertificateTermination::WorkLimit);
             tracing::info!(stop = "work-limit", "outer iteration finished");
@@ -9549,53 +9820,110 @@ fn fit_realizations_native(
             break;
         }
     }
+    let native_not_attempted = !work_limited && no_usable_capture(&realization_states);
     let native_body_certified = native_certificate.certificate.is_certified_stationary();
     let mut body_certificate = Some(native_certificate);
     let mut recipe_infeasible = false;
+    let mut recipe_not_attempted = false;
     let mut published_sigma = None;
     let mut profiled_published = BTreeSet::new();
-    let native_snapshot = if native_body_certified && has_recipe(&input.bodies) {
-        let snapshot = (body_states.clone(), realization_states.clone());
-        let scales = published_sigma.insert(sigma.clone());
-        let stage = fit_recipe_stage(
-            input,
-            &state_indices,
-            &groups,
-            &gauges,
-            &designated,
-            &mut realization_states,
-            &mut body_states,
-            &look_map,
-            &firmware,
-            scales,
-            &contributors,
-            options,
-            &mut remaining,
-            &mut evaluations,
-            &options.pinned_lambdas,
-            should_profile.then_some(&mut profiled_published),
-        )?;
-        last_body_decrement = stage.decrement;
-        work_limited = stage.exhausted;
-        recipe_infeasible = stage.infeasible;
-        body_certificate = if recipe_infeasible {
-            None
-        } else if work_limited {
-            Some(unresolved(CertificateTermination::WorkLimit))
-        } else {
-            Some(certify(
-                &body_states,
-                &realization_states,
+    let native_snapshot =
+        if (native_body_certified || native_not_attempted) && has_recipe(&input.bodies) {
+            let snapshot = (body_states.clone(), realization_states.clone());
+            for (realization, state) in input
+                .bodies
+                .iter()
+                .flat_map(|body| &body.realizations)
+                .zip(&mut realization_states)
+            {
+                if realization
+                    .images
+                    .iter()
+                    .any(|image| image.image.intent == ImageIntent::Recipe)
+                    && !state.pinned_look_exclusions.iter().flatten().any(|entry| {
+                        realization.images[entry.record.image].image.intent == ImageIntent::Native
+                            && entry.record.unusable.is_none()
+                    })
+                {
+                    let eligibility = core::mem::take(&mut state.pinned_look_exclusions);
+                    *state = if let Some(fallback) =
+                        options.native_recipe_fallbacks.iter().find(|fallback| {
+                            fallback.id == realization.id && fallback.target == realization.target
+                        }) {
+                        let mut restored =
+                            RealizationState::from_warm(&fallback.state, realization);
+                        restored.response.clone_from(&fallback.state.response);
+                        restored
+                    } else {
+                        RealizationState::initial(realization, options.fit.clip_prior.0)
+                    };
+                    state.pinned_look_exclusions = eligibility;
+                }
+                if let Some(previous) = options.resume.as_ref().and_then(|resume| {
+                    resume.published_realizations.iter().find(|entry| {
+                        entry.id == realization.id && entry.target == realization.target
+                    })
+                }) {
+                    for (index, image) in realization.images.iter().enumerate() {
+                        if image.image.intent == ImageIntent::Recipe {
+                            if let Some(Some(record)) = previous.pinned_look_exclusions.get(index) {
+                                state.pinned_look_exclusions[index] = Some(record.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let scales = published_sigma.insert(sigma.clone());
+            let stage = fit_recipe_stage(
+                input,
+                &state_indices,
+                &groups,
+                &gauges,
+                &designated,
+                &mut realization_states,
+                &mut body_states,
+                &look_map,
+                &firmware,
                 scales,
-                FitStage::Published,
+                &contributors,
+                options,
                 &mut remaining,
-            ))
+                &mut evaluations,
+                &options.pinned_lambdas,
+                should_profile.then_some(&mut profiled_published),
+            )?;
+            last_body_decrement = stage.decrement;
+            work_limited = stage.exhausted;
+            recipe_infeasible = stage.infeasible;
+            recipe_not_attempted =
+                !work_limited && all_recipe_captures_unusable(input, &realization_states);
+            if recipe_not_attempted {
+                body_states.clone_from(&snapshot.0);
+                for (state, native) in realization_states.iter_mut().zip(&snapshot.1) {
+                    let eligibility = core::mem::take(&mut state.pinned_look_exclusions);
+                    state.clone_from(native);
+                    state.pinned_look_exclusions = eligibility;
+                }
+            }
+            body_certificate = if recipe_infeasible || recipe_not_attempted {
+                None
+            } else if work_limited {
+                Some(unresolved(CertificateTermination::WorkLimit))
+            } else {
+                Some(certify(
+                    &body_states,
+                    &realization_states,
+                    scales,
+                    FitStage::Published,
+                    &mut remaining,
+                ))
+            };
+            Some(snapshot)
+        } else {
+            None
         };
-        Some(snapshot)
-    } else {
-        None
-    };
-    let numerically_converged = native_body_certified
+    let numerically_converged = (native_body_certified
+        || (native_not_attempted && native_snapshot.is_some()))
         && body_certificate.is_some_and(|report| report.certificate.is_certified_stationary());
     let recipe_fitted = native_snapshot.is_some() && numerically_converged;
     if let Some(bounds) = body_certificate.and_then(|report| report.bounds) {
@@ -9642,16 +9970,25 @@ fn fit_realizations_native(
         Certificates {
             family: None,
             body: body_certificate,
-            native_body: Some(native_certificate),
+            native_body: (!native_not_attempted).then_some(native_certificate),
             body_decrement: last_body_decrement,
         },
         false,
     );
     diagnostics.sample_exclusions = pinned_look_exclusions(&realization_states);
+    if native_not_attempted {
+        diagnostics.native_not_fitted = Some(looklab_schema::NotFittedReason::NoUsableCapture);
+    }
+    if (native_not_attempted && native_snapshot.is_none()) || recipe_not_attempted {
+        diagnostics.not_fitted = Some(looklab_schema::NotFittedReason::NoUsableCapture);
+        diagnostics.limitations.clear();
+        diagnostics.body_certificate = None;
+        diagnostics.native_body_certificate = (!native_not_attempted).then_some(native_certificate);
+    }
     if let Some(limitation) = polish_limitation {
         diagnostics.limitations.push(limitation);
     }
-    if recipe_infeasible {
+    if recipe_infeasible && !recipe_not_attempted {
         diagnostics
             .limitations
             .push(HierLimitation::RecipeStageInfeasible);

@@ -943,7 +943,12 @@ mod tests {
                             response_covariance: Some(covariance.clone()),
                             coefficients: vec![0.25],
                             damping: 0.125,
-                            pinned_look_exclusions: vec![Some(vec![1])],
+                            pinned_look_exclusions: vec![Some(PinnedLookEligibility::new(
+                                0,
+                                2,
+                                vec![1],
+                                [0.0; 3],
+                            ))],
                         },
                         RealizationState {
                             clip: 0.5,

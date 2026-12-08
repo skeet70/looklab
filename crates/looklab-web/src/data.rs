@@ -1401,6 +1401,8 @@ pub struct ReviewQueue {
     #[serde(default)]
     pub fit_sample_notices: Vec<looklab_schema::FitSampleNotice>,
     #[serde(default)]
+    pub pinned_capture_notices: Vec<looklab_schema::PinnedCaptureNotice>,
+    #[serde(default)]
     pub serial_reuse: Vec<SerialReuseFlag>,
     #[serde(default)]
     pub nominations: Vec<EndorsementNomination>,
@@ -1425,6 +1427,77 @@ pub(crate) fn fit_sample_notice_label(notice: &looklab_schema::FitSampleNotice) 
             notice.counts.used,
         ),
     }
+}
+
+pub(crate) fn pinned_capture_status(notice: &looklab_schema::PinnedCaptureNotice) -> &'static str {
+    use looklab_schema::{CaptureUnusableReason, NotFittedReason, PinnedFitScope};
+    if notice.used_while_other_stage_waits() {
+        return match notice.scope {
+            PinnedFitScope::Recipe => "Your recipe renders were used.",
+            PinnedFitScope::Realization => {
+                "Your built-in look photos with default settings were used."
+            }
+            PinnedFitScope::ExperimentalCalibration => "Your photos were used.",
+        };
+    }
+    match (notice.waiting, notice.eligibility.unusable) {
+        (Some(NotFittedReason::NoUsableCapture), _)
+            if notice.complementary_published_revision.is_some() =>
+        {
+            match notice.scope {
+                PinnedFitScope::Realization => {
+                    "Your built-in look photos with default settings are kept but couldn't be used for this fit yet: their starting exposure or white balance falls outside the range the Look covers."
+                }
+                PinnedFitScope::Recipe => {
+                    "Your recipe renders are kept but couldn't be used for this fit yet: their starting exposure or white balance falls outside the range the Look covers."
+                }
+                PinnedFitScope::ExperimentalCalibration => {
+                    "Your upload is kept. This fit couldn't be run yet: the photos' starting exposure or white balance fall outside the range the Look covers. A moderator can see the details."
+                }
+            }
+        }
+        (Some(NotFittedReason::NoUsableCapture), _) => {
+            "Your upload is kept. This fit couldn't be run yet: the photos' starting exposure or white balance fall outside the range the Look covers. A moderator can see the details."
+        }
+        (_, Some(CaptureUnusableReason::StartingStateOutsidePinnedLookDomain)) => {
+            "This photo was kept but couldn't be used for this fit: its starting exposure or white balance falls outside the range the Look covers."
+        }
+        (None, None) => "Capture usable",
+    }
+}
+
+pub(crate) fn pinned_capture_admin_label(notice: &looklab_schema::PinnedCaptureNotice) -> String {
+    let counts = &notice.eligibility;
+    let reason = match (notice.waiting, counts.unusable) {
+        (Some(looklab_schema::NotFittedReason::NoUsableCapture), _) => {
+            "No usable capture: starting state outside the Look's domain"
+        }
+        (_, Some(looklab_schema::CaptureUnusableReason::StartingStateOutsidePinnedLookDomain)) => {
+            "Unusable capture: starting state outside the Look's domain"
+        }
+        (None, None) => "Capture usable",
+    };
+    format!(
+        "{} / {} / {} / {} fit {}{}: image {}: {} rows offered, {} used, {} excluded; {} (starting exposure {}, WB log R {}, WB log B {})",
+        notice.subject.body,
+        notice.subject.native_sim.as_str(),
+        notice.target.to_key(),
+        notice.scope.as_str(),
+        notice.fit_digest.to_hex(),
+        if notice.completed {
+            ""
+        } else {
+            " (unfinished)"
+        },
+        notice.image.as_str(),
+        counts.offered,
+        counts.used,
+        counts.excluded.samples,
+        reason,
+        counts.starting_nuisances.exposure,
+        counts.starting_nuisances.wb_log_r,
+        counts.starting_nuisances.wb_log_b,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

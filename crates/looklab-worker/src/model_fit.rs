@@ -166,6 +166,8 @@ struct StoredFitState<'a> {
     recipe_local_modes: Option<&'a RecipeLocalModes>,
     #[serde(skip_serializing_if = "<[looklab_fit::RealizationCaptureNuisance]>::is_empty")]
     capture_nuisances: &'a [looklab_fit::RealizationCaptureNuisance],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_not_fitted: Option<looklab_schema::NotFittedReason>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -300,6 +302,8 @@ struct ControlEvidence {
     #[serde(skip)]
     fit_rows: Vec<ImageId>,
     #[serde(skip)]
+    native_fit_rows: BTreeSet<ImageId>,
+    #[serde(skip)]
     native_captures: BTreeSet<looklab_schema::CaptureId>,
     #[serde(skip)]
     native_pooled_cap: bool,
@@ -311,6 +315,82 @@ impl ControlEvidence {
     fn is_empty(&self) -> bool {
         self.native.is_empty() && self.recipe.is_empty()
     }
+}
+
+async fn record_pinned_eligibility(
+    conn: &mut sqlx::SqliteConnection,
+    outcome: model_store::PinnedFitOutcome<'_>,
+    control: &BTreeMap<BodyRealizationId, ControlEvidence>,
+    records: &[looklab_schema::CaptureEligibility],
+) -> Result<()> {
+    use looklab_schema::PinnedFitScope;
+    let evidence = &control[outcome.subject];
+    let mut captures = Vec::new();
+    for eligibility in records {
+        let image = evidence.fit_rows.get(eligibility.image).ok_or_else(|| {
+            WorkerError::Data("fit capture index is outside admitted images".into())
+        })?;
+        let native = evidence.native_fit_rows.contains(image);
+        if (outcome.scope == PinnedFitScope::Recipe) == native {
+            continue;
+        }
+        captures.push((
+            ImageRef::new(image.as_str()).map_err(model_store::StoreError::from)?,
+            eligibility,
+        ));
+    }
+    model_store::record_pinned_fit_outcome(conn, outcome, captures).await?;
+    Ok(())
+}
+
+async fn record_conditional_eligibility(
+    conn: &mut sqlx::SqliteConnection,
+    digest: Sha256Hex,
+    control: &BTreeMap<BodyRealizationId, ControlEvidence>,
+    fit: &looklab_fit::hierarchical::RealizationFit,
+    completed: bool,
+    now: i64,
+) -> Result<()> {
+    use looklab_schema::PinnedFitScope;
+    for parameters in &fit.realizations {
+        record_pinned_eligibility(
+            conn,
+            model_store::PinnedFitOutcome {
+                subject: &parameters.id,
+                target: &parameters.target,
+                scope: PinnedFitScope::Realization,
+                fit_digest: digest,
+                waiting: parameters.native_not_fitted,
+                completed,
+                created_at: now,
+            },
+            control,
+            &parameters.capture_eligibility,
+        )
+        .await?;
+        let evidence = &control[&parameters.id];
+        let waiting = if evidence.fit_rows.len() > evidence.native_fit_rows.len() {
+            parameters.not_fitted
+        } else {
+            None
+        };
+        record_pinned_eligibility(
+            conn,
+            model_store::PinnedFitOutcome {
+                subject: &parameters.id,
+                target: &parameters.target,
+                scope: PinnedFitScope::Recipe,
+                fit_digest: digest,
+                waiting,
+                completed,
+                created_at: now,
+            },
+            control,
+            &parameters.capture_eligibility,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// The evidence a revision's control-response stage ran on, and whether that stage fitted it.
@@ -1876,6 +1956,22 @@ async fn fit_pinned_family(
     };
     let evaluated = match fit {
         Ok(NativeAttempt::Certified(fit)) => fit,
+        Ok(NativeAttempt::NotFitted(not_fitted)) => {
+            settle_terminal().await?;
+            return Ok((
+                plan.members
+                    .iter()
+                    .map(|member| {
+                        (
+                            member.body.clone(),
+                            plan.family.clone(),
+                            RefitOutcome::NotFitted(not_fitted.reason),
+                        )
+                    })
+                    .collect(),
+                Vec::new(),
+            ));
+        }
         Ok(NativeAttempt::Unfinished(state, progress)) => {
             scoped_work::record_family_checkpoint(
                 db_pool,
@@ -3572,6 +3668,39 @@ async fn migration_outcome(
     ))
 }
 
+fn native_recipe_fallback(
+    config: &WorkerConfig,
+    revision: &model_store::StoredRealizationRevision,
+) -> Result<looklab_fit::NativeRecipeFallback> {
+    #[derive(Deserialize)]
+    struct FitResume {
+        crm: Option<ControlResponseModel>,
+        state: ResponseState,
+    }
+    #[derive(Deserialize)]
+    struct ResponseState {
+        #[serde(default)]
+        response_coefficients: Vec<f64>,
+    }
+    let binding = revision
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.role == ArtifactRole::FitResume)
+        .ok_or_else(|| WorkerError::Data("native realization fit resume is missing".to_owned()))?;
+    let resume: FitResume = serde_json::from_slice(&read_blob(config, &binding.sha256)?)?;
+    Ok(looklab_fit::NativeRecipeFallback {
+        id: revision.subject.clone(),
+        target: revision.target.clone(),
+        state: RealizationWarmStart {
+            clip_k: revision.clip_k,
+            nuisances: Vec::new(),
+            damping: 1e-3,
+            response: resume.crm,
+            coefficients: resume.state.response_coefficients,
+        },
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fit_pinned(
     db_pool: &SqlitePool,
@@ -3591,35 +3720,29 @@ async fn fit_pinned(
     .key();
     let target = target.clone();
     let recipe_only = phase == crate::jobs::RealizationPhase::Recipe;
-    let observed_anchor = {
+    let (observed_anchor, prior_native) = {
         let mut conn = db_pool.acquire().await?;
         if model_store::component_fitted_realization(&mut conn, &subject, &target).await? {
             ack_pending(&mut conn, &subject, observed_pending, now_unix()).await?;
             return Ok((RefitOutcome::Skipped, Vec::new()));
         }
-        if recipe_only
-            && !model_store::realization_revisions(&mut conn, Some(&subject))
-                .await?
-                .iter()
-                .any(|revision| {
-                    revision.target == target
-                        && revision
-                            .artifacts
-                            .iter()
-                            .any(|binding| binding.role == ArtifactRole::NativeWarmState)
-                        && revision.estimator == RealizationEstimator::Conditional
-                })
-        {
-            return Ok((
-                RefitOutcome::Unavailable(
-                    "waiting for a native conditional at this pin".to_owned(),
-                ),
-                Vec::new(),
-            ));
-        }
-        model_store::subject_state(&mut conn, &SubjectKey::for_family(&target.family))
+        let prior_native = model_store::realization_revisions(&mut conn, Some(&subject))
             .await?
-            .and_then(|state| state.anchor_revision)
+            .into_iter()
+            .rev()
+            .find(|revision| {
+                revision.target == target
+                    && revision.selectable_candidate()
+                    && revision
+                        .artifacts
+                        .iter()
+                        .any(|binding| binding.role == ArtifactRole::NativeWarmState)
+                    && revision.estimator == RealizationEstimator::Conditional
+            });
+        let anchor = model_store::subject_state(&mut conn, &SubjectKey::for_family(&target.family))
+            .await?
+            .and_then(|state| state.anchor_revision);
+        (anchor, prior_native)
     };
     let snapshot = load_target_snapshot(db_pool, config, &plan.family, target.version).await?;
     if relative_gauge(&snapshot.record).is_none() {
@@ -3789,6 +3912,24 @@ async fn fit_pinned(
         ));
     }
     body.transform = pinned.transform.clone();
+    let control = &control_evidence[&member.realization];
+    if recipe_only
+        && prior_native.is_none()
+        && !control.native_fit_rows.is_empty()
+        && !model_store::pinned_native_waiting(&mut *db_pool.acquire().await?, &subject, &target)
+            .await?
+    {
+        return Ok((
+            RefitOutcome::Unavailable("waiting for a native conditional at this pin".to_owned()),
+            Vec::new(),
+        ));
+    }
+    let prior_native =
+        prior_native.filter(|_| control.fit_rows.len() > control.native_fit_rows.len());
+    let fallback = prior_native
+        .as_ref()
+        .map(|revision| native_recipe_fallback(config, revision))
+        .transpose()?;
     let firmware_references =
         resolve_firmware_references(db_pool, config, &bodies_data, [(plan, member, &pool)]).await?;
     if !fit_pins.firmware_reference_matches(
@@ -3827,6 +3968,9 @@ async fn fit_pinned(
         digest.update(fit_pin_hash.as_bytes());
         digest.update(calibration.digest().as_bytes());
         digest.update(if recipe_only { b"recipe" } else { b"native" });
+        if let Some(revision) = &prior_native {
+            digest.update(revision.id.as_str().as_bytes());
+        }
         db::hex(&digest.finalize())
     };
     drop(training);
@@ -3897,9 +4041,15 @@ async fn fit_pinned(
     all.extend(prefit_published.iter().cloned());
     all.push(target_version_dependency.clone());
     all.push(model_store::calibration_dependency(calibration));
+    if let Some(revision) = &prior_native {
+        all.extend(revision.dependencies.iter().cloned());
+        all.sort();
+        all.dedup();
+    }
     crate::pool::complete_observation(db_pool, &mut observed, &all).await?;
     let selection_snapshot = observed.snapshot_for(&all)?;
     let mut hier_options = hier_options(config, &lineage, &bodies_data, resume, body_pin);
+    hier_options.native_recipe_fallbacks.extend(fallback);
     fit_pins.apply(
         &mut hier_options,
         &target,
@@ -3959,6 +4109,64 @@ async fn fit_pinned(
         }
         Err(error) => return Err(error.into()),
     };
+    let digest =
+        Sha256Hex::parse(&fingerprint).map_err(|error| WorkerError::Data(error.to_string()))?;
+    let native_ready = !recipe_only && fit.native_publishable();
+    let recipe_ready = fit.recipe_publishable();
+    let native_waiting = fit.diagnostics.native_not_fitted;
+    let recipe_waiting = fit.realizations.iter().find_map(|parameters| {
+        let evidence = &control_evidence[&parameters.id];
+        (evidence.fit_rows.len() > evidence.native_fit_rows.len())
+            .then_some(parameters.not_fitted)
+            .flatten()
+    });
+    let publishable = fit.numerically_publishable()
+        || (native_ready && recipe_waiting.is_some())
+        || (recipe_ready && native_waiting.is_some());
+    let writes = match (native_ready, recipe_ready) {
+        (true, true) => Some(RealizationWrites::Both),
+        (true, false) => Some(RealizationWrites::Native),
+        (false, true) => Some(RealizationWrites::Recipe),
+        (false, false) => None,
+    };
+    let waiting = if recipe_only {
+        recipe_waiting.or(fit.diagnostics.not_fitted)
+    } else {
+        fit.diagnostics.not_fitted
+    };
+    if writes.is_none() && (waiting.is_some() || publishable) {
+        let now = now_unix();
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        if scoped_work::conditional_calibration(&mut tx, &target, &member.body).await?
+            != Some(calibration)
+            || model_store::family_head(&mut tx, &plan.family_id)
+                .await?
+                .is_none_or(|head| head.target != target)
+            || !model_store::execution_current(
+                &mut tx,
+                lease(ownership, &ownership.server_id()),
+                &source_identity::sources().storage(),
+                &all,
+                &selection_snapshot,
+            )
+            .await?
+        {
+            return Ok((RefitOutcome::Skipped, Vec::new()));
+        }
+        record_conditional_eligibility(&mut tx, digest, &control_evidence, &fit, true, now).await?;
+        model_store::clear_fit_attempt(&mut tx, &subject).await?;
+        model_store::resolve_fit_hold(&mut tx, &subject).await?;
+        model_store::record_pool_fingerprint(&mut tx, &subject, &fingerprint, now).await?;
+        ack_pending(&mut tx, &subject, observed_pending, now).await?;
+        tx.commit().await?;
+        return Ok((
+            waiting.map_or(
+                RefitOutcome::Held(target.version.get()),
+                RefitOutcome::NotFitted,
+            ),
+            Vec::new(),
+        ));
+    }
     let native_noise = contributor_noise(&contributors, &fit.profiled_sigma);
     let published_noise = fit
         .published_profiled_sigma
@@ -3966,8 +4174,8 @@ async fn fit_pinned(
         .map(|sigma| contributor_noise(&contributors, sigma));
     hier_options.resume = None;
     let now = now_unix();
-    log_fit_result(&fit.diagnostics, fit.numerically_publishable());
-    if !fit.numerically_publishable() {
+    log_fit_result(&fit.diagnostics, publishable);
+    if !publishable || writes.is_none() {
         let state = serde_json::to_string(&StoredCheckpoint {
             state: fit.state.clone(),
             inventories: body_modes.clone(),
@@ -3977,6 +4185,8 @@ async fn fit_pinned(
         if !scoped_work::lease_current(&mut conn, ownership, now).await? {
             return Ok((RefitOutcome::Skipped, Vec::new()));
         }
+        record_conditional_eligibility(&mut conn, digest, &control_evidence, &fit, false, now)
+            .await?;
         let consecutive = model_store::record_fit_attempt(
             &mut conn,
             &subject,
@@ -4027,6 +4237,13 @@ async fn fit_pinned(
         EvidenceDependencyPartition::Training,
     )?;
     target_deps.push(model_store::calibration_dependency(calibration));
+    if native_waiting.is_some()
+        && let Some(revision) = &prior_native
+    {
+        target_deps.extend(revision.dependencies.iter().cloned());
+        target_deps.sort();
+        target_deps.dedup();
+    }
     let projection_pool = native_only(&pool);
     let split_deps = {
         let mut dependencies = target_deps.clone();
@@ -4059,18 +4276,22 @@ async fn fit_pinned(
             transform_version: pool.transforms.version(),
         },
     )]);
-    let diagnostic = prepare_diagnostic(
-        db_pool,
-        config,
-        plan,
-        &target,
-        member,
-        snapshot_version,
-        pool.transforms.version(),
-        None,
-        now,
-    )
-    .await?;
+    let diagnostic = if native_waiting.is_some() {
+        None
+    } else {
+        prepare_diagnostic(
+            db_pool,
+            config,
+            plan,
+            &target,
+            member,
+            snapshot_version,
+            pool.transforms.version(),
+            None,
+            now,
+        )
+        .await?
+    };
     let mut tx = model_store::begin_immediate(db_pool).await?;
     if scoped_work::conditional_calibration(&mut tx, &target, &member.body).await?
         != Some(calibration)
@@ -4088,6 +4309,7 @@ async fn fit_pinned(
     {
         return Ok((RefitOutcome::Skipped, Vec::new()));
     }
+    record_conditional_eligibility(&mut tx, digest, &control_evidence, &fit, true, now).await?;
     let membership = membership(
         &pool,
         &partitions[&(member.body.clone(), member.realization.clone())],
@@ -4108,11 +4330,7 @@ async fn fit_pinned(
         &target_deps,
         &prefit_native,
         &prefit_published,
-        if recipe_only {
-            RealizationWrites::Recipe
-        } else {
-            RealizationWrites::Both
-        },
+        writes.expect("a publishable fit has a certified stage"),
         Some((
             &native_noise,
             published_noise.as_ref().unwrap_or(&native_noise),
@@ -4121,6 +4339,21 @@ async fn fit_pinned(
         now,
     )
     .await?;
+    for (scope, version) in [
+        (looklab_schema::PinnedFitScope::Realization, native_version),
+        (looklab_schema::PinnedFitScope::Recipe, recipe_version),
+    ] {
+        if let Some(version) = version {
+            let revision =
+                RealizationRevisionId::for_version(&looklab_schema::BodyRealizationVersionId {
+                    realization: member.realization.clone(),
+                    target: target.clone(),
+                    version,
+                });
+            model_store::record_pinned_fit_publication(&mut tx, &subject, scope, digest, &revision)
+                .await?;
+        }
+    }
     let mut touched = Vec::new();
     let mut candidates: Vec<(ModelSubject, ModelVersionId)> = Vec::new();
     if native_version.or(recipe_version).is_some()
@@ -4187,12 +4420,14 @@ async fn fit_pinned(
             .await?;
         }
     }
-    if let Ok(projection_weighted) = weights::weigh_family(
-        std::slice::from_ref(&projection_pool),
-        &params,
-        &roots.weights,
-        &scores,
-    ) {
+    if native_waiting.is_none()
+        && let Ok(projection_weighted) = weights::weigh_family(
+            std::slice::from_ref(&projection_pool),
+            &params,
+            &roots.weights,
+            &scores,
+        )
+    {
         let projection_contributors =
             weights::family_contributor_index(std::slice::from_ref(&projection_pool), &scores);
         let state_bodies = &fit.state.bodies;
@@ -4221,7 +4456,7 @@ async fn fit_pinned(
             )
             .await;
         }
-    } else {
+    } else if native_waiting.is_none() {
         tracing::warn!(family = %plan.family, "firmware split weighting failed");
     }
     {
@@ -4638,6 +4873,7 @@ fn build_bodies(
                     .map(|unit| looklab_fit::HoldoutGroupId::new(unit.key()));
                 fit.exposure_mode = exposure;
                 if fit.intent == ImageIntent::Native {
+                    evidence.native_fit_rows.insert(image.image.id);
                     *wb_counts.entry(wb_mode).or_default() += 1;
                     if let Some(id) = fit.capture_id {
                         evidence.native_captures.insert(id);
@@ -6618,6 +6854,7 @@ struct RealizationParametersView {
     model: Option<ControlResponseModel>,
     response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     recipe_fitted: bool,
+    native_not_fitted: Option<looklab_schema::NotFittedReason>,
     native_sample_counts: looklab_schema::FitSampleCounts,
     sample_counts: looklab_schema::FitSampleCounts,
     images: Vec<ImageNuisances>,
@@ -6667,6 +6904,7 @@ impl FitOutput for looklab_fit::hierarchical::HierarchicalFit {
                 model: realization.model.clone(),
                 response_covariance: realization.response_covariance.clone(),
                 recipe_fitted: realization.recipe_fitted,
+                native_not_fitted: realization.native_not_fitted,
                 native_sample_counts: realization.native_sample_counts,
                 sample_counts: realization.sample_counts,
                 images: realization.images.clone(),
@@ -6718,6 +6956,7 @@ impl FitOutput for looklab_fit::hierarchical::RealizationFit {
                 model: realization.model.clone(),
                 response_covariance: realization.response_covariance.clone(),
                 recipe_fitted: realization.recipe_fitted,
+                native_not_fitted: realization.native_not_fitted,
                 native_sample_counts: realization.native_sample_counts,
                 sample_counts: realization.sample_counts,
                 images: realization.images.clone(),
@@ -6848,6 +7087,7 @@ async fn persist_realization<F: FitOutput>(
                     pooled_cap: control.native_pooled_cap,
                     recipe_local_modes: None,
                     capture_nuisances: &native_captures,
+                    native_not_fitted: None,
                 },
                 membership,
                 &native_edges,
@@ -6894,6 +7134,7 @@ async fn persist_realization<F: FitOutput>(
             pooled_cap: control.published_pooled_cap,
             recipe_local_modes: None,
             capture_nuisances: &realization.captures,
+            native_not_fitted: realization.native_not_fitted,
         },
         membership,
         &published_edges,
@@ -8994,6 +9235,7 @@ camera_to_xyz:
                         pooled_cap: false,
                         recipe_local_modes: None,
                         capture_nuisances: &[],
+                        native_not_fitted: None,
                     },
                 })
                 .expect("provenance"),
@@ -11856,6 +12098,7 @@ camera_to_xyz:
                 pooled_cap: false,
                 recipe_local_modes: None,
                 capture_nuisances: &[],
+                native_not_fitted: None,
             },
             &evidence.membership,
             &[],

@@ -210,6 +210,7 @@ fn certified(attempt: NativeAttempt<FamilyNativeFit>) -> FamilyNativeFit {
             "native update did not certify after {} outer passes ({progress:?})",
             state.outer_iterations
         ),
+        NativeAttempt::NotFitted(outcome) => panic!("unexpected not-fitted outcome: {outcome:?}"),
     }
 }
 

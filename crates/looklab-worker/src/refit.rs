@@ -182,6 +182,7 @@ pub enum RefitOutcome {
     MigrationRequired(u32),
     /// The native fit exhausted its budget; nothing was published.
     NotConverged(u32),
+    NotFitted(looklab_schema::NotFittedReason),
     /// The body has no input transform, so its photos cannot enter a colour fit yet.
     Unavailable(String),
     Skipped,
