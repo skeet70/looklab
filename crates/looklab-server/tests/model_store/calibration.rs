@@ -533,15 +533,13 @@ async fn revision(
     })
 }
 
-async fn bundle(
-    conn: &mut SqliteConnection,
+fn bundle_fixture(
     revision: &BodyRealizationVersionId,
     state: BodyStateVersion,
-) -> MatchBundleRevisionId {
-    let body = revision.realization.body.clone();
-    let bundle = MatchBundleRevision {
+) -> MatchBundleRevision {
+    MatchBundleRevision {
         id: MatchBundleRevisionId::from_digest([0; 32]),
-        body: body.clone(),
+        body: revision.realization.body.clone(),
         epoch: revision.realization.epoch,
         schema_snapshot_version: 1,
         input_transform_version: 1,
@@ -566,11 +564,19 @@ async fn bundle(
         producer: SourceRef::new("worker@1").unwrap(),
         created_at: 0,
     }
-    .sealed();
+    .sealed()
+}
+
+async fn bundle(
+    conn: &mut SqliteConnection,
+    revision: &BodyRealizationVersionId,
+    state: BodyStateVersion,
+) -> MatchBundleRevisionId {
+    let bundle = bundle_fixture(revision, state);
     model_store::insert_bundle_revision(
         conn,
         &NewBundleRevision {
-            body: &body,
+            body: &bundle.body,
             epoch: bundle.epoch.get(),
             manifest: &bundle.manifest(),
             artifacts: &[],
@@ -1729,16 +1735,75 @@ async fn calibration_migration_preserves_legacy_estimators_reports_and_bundle_by
     model_store::release_reserved_version(&mut conn, &key)
         .await
         .unwrap();
-    let conditional = revision(
+    let (conditional_id, conditional_version) =
+        model_store::reserve_realization_version(&mut conn, &subject, &target, 1)
+            .await
+            .unwrap();
+    // Migration 41 predates the realization sample-count column.
+    sqlx::query(
+        "INSERT INTO model_realization_revisions
+         (id, subject_key, body, version, family, target_version, body_state_version,
+          input_transform_version, realization_params_version, control_response_version,
+          clip_k, status, numerical, release_gates, created_at, estimator)
+         SELECT ?, subject_key, body, ?, family, target_version, body_state_version,
+                input_transform_version, realization_params_version, control_response_version,
+                clip_k, status, numerical, release_gates, created_at, 'conditional'
+         FROM model_realization_revisions WHERE id = ?",
+    )
+    .bind(conditional_id.as_str())
+    .bind(i64::from(conditional_version.get()))
+    .bind(joint_id.as_str())
+    .execute(&mut *conn)
+    .await.unwrap();
+    sqlx::query(
+        "INSERT INTO model_artifact_bindings (owner_kind, owner_id, artifact_sha256, role, created_at)
+         SELECT owner_kind, ?, artifact_sha256, role, created_at FROM model_artifact_bindings
+         WHERE owner_kind = 'realization_revision' AND owner_id = ?",
+    )
+    .bind(conditional_id.as_str())
+    .bind(joint_id.as_str())
+    .execute(&mut *conn)
+    .await.unwrap();
+    for dependency in [
+        DependencyRef::required(
+            DependencyKind::FamilyVersion,
+            DependencyTarget::family_version(&target),
+        ),
+        DependencyRef::required(
+            DependencyKind::BodyState,
+            DependencyTarget::body_state(&subject.body, state),
+        ),
+    ] {
+        let generation = model_store::register_dependency(&mut conn, &dependency, 1)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO model_dependencies
+             (owner_kind, owner_id, kind, target, required, generation)
+             VALUES ('realization_revision', ?, ?, ?, 1, ?)",
+        )
+        .bind(conditional_id.as_str())
+        .bind(dependency.kind.as_str())
+        .bind(dependency.target.as_str())
+        .bind(i64::try_from(generation).unwrap())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    model_store::record_subject_revision(
         &mut conn,
-        &subject,
-        &target,
-        state,
-        RealizationEstimator::Conditional,
-        SafetyCheck::Passed,
+        &key,
+        conditional_version.get(),
+        model_store::SubjectRevisionRole::Native,
+        None,
+        None,
+        1,
     )
     .await
     .unwrap();
+    model_store::release_reserved_version(&mut conn, &key)
+        .await
+        .unwrap();
     let legacy_report = pass_report(
         ModelSubject::BodyRealization {
             realization: subject.clone(),
@@ -1809,17 +1874,59 @@ async fn calibration_migration_preserves_legacy_estimators_reports_and_bundle_by
         .await
         .unwrap();
     }
-    let bundle = bundle(&mut conn, &joint, state).await;
+    let legacy_bundle = bundle_fixture(&joint, state);
+    let bundle = legacy_bundle.id;
+    let bytes = legacy_bundle.manifest();
+    sqlx::query(
+        "INSERT INTO model_bundle_revisions (id, body, epoch, manifest, created_at)
+         VALUES (?, ?, ?, ?, 0)",
+    )
+    .bind(bundle.to_hex())
+    .bind(subject.body.as_str())
+    .bind(i64::from(legacy_bundle.epoch.get()))
+    .bind(&bytes)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO model_bundle_revision_realizations (bundle_id, realization_id) VALUES (?, ?)",
+    )
+    .bind(bundle.to_hex())
+    .bind(joint_id.as_str())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    for dependency in [
+        DependencyRef::required(
+            DependencyKind::BodyState,
+            DependencyTarget::body_state(&subject.body, state),
+        ),
+        DependencyRef::required(
+            DependencyKind::RealizationRevision,
+            DependencyTarget::realization_revision(&joint_id),
+        ),
+    ] {
+        let generation = model_store::register_dependency(&mut conn, &dependency, 0)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO model_dependencies
+             (owner_kind, owner_id, kind, target, required, generation)
+             VALUES ('bundle_revision', ?, ?, ?, 1, ?)",
+        )
+        .bind(bundle.to_hex())
+        .bind(dependency.kind.as_str())
+        .bind(dependency.target.as_str())
+        .bind(i64::try_from(generation).unwrap())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
     sqlx::query(
         "INSERT INTO model_bundle_current (body, epoch, \"use\", bundle_id, applicability, updated_at)
          VALUES (?, 1, 'experimental_match', ?, 'current', 0)",
     )
     .bind(subject.body.as_str()).bind(bundle.to_hex()).execute(&mut *conn).await.unwrap();
-    let bytes = model_store::bundle_revision(&mut conn, &bundle)
-        .await
-        .unwrap()
-        .unwrap()
-        .manifest;
     let publication = sqlx::query_scalar::<_, i64>("SELECT generation FROM publication")
         .fetch_one(&mut *conn)
         .await
@@ -1832,26 +1939,26 @@ async fn calibration_migration_preserves_legacy_estimators_reports_and_bundle_by
             .unwrap();
         tx.commit().await.unwrap();
     }
-    assert_eq!(
-        model_store::realization_revision(&mut conn, &joint_id)
+    for (id, estimator) in [
+        (&joint_id, RealizationEstimator::ComponentJoint),
+        (&conditional_id, RealizationEstimator::Conditional),
+    ] {
+        let revision = model_store::realization_revision(&mut conn, id)
             .await
             .unwrap()
-            .unwrap()
-            .estimator,
-        RealizationEstimator::ComponentJoint
-    );
+            .unwrap();
+        assert_eq!(revision.estimator, estimator);
+        assert_eq!(revision.fit_sample_counts, None);
+    }
     assert!(
         !model_store::realization_estimator_superseded(&mut conn, &joint_id)
             .await
             .unwrap()
     );
     assert!(
-        model_store::realization_estimator_superseded(
-            &mut conn,
-            &RealizationRevisionId::for_version(&conditional)
-        )
-        .await
-        .unwrap()
+        model_store::realization_estimator_superseded(&mut conn, &conditional_id)
+            .await
+            .unwrap()
     );
     assert!(
         model_store::report_applicable(&mut conn, &report)
