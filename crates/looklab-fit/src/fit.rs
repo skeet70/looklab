@@ -980,10 +980,16 @@ pub(crate) fn look_rows_feasible(
     look: &looklab_model::Look,
     options: &FitOptions,
     sigma: &[(ContributorId, f64)],
+    row_exclusions: &[&[usize]],
     remaining: &mut f64,
     evaluations: &mut usize,
 ) -> Result<bool> {
-    let problem = Problem::new_with_rows(images, rows, options)?;
+    let mut problem = Problem::new_with_rows(images, rows, options)?;
+    if row_exclusions.iter().any(|rows| !rows.is_empty()) {
+        problem.retain_samples(options, |image, ordinal, _| {
+            row_exclusions[image].binary_search(&ordinal).is_err()
+        });
+    }
     if !FeasibilityBudget::Remaining(remaining).charge(problem.samples.len()) {
         return Ok(false);
     }

@@ -127,6 +127,7 @@ pub struct NativeCalibration {
     pub origin_sets: Vec<CaptureOriginSet>,
     pub capture_gauges: Vec<crate::CaptureGauge>,
     pub sample_exclusions: Vec<SampleExclusion>,
+    pub realizations: Vec<RealizationParameters>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -260,6 +261,7 @@ fn capture_origin_sets(
     records: &[crate::CaptureNuisance],
     prior_sd: f64,
     options: &FitOptions,
+    eligibility: &[RealizationResume],
 ) -> Vec<CaptureOriginSet> {
     let families: Vec<_> = input
         .families
@@ -274,8 +276,16 @@ fn capture_origin_sets(
                 .iter()
                 .position(|target| *target == realization.target)
                 .expect("validated family");
-            for tag in &realization.images {
-                if !has_native_mass(tag, options) {
+            let eligibility = eligibility
+                .iter()
+                .find(|entry| entry.id == realization.id && entry.target == realization.target);
+            for (index, tag) in realization.images.iter().enumerate() {
+                if !has_native_mass(tag, options)
+                    || eligibility
+                        .and_then(|entry| entry.pinned_look_exclusions.get(index))
+                        .and_then(Option::as_ref)
+                        .is_some_and(|record| record.record.unusable.is_some())
+                {
                     continue;
                 }
                 if let Some(id) = tag.image.capture_id {
@@ -324,6 +334,13 @@ fn capture_origin_sets(
 pub enum NativeAttempt<T> {
     Certified(T),
     Unfinished(Box<HierState>, CheckpointProgress),
+    NotFitted(NotFitted),
+}
+
+#[derive(Clone, Debug)]
+pub struct NotFitted {
+    pub reason: looklab_schema::NotFittedReason,
+    pub realizations: Vec<RealizationParameters>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -383,6 +400,7 @@ pub enum RecipeHold {
     Infeasible,
     WorkLimit,
     NotStationary,
+    NotFitted(looklab_schema::NotFittedReason),
 }
 
 #[derive(Clone, Debug)]
@@ -711,6 +729,7 @@ pub fn fit_calibration_release(
         &post.captures,
         options.fit.exposure_prior_sd,
         &options.fit,
+        &[],
     );
     let covariance =
         covariance.ok_or_else(|| FitError::Hierarchy("missing calibration covariance".into()))?;
@@ -745,6 +764,7 @@ pub fn fit_calibration_release(
         origin_sets,
         capture_gauges: options.capture_gauges,
         sample_exclusions: Vec::new(),
+        realizations: Vec::new(),
     }))
 }
 
@@ -1199,6 +1219,10 @@ pub fn fit_family_recipe(
                     &lambdas,
                     Some(body_state),
                 );
+                if recipe_not_fitted(realization, &candidate_states[0]) {
+                    hold = RecipeHold::NotFitted(looklab_schema::NotFittedReason::NoUsableCapture);
+                    break;
+                }
                 match outcome {
                     Ok(BodyOutcome {
                         status: BodyStatus::Complete,
@@ -1361,7 +1385,18 @@ pub fn fit_family_recipe(
                 });
             } else {
                 realizations.push(RecipeRealizationFit {
-                    parameters: native_params(),
+                    parameters: {
+                        let mut parameters = native_params();
+                        let screened = realization_parameters(
+                            realization,
+                            &candidate_states[0],
+                            false,
+                            &options,
+                        );
+                        parameters.capture_eligibility = screened.capture_eligibility;
+                        parameters.not_fitted = screened.not_fitted;
+                        parameters
+                    },
                     response_covariance: None,
                     local_modes: None,
                     certificate,
@@ -1374,11 +1409,79 @@ pub fn fit_family_recipe(
     Ok(RecipeFit { realizations })
 }
 
+#[derive(Clone, Debug)]
+pub struct RealizationEligibility {
+    pub id: BodyRealizationId,
+    pub target: FamilyTargetId,
+    pub capture_eligibility: Vec<looklab_schema::CaptureEligibility>,
+}
+
+fn remap_experimental_eligibility(
+    input: &HierInput,
+    options: &FitOptions,
+    id: &BodyRealizationId,
+    target: &FamilyTargetId,
+    records: &mut [looklab_schema::CaptureEligibility],
+) {
+    if records.is_empty() {
+        return;
+    }
+    let original = input
+        .bodies
+        .iter()
+        .flat_map(|body| &body.realizations)
+        .find(|realization| &realization.id == id && &realization.target == target)
+        .expect("original calibration realization");
+    let indices: Vec<_> = original
+        .images
+        .iter()
+        .enumerate()
+        .filter(|(_, image)| has_native_mass(image, options))
+        .map(|(index, _)| index)
+        .collect();
+    for record in records {
+        record.image = indices[record.image];
+    }
+}
+
+/// Eligibility captured by an unfinished experimental fit, in original input image order.
+pub fn experimental_checkpoint_eligibility(
+    input: &HierInput,
+    options: &FitOptions,
+    checkpoint: &HierState,
+) -> Vec<RealizationEligibility> {
+    checkpoint
+        .realizations
+        .iter()
+        .map(|entry| {
+            let mut capture_eligibility: Vec<_> = entry
+                .pinned_look_exclusions
+                .iter()
+                .flatten()
+                .map(|record| record.record.clone())
+                .collect();
+            remap_experimental_eligibility(
+                input,
+                options,
+                &entry.id,
+                &entry.target,
+                &mut capture_eligibility,
+            );
+            RealizationEligibility {
+                id: entry.id.clone(),
+                target: entry.target.clone(),
+                capture_eligibility,
+            }
+        })
+        .collect()
+}
+
 /// Calibrate a new body in the frame of existing family targets; no Look is estimated.
 pub fn fit_experimental_body_calibration(
     input: &HierInput,
     options: &HierOptions,
 ) -> Result<NativeAttempt<NativeCalibration>> {
+    let original_input = input;
     let input = native_input(input, false, &options.fit)?;
     if input.bodies.len() != 1
         || input
@@ -1403,7 +1506,23 @@ pub fn fit_experimental_body_calibration(
     let mut options = options.clone();
     bind_firmware_references(&input, &mut options)?;
     options.gauges = vec![gauge.clone()];
-    let (fit, progressed) = fit_realizations_native(&input, &options, NativeMode::Experimental)?;
+    let (mut fit, progressed) =
+        fit_realizations_native(&input, &options, NativeMode::Experimental)?;
+    for parameters in &mut fit.realizations {
+        remap_experimental_eligibility(
+            original_input,
+            &options.fit,
+            &parameters.id,
+            &parameters.target,
+            &mut parameters.capture_eligibility,
+        );
+    }
+    if let Some(reason) = fit.diagnostics.not_fitted {
+        return Ok(NativeAttempt::NotFitted(NotFitted {
+            reason,
+            realizations: fit.realizations,
+        }));
+    }
     if !fit.diagnostics.converged {
         return Ok(NativeAttempt::Unfinished(
             Box::new(fit.state),
@@ -1437,9 +1556,11 @@ pub fn fit_experimental_body_calibration(
             &options.pinned_captures,
             options.fit.exposure_prior_sd,
             &options.fit,
+            &fit.state.realizations,
         ),
         capture_gauges: options.capture_gauges,
         sample_exclusions: fit.diagnostics.sample_exclusions,
+        realizations: fit.realizations,
     }))
 }
 
@@ -1610,7 +1731,7 @@ mod tests {
                 wb_log_b: 0.0,
                 covariance: [[0.0; 3]; 3],
             });
-        let sets = capture_origin_sets(&input, &records, 0.3, &FitOptions::default());
+        let sets = capture_origin_sets(&input, &records, 0.3, &FitOptions::default(), &[]);
         assert_eq!(sets.len(), 2);
         let pair = sets.iter().find(|set| set.families.len() == 2).unwrap();
         assert_eq!(

@@ -48,17 +48,18 @@ pub use hierarchical::{
     FitThreads, GaugeBinding, GaugeScope, HeldOutEvidence, HierDiagnostics, HierFingerprint,
     HierImage, HierInput, HierLimitation, HierOptions, HierState, HierStateGeneration,
     HierarchicalFit, LookProvenance, NativeEndpoint, NativeEndpointFamilyClip,
-    NativeEndpointResidualMask, PinnedFamily, PinnedNativeExposure, RealizationCaptureNuisance,
-    RealizationData, RealizationFit, RealizationParameters, RealizationResume,
-    RealizationWarmStart, certify_native_endpoint, firmware_images, firmware_look,
-    firmware_probe_basis, fit_hierarchical, fit_realizations,
+    NativeEndpointResidualMask, NativeRecipeFallback, PinnedFamily, PinnedLookEligibility,
+    PinnedNativeExposure, RealizationCaptureNuisance, RealizationData, RealizationFit,
+    RealizationParameters, RealizationResume, RealizationWarmStart, certify_native_endpoint,
+    firmware_images, firmware_look, firmware_probe_basis, fit_hierarchical, fit_realizations,
 };
 pub use hierarchical::{
     CalibrationCoordinate, CalibrationJointCovariance, CalibrationPin, CaptureAxis,
     CaptureOriginSet, CheckpointProgress, DeltaAxis, FamilyNativeEndpoint, FamilyNativeFit,
-    NativeAttempt, NativeCalibration, RecipeFit, RecipeHold, RecipeModeOffset,
-    RecipeRealizationFit, WbAxis, fit_calibration_release, fit_experimental_body_calibration,
-    fit_family_recipe, fit_family_update,
+    NativeAttempt, NativeCalibration, NotFitted, RealizationEligibility, RecipeFit, RecipeHold,
+    RecipeModeOffset, RecipeRealizationFit, WbAxis, experimental_checkpoint_eligibility,
+    fit_calibration_release, fit_experimental_body_calibration, fit_family_recipe,
+    fit_family_update,
 };
 pub use looklab_color::{Mat3, RgbSpace, Xyz};
 pub use looklab_model::realization::{

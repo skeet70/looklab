@@ -1196,13 +1196,29 @@ fn an_infeasible_recipe_preserves_the_native_realization_result() {
         warm: Some(warm),
     });
     let failed = fit_realizations(&input, &options).expect("recipe-stage result");
-    assert!(
-        failed
-            .diagnostics
-            .limitations
-            .contains(&HierLimitation::RecipeStageInfeasible)
+    assert_eq!(
+        failed.diagnostics.not_fitted,
+        Some(looklab_schema::NotFittedReason::NoUsableCapture)
+    );
+    let held = &failed.realizations[1];
+    assert_eq!(held.not_fitted, failed.diagnostics.not_fitted);
+    let eligibility = &held.capture_eligibility[0];
+    assert_eq!(
+        (
+            eligibility.offered,
+            eligibility.used,
+            eligibility.excluded.samples
+        ),
+        (32, 0, 32)
+    );
+    assert_eq!(
+        eligibility.unusable,
+        Some(looklab_schema::CaptureUnusableReason::StartingStateOutsidePinnedLookDomain)
     );
     assert!(!failed.numerically_publishable());
+    assert!(failed.native_publishable());
+    assert!(!failed.recipe_publishable());
+    assert_eq!(failed.diagnostics.native_not_fitted, None);
     assert!(
         failed
             .realizations
@@ -1221,6 +1237,272 @@ fn an_infeasible_recipe_preserves_the_native_realization_result() {
         failed.families[0].look.coef_vector(),
         plain.families[0].look.coef_vector(),
     );
+    let native = &plain.realizations[0];
+    assert_eq!(
+        failed.realization_warm(&native.id, &native.target),
+        plain.realization_warm(&native.id, &native.target)
+    );
+}
+
+#[test]
+fn pinned_capture_eligibility_threshold_and_resume() {
+    use looklab_color::Xyz;
+    use looklab_fit::synth::{LookSelector, dataset, dataset_with};
+    use looklab_model::LookInput;
+    use looklab_samples::{SampleFlags, SampleSet};
+
+    let seed = 0x5eed_0f11;
+    let data = multi_body(&MultiBodyConfig {
+        seed,
+        bodies: 1,
+        images_per_body: 2,
+        samples_per_image: 32,
+        look_families: 1,
+        exposure_modes: 1,
+        wb_modes: 1,
+        ..MultiBodyConfig::default()
+    });
+    let mut input = pinned_input(&data);
+    let config = SynthConfig {
+        seed,
+        images: 1,
+        samples_per_image: 32,
+        exposure_sd: 0.0,
+        wb_sd: 0.0,
+        hint_sd: 0.0,
+        noise_ucs: 0.05,
+        ..SynthConfig::default()
+    };
+    let mut clean = input.bodies[0].realizations[0].images[0].clone();
+    clean.image = dataset(&config).images.remove(0);
+    let outside = [1.0e-6, 1.04e-6, 1.04e-6];
+    let mut look = Look::colorimetric_spline().unwrap();
+    let xyz = Xyz::from_array(clean.image.transform.mul_vec(outside.map(f64::from)));
+    let values = look.layer_values(&LookInput::new(xyz));
+    let Tone::Spline { c0, beta } = look.tone else {
+        unreachable!()
+    };
+    look.tone = Tone::spline(c0 - values.t - 1e-6, beta).unwrap();
+    clean.image = dataset_with(&config, &look, &LookSelector::Single(&look))
+        .images
+        .remove(0);
+    input.bodies[0].transform = looklab_body::InputTransform::prior(
+        input.bodies[0].transform.body().clone(),
+        looklab_body::TransformVersion::new(1),
+        looklab_body::BodyPrior {
+            source: looklab_body::A0Source::Dng,
+            a0_a: clean.image.transform,
+            a0_d65: clean.image.transform,
+        },
+    );
+    input.families[0].mode = FamilyMode::Pinned(Box::new(look));
+    let body = &input.bodies[0];
+    let options = HierOptions {
+        fit: FitOptions {
+            seed,
+            max_samples_per_image: 32,
+            hessian_samples: 64,
+            max_sweeps: 32,
+            sweep_budget: 200_000.0,
+            ..fit_options()
+        },
+        body_iterations: 2,
+        body_pin: BodyPin::Native(vec![BodyResume {
+            id: body.id.clone(),
+            state: BodyWarmStart {
+                delta: body.transform.delta(),
+                exposure: vec![],
+                wb: vec![],
+            },
+        }]),
+        ..HierOptions::default()
+    };
+    for excluded in [16, 17, 32] {
+        let mut damaged = clean.clone();
+        let samples = &clean.image.samples;
+        let mut in_rgb = samples.in_rgb().to_vec();
+        let mut out_rgb = samples.out_rgb().to_vec();
+        let mut flags = samples.flags().to_vec();
+        for index in 0..excluded {
+            in_rgb[index] = outside;
+            out_rgb[index] = [RgbSpace::Srgb.decode(1.0 / 255.0) as f32; 3];
+            flags[index] = SampleFlags::NONE;
+        }
+        damaged.image.samples = SampleSet::new(
+            samples.header().clone(),
+            in_rgb,
+            out_rgb,
+            samples.density_w().to_vec(),
+            flags,
+        )
+        .unwrap()
+        .into();
+        damaged.image.capture_id = Some(looklab_schema::CaptureId::Rerender {
+            credential: [1; 16],
+            group: [2; 16],
+        });
+        clean.image.capture_id = damaged.image.capture_id;
+        if excluded == 32 {
+            input.bodies[0].realizations[0].images = vec![damaged];
+            let result = fit_realizations(&input, &options).expect("no usable realization capture");
+            assert_eq!(
+                result.diagnostics.not_fitted,
+                Some(looklab_schema::NotFittedReason::NoUsableCapture)
+            );
+            assert!(!result.numerically_publishable());
+            assert_eq!(result.diagnostics.evaluations, 0);
+            let mut experimental = options.clone();
+            experimental.body_pin = BodyPin::Free;
+            let looklab_fit::NativeAttempt::NotFitted(outcome) =
+                looklab_fit::fit_experimental_body_calibration(&input, &experimental)
+                    .expect("no usable experimental capture")
+            else {
+                panic!("expected an experimental not-fitted outcome");
+            };
+            assert_eq!(
+                outcome.reason,
+                looklab_schema::NotFittedReason::NoUsableCapture
+            );
+            assert_eq!(
+                outcome.realizations[0].capture_eligibility,
+                result.realizations[0].capture_eligibility
+            );
+            let mut recipe = clean.clone();
+            recipe.image.intent = ImageIntent::Recipe;
+            input.bodies[0].realizations[0].images.push(recipe);
+            let realization = &input.bodies[0].realizations[0];
+            let mut recipe_options = options.clone();
+            recipe_options
+                .native_recipe_fallbacks
+                .push(looklab_fit::NativeRecipeFallback {
+                    id: realization.id.clone(),
+                    target: realization.target.clone(),
+                    state: RealizationWarmStart {
+                        clip_k: 0.04,
+                        nuisances: Vec::new(),
+                        response: None,
+                        coefficients: Vec::new(),
+                        damping: 1e-3,
+                    },
+                });
+            let mut short = recipe_options.clone();
+            short.fit.sweep_budget = 1.0;
+            let checkpoint = fit_realizations(&input, &short).expect("recipe checkpoint");
+            assert_eq!(
+                checkpoint
+                    .published_realization_warm(&realization.id, &realization.target)
+                    .unwrap()
+                    .clip_k,
+                0.04
+            );
+            assert!(!checkpoint.native_publishable());
+            let records = &checkpoint.realizations[0].capture_eligibility;
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].used, 0);
+            assert_eq!(records[1].used, 32);
+            recipe_options.resume = Some(checkpoint.state.clone());
+            let recipe_fit = fit_realizations(&input, &recipe_options)
+                .expect("usable recipe after unusable native");
+            assert!(!recipe_fit.native_publishable());
+            assert!(
+                recipe_fit.recipe_publishable(),
+                "{:?}",
+                recipe_fit.diagnostics
+            );
+            assert!(!recipe_fit.numerically_publishable());
+            assert_eq!(recipe_fit.diagnostics.not_fitted, None);
+            assert_eq!(
+                recipe_fit.diagnostics.native_not_fitted,
+                Some(looklab_schema::NotFittedReason::NoUsableCapture)
+            );
+            assert_eq!(recipe_fit.realizations[0].native_sample_counts.used, 0);
+            assert_eq!(recipe_fit.realizations[0].sample_counts.used, 32);
+            assert_eq!(&recipe_fit.realizations[0].capture_eligibility, records);
+            break;
+        }
+        input.bodies[0].realizations[0].images = vec![damaged, clean.clone()];
+        let mut short = options.clone();
+        short.fit.sweep_budget = 1.0;
+        let checkpoint = fit_realizations(&input, &short).expect("eligibility screen");
+        assert!(!checkpoint.numerically_publishable());
+        let records = &checkpoint.realizations[0].capture_eligibility;
+        assert_eq!(records.len(), 2);
+        let record = &records[0];
+        let expected_used = if excluded == 16 { 16 } else { 0 };
+        assert_eq!(
+            (record.offered, record.used, record.excluded.samples),
+            (32, expected_used, excluded)
+        );
+        assert_eq!(record.unusable.is_some(), excluded == 17);
+        assert_eq!(records[1].used, 32);
+        let mut resumed = options.clone();
+        resumed.resume = Some(checkpoint.state.clone());
+        let result = fit_realizations(&input, &resumed).expect("resumed fit");
+        assert!(result.numerically_publishable(), "{:?}", result.diagnostics);
+        assert_eq!(&result.realizations[0].capture_eligibility, records);
+        assert_eq!(
+            result.realizations[0].sample_counts.used,
+            32 + expected_used
+        );
+        if excluded == 17 {
+            let mut experimental_input = input.clone();
+            let unusable = &mut experimental_input.bodies[0].realizations[0].images[0];
+            unusable.image.capture_id = Some(looklab_schema::CaptureId::Image([3; 16]));
+            unusable.image.exposure_mode = looklab_fit::ExposureModeId(1);
+            unusable.wb_mode = WbModeClass(1);
+            let mut not_offered = clean.clone();
+            not_offered.image.intent = ImageIntent::Recipe;
+            not_offered.image.capture_id = Some(looklab_schema::CaptureId::Image([4; 16]));
+            experimental_input.bodies[0].realizations[0]
+                .images
+                .insert(0, not_offered);
+            let mut experimental_options = options.clone();
+            experimental_options.body_pin = BodyPin::Free;
+            let mut short = experimental_options.clone();
+            short.fit.sweep_budget = 1.0;
+            let looklab_fit::NativeAttempt::Unfinished(checkpoint, _) =
+                looklab_fit::fit_experimental_body_calibration(&experimental_input, &short)
+                    .expect("experimental eligibility checkpoint")
+            else {
+                panic!("expected unfinished calibration");
+            };
+            let checkpoint = serde_json::from_slice(
+                &serde_json::to_vec(&checkpoint).expect("checkpoint serialization"),
+            )
+            .expect("checkpoint deserialization");
+            let records = looklab_fit::experimental_checkpoint_eligibility(
+                &experimental_input,
+                &short.fit,
+                &checkpoint,
+            );
+            assert_eq!(records[0].capture_eligibility[0].image, 1);
+            assert_eq!(records[0].capture_eligibility[1].image, 2);
+            experimental_options.resume = Some(checkpoint);
+            let looklab_fit::NativeAttempt::Certified(calibration) =
+                looklab_fit::fit_experimental_body_calibration(
+                    &experimental_input,
+                    &experimental_options,
+                )
+                .expect("experimental calibration on usable capture")
+            else {
+                panic!("usable capture should certify experimental calibration");
+            };
+            let body = &calibration.pin.bodies[0];
+            assert!(
+                !body
+                    .exposure
+                    .iter()
+                    .any(|mode| mode.mode == looklab_fit::ExposureModeId(1))
+            );
+            assert!(!body.wb.iter().any(|(class, _)| *class == WbModeClass(1)));
+            assert_eq!(calibration.realizations[0].capture_eligibility[0].used, 0);
+            assert_eq!(calibration.realizations[0].capture_eligibility[1].used, 32);
+            assert_eq!(
+                calibration.realizations[0].capture_eligibility,
+                records[0].capture_eligibility
+            );
+        }
+    }
 }
 
 #[test]

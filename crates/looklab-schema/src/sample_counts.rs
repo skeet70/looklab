@@ -49,3 +49,30 @@ pub struct FitSampleNotice {
     pub fit: crate::BodyRealizationVersionId,
     pub counts: FitSampleCounts,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureUnusableReason {
+    StartingStateOutsidePinnedLookDomain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotFittedReason {
+    NoUsableCapture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StartingNuisances {
+    pub exposure: f64,
+    pub wb_log_r: f64,
+    pub wb_log_b: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaptureEligibility {
+    pub image: usize,
+    pub offered: usize,
+    pub used: usize,
+    pub excluded: SampleExclusion,
+    pub unusable: Option<CaptureUnusableReason>,
+    pub starting_nuisances: StartingNuisances,
+}
