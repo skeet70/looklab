@@ -3067,6 +3067,7 @@ dependencies = [
  "looklab-export",
  "looklab-fit",
  "looklab-match",
+ "looklab-match-presentation",
  "looklab-meta",
  "looklab-model",
  "looklab-prep",
@@ -3163,6 +3164,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "looklab-match-presentation"
+version = "0.1.0"
+dependencies = [
+ "looklab-match",
 ]
 
 [[package]]
@@ -3453,6 +3461,7 @@ dependencies = [
  "looklab-color",
  "looklab-export",
  "looklab-match",
+ "looklab-match-presentation",
  "looklab-meta",
  "looklab-model",
  "looklab-prep",

@@ -100,6 +100,8 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
     assert!(failed, "match accepted a zero realization version");
 
     let mut command = flat_match(&target_path, &crm_path, &base_path, &transform_path);
+    let card_path = temp.path().join("settings.txt");
+    command.arg("--out").arg(&card_path);
     command.arg("--permalink").arg(&permalink_path).args([
         "--emphasis",
         "skin",
@@ -113,6 +115,16 @@ fn match_prints_a_card_and_verify_runs_one_iteration() {
         "{match_text}"
     );
     assert!(!match_text.contains("band ±"), "{match_text}");
+    let card_text = std::fs::read_to_string(&card_path).expect("settings card");
+    assert!(
+        card_text.contains("Overall match uncertainty has not been measured."),
+        "{card_text}"
+    );
+    assert!(!card_text.contains("band ±"), "{card_text}");
+    assert!(
+        match_text.contains(&card_text),
+        "the saved card differs from the printed one"
+    );
     let permalink_text = std::fs::read_to_string(&permalink_path).expect("permalink");
     let permalink = looklab_match::Permalink::parse(&permalink_text).expect("permalink");
     assert_eq!(permalink.seed, looklab_match::PERMALINK_SEED);

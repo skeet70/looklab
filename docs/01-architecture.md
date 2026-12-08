@@ -63,6 +63,7 @@ crates/
   looklab-body      # input-transform priors, CCT estimation, chart anchoring
   looklab-fit       # single/hierarchical/joint fits, uncertainty, outlier scoring
   looklab-match     # control schemas, control-response models, optimizer, comparison reports
+  looklab-match-presentation # user-facing card text and match uncertainty wording (CLI and web only)
   looklab-export    # interface profiles, LUT baking, writers, card format (writer, reader, evaluator)
   looklab-trust     # weights, tiers, reputation, caps, gates, rollback, red-team harness
   looklab-schema    # validators for data/ (bodies, interfaces, probes); also built to WASM
@@ -92,6 +93,7 @@ fuzz/               # cargo-fuzz project (its own workspace, excluded from the c
 - `upload` ← {`meta`, `samples`}
 - `fit` ← {`model`, `samples`}
 - `match` ← {`fit`, `model`}
+- `match-presentation` ← `match`; used by `cli` and `web`, not by the numerical worker.
 - `trust` ← {`fit`, `model`, `samples`}
 - `export` ← `model`
 - `publish` ← {`model`, `schema`, `color`}

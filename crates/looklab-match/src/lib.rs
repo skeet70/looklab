@@ -29,10 +29,9 @@ pub mod synth;
 pub use calibration::Calibration;
 pub use card::{
     Confidence, ConfidenceLevel, ControlCoverage, ControlEntry, EquivalentSettings,
-    ExposureCompensationUncertainty, MissedRegion, OVERALL_MATCH_UNCERTAINTY_UNMEASURED,
-    REACHABILITY_TOLERANCE_DE, Reachability, ReachabilityStatus, ResponseBandBasis, SettingChange,
-    SettingsCard, SettingsSupport, base_label, destination_scope, equivalent_settings,
-    setting_adjustment_uncertainty_text, settings_card, settings_card_with_support,
+    ExposureCompensationUncertainty, MissedRegion, REACHABILITY_TOLERANCE_DE, Reachability,
+    ReachabilityStatus, ResponseBandBasis, SettingChange, SettingsCard, SettingsSupport,
+    base_label, destination_scope, equivalent_settings, settings_card, settings_card_with_support,
 };
 pub use covariance::{
     ControlCovariance, CovTerm, CovarianceFile, CovarianceGroup, SparseDelta, predicted_trace,

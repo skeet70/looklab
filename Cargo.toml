@@ -19,6 +19,7 @@ looklab-prep = { path = "crates/looklab-prep" }
 looklab-model = { path = "crates/looklab-model" }
 looklab-fit = { path = "crates/looklab-fit" }
 looklab-match = { path = "crates/looklab-match" }
+looklab-match-presentation = { path = "crates/looklab-match-presentation" }
 looklab-export = { path = "crates/looklab-export" }
 looklab-trust = { path = "crates/looklab-trust" }
 looklab-schema = { path = "crates/looklab-schema" }

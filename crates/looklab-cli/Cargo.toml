@@ -29,6 +29,7 @@ looklab-color.workspace = true
 looklab-export.workspace = true
 looklab-fit = { workspace = true, features = ["parallel", "synth"] }
 looklab-match.workspace = true
+looklab-match-presentation.workspace = true
 looklab-meta.workspace = true
 looklab-model.workspace = true
 looklab-prep.workspace = true

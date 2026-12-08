@@ -45,6 +45,7 @@ const CORE_CRATES: &[&str] = &[
     "looklab-body",
     "looklab-fit",
     "looklab-match",
+    "looklab-match-presentation",
     "looklab-export",
     "looklab-trust",
     "looklab-prep",

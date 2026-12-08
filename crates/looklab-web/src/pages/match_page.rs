@@ -9,8 +9,10 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_params_map, use_query_map};
 use looklab_match::{
-    AssessmentStatus, OVERALL_MATCH_UNCERTAINTY_UNMEASURED, Permalink, ReachabilityStatus,
-    ResponseBandBasis, SettingsSupport, setting_adjustment_uncertainty_text,
+    AssessmentStatus, Permalink, ReachabilityStatus, ResponseBandBasis, SettingsSupport,
+};
+use looklab_match_presentation::{
+    OVERALL_MATCH_UNCERTAINTY_UNMEASURED, setting_adjustment_uncertainty_text,
 };
 use looklab_schema::BodyId;
 use looklab_wasm::{MatchInputs, MatchReply, decode_match_reply, encode_match_request};

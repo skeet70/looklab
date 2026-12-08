@@ -12,6 +12,7 @@ looklab-color.workspace = true
 looklab-export.workspace = true
 looklab-meta.workspace = true
 looklab-match.workspace = true
+looklab-match-presentation.workspace = true
 looklab-model.workspace = true
 looklab-publish.workspace = true
 looklab-report.workspace = true

@@ -953,55 +953,6 @@ fn card_for(
 }
 
 #[test]
-fn settings_card_separates_adjustment_uncertainty_from_overall_match_error() {
-    let plan = synth::plan();
-    let probes = synth::probes();
-    let body = synth::body(6).expect("synthetic body");
-    let fixed = FixedTarget(Ucs::new(50.0, 10.0, 10.0));
-    let target = prepared(&probes, &fixed, body.appearance());
-    let mut card = card_for(&target, &plan, &body.model, &plan.default);
-    assert_eq!(card.sigma_band, Some(0.0));
-    assert_eq!(card.reachability.assessed, 0);
-    let score = format!(
-        "predicted ΔE: median {:.2}, p95 {:.2}",
-        card.median_delta_e, card.p95_delta_e
-    );
-    for (band, expected) in [
-        (
-            Some(0.0),
-            "No fitted setting adjustment contributes uncertainty at these settings.",
-        ),
-        (
-            Some(2.75),
-            "Estimated uncertainty from setting adjustments: 2.75 ΔE.",
-        ),
-        (
-            Some(0.0001),
-            "Estimated uncertainty from setting adjustments: <0.01 ΔE.",
-        ),
-        (None, "Uncertainty from setting adjustments is unassessed."),
-    ] {
-        card.sigma_band = band;
-        card.response_band_basis = looklab_match::ResponseBandBasis::ClusterCorrected;
-        let text = card.render_text();
-        assert!(
-            text.contains(&format!(
-                "{score}\n{expected}\nOverall match uncertainty has not been measured.\n"
-            )),
-            "{text}"
-        );
-        assert!(
-            text.contains("0 of ") && text.contains("declared points assessed"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("band ±") && !text.contains("90% band"),
-            "{text}"
-        );
-    }
-}
-
-#[test]
 fn exposure_reference_uncertainty_grows_without_changing_matching_weights_or_band() {
     use looklab_model::file::ExposureOriginSd;
     let plan = synth::plan();

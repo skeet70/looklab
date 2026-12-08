@@ -11,8 +11,9 @@ use looklab_match::{
     MatchOptions, ObservedRender, OutputPin, Permalink, PermalinkSources, Plan, PreparedTarget,
     QualificationRef, ReportPin, ReportSubject, ResponseBandBasis, ScaleFitter, ScoringMetric,
     SelectionContext, SelectionMode, TargetAppearance, TargetSpec, measure_target_error, optimize,
-    optimize_scoped, setting_adjustment_uncertainty_text, settings_card_with_support,
+    optimize_scoped, settings_card_with_support,
 };
+use looklab_match_presentation::{render_settings_card, setting_adjustment_uncertainty_text};
 use looklab_model::ProbeSetVersion;
 use looklab_model::file::{LookDocument, MatchRefusal};
 use looklab_model::realization::{ControlResponseModel, Settings, decode_crm, encode_crm};
@@ -320,7 +321,8 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
     card.destination_scope =
         looklab_match::destination_scope(selection.as_ref().map(|context| context.mode), &[]);
     card.equivalent = looklab_match::equivalent_settings(&plan, &outcome);
-    print!("{}", card.render_text());
+    let rendered_card = render_settings_card(&card);
+    print!("{rendered_card}");
     match &selection {
         Some(context) => println!(
             "selection: {} (bundle {}, {} report pins)",
@@ -399,7 +401,7 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
         println!("permalink: {canonical}");
     }
     if let Some(path) = &args.out {
-        crate::write(path, card.render_text().as_bytes())?;
+        crate::write(path, rendered_card.as_bytes())?;
         println!("wrote {}", path.display());
     }
     Ok(())
@@ -1557,7 +1559,7 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
     }
     println!("  re-render at the second settings to measure the reduction");
     println!("second settings:");
-    print!("{}", card.render_text());
+    print!("{}", render_settings_card(&card));
     println!("  calibrated CRM for {}", first.sim);
     println!("wrote {}", crm_out.display());
     println!("wrote {}", permalink_out.display());
