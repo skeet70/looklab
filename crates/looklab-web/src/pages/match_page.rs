@@ -881,6 +881,19 @@ fn MatchResult(
     let full_scene = RwSignal::new(None::<Arc<looklab_publish::PreparedScene>>);
     let camera_id = body_id.clone();
     let result_epoch = reply.epoch;
+    let newer_experimental = RwSignal::new(false);
+    if scope == looklab_publish::SelectionScope::Qualified
+        && let Some(selection) = reply.selection.clone()
+    {
+        let body = body_id.clone();
+        let sim = reply.card.sim.clone();
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let newer = match_data::newer_experimental_fit(&body, result_epoch, &sim, &selection)
+                .await
+                .unwrap_or(false);
+            newer_experimental.set(newer);
+        });
+    }
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         if let Ok(mut camera) = camera_page(&camera_id).await {
             camera.epochs.retain(|epoch| epoch.id == result_epoch);
@@ -1056,7 +1069,7 @@ fn MatchResult(
                     <p>{error}</p>
                 </ui::Disclosure>
             })}
-            <Card card=card body=body settings=settings/>
+            <Card card=card body=body settings=settings newer_experimental=newer_experimental/>
             <div class="match-actions">
                 <button on:click=copy>"Copy as text"</button>
                 <a class="button secondary" href=href>"Share link"</a>
@@ -1227,6 +1240,7 @@ pub fn Card(
     #[prop(optional)] body: Option<RwSignal<Option<looklab_publish::BodyPage>>>,
     #[prop(default = looklab_model::realization::Settings::new())]
     settings: looklab_model::realization::Settings,
+    #[prop(optional)] newer_experimental: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let estimate = card.sigma_band.and_then(|band| {
         ui::ClosenessEstimate::new(
@@ -1390,6 +1404,9 @@ pub fn Card(
                 <p>{card.residual_summary}</p>
                 {equivalent_detail.map(|detail| view! { <p>{detail}</p> })}
                 <p>{card.confidence_reason}</p>
+                {move || newer_experimental.is_some_and(|newer| newer.get()).then(|| view! {
+                    <p>"A newer experimental fit is available. This recommendation uses the latest qualified fit."</p>
+                })}
             </ui::Disclosure>
         </article>
     }

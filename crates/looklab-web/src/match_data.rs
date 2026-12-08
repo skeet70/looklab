@@ -143,6 +143,69 @@ fn bundle_groups(
     groups
 }
 
+fn experimental_alternative(
+    page: &SubjectCurrentPage,
+    selected: MatchBundleRevisionId,
+) -> Option<MatchBundleRevisionId> {
+    let current = |scope| {
+        page.bundles
+            .iter()
+            .find(|entry| entry.scope == scope && entry.applicability.is_current())
+            .map(|entry| entry.bundle)
+    };
+    // Historical replays must not describe themselves as the latest qualified fit.
+    if current(SelectionScope::Qualified) != Some(selected) {
+        return None;
+    }
+    current(SelectionScope::Experimental).filter(|bundle| *bundle != selected)
+}
+
+fn revision_is_newer(
+    experimental: &looklab_schema::RealizationRevisionId,
+    qualified: &looklab_schema::RealizationRevisionId,
+) -> bool {
+    let version = |id: &looklab_schema::RealizationRevisionId| {
+        id.as_str()
+            .rsplit_once('@')
+            .and_then(|(_, version)| version.parse::<u32>().ok())
+    };
+    matches!((version(experimental), version(qualified)), (Some(e), Some(q)) if e > q)
+}
+
+/// The latest qualified recommendation can coexist with a newer experimental fit.
+pub(crate) async fn newer_experimental_fit(
+    body: &BodyId,
+    epoch: u32,
+    sim: &SimKey,
+    selection: &looklab_match::SelectionContext,
+) -> Option<bool> {
+    if selection.mode != looklab_match::SelectionMode::Qualified {
+        return Some(false);
+    }
+    let index = data::index().await.ok()?;
+    let page = data::current(&index, &data::realization_subject(body, epoch, sim))
+        .await
+        .ok()?;
+    let selected_id = MatchBundleRevisionId::from_digest(*selection.bundle.as_bytes());
+    let alternative = experimental_alternative(&page, selected_id)?;
+    let selected = data::bundle_sim_entry(&index, body, epoch, &selection.bundle.to_hex())?;
+    let experimental = data::bundle_sim_entry(&index, body, epoch, &alternative.to_hex())?;
+    let qualified = data::bundle_revision(&index, selected).await.ok()?;
+    let experimental = data::bundle_revision(&index, experimental).await.ok()?;
+    let qualified = qualified
+        .sims
+        .iter()
+        .find(|entry| &entry.native_sim == sim)?;
+    let experimental = experimental
+        .sims
+        .iter()
+        .find(|entry| &entry.native_sim == sim)?;
+    Some(revision_is_newer(
+        &experimental.realization,
+        &qualified.realization,
+    ))
+}
+
 async fn inputs_for_bundle(
     request: &MatchRequest<'_>,
     index: &looklab_publish::SiteIndex,
@@ -1457,7 +1520,8 @@ fn artifact<'a>(version: &'a LoadedVersion, name: &str) -> Result<&'a [u8], Stri
 mod tests {
     use super::{
         BTreeMap, BodyId, BundleSelection, MatchBundleRevisionId, SelectionScope, SimKey,
-        SubjectCurrentPage, bundle_groups, pinned_hashed_source, pinned_named_source,
+        SubjectCurrentPage, bundle_groups, experimental_alternative, pinned_hashed_source,
+        pinned_named_source, revision_is_newer,
     };
 
     #[test]
@@ -1520,6 +1584,56 @@ mod tests {
             matches[&previous][&astia].1.scope,
             SelectionScope::Qualified
         );
+    }
+
+    #[test]
+    fn newer_experimental_fit_does_not_outlive_qualification() {
+        use looklab_schema::{
+            Applicability, BodyRealizationId, ControlEpochId, ModelSubject, ProjectionUse,
+            RealizationRevisionId,
+        };
+        let body = BodyId::new("fujifilm/x-t5").unwrap();
+        let old = MatchBundleRevisionId::from_digest([1; 32]);
+        let new = MatchBundleRevisionId::from_digest([2; 32]);
+        let selection = |bundle, scope, use_| BundleSelection {
+            body: body.clone(),
+            epoch: 1,
+            use_,
+            bundle,
+            scope,
+            applicability: Applicability::Current,
+        };
+        let mut page = SubjectCurrentPage::new(
+            ModelSubject::BodyRealization {
+                realization: BodyRealizationId {
+                    body: body.clone(),
+                    epoch: ControlEpochId::new(1),
+                    native_sim: SimKey::new("provia").unwrap(),
+                },
+            },
+            Vec::new(),
+            vec![
+                selection(
+                    old,
+                    SelectionScope::Qualified,
+                    ProjectionUse::QualifiedMatch,
+                ),
+                selection(
+                    new,
+                    SelectionScope::Experimental,
+                    ProjectionUse::ExperimentalMatch,
+                ),
+            ],
+        );
+        assert_eq!(experimental_alternative(&page, old), Some(new));
+        let old_revision = RealizationRevisionId::new("realization@9").unwrap();
+        let new_revision = RealizationRevisionId::new("realization@10").unwrap();
+        assert!(revision_is_newer(&new_revision, &old_revision));
+        assert!(!revision_is_newer(&old_revision, &new_revision));
+        assert!(!revision_is_newer(&new_revision, &new_revision));
+        page.bundles[0].bundle = new;
+        assert_eq!(experimental_alternative(&page, new), None);
+        assert_eq!(experimental_alternative(&page, old), None);
     }
 
     const NAME: &str = "match-fujifilm-x-t5-1-provia-base.looklab";
