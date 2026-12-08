@@ -13,7 +13,8 @@ use looklab_publish::{
     transform_artifact,
 };
 use looklab_schema::{
-    BodyId, MatchBundleRevision, MatchBundleRevisionId, OutputEncoding, Sha256Hex, SimKey,
+    BodyId, BundleSimEntry, MatchBundleRevision, MatchBundleRevisionId, MatchParams,
+    MatchRealizationParams, OutputEncoding, Sha256Hex, SimKey,
 };
 use looklab_wasm::MatchInputs;
 use looklab_wasm::SimInputs;
@@ -232,9 +233,8 @@ async fn inputs_for_bundle(
             "This settings model belongs to a different camera or firmware version.".to_owned(),
         );
     }
-    let body_params = shared_body_params(camera, epoch, &manifest, &artifacts).await?;
-    let body_model: looklab_schema::MatchParams = serde_json::from_slice(&body_params)
-        .map_err(|error| format!("body parameters: {error}"))?;
+    let (body_params, body_model) =
+        shared_body_params(camera, epoch, &manifest, &artifacts).await?;
     let pinned_wb: Vec<_> = body_model
         .wb
         .iter()
@@ -262,10 +262,7 @@ async fn inputs_for_bundle(
             Some(hash),
         )
         .await?;
-        let realization: looklab_schema::MatchRealizationParams =
-            serde_json::from_slice(&realization_bytes)
-                .map_err(|error| format!("realization parameters: {error}"))?;
-        realization.validate().map_err(|error| error.to_owned())?;
+        let realization = pinned_realization_params(&manifest, sim, &realization_bytes)?;
         let pinned_fw: Vec<_> = realization
             .firmware
             .iter()
@@ -335,7 +332,7 @@ async fn inputs_for_bundle(
                 reference: QualificationRef::Report(summary.report),
             });
         }
-        ranked.push((sim, summary, realization.realization, realization_bytes));
+        ranked.push((sim, summary, realization, realization_bytes));
     }
     if ranked.is_empty() {
         return Err(no_usable_realization(&blockers));
@@ -348,11 +345,9 @@ async fn inputs_for_bundle(
         bundle_file(camera, epoch, &manifest, &artifacts, "transform.yaml", None).await?;
     let transform_yaml = String::from_utf8(transform_yaml)
         .map_err(|_| "Camera color conversion is unreadable.".to_owned())?;
-    let input_transform_version =
-        looklab_wasm::match_api::transform_version(&transform_yaml).unwrap_or(1);
     let mut sims = Vec::with_capacity(ranked.len());
     let mut controls = Vec::new();
-    for (sim, summary, pinned, realization_bytes) in ranked {
+    for (sim, summary, realization, realization_bytes) in ranked {
         let base = bundle_file(
             camera,
             epoch,
@@ -387,7 +382,7 @@ async fn inputs_for_bundle(
         };
         let controls_report = match &summary {
             Some(summary) => Some(
-                ControlsReport::from_pinned_summary(summary, &pinned)
+                ControlsReport::from_pinned_summary(summary, &realization.realization)
                     .map_err(|error| error.to_string())?,
             ),
             None => None,
@@ -402,7 +397,7 @@ async fn inputs_for_bundle(
                 crm: Some(sim.control_response.to_hex()),
                 covariance: sim.covariance.map(Sha256Hex::to_hex),
             },
-            realization_version: Some(sim.realization_params_version),
+            realization_version: Some(realization.version),
             params: Some(body_params.clone()),
             realization_params: Some(realization_bytes),
             wb_mode: wb_mode.clone(),
@@ -439,7 +434,7 @@ async fn inputs_for_bundle(
             transform_yaml: Some(transform_yaml),
             emphasis: emphasis.as_str().to_owned(),
             epoch,
-            input_transform_version,
+            input_transform_version: manifest.input_transform_version,
             realization_version: 1,
             seed: *seed,
             sources: SourceNames {
@@ -477,13 +472,30 @@ async fn shared_body_params(
     epoch: u32,
     manifest: &MatchBundleRevision,
     artifacts: &[ArtifactEntry],
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, MatchParams), String> {
     let pinned = manifest.sims.first().and_then(|sim| sim.body_params);
     if pinned.is_none() || manifest.sims.iter().any(|sim| sim.body_params != pinned) {
         return Err("This bundle revision has no single pinned body-params artifact.".to_owned());
     }
     let hash = pinned.expect("checked above");
-    bundle_file(body, epoch, manifest, artifacts, BODY_PARAMS, Some(hash)).await
+    let bytes = bundle_file(body, epoch, manifest, artifacts, BODY_PARAMS, Some(hash)).await?;
+    let params: MatchParams =
+        serde_json::from_slice(&bytes).map_err(|error| format!("body parameters: {error}"))?;
+    params.validate_bundle(manifest).map_err(str::to_owned)?;
+    Ok((bytes, params))
+}
+
+fn pinned_realization_params(
+    manifest: &MatchBundleRevision,
+    sim: &BundleSimEntry,
+    bytes: &[u8],
+) -> Result<MatchRealizationParams, String> {
+    let params: MatchRealizationParams = serde_json::from_slice(bytes)
+        .map_err(|error| format!("realization parameters: {error}"))?;
+    params
+        .validate_bundle_entry(manifest, sim)
+        .map_err(str::to_owned)?;
+    Ok(params)
 }
 
 async fn bundle_file(
@@ -717,6 +729,11 @@ async fn scoped_inputs_from_permalink(
             "This link's bundle revision is for a different camera or firmware version.".to_owned(),
         );
     }
+    if manifest.input_transform_version != permalink.input_transform_version {
+        return Err(
+            "This link pins a different input transform version from its bundle.".to_owned(),
+        );
+    }
     let target = data::match_version(
         permalink.target_slug.as_str(),
         permalink.target_version.as_str(),
@@ -818,7 +835,8 @@ async fn scoped_inputs_from_permalink(
             }
         }
     }
-    let body_params = shared_body_params(&body, permalink.epoch, &manifest, &artifacts).await?;
+    let (body_params, _) =
+        shared_body_params(&body, permalink.epoch, &manifest, &artifacts).await?;
     let mut sims = Vec::with_capacity(manifest.sims.len());
     let mut controls = Vec::new();
     for sim in &manifest.sims {
@@ -855,7 +873,7 @@ async fn scoped_inputs_from_permalink(
             None => None,
         };
         let realization_params = match sim.realization_params {
-            Some(hash) => Some(
+            Some(hash) => {
                 bundle_file(
                     &body,
                     permalink.epoch,
@@ -864,8 +882,8 @@ async fn scoped_inputs_from_permalink(
                     &hash.to_hex(),
                     Some(hash),
                 )
-                .await?,
-            ),
+                .await?
+            }
             None => {
                 return Err(format!(
                     "{} has no pinned realization parameters in this bundle revision.",
@@ -873,6 +891,12 @@ async fn scoped_inputs_from_permalink(
                 ));
             }
         };
+        let pinned = pinned_realization_params(&manifest, sim, &realization_params)?;
+        if sim.native_sim == winner_sim && pinned.version != permalink.realization_params_version {
+            return Err(
+                "This link pins a different realization version from its bundle.".to_owned(),
+            );
+        }
         let controls_report = if let Some(pin) = selection
             .reports
             .iter()
@@ -880,14 +904,6 @@ async fn scoped_inputs_from_permalink(
             && let QualificationRef::Report(id) = &pin.reference
         {
             let report = data::report(&index, id).await?;
-            let bytes = realization_params.as_deref().ok_or_else(|| {
-                format!(
-                    "{} has no pinned realization parameters in this bundle revision.",
-                    sim.native_sim
-                )
-            })?;
-            let pinned: looklab_schema::MatchRealizationParams = serde_json::from_slice(bytes)
-                .map_err(|error| format!("realization parameters: {error}"))?;
             Some(
                 ControlsReport::from_pinned_summary(&report.summary, &pinned.realization)
                     .map_err(|error| error.to_string())?,
@@ -914,9 +930,9 @@ async fn scoped_inputs_from_permalink(
             crm,
             covariance,
             sources,
-            realization_version: Some(sim.realization_params_version),
+            realization_version: Some(pinned.version),
             params: Some(body_params.clone()),
-            realization_params,
+            realization_params: Some(realization_params),
             wb_mode: selection.wb_mode.clone(),
             firmware: selection.firmware.clone(),
         });
@@ -960,8 +976,7 @@ async fn scoped_inputs_from_permalink(
             excluded,
             body_yaml: String::from_utf8(body_yaml)
                 .map_err(|_| "Camera settings are unreadable.".to_owned())?,
-            input_transform_version: looklab_wasm::match_api::transform_version(&transform_yaml)
-                .unwrap_or(permalink.input_transform_version),
+            input_transform_version: manifest.input_transform_version,
             transform_yaml: Some(transform_yaml),
             emphasis: permalink.emphasis.as_str().to_owned(),
             epoch: permalink.epoch,
