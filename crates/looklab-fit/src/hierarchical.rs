@@ -390,7 +390,13 @@ pub struct PinnedLookEligibility {
 const UNUSABLE_CAPTURE_EXCLUDED_DENOMINATOR: usize = 2;
 
 impl PinnedLookEligibility {
-    fn new(image: usize, offered: usize, rows: Vec<usize>, nuisance: [f64; 3]) -> Self {
+    fn new(
+        image: usize,
+        offered: usize,
+        rows: Vec<usize>,
+        retained_mass: bool,
+        nuisance: [f64; 3],
+    ) -> Self {
         use looklab_schema::{CaptureEligibility, CaptureUnusableReason, StartingNuisances};
         let excluded = rows.len();
         let unusable = (excluded > offered / UNUSABLE_CAPTURE_EXCLUDED_DENOMINATOR)
@@ -400,7 +406,7 @@ impl PinnedLookEligibility {
             record: CaptureEligibility {
                 image,
                 offered,
-                used: if unusable.is_some() {
+                used: if unusable.is_some() || !retained_mass {
                     0
                 } else {
                     offered - excluded
@@ -1614,6 +1620,7 @@ fn screen_pinned_body_rows(
             );
             let rows = &block.problem.samples[block.problem.images[position].samples.clone()];
             let mut excluded = Vec::new();
+            let mut retained_mass = false;
             for (ordinal, sample) in rows.iter().enumerate() {
                 if crate::predict::predict_only(
                     &look,
@@ -1625,6 +1632,8 @@ fn screen_pinned_body_rows(
                 .is_err()
                 {
                     excluded.push(ordinal);
+                } else {
+                    retained_mass |= sample.weight > 0.0;
                 }
             }
             changed |= !excluded.is_empty();
@@ -1632,6 +1641,7 @@ fn screen_pinned_body_rows(
                 original,
                 rows.len(),
                 excluded,
+                retained_mass,
                 state.nuisances[original],
             ));
         }
@@ -11756,6 +11766,18 @@ mod feasibility_trial_tests {
         assert_eq!(
             fit.realizations[0].sample_counts,
             looklab_schema::FitSampleCounts::pinned_look_domain(80, 1)
+        );
+        let records = &fit.realizations[0].capture_eligibility;
+        assert_eq!(records[1].used, 0);
+        assert_eq!(records[1].excluded.samples, 1);
+        assert_eq!(records[1].unusable, None);
+        options.resume =
+            Some(serde_json::from_slice(&serde_json::to_vec(&fit.state).unwrap()).unwrap());
+        let resumed = fit_realizations(&input, &options).expect("resume pinned Look fit");
+        assert_eq!(resumed.realizations[0].capture_eligibility, *records);
+        assert_eq!(
+            resumed.realizations[0].sample_counts,
+            fit.realizations[0].sample_counts
         );
     }
 }
