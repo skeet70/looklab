@@ -6690,6 +6690,11 @@ pub async fn insert_bundle_revision(
             "bundle manifest epoch does not match the requested epoch".to_owned(),
         ));
     }
+    if revision.body_realization_params_version != revision.body_state_version.get() {
+        return Err(StoreError::InvalidInput(
+            "bundle body parameters do not match the body state version".to_owned(),
+        ));
+    }
     let mut sims = BTreeSet::new();
     let Some(bundle_body_state) =
         body_state(conn, &revision.body, revision.body_state_version).await?
@@ -6734,7 +6739,7 @@ pub async fn insert_bundle_revision(
             || realization.body_state_version != revision.body_state_version
             || realization.input_transform_version != revision.input_transform_version
             || realization.control_response_version != sim.control_response_version
-            || realization.realization_params_version != sim.realization_params_version
+            || !sim.version_stamp_matches(&revision, realization.version.get())
             || realization.clip_k != sim.clip_k
             || artifact(ArtifactRole::Look) != Some(sim.base_artifact)
             || artifact(ArtifactRole::ControlResponse) != Some(sim.control_response)

@@ -213,7 +213,7 @@ impl BundleDraft {
         let rendered = revision.and_then(|revision| {
             let pins = (
                 revision.input_transform_version,
-                revision.realization_params_version,
+                revision.body_state_version.get(),
             );
             if self.pins.is_some_and(|existing| existing != pins) {
                 return Err(BundleExclusionReason::IncompatibleRevision);
@@ -426,7 +426,7 @@ fn bundle_sim(
         covariance: covariance.map(|binding| binding.sha256),
         control_response_version: revision.control_response_version,
         clip_k: revision.clip_k,
-        realization_params_version: revision.realization_params_version,
+        realization_params_version: revision.version.get(),
         body_params: Some(body_params),
         realization_params: Some(realization_params.sha256),
     })
@@ -654,7 +654,7 @@ mod tests {
                 target,
                 body_state_version,
                 input_transform_version: 1,
-                realization_params_version: 1,
+                realization_params_version: version.get(),
                 control_response_version: 1,
                 clip_k: 1.0,
                 status: if estimator == model_store::RealizationEstimator::Diagnostic {
@@ -700,6 +700,7 @@ mod tests {
         };
         let classic = realization("classic_chrome");
         let provia = realization("provia");
+        let sepia = realization("sepia");
         let old = BodyStateVersion::new(1).expect("old body state");
         let pins = BodyStatePins {
             profile: None,
@@ -739,6 +740,8 @@ mod tests {
             eligible_family(&mut conn, LookId::new("classic-chrome").expect("family"), 2).await;
         let provia_target =
             eligible_family(&mut conn, LookId::new("provia").expect("family"), 1).await;
+        let sepia_target =
+            eligible_family(&mut conn, LookId::new("sepia").expect("family"), 1).await;
         let legacy = eligible_family(&mut conn, classic_target.family.clone(), 1).await;
         let sources = crate::source_identity::sources().storage();
         model_store::sync_active_numerical_sources(&mut conn, &sources, 1)
@@ -814,6 +817,7 @@ mod tests {
         drop(conn);
         use model_store::RealizationEstimator::{Conditional, Diagnostic, FamilyUpdate};
         pin_realization(&pool, &classic, &legacy, old, &artifacts, Conditional).await;
+        pin_realization(&pool, &sepia, &sepia_target, old, &artifacts, Conditional).await;
         pin_realization(
             &pool,
             &classic,
@@ -862,6 +866,12 @@ mod tests {
         assert_eq!(partial.sims.len(), 1);
         assert_eq!(partial.sims[0].native_sim, provia.native_sim);
         assert_eq!(partial.sims[0].realization, provia_id);
+        assert_eq!(partial.sims[0].realization_params_version, 1);
+        assert_eq!(partial.body_realization_params_version, current.get());
+        assert!(partial.excluded.iter().any(|entry| {
+            entry.native_sim == sepia.native_sim
+                && entry.reason == BundleExclusionReason::IncompatibleRevision
+        }));
         assert!(partial.excluded.iter().any(|entry| {
             entry.native_sim == classic.native_sim
                 && entry.reason == BundleExclusionReason::IncompatibleRevision
@@ -897,11 +907,20 @@ mod tests {
         let complete = record().await;
         assert_eq!(complete.body_state_version, current);
         assert_eq!(complete.sims.len(), 2);
+        assert_eq!(complete.body_realization_params_version, current.get());
         assert!(complete.sims.iter().any(|entry| {
-            entry.native_sim == classic.native_sim && entry.realization == classic_id
+            entry.native_sim == classic.native_sim
+                && entry.realization == classic_id
+                && entry.realization_params_version == 3
         }));
         assert!(complete.sims.iter().any(|entry| {
-            entry.native_sim == provia.native_sim && entry.realization == provia_id
+            entry.native_sim == provia.native_sim
+                && entry.realization == provia_id
+                && entry.realization_params_version == 1
+        }));
+        assert!(complete.excluded.iter().any(|entry| {
+            entry.native_sim == sepia.native_sim
+                && entry.reason == BundleExclusionReason::IncompatibleRevision
         }));
         assert!(
             !complete
