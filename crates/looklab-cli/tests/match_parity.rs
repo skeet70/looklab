@@ -433,7 +433,7 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
         schema_snapshot_version: 1,
         input_transform_version: 1,
         body_state_version: BodyStateVersion::new(1).expect("body state"),
-        body_realization_params_version: REALIZATION_VERSION,
+        body_realization_params_version: 1,
         sims: vec![BundleSimEntry {
             native_sim: sim.clone(),
             realization: RealizationRevisionId::for_version(&realization),
