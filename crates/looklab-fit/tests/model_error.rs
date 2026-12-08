@@ -1609,6 +1609,31 @@ fn cell_variance(field: &ModelErrorField, index: usize) -> f64 {
     moment_trace(field.post[index])
 }
 
+// At 50316506, stage 2 accepted a GRΛ update giving a reconstruction denominator of −185.68 on an admitted row absent from warm-up. The full-domain guard rejects that trial.
+#[test]
+fn subsampled_fit_keeps_full_admitted_domain_feasible() {
+    let truth = amplified(31);
+    let config = SynthConfig {
+        seed: 300,
+        images: 4,
+        noise_ucs: 0.2,
+        exposure_sd: 0.25,
+        wb_sd: 0.015,
+        ..SynthConfig::default()
+    };
+    let pool = targeted_pool(config, 1, |_| &truth);
+    let result =
+        with_fold_progress(|| fit(&pool.images[2..4], &targeted_options(11))).expect("fold");
+    assert_eq!(result.diagnostics.objective_samples, 320);
+    assert_eq!(result.diagnostics.excluded_samples, 0);
+    assert!(result.diagnostics.final_cost.is_finite());
+    assert!(
+        result.diagnostics.converged,
+        "fold did not certify: {:?}",
+        result.diagnostics.stationarity
+    );
+}
+
 /// 2026-12-07, estimator ddb44117: 44 common cells, loud 5.127, quiet 0.132, loud honest 1.508, noiseless floor 0.000961; 349.88 s solo at opt-level 3.
 /// The loud moment is 38.9 times quiet and the honest moment is 0.294 times loud; quiet and loud σ_v are 0.132 and 1.269.
 /// The honest loud energy is mostly observation noise; the matched-noise contrast isolates underfit.

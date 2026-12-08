@@ -345,14 +345,20 @@ pub struct NotFitted {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum CheckpointProgress {
-    Advanced,
+    Advanced {
+        no_proposal: Option<JointNoProposal>,
+    },
     Stalled(NumericalFailure),
 }
 
 impl CheckpointProgress {
-    fn from_improvement(improved: bool, failure: impl FnOnce() -> NumericalFailure) -> Self {
+    fn from_improvement(
+        improved: bool,
+        no_proposal: Option<JointNoProposal>,
+        failure: impl FnOnce() -> NumericalFailure,
+    ) -> Self {
         if improved {
-            Self::Advanced
+            Self::Advanced { no_proposal }
         } else {
             Self::Stalled(failure())
         }
@@ -710,15 +716,17 @@ pub fn fit_calibration_release(
         calibration_covariance: covariance,
         progressed,
         failure,
+        no_proposal,
         ..
     } = fit_native(&input, &options, None, mode)?;
     if post.exhausted || !post.joint_converged {
         return Ok(NativeAttempt::Unfinished(
             Box::new(checkpoint(&input, &options, mode, post)),
-            CheckpointProgress::from_improvement(progressed, || {
+            CheckpointProgress::from_improvement(progressed, no_proposal, || {
                 failure.unwrap_or_else(|| NumericalFailure {
                     block: NumericalBlock::Joint,
                     report: unresolved_native_report(CertificateTermination::WorkLimit),
+                    no_proposal: None,
                 })
             }),
         ));
@@ -971,15 +979,17 @@ pub fn fit_family_update(
         probe_covariance,
         progressed,
         failure,
+        no_proposal,
         ..
     } = fit_native(&input, &options, None, mode)?;
     if post.exhausted || !post.joint_converged {
         return Ok(NativeAttempt::Unfinished(
             Box::new(checkpoint(&input, &options, mode, post)),
-            CheckpointProgress::from_improvement(progressed, || {
+            CheckpointProgress::from_improvement(progressed, no_proposal, || {
                 failure.unwrap_or_else(|| NumericalFailure {
                     block: NumericalBlock::Joint,
                     report: unresolved_native_report(CertificateTermination::WorkLimit),
+                    no_proposal: None,
                 })
             }),
         ));
@@ -1526,12 +1536,13 @@ pub fn fit_experimental_body_calibration(
     if !fit.diagnostics.converged {
         return Ok(NativeAttempt::Unfinished(
             Box::new(fit.state),
-            CheckpointProgress::from_improvement(progressed, || NumericalFailure {
+            CheckpointProgress::from_improvement(progressed, None, || NumericalFailure {
                 block: NumericalBlock::Body(body.id.clone()),
                 report: fit
                     .diagnostics
                     .native_body_certificate
                     .unwrap_or_else(|| unresolved_native_report(CertificateTermination::WorkLimit)),
+                no_proposal: None,
             }),
         ));
     }
@@ -1665,6 +1676,38 @@ fn experimental_covariance(
 mod tests {
     use super::*;
     use crate::{CaptureId, CaptureNuisance};
+
+    #[test]
+    fn checkpoint_progress_preserves_joint_no_proposal_without_reclassifying() {
+        let no_proposal = Some(JointNoProposal {
+            component: 0,
+            sweep: 8,
+            reason: looklab_schema::NoProposalReason::NoEligibleCandidate,
+        });
+        let failure = NumericalFailure {
+            block: NumericalBlock::Joint,
+            report: unresolved_native_report(CertificateTermination::WorkLimit),
+            no_proposal,
+        };
+        for diagnostic in [no_proposal, None] {
+            assert_eq!(
+                CheckpointProgress::from_improvement(true, diagnostic, || {
+                    panic!("improved checkpoint must not need a failure report")
+                }),
+                CheckpointProgress::Advanced {
+                    no_proposal: diagnostic,
+                }
+            );
+            let failure = NumericalFailure {
+                no_proposal: diagnostic,
+                ..failure.clone()
+            };
+            assert_eq!(
+                CheckpointProgress::from_improvement(false, diagnostic, || failure.clone()),
+                CheckpointProgress::Stalled(failure)
+            );
+        }
+    }
 
     #[test]
     fn origin_sets_and_mode_references_follow_recorded_capture_links() {

@@ -14,6 +14,48 @@ pub enum NumericalBlock {
 pub struct NumericalFailure {
     pub block: NumericalBlock,
     pub report: StationarityReport,
+    /// The terminal joint sweep stalled without evaluating an objective trial.
+    #[serde(default)]
+    pub no_proposal: Option<JointNoProposal>,
+}
+
+/// The observed branch where a joint sweep stopped without evaluating a trial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoProposalReason {
+    DimensionMismatch,
+    InvalidDiagonal,
+    ZeroGradientUncertified,
+    FactorizationUnavailable,
+    PreconditionerFailed,
+    RadiusUnavailable,
+    NoEligibleCandidate,
+    RadiusExhausted,
+    AttemptLimit,
+}
+
+impl NoProposalReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DimensionMismatch => "joint coordinate dimensions did not match",
+            Self::InvalidDiagonal => "joint model diagonal was not finite and positive",
+            Self::ZeroGradientUncertified => "zero gradient without a stationary certificate",
+            Self::FactorizationUnavailable => "joint factorization was unavailable",
+            Self::PreconditionerFailed => "coupled preconditioning failed",
+            Self::RadiusUnavailable => "trust radius was unavailable",
+            Self::NoEligibleCandidate => "neither step model supplied an eligible candidate",
+            Self::RadiusExhausted => "neither trust radius could shrink further",
+            Self::AttemptLimit => "joint attempt limit was reached",
+        }
+    }
+}
+
+/// No objective trial was evaluated in this terminal stalled joint sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JointNoProposal {
+    pub component: usize,
+    pub sweep: usize,
+    pub reason: NoProposalReason,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

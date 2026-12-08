@@ -4,7 +4,7 @@ use looklab_fit::hierarchical::{
     CalibrationPin, FamilyNativeEndpoint, NativeAttempt, fit_calibration_release,
     fit_experimental_body_calibration, fit_family_recipe,
 };
-use looklab_schema::{CalibrationLane, CalibrationVersionId, NumericalFailure};
+use looklab_schema::{CalibrationLane, CalibrationVersionId, JointNoProposal, NumericalFailure};
 use looklab_server::model_store::{
     CalibrationBodyPins, CalibrationInputDigest, CalibrationMember, CalibrationPayloadHash,
     CalibrationPinHealth, CalibrationProvenance, NewCalibrationVersion, StationarityUpperNats,
@@ -39,6 +39,18 @@ impl NumericalScope<'_> {
             Self::Calibration(key) => key.to_hex().into(),
             Self::Family(key) => key.as_str().into(),
         }
+    }
+
+    fn log_advanced_no_proposal(&self, diagnostic: JointNoProposal) {
+        tracing::debug!(
+            scope_kind = self.kind().as_str(),
+            scope = %self.key(),
+            core_component = diagnostic.component,
+            sweep = diagnostic.sweep,
+            trial_evaluations = 0,
+            reason = ?diagnostic.reason,
+            "checkpoint advanced after joint sweep stalled without a proposal"
+        );
     }
 
     async fn clear(&self, conn: &mut sqlx::SqliteConnection) -> Result<()> {
@@ -1508,7 +1520,10 @@ pub(crate) async fn calibrate(
             }
             numerical_scope.clear(&mut tx).await?;
             match progress {
-                CheckpointProgress::Advanced => {
+                CheckpointProgress::Advanced { no_proposal } => {
+                    if let Some(diagnostic) = no_proposal {
+                        numerical_scope.log_advanced_no_proposal(diagnostic);
+                    }
                     let checkpoint = serde_json::to_vec(&state)?;
                     record_calibration_schedule(
                         &mut tx,
@@ -2131,7 +2146,10 @@ pub(super) async fn record_family_checkpoint(
     let scope = NumericalScope::Family(&plan.family_id);
     scope.clear(&mut tx).await?;
     match progress {
-        CheckpointProgress::Advanced => {
+        CheckpointProgress::Advanced { no_proposal } => {
+            if let Some(diagnostic) = no_proposal {
+                scope.log_advanced_no_proposal(diagnostic);
+            }
             let checkpoint = FitCheckpoint::new(serde_json::to_string(&StoredCheckpoint {
                 state,
                 inventories: BTreeMap::new(),
@@ -3210,8 +3228,8 @@ mod tests {
     #[tokio::test]
     async fn stalled_family_reports_only_added_input_evidence() {
         use looklab_schema::{
-            CertificateOrigin, CertificateTermination, Nats, NumericalBlock, StationarityBounds,
-            StationarityCertificate, StationarityReport,
+            CertificateOrigin, CertificateTermination, Nats, NoProposalReason, NumericalBlock,
+            StationarityBounds, StationarityCertificate, StationarityReport,
         };
         let PinnedFamilyFixture {
             _dir, pool, family, ..
@@ -3281,6 +3299,11 @@ mod tests {
                 }),
                 work: None,
             },
+            no_proposal: Some(JointNoProposal {
+                component: 0,
+                sweep: 8,
+                reason: NoProposalReason::NoEligibleCandidate,
+            }),
         };
         let digest = Sha256Hex::from_bytes([42; 32]);
         let audit_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
@@ -3325,6 +3348,25 @@ mod tests {
         assert_eq!(evidence.id.as_str(), new.as_str());
         assert_eq!(evidence.body.as_str(), "fujifilm/x-t5");
         assert_eq!(evidence.uploaded_at, 20);
+
+        // A blocker written before joint diagnostics were introduced must still
+        // expose its original certificate, without an inferred no-proposal cause.
+        sqlx::query(
+            "UPDATE model_numerical_blockers SET failure = json_remove(failure, '$.no_proposal')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let queue = admin::mod_queue(&pool, looklab_server::Tier::Seeder, &catalog)
+            .await
+            .unwrap();
+        let [notice] = queue.numerical_blockers.as_slice() else {
+            panic!("expected one historical family blocker");
+        };
+        let historical = notice.failure.as_ref().unwrap();
+        assert_eq!(historical.block, failure.block);
+        assert_eq!(historical.report, failure.report);
+        assert_eq!(historical.no_proposal, None);
     }
 
     #[tokio::test]

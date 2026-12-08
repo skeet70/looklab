@@ -9,7 +9,10 @@ use looklab_model::domain_penalty::DOMAIN_AXES;
 use looklab_model::realization::{
     ControlResponseModel, ControlValue, LayerKind, ResponseComponent, ResponseParamId,
 };
-use looklab_schema::{Control, ControlDefault, ControlSchema, ScalarValue, Tolerated};
+use looklab_schema::{
+    Control, ControlDefault, ControlSchema, JointNoProposal, NoProposalReason, ScalarValue,
+    Tolerated,
+};
 
 use crate::basis;
 use crate::density;
@@ -475,12 +478,14 @@ fn checkpoint_state(
     sweep: usize,
     damping: f64,
     options: &FitOptions,
+    mask: &ResidualMask,
     recent: &[f64],
     pending: bool,
 ) -> FitState {
     FitState {
         generation: FitStateGeneration::CURRENT,
         theta: params.theta.clone(),
+        residual_mask: mask.free().to_vec(),
         lambdas,
         stage,
         sweep,
@@ -2752,13 +2757,12 @@ fn run_inner_impl(
         None
     };
     let layout = problem.layout.clone();
-    let mut params = initial_params(&problem, options);
-    if let Some(look) = initial {
-        apply_look(&problem, &mut params, &look.with_owned_neutral_axis());
-    }
+    let (mut params, residual_mask) = standalone_reference(&problem, options)?;
     let roles = prior_roles(&problem, &layout);
     let mut lambdas = options.initial_lambdas;
-    let mut evaluations = 0usize;
+    let mut evaluations = 1usize;
+    let mut sample_evaluations = SampleEvaluations::default();
+    sample_evaluations += problem.samples.len();
     if let Some(state) = resume.filter(|state| state.generation != FitStateGeneration::CURRENT)
         && fit_diag()
     {
@@ -2780,15 +2784,48 @@ fn run_inner_impl(
             }
             None
         }
+        Some(state) if state.residual_mask != residual_mask.free() => {
+            if fit_diag() {
+                eprintln!("fit resume rejected residual coordinate frame");
+            }
+            None
+        }
         other => other,
     };
-    if let Some(state) = resume {
-        params.theta.copy_from_slice(&state.theta);
-        lambdas = state.lambdas;
+    let resume = resume.filter(|state| {
+        let mut guess = params.clone();
+        guess.theta.copy_from_slice(&state.theta);
+        if accept_standalone_guess(
+            &problem,
+            &residual_mask,
+            &mut params,
+            guess,
+            &mut evaluations,
+            &mut sample_evaluations,
+            "resume",
+        ) {
+            lambdas = state.lambdas;
+            true
+        } else {
+            false
+        }
+    });
+    if resume.is_none()
+        && let Some(look) = initial
+    {
+        let mut guess = params.clone();
+        apply_look(&problem, &mut guess, &look.with_owned_neutral_axis());
+        residual_mask.pin(&mut guess.theta[layout.residual.clone()]);
+        accept_standalone_guess(
+            &problem,
+            &residual_mask,
+            &mut params,
+            guess,
+            &mut evaluations,
+            &mut sample_evaluations,
+            "warm look",
+        );
     }
-    seed_exposure_gauge(&problem, &mut params, true, true)?;
-
-    let mut sample_evaluations = SampleEvaluations::default();
     if !reference_mode && model.is_some() && resume.is_none() {
         let reference: Vec<FitImage> = native
             .iter()
@@ -2800,18 +2837,49 @@ fn run_inner_impl(
             let reference_fit = run_reference(&reference, options, model.as_ref())?;
             evaluations += reference_fit.diagnostics.evaluations;
             sample_evaluations += reference_fit.diagnostics.sample_evaluations;
-            apply_look(&problem, &mut params, &reference_fit.look);
+            let mut guess = params.clone();
+            apply_look(&problem, &mut guess, &reference_fit.look);
+            residual_mask.pin(&mut guess.theta[layout.residual.clone()]);
+            accept_standalone_guess(
+                &problem,
+                &residual_mask,
+                &mut params,
+                guess,
+                &mut evaluations,
+                &mut sample_evaluations,
+                "reference look",
+            );
         }
         if !problem.layout.response.is_empty() {
+            let mut guess = params.clone();
+            let mut guess_lambdas = lambdas;
+            let before = evaluations;
             run_frozen_responses(
                 &problem,
-                &mut params,
+                &mut guess,
                 options,
-                &mut lambdas,
+                &mut guess_lambdas,
                 &mut evaluations,
                 IntentFilter::NativeOnly,
             )?;
-            seed_exposure_gauge(&problem, &mut params, true, true)?;
+            sample_evaluations += (evaluations - before) * problem.samples.len();
+            if seed_exposure_gauge(&problem, &mut guess, true, true).is_err() {
+                tracing::info!(
+                    guess = "frozen response",
+                    used = false,
+                    "standalone initialization"
+                );
+            } else if accept_standalone_guess(
+                &problem,
+                &residual_mask,
+                &mut params,
+                guess,
+                &mut evaluations,
+                &mut sample_evaluations,
+                "frozen response",
+            ) {
+                lambdas = guess_lambdas;
+            }
         }
     }
 
@@ -2824,7 +2892,6 @@ fn run_inner_impl(
     let mut terminal_sweep = 0usize;
     let mut terminal_gradient_scale: Option<f64> = None;
     let mut final_curvature = RefinementCurvature::default();
-    let mut terminal_mask: Option<ResidualMask> = None;
     let mut resume_state: Option<FitState> = None;
     let mut cert_warm: Option<Vec<f64>> = None;
     let mut recent: Vec<f64> = Vec::new();
@@ -2926,7 +2993,7 @@ fn run_inner_impl(
                     &mut operator_rows,
                     state,
                     SigmaPolicy::Live,
-                    InfeasiblePolicy::Proceed,
+                    InfeasiblePolicy::Standalone(&residual_mask),
                     "",
                 )?;
                 match outcome {
@@ -2942,7 +3009,7 @@ fn run_inner_impl(
                         break;
                     }
                     ConvergeOutcome::Infeasible => {
-                        unreachable!("the single-body policy proceeds past an infeasible pass")
+                        unreachable!("the standalone policy reports a stalled infeasible pass")
                     }
                     ConvergeOutcome::Budget => {
                         terminal_reason = "budget";
@@ -2959,6 +3026,7 @@ fn run_inner_impl(
                             sweep_index,
                             damping,
                             options,
+                            &residual_mask,
                             &state.recent,
                             state.accepted_state,
                         ));
@@ -2986,6 +3054,7 @@ fn run_inner_impl(
                             sweep_index,
                             damping,
                             options,
+                            &residual_mask,
                             &state.recent,
                             state.accepted_state,
                         ));
@@ -3007,6 +3076,7 @@ fn run_inner_impl(
                             sweep_index,
                             damping,
                             options,
+                            &residual_mask,
                             &state.recent,
                             state.accepted_state,
                         ));
@@ -3015,7 +3085,9 @@ fn run_inner_impl(
                 }
             }
             let samples_per_pass = stage_problem.samples.len();
-            if sample_evaluations.get() as f64 + 2.0 * samples_per_pass as f64
+            let check_full = stage.neutral || !core::ptr::eq(stage_problem, &problem);
+            let feasibility_samples = if check_full { problem.samples.len() } else { 0 };
+            if sample_evaluations.get() as f64 + (2 * samples_per_pass + feasibility_samples) as f64
                 > options.sweep_budget
             {
                 terminal_reason = "budget";
@@ -3032,6 +3104,7 @@ fn run_inner_impl(
                     sweep_index,
                     damping,
                     options,
+                    &residual_mask,
                     &recent,
                     accepted_state,
                 ));
@@ -3101,10 +3174,10 @@ fn run_inner_impl(
                 StepLimit::PerBlock,
                 &mut step,
             );
-            let residual_mask = kinds
+            let step_mask = kinds
                 .contains(&BlockKind::Residual)
-                .then(|| ResidualMask::from_pass(&pass));
-            if let Some(mask) = &residual_mask {
+                .then_some(&residual_mask);
+            if let Some(mask) = step_mask {
                 let delta = residual_step(
                     &pass,
                     &params.theta[layout.residual.clone()],
@@ -3119,7 +3192,7 @@ fn run_inner_impl(
                 }
             }
             apply_step(&mut params, &step);
-            if let Some(mask) = &residual_mask {
+            if let Some(mask) = step_mask {
                 mask.pin(&mut params.theta[layout.residual.clone()]);
             }
             let trial = stage_problem.pass(
@@ -3135,7 +3208,27 @@ fn run_inner_impl(
             sample_evaluations += samples_per_pass;
             let trial_cost =
                 trial.cost + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options);
-            if trial.infeasible || !accepted(cost, trial_cost) {
+            let mut feasible = !trial.infeasible && accepted(cost, trial_cost);
+            if feasible && check_full {
+                let full = problem.pass(
+                    &params,
+                    ActiveColumns::ALL,
+                    &mut [],
+                    false,
+                    false,
+                    false,
+                    IntentFilter::NativeOnly,
+                );
+                evaluations += 1;
+                sample_evaluations += feasibility_samples;
+                feasible = !full.infeasible && full.cost.is_finite();
+                if !feasible && fit_diag() {
+                    eprintln!(
+                        "fit stage {stage_index} sweep {sweep_index} rejected full-domain trial"
+                    );
+                }
+            }
+            if !feasible {
                 params = step_params;
                 damping = (damping * 10.0).min(1e6_f64);
                 if fit_diag() {
@@ -3154,6 +3247,7 @@ fn run_inner_impl(
                         sweep_index,
                         damping,
                         options,
+                        &residual_mask,
                         &recent,
                         accepted_state,
                     ));
@@ -3195,6 +3289,7 @@ fn run_inner_impl(
                 0,
                 damping,
                 options,
+                &residual_mask,
                 &recent,
                 accepted_state,
             ));
@@ -3231,7 +3326,7 @@ fn run_inner_impl(
             &mut sample_evaluations,
             &mut cert_warm,
             &mut operator_rows,
-            &mut terminal_mask,
+            &residual_mask,
             workspace,
         );
         endpoint::operation_completed(
@@ -3288,6 +3383,7 @@ fn run_inner_impl(
             0,
             1e-3,
             options,
+            &residual_mask,
             &[],
             false,
         ));
@@ -3335,11 +3431,7 @@ fn run_inner_impl(
     let mut uncertainty_blocks = if want_uncertainty {
         let mask = options
             .fit_residual
-            .then(|| {
-                uncertainty_residual_mask(&problem, &params, uncertainty_columns)
-                    .map(std::borrow::Cow::Owned)
-            })
-            .transpose()?;
+            .then_some(Cow::Borrowed(&residual_mask));
         Some([make_joint_uncertainty_block(
             &layout,
             uncertainty_columns,
@@ -3616,7 +3708,7 @@ fn run_inner_impl(
         terminal_sweep,
         &params,
         &lambdas,
-        terminal_mask.as_ref(),
+        Some(&residual_mask),
         trust_radius,
         positive_trust_radius,
         terminal_gradient_scale,
@@ -3710,6 +3802,26 @@ fn run_inner_impl(
         eprintln!(
             "fit returned certificate kind {kind} scope fullnative lower {lower} upper {upper} complete {complete} dim {dim} residual_coords {residual} iterations {iterations} relative {relative} termination {termination}"
         );
+        if options.fit_residual {
+            match uncertainty_residual_mask(&problem, &params, ActiveColumns::ALL) {
+                Ok(final_mask) => {
+                    let mut reference_only = 0;
+                    let mut final_only = 0;
+                    for (&reference, &final_free) in
+                        residual_mask.free().iter().zip(final_mask.free())
+                    {
+                        reference_only += usize::from(reference && !final_free);
+                        final_only += usize::from(!reference && final_free);
+                    }
+                    eprintln!(
+                        "fit residual-frame reference_free {} final_diagnostic_free {} reference_only {reference_only} final_only {final_only}",
+                        residual_mask.free().iter().filter(|&&free| free).count(),
+                        final_mask.free().iter().filter(|&&free| free).count()
+                    );
+                }
+                Err(error) => eprintln!("fit residual-frame final diagnostic unavailable: {error}"),
+            }
+        }
     }
 
     if let Some(state) = &mut resume_state {
@@ -3982,12 +4094,11 @@ enum ConvergeOutcome {
     Unresolved(StationarityReport),
 }
 
-/// Whether an infeasible linearization stops the driver or proceeds to the step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InfeasiblePolicy {
-    /// Single-body fit: keep the original order and let the joint step return Stalled.
-    Proceed,
-    /// Conditional Look solve: report the infeasible pass to the caller.
+/// Standalone fitting has a fixed reference coordinate frame; conditional
+/// solves keep their existing state-dependent support and infeasibility policy.
+#[derive(Clone, Copy)]
+enum InfeasiblePolicy<'a> {
+    Standalone(&'a ResidualMask),
     Report,
 }
 
@@ -4013,7 +4124,7 @@ fn converge_sweep(
     operator_rows: &mut usize,
     state: &mut ConvergeState,
     sigma: SigmaPolicy,
-    infeasible: InfeasiblePolicy,
+    infeasible: InfeasiblePolicy<'_>,
     diag: &str,
 ) -> Result<ConvergeOutcome> {
     if sample_evaluations.get() as f64 + 2.0 * samples_per_pass as f64 > options.sweep_budget {
@@ -4046,28 +4157,33 @@ fn converge_sweep(
     );
     *evaluations += 1;
     *operator_rows = pass.hessian_rows;
-    if pass.infeasible && infeasible == InfeasiblePolicy::Report {
-        return Ok(ConvergeOutcome::Infeasible);
+    if pass.infeasible {
+        return Ok(match infeasible {
+            InfeasiblePolicy::Report => ConvergeOutcome::Infeasible,
+            InfeasiblePolicy::Standalone(_) => ConvergeOutcome::Stalled,
+        });
     }
     let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
     let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
-    let mask = ResidualMask::from_pass(&pass);
-    if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
-        if infeasible == InfeasiblePolicy::Report {
-            if !pin_residual_trial(
-                problem,
-                params,
-                &mask,
-                &mut FeasibilityBudget::Spent {
-                    spent: sample_evaluations,
-                    limit: options.sweep_budget,
-                },
-                evaluations,
-            )? {
-                return Ok(ConvergeOutcome::Stalled);
-            }
-        } else {
-            mask.pin(&mut params.theta[layout.residual.clone()]);
+    let mask = match infeasible {
+        InfeasiblePolicy::Standalone(mask) => Cow::Borrowed(mask),
+        InfeasiblePolicy::Report => ResidualMask::from_pass(&pass),
+    };
+    if matches!(infeasible, InfeasiblePolicy::Report)
+        && residual_active
+        && mask.has_pinned_value(&params.theta[layout.residual.clone()])
+    {
+        if !pin_residual_trial(
+            problem,
+            params,
+            &mask,
+            &mut FeasibilityBudget::Spent {
+                spent: sample_evaluations,
+                limit: options.sweep_budget,
+            },
+            evaluations,
+        )? {
+            return Ok(ConvergeOutcome::Stalled);
         }
         tracing::info!(
             stage = sigma.stage_label(),
@@ -5375,9 +5491,27 @@ pub(crate) enum ComponentStepOutcome {
         iterations: usize,
     },
     Stationary(StationarityReport),
-    Stalled,
+    Stalled(NoProposalReason),
     Budget,
     Endpoint(FitError),
+}
+
+impl ComponentStepOutcome {
+    pub(crate) fn no_proposal(
+        &self,
+        component: usize,
+        sweep: usize,
+        evaluated_trials: usize,
+    ) -> Option<JointNoProposal> {
+        match self {
+            Self::Stalled(reason) if evaluated_trials == 0 => Some(JointNoProposal {
+                component,
+                sweep,
+                reason: *reason,
+            }),
+            _ => None,
+        }
+    }
 }
 
 struct StepCandidate {
@@ -5432,7 +5566,7 @@ pub(crate) fn component_attempts(
 
     let dim = model.dim;
     if theta.len() != dim || bounds.len() != dim {
-        return ComponentStepOutcome::Stalled;
+        return ComponentStepOutcome::Stalled(NoProposalReason::DimensionMismatch);
     }
     let gradient: Vec<f64> = model.rhs.iter().map(|value| -*value).collect();
     let coordinates = crate::trust_region::BoxedCoordinates {
@@ -5450,7 +5584,7 @@ pub(crate) fn component_attempts(
     for index in 0..dim {
         let value = model.fixed[index] + model.penalty_diagonal[index] + model.data_diagonal[index];
         if !(value.is_finite() && value > 0.0) {
-            return ComponentStepOutcome::Stalled;
+            return ComponentStepOutcome::Stalled(NoProposalReason::InvalidDiagonal);
         }
         diagonal[index] = value;
     }
@@ -5463,21 +5597,21 @@ pub(crate) fn component_attempts(
         let report = certified_bound(model, solve, warm, CertificateOrigin::FinalStage);
         Some(report)
     };
-    let stationary = |warm: &mut Option<Vec<f64>>| {
+    let stationary = |warm: &mut Option<Vec<f64>>, reason| {
         certificate(warm)
             .filter(|report| report.certificate.is_certified_stationary())
             .map_or(
-                ComponentStepOutcome::Stalled,
+                ComponentStepOutcome::Stalled(reason),
                 ComponentStepOutcome::Stationary,
             )
     };
     if norm == 0.0 {
-        return stationary(cert_warm);
+        return stationary(cert_warm, NoProposalReason::ZeroGradientUncertified);
     }
     let reference = *gradient_scale.get_or_insert(norm.max(1e-300));
     let tolerance = (0.02 * norm / reference).clamp(1e-3, 0.02);
     let Some(preconditioner) = preconditioner else {
-        return ComponentStepOutcome::Stalled;
+        return ComponentStepOutcome::Stalled(NoProposalReason::FactorizationUnavailable);
     };
     let mut coupled = CoupledScratch::new(model);
     // `P M⁻¹ P g`, with `P` zeroing every coordinate on a bound: `M⁻¹` can push one outward
@@ -5504,7 +5638,7 @@ pub(crate) fn component_attempts(
         )
         .is_err()
     {
-        return ComponentStepOutcome::Stalled;
+        return ComponentStepOutcome::Stalled(NoProposalReason::PreconditionerFailed);
     }
     for (value, held) in preconditioned_gradient.iter_mut().zip(&held) {
         if *held {
@@ -5544,7 +5678,7 @@ pub(crate) fn component_attempts(
             return ComponentStepOutcome::Budget;
         }
         let Some(current_radius) = *radius else {
-            return ComponentStepOutcome::Stalled;
+            return ComponentStepOutcome::Stalled(NoProposalReason::RadiusUnavailable);
         };
         let positive_current_radius = *positive_radius;
         let mut analytic_retryable = false;
@@ -5581,7 +5715,7 @@ pub(crate) fn component_attempts(
             };
             if let Some(solution) = solution {
                 if solution.termination == TrustRegionTermination::ZeroGradient {
-                    return stationary(cert_warm);
+                    return stationary(cert_warm, NoProposalReason::ZeroGradientUncertified);
                 }
                 effective.copy_from_slice(solution.step);
                 let tr_metric_norm = solution.metric_norm;
@@ -5723,12 +5857,12 @@ pub(crate) fn component_attempts(
         }
         if analytic.is_none() && positive.is_none() {
             if !analytic_retryable && !positive_retryable {
-                return stationary(cert_warm);
+                return stationary(cert_warm, NoProposalReason::NoEligibleCandidate);
             }
             let next_analytic = (*radius).and_then(|current| current.shrink(0.25));
             let next_positive = (*positive_radius).and_then(|current| current.shrink(0.25));
             if next_analytic.is_none() && next_positive.is_none() {
-                return ComponentStepOutcome::Stalled;
+                return ComponentStepOutcome::Stalled(NoProposalReason::RadiusExhausted);
             }
             if next_analytic.is_some() {
                 *radius = next_analytic;
@@ -5808,14 +5942,13 @@ pub(crate) fn component_attempts(
         if applied_candidate.feasible
             && applied_candidate.cost.is_finite()
             && accepted(cost, applied_candidate.cost)
+            && let Some(report) =
+                certificate(cert_warm).filter(|report| report.certificate.is_certified_stationary())
         {
-            let outcome = stationary(cert_warm);
-            if matches!(outcome, ComponentStepOutcome::Stationary(_)) {
-                return outcome;
-            }
+            return ComponentStepOutcome::Stationary(report);
         }
     }
-    ComponentStepOutcome::Stalled
+    ComponentStepOutcome::Stalled(NoProposalReason::AttemptLimit)
 }
 
 /// `θ + step` for a feasible step; projection lands a held coordinate exactly on its bound.
@@ -6651,6 +6784,67 @@ fn initial_params(problem: &Problem, options: &FitOptions) -> Params {
     // The clip prior mean is the declared clip.
     params.theta[problem.layout.clip] = clip_coordinate(options.clip_prior.0);
     params
+}
+
+/// The standalone estimator's declared cold coordinate frame. The identity
+/// Look, hinted and gauge-seeded exposures, zero free modes / WB / responses,
+/// declared clip and initial sigma define which residual coordinates are free.
+fn standalone_reference(problem: &Problem, options: &FitOptions) -> Result<(Params, ResidualMask)> {
+    let mut params = initial_params(problem, options);
+    seed_exposure_gauge(problem, &mut params, true, true)?;
+    let mask = if options.fit_residual {
+        uncertainty_residual_mask(problem, &params, ActiveColumns::ALL)
+            .map_err(|_| FitError::EntryOutOfDomain)?
+    } else {
+        if !standalone_start_feasible(problem, &params) {
+            return Err(FitError::EntryOutOfDomain);
+        }
+        ResidualMask::empty()
+    };
+    Ok((params, mask))
+}
+
+fn standalone_start_feasible(problem: &Problem, params: &Params) -> bool {
+    let pass = problem.pass(
+        params,
+        ActiveColumns::ALL,
+        &mut [],
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+    );
+    !pass.infeasible && pass.cost.is_finite()
+}
+
+/// Initial guesses may be discarded, but must never replace a checked feasible
+/// start with an invalid frame or a row outside the evaluator domain.
+fn accept_standalone_guess(
+    problem: &Problem,
+    mask: &ResidualMask,
+    params: &mut Params,
+    guess: Params,
+    evaluations: &mut usize,
+    sample_evaluations: &mut SampleEvaluations,
+    label: &str,
+) -> bool {
+    let used = if mask.has_pinned_value(&guess.theta[problem.layout.residual.clone()])
+        || !exposure_feasible(&guess, &capture_rows(problem, true, |_| true))
+    {
+        false
+    } else {
+        *evaluations += 1;
+        *sample_evaluations += problem.samples.len();
+        standalone_start_feasible(problem, &guess)
+    };
+    tracing::info!(guess = label, used, "standalone initialization");
+    if fit_diag() {
+        eprintln!("fit initialization {label} used {used}");
+    }
+    if used {
+        *params = guess;
+    }
+    used
 }
 
 fn make_block(problem: &Problem, kind: BlockKind, active: ActiveColumns) -> BlockAcc {
@@ -13120,7 +13314,7 @@ fn recertify_native(
     sample_evaluations: &mut SampleEvaluations,
     warm: &mut Option<Vec<f64>>,
     operator_rows: &mut usize,
-    terminal_mask: &mut Option<ResidualMask>,
+    mask: &ResidualMask,
     mut workspace: Option<&mut FoldWorkspace>,
 ) -> StationarityReport {
     let report =
@@ -13177,12 +13371,6 @@ fn recertify_native(
                 );
             }
             let data_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
-            let mask = ResidualMask::from_pass(&pass);
-            let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
-            if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
-                mask.pin(&mut params.theta[layout.residual.clone()]);
-                continue;
-            }
             match conditional_sigma_state(problem, params, &pass, options) {
                 SigmaState::Settled => {}
                 SigmaState::Refresh => continue,
@@ -13202,10 +13390,9 @@ fn recertify_native(
                 &pass,
                 data_scale,
                 warm,
-                &mask,
+                mask,
                 CertificateOrigin::PostFitRecertification,
             );
-            *terminal_mask = endpoint::enabled().then(|| mask.into_owned());
             return certificate;
         }
         report(
@@ -17036,6 +17223,7 @@ mod lifecycle_tests {
             0,
             1e-3,
             &f.options,
+            &ResidualMask::empty(),
             &[-2.0, -1.5, -1.0, -0.5, 0.0],
             false,
         );
@@ -17124,7 +17312,7 @@ mod lifecycle_tests {
         let mut sample_evaluations = SampleEvaluations::default();
         let mut warm = None;
         let mut operator_rows = 0usize;
-        let mut terminal_mask = None;
+        let mask = ResidualMask::empty();
         let report = recertify_native(
             &f.problem,
             &mut f.params,
@@ -17135,7 +17323,7 @@ mod lifecycle_tests {
             &mut sample_evaluations,
             &mut warm,
             &mut operator_rows,
-            &mut terminal_mask,
+            &mask,
             None,
         );
         assert_eq!(report.origin, CertificateOrigin::PostFitRecertification);
@@ -17155,7 +17343,7 @@ mod lifecycle_tests {
         let mut sample_evaluations = SampleEvaluations::default();
         let mut warm = None;
         let mut operator_rows = 0usize;
-        let mut terminal_mask = None;
+        let mask = ResidualMask::empty();
         let report = recertify_native(
             &f.problem,
             &mut f.params,
@@ -17166,7 +17354,7 @@ mod lifecycle_tests {
             &mut sample_evaluations,
             &mut warm,
             &mut operator_rows,
-            &mut terminal_mask,
+            &mask,
             None,
         );
         assert_eq!(
@@ -17188,6 +17376,7 @@ mod lifecycle_tests {
             0,
             1e-3,
             &f.options,
+            &ResidualMask::empty(),
             &[],
             false,
         );
@@ -17197,6 +17386,7 @@ mod lifecycle_tests {
             FitStateGeneration::default(),
             FitStateGeneration(9),
             FitStateGeneration(12),
+            FitStateGeneration(14),
         ] {
             state.generation = obsolete;
             assert!(current_resume(Some(&state)).is_none());
@@ -17215,6 +17405,7 @@ mod lifecycle_tests {
             7,
             1e-3,
             &f.options,
+            &ResidualMask::empty(),
             &[10.0, 9.0, 8.0, 7.0, 6.0, 5.0],
             true,
         );

@@ -1233,6 +1233,7 @@ fn numerical_blockers(
                                 } else {
                                     view! { <p>"Failing block and certificate not recorded."</p> }.into_any()
                                 }}
+                                {row.no_proposal.map(|detail| view! { <p>{detail}</p> })}
                                 <h3>"Evidence added since the last certified or published version"</h3>
                                 {if row.added_evidence.is_empty() {
                                     view! { <p>"None recorded."</p> }.into_any()
@@ -1257,6 +1258,7 @@ struct NumericalBlockerRow {
     scope: String,
     input_digest: String,
     failure: Option<(String, String)>,
+    no_proposal: Option<String>,
     added_evidence: Vec<String>,
     relative: String,
     absolute: String,
@@ -1281,6 +1283,16 @@ fn numerical_blocker_rows(
                 look: blocker.look.map(|look| format!("Look: {look}")),
                 scope: blocker.scope.into_inner(),
                 input_digest: blocker.input_digest.to_hex(),
+                no_proposal: blocker.failure.as_ref().and_then(|failure| {
+                    failure.no_proposal.map(|diagnostic| {
+                        format!(
+                            "No proposal: joint component {}, sweep {} stalled with zero trial evaluations; {}.",
+                            diagnostic.component,
+                            diagnostic.sweep,
+                            diagnostic.reason.label()
+                        )
+                    })
+                }),
                 failure: blocker.failure.map(|failure| {
                     use looklab_schema::{NumericalBlock, StationarityCertificate};
                     let block = match failure.block {
@@ -1420,7 +1432,8 @@ mod tests {
         let queue: ReviewQueue = serde_json::from_str(
             r#"{"proposals":[],"numerical_blockers":[
                 {"kind":"calibration","scope":"calibration-scope","body":"fujifilm/x-t5","look":null,"blocked_at":1700000000,"input_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","failure":null,"added_evidence":[],"message":"Calibration has not finished."},
-                {"kind":"family","scope":"classic-chrome-family","body":null,"look":"classic-chrome","blocked_at":1700002700,"input_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","failure":{"block":{"family":"classic-chrome"},"report":{"origin":"FinalStage","certificate":{"Unresolved":{"termination":"BoundNotDecisive"}},"work":null,"bounds":{"lower":0.0005,"upper":0.002}}},"added_evidence":[{"id":"new-upload","body":"fujifilm/x-t5","uploaded_at":1700000000}],"message":"The Look fit has not finished."}
+                {"kind":"family","scope":"classic-chrome-family","body":null,"look":"classic-chrome","blocked_at":1700002700,"input_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","failure":{"block":{"family":"classic-chrome"},"report":{"origin":"FinalStage","certificate":{"Unresolved":{"termination":"BoundNotDecisive"}},"work":null,"bounds":{"lower":0.0005,"upper":0.002}}},"added_evidence":[{"id":"new-upload","body":"fujifilm/x-t5","uploaded_at":1700000000}],"message":"The Look fit has not finished."},
+                {"kind":"family","scope":"another-family","body":null,"look":null,"blocked_at":1700002700,"input_digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","failure":{"block":"joint","report":{"origin":"FinalStage","certificate":{"Unresolved":{"termination":"BoundNotDecisive"}},"work":null,"bounds":{"lower":0.0005,"upper":0.002}},"no_proposal":{"component":0,"sweep":8,"reason":"no_eligible_candidate"}},"added_evidence":[],"message":"The Look fit has not finished."}
             ]}"#,
         )
         .unwrap();
@@ -1442,6 +1455,7 @@ mod tests {
         assert_eq!(calibration.relative, "1 hour ago");
         assert_eq!(calibration.absolute, "2023-11-14T22:13:20.000Z");
         assert_eq!(calibration.message, "Calibration has not finished.");
+        assert_eq!(calibration.no_proposal, None);
         let family = rows.next().unwrap();
         assert_eq!(family.kind_label, "Look family");
         assert_eq!(family.camera, None);
@@ -1459,9 +1473,25 @@ mod tests {
             family.failure.as_ref().unwrap().1,
             "Certificate: bound-not-decisive; lower 0.0005 nats, upper 0.002 nats"
         );
+        assert_eq!(family.no_proposal, None);
         assert_eq!(
             family.added_evidence,
             ["new-upload · fujifilm/x-t5 · 2023-11-14T22:13:20.000Z"]
+        );
+        let joint = rows.next().unwrap();
+        assert_eq!(
+            joint.failure.as_ref().unwrap().0,
+            "Failing block: joint component"
+        );
+        assert_eq!(
+            joint.failure.as_ref().unwrap().1,
+            family.failure.as_ref().unwrap().1
+        );
+        assert_eq!(
+            joint.no_proposal.as_deref(),
+            Some(
+                "No proposal: joint component 0, sweep 8 stalled with zero trial evaluations; neither step model supplied an eligible candidate."
+            )
         );
         assert!(rows.next().is_none());
     }

@@ -15,8 +15,8 @@ use looklab_model::output::REFERENCE_CLIP_K;
 use looklab_model::realization::{ControlResponseModel, Delta, ResponseComponent};
 use looklab_model::{Look, Tone};
 use looklab_schema::{
-    BodyId, BodyRealizationId, ControlEpochId, FamilyTargetId, FirmwareVersion, LookId,
-    NumericalBlock, NumericalFailure,
+    BodyId, BodyRealizationId, ControlEpochId, FamilyTargetId, FirmwareVersion, JointNoProposal,
+    LookId, NumericalBlock, NumericalFailure,
 };
 
 use crate::fit;
@@ -7755,6 +7755,7 @@ struct NativeRun {
     probe_covariance: Vec<component::ProbeCalibrationCovariance>,
     progressed: bool,
     failure: Option<NumericalFailure>,
+    no_proposal: Option<JointNoProposal>,
 }
 
 fn fit_native(
@@ -8028,6 +8029,7 @@ fn fit_native(
     let mut exhausted = false;
     let mut progressed = false;
     let mut failure = None;
+    let mut no_proposal = None;
     let mut last_change = f64::INFINITY;
     let mut last_body_plateau = false;
     let invocation_end = completed_outer + options.outer_iterations.max(1);
@@ -8133,6 +8135,7 @@ fn fit_native(
                         failure = Some(NumericalFailure {
                             block: NumericalBlock::Body(input.bodies[*index].id.clone()),
                             report: unresolved_native_report(CertificateTermination::WorkLimit),
+                            no_proposal: None,
                         });
                     }
                     if outcome.status == BodyStatus::WorkLimit {
@@ -8140,6 +8143,7 @@ fn fit_native(
                         failure = Some(NumericalFailure {
                             block: NumericalBlock::Body(input.bodies[*index].id.clone()),
                             report: unresolved_native_report(CertificateTermination::WorkLimit),
+                            no_proposal: None,
                         });
                         break;
                     }
@@ -8266,6 +8270,7 @@ fn fit_native(
                     failure = Some(NumericalFailure {
                         block: NumericalBlock::Family(family_id.clone()),
                         report,
+                        no_proposal: None,
                     });
                 }
                 apply_family_theta(&result.theta, &layout, &origins, &mut realization_states);
@@ -8365,6 +8370,7 @@ fn fit_native(
                 failure = Some(NumericalFailure {
                     block: NumericalBlock::Joint,
                     report: unresolved_native_report(CertificateTermination::InvalidObjective),
+                    no_proposal: None,
                 });
             }
             continue;
@@ -8405,6 +8411,7 @@ fn fit_native(
         let mut certified = false;
         let mut covariance = None;
         let mut joint_sweeps = 0usize;
+        let mut component_no_proposal = None;
         let mut linear = match problem.linearize() {
             Ok(linear) => linear,
             Err(_) => {
@@ -8414,6 +8421,7 @@ fn fit_native(
                     failure = Some(NumericalFailure {
                         block: NumericalBlock::Joint,
                         report: unresolved_native_report(CertificateTermination::InvalidObjective),
+                        no_proposal: None,
                     });
                 }
                 continue;
@@ -8626,10 +8634,12 @@ fn fit_native(
                     step, iterations, ..
                 } => ("Accepted", *step, *iterations),
                 fit::ComponentStepOutcome::Stationary(_) => ("Stationary", "-", 0),
-                fit::ComponentStepOutcome::Stalled => ("Stalled", "-", 0),
+                fit::ComponentStepOutcome::Stalled(_) => ("Stalled", "-", 0),
                 fit::ComponentStepOutcome::Budget => ("Budget", "-", 0),
                 fit::ComponentStepOutcome::Endpoint(_) => ("Endpoint", "-", 0),
             };
+            let terminal_no_proposal =
+                outcome.no_proposal(component, sweep, evaluations - before_evaluations);
             tracing::info!(
                 sweep,
                 cost,
@@ -8708,7 +8718,17 @@ fn fit_native(
                     certified = true;
                     break Some(linear);
                 }
-                fit::ComponentStepOutcome::Stalled | fit::ComponentStepOutcome::Budget => {
+                fit::ComponentStepOutcome::Stalled(_) | fit::ComponentStepOutcome::Budget => {
+                    if let Some(diagnostic) = terminal_no_proposal {
+                        tracing::info!(
+                            component,
+                            sweep,
+                            reason = ?diagnostic.reason,
+                            "joint stalled without proposal"
+                        );
+                        component_no_proposal = Some(diagnostic);
+                        no_proposal = Some(diagnostic);
+                    }
                     joint_converged = false;
                     break Some(linear);
                 }
@@ -8732,6 +8752,7 @@ fn fit_native(
             failure = Some(NumericalFailure {
                 block: NumericalBlock::Joint,
                 report,
+                no_proposal: component_no_proposal,
             });
         }
         if (certified || !mode.strict())
@@ -8831,6 +8852,7 @@ fn fit_native(
         probe_covariance,
         progressed,
         failure,
+        no_proposal,
     })
 }
 
