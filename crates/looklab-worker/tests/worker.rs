@@ -1354,11 +1354,13 @@ async fn gate_failure_holds_the_candidate_and_opens_a_moderation_item() {
         .execute(&mut *conn)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM model_family_calibration_pins WHERE family = ? AND target_version = 1")
-        .bind(LOOK)
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM model_family_calibration_pins WHERE family = ? AND target_version = 1",
+    )
+    .bind(LOOK)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
     sqlx::raw_sql(&trigger).execute(&mut *conn).await.unwrap();
     drop(conn);
 

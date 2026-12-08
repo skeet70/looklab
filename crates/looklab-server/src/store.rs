@@ -2224,12 +2224,16 @@ mod tests {
 
     #[tokio::test]
     async fn fit_sample_counts_are_visible_to_training_contributors_only() {
-        use crate::model_store::{self, EvidenceMembership, EvidenceRole, EvidenceRoleAssignment,
-            NewRealizationRevision, RealizationEstimator, RealizationStage};
-        use looklab_schema::{BodyRealizationId, BodyRealizationVersionId, BodyStateVersion,
-            CandidateSafety, ControlEpochId, ContributionRef, FamilyTargetId, FitSampleCounts,
-            FitSampleNotice, LookId, RealizationRevisionId, RealizationStatus, RealizationVersion,
-            SafetyCheck, Sha256Hex, SimKey, TargetVersion};
+        use crate::model_store::{
+            self, EvidenceMembership, EvidenceRole, EvidenceRoleAssignment, NewRealizationRevision,
+            RealizationEstimator, RealizationStage,
+        };
+        use looklab_schema::{
+            BodyRealizationId, BodyRealizationVersionId, BodyStateVersion, CandidateSafety,
+            ContributionRef, ControlEpochId, FamilyTargetId, FitSampleCounts, FitSampleNotice,
+            LookId, RealizationRevisionId, RealizationStatus, RealizationVersion, SafetyCheck,
+            Sha256Hex, SimKey, TargetVersion,
+        };
 
         let (_dir, db, credential) = database().await;
         let other = CredentialId::new();
@@ -2336,13 +2340,19 @@ mod tests {
             };
             let id = RealizationRevisionId::for_version(&fit);
             model_store::record_realization_fit_contributions(
-                &mut tx, &id, RealizationStage::Native, &membership,
+                &mut tx,
+                &id,
+                RealizationStage::Native,
+                &membership,
             )
             .await
             .unwrap();
             assert_eq!(
                 model_store::realization_revision(&mut tx, &id)
-                    .await.unwrap().unwrap().fit_sample_counts,
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .fit_sample_counts,
                 counts,
             );
             if let Some(counts) = counts.filter(|counts| counts.excluded.samples > 0) {
@@ -2356,7 +2366,12 @@ mod tests {
         assert_eq!(contribution.fit_sample_notices, notices);
         let other_feed = status_feed(&db, &other).await.unwrap();
         assert!(other_feed[0].contributions[0].fit_sample_notices.is_empty());
-        assert_eq!(model_store::realization_fit_notices(&db, None).await.unwrap(), notices);
+        assert_eq!(
+            model_store::realization_fit_notices(&db, None)
+                .await
+                .unwrap(),
+            notices
+        );
     }
 
     #[tokio::test]

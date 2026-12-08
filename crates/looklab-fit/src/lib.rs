@@ -80,8 +80,7 @@ pub use types::{
     ImageWeights, Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES, PlateauHistory,
     PlateauObjective, PreviousSupport, ProbeEstimate, ProbeUncertainty, Realization, Result,
     SampleEvaluations, SampleExclusion, SampleExclusionReason, StageImageWeights, StageLambdas,
-    StationarityBounds,
-    StationarityCertificate, StationarityReport, Verdict, WarmStartBlock,
+    StationarityBounds, StationarityCertificate, StationarityReport, Verdict, WarmStartBlock,
 };
 pub use uncertainty::{small_cluster_band_factor, small_cluster_factor};
 

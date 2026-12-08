@@ -609,9 +609,15 @@ pub enum HierLimitation {
     /// A family's held-out model-error refit did not converge; its probes carry no held-out evidence.
     HeldOutRefitFailed,
     /// The native body certificate is stationary but polishing stopped on a plateau.
-    PolishPlateau { upper: Nats, iteration: usize },
+    PolishPlateau {
+        upper: Nats,
+        iteration: usize,
+    },
     /// Native polishing froze without a stationarity certificate.
-    PlateauAboveTolerance { upper: Nats, iteration: usize },
+    PlateauAboveTolerance {
+        upper: Nats,
+        iteration: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1400,9 +1406,9 @@ fn realized_body_look(
     }
     let tone_clamp = match look.tone.betas() {
         Some(beta)
-            if terms.iter().any(|term| {
-                term.component == ResponseComponent::Tone && term.feature > 0
-            }) =>
+            if terms
+                .iter()
+                .any(|term| term.component == ResponseComponent::Tone && term.feature > 0) =>
         {
             crate::problem::response_tone_clamp(
                 core::array::from_fn(|k| beta[k]),
@@ -1502,9 +1508,11 @@ fn screen_pinned_body_rows(
         }
         if newly_excluded.iter().any(|rows| !rows.is_empty()) {
             let before = block.problem.samples.len();
-            block.problem.retain_samples(&options.fit, |position, ordinal, _| {
-                newly_excluded[position].binary_search(&ordinal).is_err()
-            });
+            block
+                .problem
+                .retain_samples(&options.fit, |position, ordinal, _| {
+                    newly_excluded[position].binary_search(&ordinal).is_err()
+                });
             objective.sample_cost -= (before - block.problem.samples.len()) as f64;
         }
         for (&original, rows) in block.active.iter().zip(newly_excluded) {
@@ -3205,7 +3213,9 @@ fn verify_family_handoff(
     objective: &BodyObjective,
 ) -> Result<()> {
     if before_body.delta != after_body.delta {
-        return Err(FitError::Hierarchy("family Look handoff changed body delta".into()));
+        return Err(FitError::Hierarchy(
+            "family Look handoff changed body delta".into(),
+        ));
     }
     let mut exposure_shift = 0.0_f64;
     let mut wb_shift = 0.0_f64;
@@ -3217,7 +3227,9 @@ fn verify_family_handoff(
         let old = &mut before[block.realization_index];
         let state = &states[block.state_index];
         if old.nuisances.len() != state.nuisances.len() {
-            return Err(FitError::Hierarchy("family Look handoff changed capture count".into()));
+            return Err(FitError::Hierarchy(
+                "family Look handoff changed capture count".into(),
+            ));
         }
         clip_shift = clip_shift.max(handoff_shift(old.clip, state.clip, || {
             format!("{:?} clip", realization.id)
@@ -3971,9 +3983,8 @@ fn certify_body_pass(
             let raw_gradient = pass.gradient[s + index];
             let shifted_gradient = raw_gradient + multiplier_term;
             let shift_roundoff = roundoff_gamma(2 * multiplier_terms + 1);
-            let shift_error = shift_roundoff
-                * (raw_gradient.abs() + multiplier_scale)
-                * (1.0 + shift_roundoff);
+            let shift_error =
+                shift_roundoff * (raw_gradient.abs() + multiplier_scale) * (1.0 + shift_roundoff);
             let shifted_error = pass.gradient_error[s + index] + shift_error;
             gradient_norm_sq += shifted_gradient * shifted_gradient;
             gradient_inf = gradient_inf.max(shifted_gradient.abs());
@@ -6378,7 +6389,8 @@ fn realization_sample_counts(
         let counts = crate::problem::retained_sample_counts(
             &tag.image,
             tag.image.stage_weights.body(stage),
-            state.pinned_look_exclusions
+            state
+                .pinned_look_exclusions
                 .get(index)
                 .and_then(Option::as_deref)
                 .unwrap_or_default(),
@@ -6952,7 +6964,9 @@ fn resume_states(
         }
         family_theta.insert(resume.target.family.clone(), theta);
         family_lambdas.insert(resume.target.family.clone(), resume.lambdas);
-        if state.generation.resumable() && let Some(final_state) = resume.final_state {
+        if state.generation.resumable()
+            && let Some(final_state) = resume.final_state
+        {
             family_final_state.insert(resume.target.family.clone(), final_state);
         }
     }
@@ -9524,9 +9538,12 @@ fn fit_realizations_native(
         {
             break;
         }
-        if let Some(limitation) =
-            polish_plateau(&mut previous_plateau, all_plateau, &native_certificate, iteration)
-        {
+        if let Some(limitation) = polish_plateau(
+            &mut previous_plateau,
+            all_plateau,
+            &native_certificate,
+            iteration,
+        ) {
             tracing::info!(?limitation, "native realization polish stopped");
             polish_limitation = Some(limitation);
             break;
@@ -9718,7 +9735,9 @@ pub fn realization_objective_nats(
             })?;
         let mut state = RealizationState::from_warm(&entry.state, realization);
         state.response.clone_from(&entry.state.response);
-        state.pinned_look_exclusions.clone_from(&entry.pinned_look_exclusions);
+        state
+            .pinned_look_exclusions
+            .clone_from(&entry.pinned_look_exclusions);
         states.push(state);
     }
     let indices = state_indices(&input.bodies);
@@ -10783,8 +10802,7 @@ mod feasibility_trial_tests {
         let mut fixture = fixture_parts(0, 0);
         let mut options = options();
         options.fit.n_eff = 1e-9;
-        fixture.body_states[0].delta =
-            Delta6::new([0.08, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        fixture.body_states[0].delta = Delta6::new([0.08, 0.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
         fixture.realization_states[0].clip = options.fit.clip_prior.0;
         for tag in &mut fixture.input.bodies[0].realizations[0].images {
             tag.image.exposure_hint = 0.0;
@@ -11368,7 +11386,10 @@ mod feasibility_trial_tests {
             resumed.diagnostics.sample_exclusions,
             fit.diagnostics.sample_exclusions
         );
-        assert_eq!(resumed.realizations[0].sample_counts, fit.realizations[0].sample_counts);
+        assert_eq!(
+            resumed.realizations[0].sample_counts,
+            fit.realizations[0].sample_counts
+        );
     }
 
     #[test]

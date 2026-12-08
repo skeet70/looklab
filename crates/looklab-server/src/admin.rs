@@ -124,7 +124,9 @@ pub enum AdminError {
     UnknownWbMode,
     #[error("a scoped gauge designation requires the component's existing reference")]
     ScopedGaugeReferenceChange,
-    #[error("a superseding designation must name the current scoped designation and retain its reference")]
+    #[error(
+        "a superseding designation must name the current scoped designation and retain its reference"
+    )]
     InvalidGaugeSupersession,
     #[error("model store: {0}")]
     Model(#[from] crate::model_store::StoreError),

@@ -522,7 +522,10 @@ impl ActivitySummary {
                 summary.note_use(use_);
             }
             for notice in &contribution.fit_sample_notices {
-                push_unique(&mut summary.reasons, crate::data::fit_sample_notice_label(notice));
+                push_unique(
+                    &mut summary.reasons,
+                    crate::data::fit_sample_notice_label(notice),
+                );
             }
             if contribution.deferred() {
                 summary.deferred += contribution.images.len();

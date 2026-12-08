@@ -1478,7 +1478,9 @@ fn experimental_covariance(
             let mut seeded = realization.clone();
             seeded.warm = Some(resume.state.clone());
             let mut state = RealizationState::initial(&seeded, options.fit.clip_prior.0);
-            state.pinned_look_exclusions.clone_from(&resume.pinned_look_exclusions);
+            state
+                .pinned_look_exclusions
+                .clone_from(&resume.pinned_look_exclusions);
             state
         })
         .collect();

@@ -155,14 +155,16 @@ pub(super) mod memo_response_covariance {
     pub(in crate::hierarchical) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<ResponseCovarianceEstimate>, D::Error> {
-        Ok(Option::<MemoCovariance>::deserialize(deserializer)?.map(|value| {
-            ResponseCovarianceEstimate {
-                matrix: value.matrix.into_owned(),
-                missing: value.missing.into_owned(),
-                band_factor: value.band_factor,
-                band_matrix: value.band_matrix.map(Cow::into_owned),
-            }
-        }))
+        Ok(
+            Option::<MemoCovariance>::deserialize(deserializer)?.map(|value| {
+                ResponseCovarianceEstimate {
+                    matrix: value.matrix.into_owned(),
+                    missing: value.missing.into_owned(),
+                    band_factor: value.band_factor,
+                    band_matrix: value.band_matrix.map(Cow::into_owned),
+                }
+            }),
+        )
     }
 }
 
@@ -706,6 +708,10 @@ impl RecipeStart {
 mod tests {
     use super::*;
     use crate::gauge::WbModeClass;
+    use crate::model_error::{
+        BodyHoldoutEvidence, FoldControlExclusion, FoldControlExclusionReason, HoldoutDiscrepancy,
+        ModelErrorField, SingletonHoldoutPoint, UnsupportedHoldout,
+    };
     use crate::types::{ExposureModeId, ProbeEstimate};
     use looklab_color::ucs::Ucs;
     use looklab_model::file::{
@@ -717,10 +723,6 @@ mod tests {
         ControlValueEvidence, Delta, EvidenceKind, ExposureEffect, ExposureStep, Interaction,
         LayerDelta, LayerKind, ModeOffset, ResponseComponent, ResponseParamId, Support,
         ValueResponse, WbControlResponse, WbEffect, WbValueResponse,
-    };
-    use crate::model_error::{
-        BodyHoldoutEvidence, FoldControlExclusion, FoldControlExclusionReason, HoldoutDiscrepancy,
-        ModelErrorField, SingletonHoldoutPoint, UnsupportedHoldout,
     };
     use looklab_schema::{
         BodyId, BodyRealizationId, CertificateOrigin, CertificateWork, ControlEpochId, ControlKey,
@@ -1002,7 +1004,9 @@ mod tests {
                     last_body_plateau: false,
                     joint_certificate: excluded.then(|| StationarityReport {
                         origin: CertificateOrigin::FinalStage,
-                        certificate: StationarityCertificate::CertifiedStationary { upper: Nats::ZERO },
+                        certificate: StationarityCertificate::CertifiedStationary {
+                            upper: Nats::ZERO,
+                        },
                         work: Some(CertificateWork {
                             iterations: 1,
                             relative_residual: Some(0.125),
@@ -1029,14 +1033,20 @@ mod tests {
             assert_eq!(actual.cohort.as_ref(), Some(&discrepancy));
             assert_eq!(actual.transfer.as_ref().unwrap().discrepancy, discrepancy);
             assert_eq!(
-                decoded.start.realization_states[0].response_covariance.as_ref(),
+                decoded.start.realization_states[0]
+                    .response_covariance
+                    .as_ref(),
                 Some(&covariance)
             );
             assert_eq!(
                 decoded.start.realization_states[0].response,
                 Some(response_model())
             );
-            assert!(decoded.start.realization_states[0].pinned_look_exclusions.is_empty());
+            assert!(
+                decoded.start.realization_states[0]
+                    .pinned_look_exclusions
+                    .is_empty()
+            );
             assert_eq!(decoded.to_bytes(), bytes);
             let start = Arc::get_mut(&mut memo.start).unwrap();
             let mut report = StationarityReport {

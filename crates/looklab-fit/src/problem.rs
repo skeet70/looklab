@@ -75,7 +75,8 @@ impl ImageEntry {
     }
 
     pub(crate) fn has_capture_mass(&self) -> bool {
-        self.capture_mass.unwrap_or_else(|| self.has_likelihood_mass())
+        self.capture_mass
+            .unwrap_or_else(|| self.has_likelihood_mass())
     }
 }
 
@@ -278,8 +279,8 @@ pub(crate) fn retained_sample_counts(
         ) {
             return;
         }
-        let positive = density[index] > 0.0
-            && sample_trust.is_none_or(|weights| weights[index] > 0.0);
+        let positive =
+            density[index] > 0.0 && sample_trust.is_none_or(|weights| weights[index] > 0.0);
         had_mass |= positive;
         if exclusions.binary_search(&ordinal).is_ok() {
             excluded += 1;
@@ -1708,8 +1709,13 @@ impl Problem {
             *positive |= retained && sample.weight > 0.0;
             retained
         });
-        if images.iter().any(|&(ordinal, positive)| ordinal > 0 && !positive) {
-            definition.samples.retain(|sample| images[sample.image as usize].1);
+        if images
+            .iter()
+            .any(|&(ordinal, positive)| ordinal > 0 && !positive)
+        {
+            definition
+                .samples
+                .retain(|sample| images[sample.image as usize].1);
         }
         let mut end = 0;
         for (index, image) in definition.images.iter_mut().enumerate() {
@@ -1727,8 +1733,11 @@ impl Problem {
                 image.capture_mass = Some(true);
             }
         }
-        definition.hessian =
-            hessian_subset(definition.samples.len(), options.hessian_samples, options.seed);
+        definition.hessian = hessian_subset(
+            definition.samples.len(),
+            options.hessian_samples,
+            options.seed,
+        );
         definition.hessian_set = vec![false; definition.samples.len()];
         for &index in &definition.hessian {
             definition.hessian_set[index as usize] = true;

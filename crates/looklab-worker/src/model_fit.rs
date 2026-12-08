@@ -5286,9 +5286,11 @@ async fn reanchor_pending(
         approval = parent;
     }
     // A family's initial publication establishes its anchor without a re-anchor audit.
-    if previous.record.gauge_designation.as_ref().is_some_and(|used| {
-        used.reanchor.is_none() && used.designation >= approval.id
-    })
+    if previous
+        .record
+        .gauge_designation
+        .as_ref()
+        .is_some_and(|used| used.reanchor.is_none() && used.designation >= approval.id)
     {
         return Ok(false);
     }
@@ -7071,11 +7073,13 @@ async fn persist_one_revision(
     let version = model_store::insert_realization_revision(conn, &revision, now).await?;
     model_store::record_realization_fit_contributions(
         conn,
-        &looklab_schema::RealizationRevisionId::for_version(&looklab_schema::BodyRealizationVersionId {
-            realization: member.realization.clone(),
-            version,
-            target: target.clone(),
-        }),
+        &looklab_schema::RealizationRevisionId::for_version(
+            &looklab_schema::BodyRealizationVersionId {
+                realization: member.realization.clone(),
+                version,
+                target: target.clone(),
+            },
+        ),
         stage,
         membership,
     )
@@ -9995,21 +9999,28 @@ camera_to_xyz:
             }],
         };
         let fit = fit_realizations(&input, &options).expect("pinned Look fit");
-        assert!(fit.numerically_publishable(), "{:?}", fit.diagnostics.limitations);
+        assert!(
+            fit.numerically_publishable(),
+            "{:?}",
+            fit.diagnostics.limitations
+        );
         let gauge = store_binding(
             &fixture.config,
             &serde_json::to_vec(&gauge_artifact(&member.body)).unwrap(),
             ArtifactRole::Gauge,
-        ).unwrap();
+        )
+        .unwrap();
         let transform_binding = store_binding(
             &fixture.config,
             &serde_json::to_vec(&transform).unwrap(),
             ArtifactRole::InputTransform,
-        ).unwrap();
+        )
+        .unwrap();
         let mut tx = model_store::begin_immediate(&fixture.pool).await.unwrap();
-        let body_version = model_store::reserve_body_state(
-            &mut tx, &member.body, BodyStateStage::Native, 0,
-        ).await.unwrap();
+        let body_version =
+            model_store::reserve_body_state(&mut tx, &member.body, BodyStateStage::Native, 0)
+                .await
+                .unwrap();
         model_store::insert_body_state(
             &mut tx,
             &BodyStateRecord {
@@ -10029,7 +10040,9 @@ camera_to_xyz:
             },
             &[],
             0,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let (version, _) = persist_realization(
             &mut tx,
             &fixture.config,
@@ -10058,7 +10071,9 @@ camera_to_xyz:
                 release_gates: SafetyCheck::Passed,
             },
             0,
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         let mut conn = fixture.pool.acquire().await.unwrap();
         let stored = model_store::realization_revision(
@@ -10068,7 +10083,10 @@ camera_to_xyz:
                 version: version.unwrap(),
                 target: fixture.target.clone(),
             }),
-        ).await.unwrap().unwrap();
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             stored.fit_sample_counts,
             Some(looklab_schema::FitSampleCounts::pinned_look_domain(80, 1))
@@ -14502,13 +14520,17 @@ epochs:
         migration.id = "66".parse().unwrap();
         migration.families = Some(families.clone());
         for family in &families {
-            assert!(reanchor_pending(
-                &db,
-                Some(&migration),
-                std::slice::from_ref(&original),
-                family,
-                Some(&previous)
-            ).await.unwrap());
+            assert!(
+                reanchor_pending(
+                    &db,
+                    Some(&migration),
+                    std::slice::from_ref(&original),
+                    family,
+                    Some(&previous)
+                )
+                .await
+                .unwrap()
+            );
         }
         let chrome = LookSlug::new("classic-chrome").unwrap();
         let provia = LookSlug::new("provia").unwrap();
@@ -14520,21 +14542,17 @@ epochs:
         widened.supersedes = Some(designation.id);
         let history = [original, migration, designation.clone(), widened.clone()];
         for family in &families {
-            assert!(reanchor_pending(
-                &db,
-                Some(&widened),
-                &history,
-                family,
-                Some(&previous)
-            ).await.unwrap());
+            assert!(
+                reanchor_pending(&db, Some(&widened), &history, family, Some(&previous))
+                    .await
+                    .unwrap()
+            );
         }
-        assert!(!reanchor_pending(
-            &db,
-            Some(&designation),
-            &history,
-            &provia,
-            Some(&previous)
-        ).await.unwrap());
+        assert!(
+            !reanchor_pending(&db, Some(&designation), &history, &provia, Some(&previous))
+                .await
+                .unwrap()
+        );
         let params = TrustParams::default();
         let (gate, published_gated, gauge) = reanchor_release(
             &params,
@@ -14554,42 +14572,42 @@ epochs:
         assert_eq!(published_gated, GatedUnion::at_anchor(&candidate));
         assert_eq!(gauge.designation, designation.id);
         assert_eq!(
-            gauge.reanchor.as_ref().map(|reanchor| reanchor.previous_version),
+            gauge
+                .reanchor
+                .as_ref()
+                .map(|reanchor| reanchor.previous_version),
             Some(4)
         );
         previous.record.gauge_designation = Some(gauge);
         sqlx::query("INSERT INTO audit_log (type, payload, ts) VALUES ('re_anchor', ?, 1)")
-            .bind(serde_json::json!({
-                "event": "re_anchor",
-                "look": chrome,
-                "version": 5,
-                "gauge_designation": designation.id,
-            }).to_string())
+            .bind(
+                serde_json::json!({
+                    "event": "re_anchor",
+                    "look": chrome,
+                    "version": 5,
+                    "gauge_designation": designation.id,
+                })
+                .to_string(),
+            )
             .execute(&db)
             .await
             .unwrap();
-        assert!(!reanchor_pending(
-            &db,
-            Some(&widened),
-            &history,
-            &chrome,
-            Some(&previous)
-        ).await.unwrap());
-        assert!(reanchor_pending(
-            &db,
-            Some(&widened),
-            &history,
-            &provia,
-            Some(&previous)
-        ).await.unwrap());
+        assert!(
+            !reanchor_pending(&db, Some(&widened), &history, &chrome, Some(&previous))
+                .await
+                .unwrap()
+        );
+        assert!(
+            reanchor_pending(&db, Some(&widened), &history, &provia, Some(&previous))
+                .await
+                .unwrap()
+        );
         previous.record.gauge_designation = original_use;
-        assert!(!reanchor_pending(
-            &db,
-            Some(&widened),
-            &history,
-            &chrome,
-            Some(&previous)
-        ).await.unwrap());
+        assert!(
+            !reanchor_pending(&db, Some(&widened), &history, &chrome, Some(&previous))
+                .await
+                .unwrap()
+        );
         let ordinary = gate_release(
             &params,
             &GateInput {

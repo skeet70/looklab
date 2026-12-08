@@ -29,8 +29,7 @@ use crate::types::{
     FitOptions, FitResult, FitState, FitStateGeneration, ImageIntent, ImageNuisances, Nats,
     PLATEAU_SAMPLES, PlateauHistory, PlateauObjective, PreviousSupport, ProbeUncertainty,
     Realization, RefinementCurvature, Result, SampleEvaluations, SampleExclusion, StageLambdas,
-    StationarityBounds,
-    StationarityCertificate, StationarityReport, Verdict,
+    StationarityBounds, StationarityCertificate, StationarityReport, Verdict,
 };
 use crate::uncertainty;
 
@@ -6159,7 +6158,9 @@ fn carry_params(
     for (index, image) in images.iter().enumerate() {
         let target = all.layout.image(index);
         let source_position = positions[index].or_else(|| {
-            image.capture_key().and_then(|key| native_by_capture.get(&key).copied())
+            image
+                .capture_key()
+                .and_then(|key| native_by_capture.get(&key).copied())
         });
         match source_position {
             Some(position) => {
@@ -9152,7 +9153,8 @@ fn capture_rows(
                 capture,
                 family: 0,
                 body: [
-                    image.mode
+                    image
+                        .mode
                         .filter(|&mode| free_mode(mode))
                         .map(|mode| (0, mode as u32)),
                     None,
@@ -9185,8 +9187,7 @@ fn exposure_feasible(
     rows: &[crate::hierarchical::component::ExposureConstraint],
 ) -> bool {
     rows.iter().all(|row| {
-        (ExposureGauge::dot(&row.row, &params.theta) - row.target).abs()
-            <= 1e-10 * row.total_weight
+        (ExposureGauge::dot(&row.row, &params.theta) - row.target).abs() <= 1e-10 * row.total_weight
     })
 }
 
@@ -9217,8 +9218,8 @@ fn seed_exposure_gauge(
         if length <= 1e-12 * libm::sqrt(norm) {
             continue;
         }
-        let correction = (row.target - ExposureGauge::dot(&row.row, &params.theta))
-            / (length * length);
+        let correction =
+            (row.target - ExposureGauge::dot(&row.row, &params.theta)) / (length * length);
         for (value, &delta) in params.theta.iter_mut().zip(&direction) {
             *value += correction * delta;
         }
@@ -9645,12 +9646,17 @@ impl<'a> JointModel<'a> {
                 blocks.iter().any(|block| block.kind == BlockKind::Tone),
                 |mode| seen[layout.mode_of(mode)],
             );
-            if rows.iter().flat_map(|row| &row.row).any(|(global, _)| seen[*global]) {
+            if rows
+                .iter()
+                .flat_map(|row| &row.row)
+                .any(|(global, _)| seen[*global])
+            {
                 exposure_feasible = self::exposure_feasible(params, &rows);
             }
             rows.into_iter()
                 .map(|row| {
-                    row.row.into_iter()
+                    row.row
+                        .into_iter()
                         .filter_map(|(index, weight)| {
                             let joint = joint_of[index];
                             (joint != u32::MAX).then_some((joint as usize, weight))

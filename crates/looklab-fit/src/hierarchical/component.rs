@@ -4001,9 +4001,15 @@ mod tests {
             assert!(value.abs() < 1e-14);
         }
         let state = [
-            pin.exposure + 0.3, pin.wb_log_r, pin.wb_log_b,
-            1.2, -0.1, 0.05,
-            pin.exposure - 0.2, pin.wb_log_r, pin.wb_log_b,
+            pin.exposure + 0.3,
+            pin.wb_log_r,
+            pin.wb_log_b,
+            1.2,
+            -0.1,
+            0.05,
+            pin.exposure - 0.2,
+            pin.wb_log_r,
+            pin.wb_log_b,
         ];
         for constraint in constraints {
             let value: f64 = constraint.row.iter().map(|&(i, w)| w * state[i]).sum();
