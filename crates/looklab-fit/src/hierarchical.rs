@@ -9865,10 +9865,10 @@ fn fit_realizations_native(
                     })
                 }) {
                     for (index, image) in realization.images.iter().enumerate() {
-                        if image.image.intent == ImageIntent::Recipe {
-                            if let Some(Some(record)) = previous.pinned_look_exclusions.get(index) {
-                                state.pinned_look_exclusions[index] = Some(record.clone());
-                            }
+                        if image.image.intent == ImageIntent::Recipe
+                            && let Some(Some(record)) = previous.pinned_look_exclusions.get(index)
+                        {
+                            state.pinned_look_exclusions[index] = Some(record.clone());
                         }
                     }
                 }

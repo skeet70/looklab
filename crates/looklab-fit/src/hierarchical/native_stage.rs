@@ -707,6 +707,7 @@ impl RecipeStart {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PinnedLookEligibility;
     use crate::gauge::WbModeClass;
     use crate::model_error::{
         BodyHoldoutEvidence, FoldControlExclusion, FoldControlExclusionReason, HoldoutDiscrepancy,
