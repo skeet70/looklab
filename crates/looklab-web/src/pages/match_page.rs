@@ -1179,14 +1179,12 @@ fn recipe_text(
             menu_name(entry.key.as_str()),
             menu_entry_value(entry, body, settings)
         ));
-        if let Some(label) = entry.coverage.label() {
+        if matches!(
+            entry.coverage,
+            looklab_match::ControlCoverage::PriorDriven | looklab_match::ControlCoverage::RecipeOnly
+        ) && let Some(label) = entry.coverage.label()
+        {
             text.push_str(&format!(", {label}"));
-        }
-        if let Some(absence) = entry.response_covariance_absence {
-            text.push_str(&format!(
-                ", response uncertainty unassessed: {}",
-                absence.label()
-            ));
         }
         text.push('\n');
     }
@@ -1349,7 +1347,7 @@ pub fn Card(
                         });
                         view! {
                             <dt>{menu_name(entry.key.as_str())}</dt>
-                            <dd>{value}{entry.coverage.label().map(|label| view! { " " <span class="badge muted">{label}</span> })}{entry.response_covariance_absence.map(|absence| view! { " " <span class="badge muted">{format!("response uncertainty unassessed: {}", absence.label())}</span> })}</dd>
+                            <dd>{value}{entry.coverage.label().map(|label| view! { " " <span class="badge muted">{label}</span> })}{entry.response_covariance_absence.map(|absence| view! { " " <span class="badge muted">{absence.setting_effect_label()}</span> })}</dd>
                         }
                     }).collect_view()
                 }}
@@ -2080,7 +2078,16 @@ mod tests {
             .lines()
             .find(|line| line.starts_with(&format!("{}:", menu_name(domain.key.as_str()))))
             .expect("control line");
-        assert!(line.contains(", prior-driven (no coverage)"), "{text}");
+        assert!(line.ends_with(", prior-driven (no coverage)"), "{text}");
+        for entry in &card.entries {
+            let prefix = format!("{}:", menu_name(entry.key.as_str()));
+            assert!(
+                text.lines()
+                    .filter(|line| line.starts_with(&prefix))
+                    .all(|line| !line.contains("uncertainty")),
+                "{text}"
+            );
+        }
         assert_eq!(text.matches("prior-driven").count(), 1, "{text}");
 
         body.model.crm.support.controls[0]
@@ -2109,11 +2116,12 @@ mod tests {
                 .find(|line| line.starts_with(&format!("{}:", menu_name(domain.key.as_str()))))
                 .expect("control line");
             assert_eq!(
-                line.contains(", brightness at this setting is estimated, not measured"),
+                line.ends_with(", brightness at this setting is estimated, not measured"),
                 kind == Some(EvidenceKind::RecipeOnly),
                 "{text}"
             );
             assert!(!line.contains("prior-driven"));
+            assert!(!line.contains("uncertainty"));
         }
     }
 }

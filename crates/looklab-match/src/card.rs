@@ -89,7 +89,7 @@ impl ControlCoverage {
         match self {
             Self::PriorDriven => Some("prior-driven (no coverage)"),
             Self::RecipeOnly => Some("brightness at this setting is estimated, not measured"),
-            Self::Unassessed => Some("no non-default evidence; response uncertainty unassessed"),
+            Self::Unassessed => Some("No non-default evidence; uncertainty unassessed"),
             Self::Default | Self::Unfitted | Self::Observed => None,
         }
     }
@@ -273,10 +273,7 @@ impl SettingsCard {
                 out.push_str(&format!(" [{label}]"));
             }
             if let Some(absence) = entry.response_covariance_absence {
-                out.push_str(&format!(
-                    " [response uncertainty unassessed: {}]",
-                    absence.label()
-                ));
+                out.push_str(&format!(" [{}]", absence.setting_effect_label()));
             }
             out.push('\n');
         }
@@ -299,8 +296,7 @@ impl SettingsCard {
         out.push_str(&format!("camera discrepancy: {}\n", self.weight_basis));
         let basis = self.response_covariance_basis;
         out.push_str(&format!(
-            "response covariance: {} ({} assessed, {} single-cluster, {} failed, {} not computed)\n",
-            if basis.applied { "applied in ranking" } else { "not applied in ranking" },
+            "response covariance: {} assessed, {} single-cluster, {} failed, {} not computed\n",
             basis.assessed, basis.insufficient_clusters, basis.factorization_failed, basis.not_computed,
         ));
         out.push_str(&format!("residual: {}\n", self.residual_summary));
@@ -650,7 +646,7 @@ pub fn settings_card_with_support(
     if basis.applied {
         confidence
             .reason
-            .push_str("; response covariance applied in ranking");
+            .push_str("; Ranking includes the measured uncertainty of each setting's effect");
     } else if basis.not_computed + basis.factorization_failed + basis.insufficient_clusters > 0 {
         confidence
             .reason

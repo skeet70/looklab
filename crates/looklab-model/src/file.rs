@@ -998,6 +998,18 @@ impl ResponseCovarianceAbsence {
             Self::InsufficientClusters => "fewer than two independent captures",
         }
     }
+
+    pub const fn setting_effect_label(self) -> &'static str {
+        match self {
+            Self::NotComputed => "Uncertainty of this setting's effect: not measured yet",
+            Self::InsufficientClusters => {
+                "Uncertainty of this setting's effect: needs a second photo to measure"
+            }
+            Self::FactorizationFailed => {
+                "Uncertainty of this setting's effect: could not be computed"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
