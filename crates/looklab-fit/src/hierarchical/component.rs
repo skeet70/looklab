@@ -4690,6 +4690,75 @@ mod tests {
     }
 
     #[test]
+    fn component_without_factorization_stalls_without_proposal_but_budget_does_not() {
+        use crate::fit::{ComponentStepOutcome, JointSolve, StepMemory, component_attempts};
+        use looklab_schema::{JointNoProposal, NoProposalReason};
+
+        let (component, theta) = fixture();
+        let linear = component.linearize_at(&theta).expect("linearization");
+        let solve = JointSolve::new(&linear.model, 0.0).expect("factor");
+        for (preconditioner, remaining, expected) in [
+            (
+                None,
+                1.0e9,
+                Some(NoProposalReason::FactorizationUnavailable),
+            ),
+            (Some(&solve), 0.0, None),
+        ] {
+            let mut evaluations = 17;
+            let mut remaining_budget = remaining;
+            let mut raw_direction = vec![0.0; linear.raw_len];
+            let mut raw_out = vec![0.0; linear.raw_len];
+            let mut scratch = crate::predict::CurvatureScratch::default();
+            let outcome = component_attempts(
+                &linear.model,
+                &theta,
+                component.joint_bounds(),
+                2,
+                8,
+                linear.cost,
+                &mut None,
+                &mut None,
+                &mut StepMemory::default(),
+                &mut None,
+                &mut None,
+                &mut evaluations,
+                &mut remaining_budget,
+                component.samples(),
+                1.0e9,
+                preconditioner,
+                &mut |_| panic!("unexpected objective trial"),
+                &mut |direction, out| {
+                    linear.apply(
+                        direction,
+                        out,
+                        &mut raw_direction,
+                        &mut raw_out,
+                        &mut scratch,
+                    )
+                },
+            );
+            assert_eq!(evaluations, 17);
+            assert_eq!(remaining_budget, remaining);
+            match expected {
+                Some(reason) => assert!(
+                    matches!(outcome, ComponentStepOutcome::Stalled(actual) if actual == reason)
+                ),
+                None => assert!(matches!(outcome, ComponentStepOutcome::Budget)),
+            }
+            assert_eq!(
+                outcome.no_proposal(2, 8, evaluations - 17),
+                expected.map(|reason| JointNoProposal {
+                    component: 2,
+                    sweep: 8,
+                    reason,
+                })
+            );
+            assert_eq!(outcome.no_proposal(2, 8, 1), None);
+        }
+    }
+
+    #[test]
     fn a_component_step_decreases_the_objective_and_the_certificate_reports_nonstationary() {
         let (component, theta) = fixture();
         for budget in [0, DERIVATIVE_CACHE_BYTES] {
@@ -4745,8 +4814,10 @@ mod tests {
                 &mut evaluate,
                 &mut full,
             );
+            assert_eq!(outcome.no_proposal(0, 0, evaluations), None);
             match outcome {
                 crate::fit::ComponentStepOutcome::Accepted { theta, .. } => {
+                    assert!(evaluations > 0);
                     let mut mode_offsets = std::collections::BTreeMap::new();
                     for block in &component.realizations {
                         for (slots, tag) in block.image.iter().zip(&block.tags) {

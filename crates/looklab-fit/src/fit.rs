@@ -9,7 +9,10 @@ use looklab_model::domain_penalty::DOMAIN_AXES;
 use looklab_model::realization::{
     ControlResponseModel, ControlValue, LayerKind, ResponseComponent, ResponseParamId,
 };
-use looklab_schema::{Control, ControlDefault, ControlSchema, ScalarValue, Tolerated};
+use looklab_schema::{
+    Control, ControlDefault, ControlSchema, JointNoProposal, NoProposalReason, ScalarValue,
+    Tolerated,
+};
 
 use crate::basis;
 use crate::density;
@@ -5375,9 +5378,27 @@ pub(crate) enum ComponentStepOutcome {
         iterations: usize,
     },
     Stationary(StationarityReport),
-    Stalled,
+    Stalled(NoProposalReason),
     Budget,
     Endpoint(FitError),
+}
+
+impl ComponentStepOutcome {
+    pub(crate) fn no_proposal(
+        &self,
+        component: usize,
+        sweep: usize,
+        evaluated_trials: usize,
+    ) -> Option<JointNoProposal> {
+        match self {
+            Self::Stalled(reason) if evaluated_trials == 0 => Some(JointNoProposal {
+                component,
+                sweep,
+                reason: *reason,
+            }),
+            _ => None,
+        }
+    }
 }
 
 struct StepCandidate {
@@ -5432,7 +5453,7 @@ pub(crate) fn component_attempts(
 
     let dim = model.dim;
     if theta.len() != dim || bounds.len() != dim {
-        return ComponentStepOutcome::Stalled;
+        return ComponentStepOutcome::Stalled(NoProposalReason::DimensionMismatch);
     }
     let gradient: Vec<f64> = model.rhs.iter().map(|value| -*value).collect();
     let coordinates = crate::trust_region::BoxedCoordinates {
@@ -5450,7 +5471,7 @@ pub(crate) fn component_attempts(
     for index in 0..dim {
         let value = model.fixed[index] + model.penalty_diagonal[index] + model.data_diagonal[index];
         if !(value.is_finite() && value > 0.0) {
-            return ComponentStepOutcome::Stalled;
+            return ComponentStepOutcome::Stalled(NoProposalReason::InvalidDiagonal);
         }
         diagonal[index] = value;
     }
@@ -5463,21 +5484,21 @@ pub(crate) fn component_attempts(
         let report = certified_bound(model, solve, warm, CertificateOrigin::FinalStage);
         Some(report)
     };
-    let stationary = |warm: &mut Option<Vec<f64>>| {
+    let stationary = |warm: &mut Option<Vec<f64>>, reason| {
         certificate(warm)
             .filter(|report| report.certificate.is_certified_stationary())
             .map_or(
-                ComponentStepOutcome::Stalled,
+                ComponentStepOutcome::Stalled(reason),
                 ComponentStepOutcome::Stationary,
             )
     };
     if norm == 0.0 {
-        return stationary(cert_warm);
+        return stationary(cert_warm, NoProposalReason::ZeroGradientUncertified);
     }
     let reference = *gradient_scale.get_or_insert(norm.max(1e-300));
     let tolerance = (0.02 * norm / reference).clamp(1e-3, 0.02);
     let Some(preconditioner) = preconditioner else {
-        return ComponentStepOutcome::Stalled;
+        return ComponentStepOutcome::Stalled(NoProposalReason::FactorizationUnavailable);
     };
     let mut coupled = CoupledScratch::new(model);
     // `P M⁻¹ P g`, with `P` zeroing every coordinate on a bound: `M⁻¹` can push one outward
@@ -5504,7 +5525,7 @@ pub(crate) fn component_attempts(
         )
         .is_err()
     {
-        return ComponentStepOutcome::Stalled;
+        return ComponentStepOutcome::Stalled(NoProposalReason::PreconditionerFailed);
     }
     for (value, held) in preconditioned_gradient.iter_mut().zip(&held) {
         if *held {
@@ -5544,7 +5565,7 @@ pub(crate) fn component_attempts(
             return ComponentStepOutcome::Budget;
         }
         let Some(current_radius) = *radius else {
-            return ComponentStepOutcome::Stalled;
+            return ComponentStepOutcome::Stalled(NoProposalReason::RadiusUnavailable);
         };
         let positive_current_radius = *positive_radius;
         let mut analytic_retryable = false;
@@ -5581,7 +5602,7 @@ pub(crate) fn component_attempts(
             };
             if let Some(solution) = solution {
                 if solution.termination == TrustRegionTermination::ZeroGradient {
-                    return stationary(cert_warm);
+                    return stationary(cert_warm, NoProposalReason::ZeroGradientUncertified);
                 }
                 effective.copy_from_slice(solution.step);
                 let tr_metric_norm = solution.metric_norm;
@@ -5723,12 +5744,12 @@ pub(crate) fn component_attempts(
         }
         if analytic.is_none() && positive.is_none() {
             if !analytic_retryable && !positive_retryable {
-                return stationary(cert_warm);
+                return stationary(cert_warm, NoProposalReason::NoEligibleCandidate);
             }
             let next_analytic = (*radius).and_then(|current| current.shrink(0.25));
             let next_positive = (*positive_radius).and_then(|current| current.shrink(0.25));
             if next_analytic.is_none() && next_positive.is_none() {
-                return ComponentStepOutcome::Stalled;
+                return ComponentStepOutcome::Stalled(NoProposalReason::RadiusExhausted);
             }
             if next_analytic.is_some() {
                 *radius = next_analytic;
@@ -5808,14 +5829,13 @@ pub(crate) fn component_attempts(
         if applied_candidate.feasible
             && applied_candidate.cost.is_finite()
             && accepted(cost, applied_candidate.cost)
+            && let Some(report) =
+                certificate(cert_warm).filter(|report| report.certificate.is_certified_stationary())
         {
-            let outcome = stationary(cert_warm);
-            if matches!(outcome, ComponentStepOutcome::Stationary(_)) {
-                return outcome;
-            }
+            return ComponentStepOutcome::Stationary(report);
         }
     }
-    ComponentStepOutcome::Stalled
+    ComponentStepOutcome::Stalled(NoProposalReason::AttemptLimit)
 }
 
 /// `θ + step` for a feasible step; projection lands a held coordinate exactly on its bound.
