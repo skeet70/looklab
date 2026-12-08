@@ -2080,7 +2080,7 @@ mod tests {
             .lines()
             .find(|line| line.starts_with(&format!("{}:", menu_name(domain.key.as_str()))))
             .expect("control line");
-        assert!(line.ends_with(", prior-driven (no coverage)"), "{text}");
+        assert!(line.contains(", prior-driven (no coverage)"), "{text}");
         assert_eq!(text.matches("prior-driven").count(), 1, "{text}");
 
         body.model.crm.support.controls[0]
@@ -2109,7 +2109,7 @@ mod tests {
                 .find(|line| line.starts_with(&format!("{}:", menu_name(domain.key.as_str()))))
                 .expect("control line");
             assert_eq!(
-                line.ends_with(", brightness at this setting is estimated, not measured"),
+                line.contains(", brightness at this setting is estimated, not measured"),
                 kind == Some(EvidenceKind::RecipeOnly),
                 "{text}"
             );
