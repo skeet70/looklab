@@ -545,7 +545,7 @@ async fn shared_body_params(
     let bytes = bundle_file(body, epoch, manifest, artifacts, BODY_PARAMS, Some(hash)).await?;
     let params: MatchParams =
         serde_json::from_slice(&bytes).map_err(|error| format!("body parameters: {error}"))?;
-    params.validate_bundle(manifest).map_err(str::to_owned)?;
+    looklab_publish::validate_bundle_body_params(&params, manifest).map_err(str::to_owned)?;
     Ok((bytes, params))
 }
 
@@ -556,8 +556,7 @@ fn pinned_realization_params(
 ) -> Result<MatchRealizationParams, String> {
     let params: MatchRealizationParams = serde_json::from_slice(bytes)
         .map_err(|error| format!("realization parameters: {error}"))?;
-    params
-        .validate_bundle_entry(manifest, sim)
+    looklab_publish::validate_bundle_realization_params(&params, manifest, sim)
         .map_err(str::to_owned)?;
     Ok(params)
 }

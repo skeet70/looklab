@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{BodyId, ExposureModeKey};
 use crate::model_subject::{BodyRealizationVersionId, ControlEpochId};
-use crate::qualification::{BundleSimEntry, MatchBundleRevision, RealizationRevisionId};
 use crate::schema::FirmwareVersion;
 
 pub const MATCH_PARAMS_FORMAT: &str = "looklab-match-params/1";
@@ -157,32 +156,6 @@ impl MatchRealizationParams {
         self.validate_geometry()
     }
 
-    /// Validate the decoded, hash-checked realization parameters against their bundle entry.
-    pub fn validate_bundle_entry(
-        &self,
-        manifest: &MatchBundleRevision,
-        entry: &BundleSimEntry,
-    ) -> Result<(), &'static str> {
-        self.validate()?;
-        let realization = &self.realization;
-        if self.version != realization.version.get()
-            || RealizationRevisionId::for_version(realization) != entry.realization
-            || realization.realization.body != manifest.body
-            || realization.realization.epoch != manifest.epoch
-            || realization.realization.native_sim != entry.native_sim
-            || realization.target != entry.family_version
-            || self.family != entry.family_version
-            || self.control_response_version != entry.control_response_version
-            || self.clip_k.to_bits() != entry.clip_k.to_bits()
-        {
-            return Err("realization parameters do not match the bundle revision");
-        }
-        if !entry.version_stamp_matches(manifest, self.version) {
-            return Err("realization parameter version does not match the bundle");
-        }
-        Ok(())
-    }
-
     /// A native-stage binding may exist without a fitted control response.
     pub fn validate_native(&self) -> Result<(), &'static str> {
         if self.version == 0 {
@@ -253,18 +226,6 @@ impl MatchParams {
         Ok(())
     }
 
-    /// Validate the decoded, hash-checked shared body parameters.
-    pub fn validate_bundle(&self, manifest: &MatchBundleRevision) -> Result<(), &'static str> {
-        self.validate(&manifest.body)?;
-        if self.transform.version != manifest.input_transform_version {
-            return Err("match transform version does not match the bundle");
-        }
-        if manifest.body_realization_params_version != manifest.body_state_version.get() {
-            return Err("bundle body parameters do not match the body state version");
-        }
-        Ok(())
-    }
-
     pub fn wb_offset(&self, mode: Option<&WbModeKey>) -> Result<[f64; 2], &'static str> {
         match (mode, self.wb.as_slice()) {
             (Some(mode), _) => Ok(self
@@ -276,88 +237,5 @@ impl MatchParams {
             (None, [only]) => Ok([only.r, only.b]),
             (None, _) => Err("several white-balance modes are pinned; choose one"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        BodyRealizationId, BodyStateVersion, FamilyTargetId, LookId, MatchBundleRevisionId,
-        RealizationVersion, Sha256Hex, SimKey, SourceRef, TargetVersion,
-    };
-
-    #[test]
-    fn bundle_accepts_only_the_actual_or_historical_body_version_stamp() {
-        let body = BodyId::new("fujifilm/x-m1").unwrap();
-        let family = FamilyTargetId {
-            family: LookId::new("provia").unwrap(),
-            version: TargetVersion::new(3).unwrap(),
-        };
-        let realization = BodyRealizationVersionId {
-            realization: BodyRealizationId {
-                body: body.clone(),
-                epoch: ControlEpochId::new(1),
-                native_sim: SimKey::new("provia").unwrap(),
-            },
-            target: family.clone(),
-            version: RealizationVersion::new(8).unwrap(),
-        };
-        let params = MatchRealizationParams {
-            format: MatchParamsFormat::V1,
-            realization: realization.clone(),
-            family: family.clone(),
-            version: 8,
-            control_response_version: 1,
-            clip_k: 0.005,
-            firmware: vec![],
-        };
-        let hash = Sha256Hex::from_bytes([1; 32]);
-        let mut entry = BundleSimEntry {
-            native_sim: realization.realization.native_sim.clone(),
-            realization: RealizationRevisionId::for_version(&realization),
-            family_version: family,
-            base_artifact: hash,
-            control_response: hash,
-            covariance: None,
-            control_response_version: 1,
-            clip_k: 0.005,
-            realization_params_version: 7,
-            body_params: Some(hash),
-            realization_params: Some(hash),
-            weights: None,
-        };
-        let mut manifest = MatchBundleRevision {
-            id: MatchBundleRevisionId::from_digest([0; 32]),
-            body,
-            epoch: ControlEpochId::new(1),
-            schema_snapshot_version: 1,
-            input_transform_version: 1,
-            body_state_version: BodyStateVersion::new(7).unwrap(),
-            body_realization_params_version: 7,
-            sims: vec![],
-            excluded: vec![],
-            manifest_hash: MatchBundleRevisionId::from_digest([0; 32]),
-            producer: SourceRef::new("looklab-worker/0.1.0").unwrap(),
-            created_at: 0,
-        };
-        assert!(params.validate_bundle_entry(&manifest, &entry).is_ok());
-        entry.realization_params_version = 8;
-        assert!(params.validate_bundle_entry(&manifest, &entry).is_ok());
-        entry.realization_params_version = 6;
-        assert!(params.validate_bundle_entry(&manifest, &entry).is_err());
-        entry.realization_params_version = 7;
-        manifest.body_state_version = BodyStateVersion::new(6).unwrap();
-        assert!(params.validate_bundle_entry(&manifest, &entry).is_err());
-        manifest.body_state_version = BodyStateVersion::new(7).unwrap();
-        entry.realization =
-            RealizationRevisionId::new("body_realization:fujifilm/x-m1/1/provia@9").unwrap();
-        assert!(params.validate_bundle_entry(&manifest, &entry).is_err());
-        entry.realization = RealizationRevisionId::for_version(&realization);
-        let mut wrong = params.clone();
-        wrong.version = 9;
-        assert!(wrong.validate_bundle_entry(&manifest, &entry).is_err());
-        entry.control_response_version = 2;
-        assert!(params.validate_bundle_entry(&manifest, &entry).is_err());
     }
 }

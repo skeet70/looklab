@@ -57,7 +57,8 @@ pub use manifest::{
 pub use manual::{ManualArtifact, ManualCapabilityPage, ManualPage, ManualSummary};
 pub use match_bundle::{
     ExcludedSim, MATCH_BUNDLE_FORMAT, MatchBundle, MatchBundleFormat, MatchSim, SimArtifacts,
-    SimExclusion, body_artifact, bundle_artifact, sim_artifacts, transform_artifact,
+    SimExclusion, body_artifact, bundle_artifact, realization_version_stamp_matches, sim_artifacts,
+    transform_artifact, validate_bundle_body_params, validate_bundle_realization_params,
 };
 pub use preview::{
     LUT_BYTES, LUT_SIZE, PREVIEW_HIGH_EV, PREVIEW_LOW_EV, PREVIEW_PIVOT, PreparedScene, bake_lut,

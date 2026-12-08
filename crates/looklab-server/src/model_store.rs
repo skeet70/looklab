@@ -7065,7 +7065,11 @@ pub async fn insert_bundle_revision(
             || realization.body_state_version != revision.body_state_version
             || realization.input_transform_version != revision.input_transform_version
             || realization.control_response_version != sim.control_response_version
-            || !sim.version_stamp_matches(&revision, realization.version.get())
+            || !looklab_publish::realization_version_stamp_matches(
+                sim,
+                &revision,
+                realization.version.get(),
+            )
             || realization.clip_k != sim.clip_k
             || artifact(ArtifactRole::Look) != Some(sim.base_artifact)
             || artifact(ArtifactRole::ControlResponse) != Some(sim.control_response)
