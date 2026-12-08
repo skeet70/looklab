@@ -3015,7 +3015,17 @@ fn run_inner_impl(
                 }
             }
             let samples_per_pass = stage_problem.samples.len();
-            if sample_evaluations.get() as f64 + 2.0 * samples_per_pass as f64
+            let check_full = stage.neutral || !core::ptr::eq(stage_problem, &problem);
+            let feasibility_samples = if check_full { problem.samples.len() } else { 0 };
+            let full_support_samples = if kinds.contains(&BlockKind::Residual)
+                && (check_full || problem.hessian.len() < problem.samples.len())
+            {
+                problem.samples.len()
+            } else {
+                0
+            };
+            if sample_evaluations.get() as f64
+                + (2 * samples_per_pass + feasibility_samples + full_support_samples) as f64
                 > options.sweep_budget
             {
                 terminal_reason = "budget";
@@ -3101,9 +3111,17 @@ fn run_inner_impl(
                 StepLimit::PerBlock,
                 &mut step,
             );
-            let residual_mask = kinds
-                .contains(&BlockKind::Residual)
-                .then(|| ResidualMask::from_pass(&pass));
+            let residual_mask = if kinds.contains(&BlockKind::Residual) {
+                Some(if full_support_samples > 0 {
+                    evaluations += 1;
+                    sample_evaluations += full_support_samples;
+                    Cow::Owned(uncertainty_residual_mask(&problem, &params, stage.active)?)
+                } else {
+                    ResidualMask::from_pass(&pass)
+                })
+            } else {
+                None
+            };
             if let Some(mask) = &residual_mask {
                 let delta = residual_step(
                     &pass,
@@ -3135,7 +3153,27 @@ fn run_inner_impl(
             sample_evaluations += samples_per_pass;
             let trial_cost =
                 trial.cost + total_cost(&problem, &params, &blocks, &penalties, &lambdas, options);
-            if trial.infeasible || !accepted(cost, trial_cost) {
+            let mut feasible = !trial.infeasible && accepted(cost, trial_cost);
+            if feasible && check_full {
+                let full = problem.pass(
+                    &params,
+                    ActiveColumns::ALL,
+                    &mut [],
+                    false,
+                    false,
+                    false,
+                    IntentFilter::NativeOnly,
+                );
+                evaluations += 1;
+                sample_evaluations += feasibility_samples;
+                feasible = !full.infeasible && full.cost.is_finite();
+                if !feasible && fit_diag() {
+                    eprintln!(
+                        "fit stage {stage_index} sweep {sweep_index} rejected full-domain trial"
+                    );
+                }
+            }
+            if !feasible {
                 params = step_params;
                 damping = (damping * 10.0).min(1e6_f64);
                 if fit_diag() {
@@ -3991,6 +4029,53 @@ enum InfeasiblePolicy {
     Report,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn accept_native_residual_pin(
+    problem: &Problem,
+    params: &mut Params,
+    mask: &ResidualMask,
+    blocks: &[BlockAcc],
+    penalties: &[Vec<f64>],
+    lambdas: &StageLambdas,
+    options: &FitOptions,
+    data_cost: f64,
+    sample_evaluations: &mut SampleEvaluations,
+    evaluations: &mut usize,
+) -> core::result::Result<(), CertificateTermination> {
+    let samples = problem.samples.len();
+    if sample_evaluations.get() as f64 + samples as f64 > options.sweep_budget {
+        return Err(CertificateTermination::WorkLimit);
+    }
+    let before = params.clone();
+    let cost = data_cost + total_cost(problem, params, blocks, penalties, lambdas, options);
+    mask.pin(&mut params.theta[problem.layout.residual.clone()]);
+    let trial = problem.pass(
+        params,
+        ActiveColumns::ALL,
+        &mut [],
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+    );
+    *sample_evaluations += samples;
+    *evaluations += 1;
+    let trial_cost = trial.cost + total_cost(problem, params, blocks, penalties, lambdas, options);
+    let accept = !trial.infeasible && accepted(cost, trial_cost);
+    if fit_diag() {
+        eprintln!(
+            "fit residual-pin current {cost:.12e} trial {trial_cost:.12e} feasible {} accepted {accept}",
+            !trial.infeasible
+        );
+    }
+    if accept {
+        Ok(())
+    } else {
+        *params = before;
+        Err(CertificateTermination::PinViolation)
+    }
+}
+
 /// One converge-stage sweep: analytic pass, residual mask, plateau certificate, joint step.
 #[allow(clippy::too_many_arguments)]
 fn converge_sweep(
@@ -4046,12 +4131,28 @@ fn converge_sweep(
     );
     *evaluations += 1;
     *operator_rows = pass.hessian_rows;
-    if pass.infeasible && infeasible == InfeasiblePolicy::Report {
-        return Ok(ConvergeOutcome::Infeasible);
+    if pass.infeasible {
+        return Ok(if infeasible == InfeasiblePolicy::Report {
+            ConvergeOutcome::Infeasible
+        } else {
+            ConvergeOutcome::Stalled
+        });
     }
     let hessian_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
     let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
-    let mask = ResidualMask::from_pass(&pass);
+    let mask = if residual_active
+        && infeasible == InfeasiblePolicy::Proceed
+        && pass.hessian_rows < problem.samples.len()
+    {
+        if sample_evaluations.get() as f64 + problem.samples.len() as f64 > options.sweep_budget {
+            return Ok(ConvergeOutcome::Budget);
+        }
+        *evaluations += 1;
+        *sample_evaluations += problem.samples.len();
+        Cow::Owned(uncertainty_residual_mask(problem, params, stage.active)?)
+    } else {
+        ResidualMask::from_pass(&pass)
+    };
     if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
         if infeasible == InfeasiblePolicy::Report {
             if !pin_residual_trial(
@@ -4066,8 +4167,23 @@ fn converge_sweep(
             )? {
                 return Ok(ConvergeOutcome::Stalled);
             }
-        } else {
-            mask.pin(&mut params.theta[layout.residual.clone()]);
+        } else if let Err(termination) = accept_native_residual_pin(
+            problem,
+            params,
+            &mask,
+            blocks,
+            penalties,
+            lambdas,
+            options,
+            pass.cost,
+            sample_evaluations,
+            evaluations,
+        ) {
+            return Ok(if termination == CertificateTermination::WorkLimit {
+                ConvergeOutcome::Budget
+            } else {
+                ConvergeOutcome::Stalled
+            });
         }
         tracing::info!(
             stage = sigma.stage_label(),
@@ -13177,10 +13293,47 @@ fn recertify_native(
                 );
             }
             let data_scale = pass.active_samples.max(1) as f64 / pass.hessian_rows.max(1) as f64;
-            let mask = ResidualMask::from_pass(&pass);
             let residual_active = blocks.iter().any(|block| block.kind == BlockKind::Residual);
+            let mask = if residual_active && pass.hessian_rows < samples {
+                if sample_evaluations.get() as f64 + samples as f64 > options.sweep_budget {
+                    return report(
+                        StationarityCertificate::Unresolved {
+                            termination: CertificateTermination::WorkLimit,
+                        },
+                        None,
+                    );
+                }
+                *evaluations += 1;
+                *sample_evaluations += samples;
+                match uncertainty_residual_mask(problem, params, ActiveColumns::ALL) {
+                    Ok(mask) => Cow::Owned(mask),
+                    Err(_) => {
+                        return report(
+                            StationarityCertificate::Unresolved {
+                                termination: CertificateTermination::InvalidObjective,
+                            },
+                            None,
+                        );
+                    }
+                }
+            } else {
+                ResidualMask::from_pass(&pass)
+            };
             if residual_active && mask.has_pinned_value(&params.theta[layout.residual.clone()]) {
-                mask.pin(&mut params.theta[layout.residual.clone()]);
+                if let Err(termination) = accept_native_residual_pin(
+                    problem,
+                    params,
+                    &mask,
+                    &blocks,
+                    &penalties,
+                    lambdas,
+                    options,
+                    pass.cost,
+                    sample_evaluations,
+                    evaluations,
+                ) {
+                    return report(StationarityCertificate::Unresolved { termination }, None);
+                }
                 continue;
             }
             match conditional_sigma_state(problem, params, &pass, options) {
@@ -16781,6 +16934,54 @@ mod lifecycle_tests {
             blocks,
             penalties,
             pass,
+        }
+    }
+
+    #[test]
+    fn native_residual_pin_preserves_the_better_state() {
+        let mut f = fixture(2, 16, true, 0x51aa);
+        let baseline = f.cost();
+        let range = f.problem.layout.residual.clone();
+        let gradient = &f.pass.residual_gradient;
+        let scale = gradient.iter().map(|value| value.abs()).fold(0.0, f64::max);
+        assert!(scale > 0.0);
+        let delta: Vec<_> = gradient.iter().map(|value| 0.005 * value / scale).collect();
+        let mask = ResidualMask::empty();
+        for sign in [1.0, -1.0] {
+            for (value, delta) in f.params.theta[range.clone()].iter_mut().zip(&delta) {
+                *value = sign * delta;
+            }
+            f.rebuild();
+            assert!(!f.pass.infeasible);
+            let cost = f.cost();
+            let before = f.params.theta.clone();
+            let mut spent = SampleEvaluations::default();
+            let mut evaluations = 0;
+            let result = accept_native_residual_pin(
+                &f.problem,
+                &mut f.params,
+                &mask,
+                &f.blocks,
+                &f.penalties,
+                &f.lambdas,
+                &f.options,
+                f.pass.cost,
+                &mut spent,
+                &mut evaluations,
+            );
+            if sign > 0.0 {
+                assert!(cost < baseline, "fixture pin must increase the objective");
+                assert_eq!(result, Err(CertificateTermination::PinViolation));
+                assert_eq!(f.params.theta, before);
+            } else {
+                assert!(cost > baseline, "fixture pin must decrease the objective");
+                assert_eq!(result, Ok(()));
+                assert!(
+                    f.params.theta[range.clone()]
+                        .iter()
+                        .all(|value| *value == 0.0)
+                );
+            }
         }
     }
 
