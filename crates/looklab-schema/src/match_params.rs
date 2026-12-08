@@ -322,6 +322,7 @@ mod tests {
             realization_params_version: 7,
             body_params: Some(hash),
             realization_params: Some(hash),
+            weights: None,
         };
         let mut manifest = MatchBundleRevision {
             id: MatchBundleRevisionId::from_digest([0; 32]),
