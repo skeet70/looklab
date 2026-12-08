@@ -1754,7 +1754,8 @@ async fn calibration_migration_preserves_legacy_estimators_reports_and_bundle_by
     .bind(i64::from(conditional_version.get()))
     .bind(joint_id.as_str())
     .execute(&mut *conn)
-    .await.unwrap();
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO model_artifact_bindings (owner_kind, owner_id, artifact_sha256, role, created_at)
          SELECT owner_kind, ?, artifact_sha256, role, created_at FROM model_artifact_bindings
