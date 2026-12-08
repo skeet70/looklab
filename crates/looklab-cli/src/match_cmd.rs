@@ -22,8 +22,7 @@ use looklab_publish::{
     verify_artifact,
 };
 use looklab_schema::{
-    ControlSchema, OutputEncoding, RealizationRevisionId, Sha256Hex, TargetEligibilityStatus,
-    TargetVersion,
+    ControlSchema, OutputEncoding, Sha256Hex, TargetEligibilityStatus, TargetVersion,
 };
 use same_file::is_same_file;
 
@@ -916,7 +915,7 @@ fn load_camera_bundle(
     let params: looklab_schema::MatchParams = serde_json::from_slice(&params_bytes)
         .with_context(|| format!("decoding {}", params_path.display()))?;
     params
-        .validate(&manifest.body)
+        .validate_bundle(&manifest)
         .map_err(|error| anyhow::anyhow!("{}: {error}", params_path.display()))?;
     for entry in &manifest.sims {
         let Some(hash) = entry.body_params else {
@@ -1005,19 +1004,9 @@ fn load_camera_bundle(
                 let params: looklab_schema::MatchRealizationParams = serde_json::from_slice(&bytes)
                     .with_context(|| format!("decoding {}", path.display()))?;
                 params
-                    .validate()
+                    .validate_bundle_entry(&manifest, entry)
                     .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
-                if params.realization.realization.native_sim != entry.native_sim
-                    || params.realization.realization.body != manifest.body
-                    || params.realization.realization.epoch.get() != epoch
-                    || RealizationRevisionId::for_version(&params.realization) != entry.realization
-                    || params.realization.target != entry.family_version
-                    || params.family != entry.family_version
-                    || params.version != entry.realization_params_version
-                {
-                    bail!("{} names another realization", path.display());
-                }
-                Some(params)
+                params
             }
             None => bail!(
                 "{} pins no realization parameters for {}",
@@ -1025,30 +1014,20 @@ fn load_camera_bundle(
                 entry.native_sim
             ),
         };
-        let mut model = MatchModel::new(
+        let model = MatchModel::new(
             &schema,
             base_layers(&base_document)?,
             crm,
             transform,
             covariance,
             input_transform_version,
-            entry.realization_params_version,
+            realization_params.version,
             output_encoding,
         )?
         .with_exposure_origin_sd(base_document.file.uncertainty.exposure_origin_sd)
         .with_params(params.clone())?
-        .with_modes(wb_mode.clone(), firmware.clone());
-        if let Some(realization) = realization_params {
-            if realization.control_response_version != model.version() {
-                bail!(
-                    "{} pins control-response version {}, not {}",
-                    crm_path.display(),
-                    realization.control_response_version,
-                    model.version()
-                );
-            }
-            model = model.with_realization(realization);
-        }
+        .with_modes(wb_mode.clone(), firmware.clone())
+        .with_realization(realization_params);
         sims.push(LoadedSim {
             base_document,
             model,

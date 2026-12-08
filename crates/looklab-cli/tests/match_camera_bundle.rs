@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 
 const BODY: &str = "fujifilm/x-t5";
 const EPOCH: u32 = 1;
+const BODY_STATE_VERSION: u32 = 7;
 const ASSESSED_PARAMS_VERSION: u32 = 2;
 const OTHER_PARAMS_VERSION: u32 = 3;
 
@@ -248,6 +249,10 @@ fn target_document(record: &SimRecord) -> Vec<u8> {
 }
 
 fn camera_fixture() -> CameraFixture {
+    camera_fixture_with_stamp(None)
+}
+
+fn camera_fixture_with_stamp(stamp: Option<u32>) -> CameraFixture {
     let temp = tempfile::tempdir().expect("tempdir");
     let site = temp.path().join("site");
     std::fs::create_dir_all(site.join("data")).expect("site data");
@@ -372,7 +377,7 @@ fn camera_fixture() -> CameraFixture {
             covariance: None,
             control_response_version: record.truth.model.crm.version,
             clip_k: record.truth.model.base_look.clip.k,
-            realization_params_version: record.params_version,
+            realization_params_version: stamp.unwrap_or(record.params_version),
             body_params: Some(digest(&params_bytes)),
             realization_params: Some(digest(&realization_bytes)),
         });
@@ -385,8 +390,8 @@ fn camera_fixture() -> CameraFixture {
         epoch,
         schema_snapshot_version: 1,
         input_transform_version: 1,
-        body_state_version: BodyStateVersion::new(1).expect("body state"),
-        body_realization_params_version: 1,
+        body_state_version: BodyStateVersion::new(BODY_STATE_VERSION).expect("body state"),
+        body_realization_params_version: BODY_STATE_VERSION,
         sims,
         excluded: Vec::new(),
         producer: SourceRef::new("looklab-cli-tests/1").expect("producer"),
@@ -664,7 +669,7 @@ fn a_qualified_camera_match_records_each_sims_own_revision() {
 
 #[test]
 fn unselected_camera_matching_records_the_winners_revision() {
-    let fixture = camera_fixture();
+    let fixture = camera_fixture_with_stamp(Some(BODY_STATE_VERSION));
     let path = fixture.temp.path().join("unselected.permalink");
     let mut command = looklab();
     command
@@ -686,6 +691,13 @@ fn unselected_camera_matching_records_the_winners_revision() {
         .expect("winner is a listed sim");
     assert_eq!(permalink.realization_params_version, winner.params_version);
     assert!(permalink.selection.is_none());
+}
+
+#[test]
+fn camera_matching_rejects_an_unrelated_realization_stamp() {
+    let fixture = camera_fixture_with_stamp(Some(99));
+    let stderr = rejected(qualified_match(&fixture).output().expect("run"));
+    assert!(stderr.contains("realization"), "{stderr}");
 }
 
 #[test]
@@ -714,7 +726,7 @@ fn unselected_camera_matching_rejects_physical_context_flags() {
 
 #[test]
 fn verify_downgrades_a_calibrated_qualified_selection_and_replays_it() {
-    let fixture = camera_fixture();
+    let fixture = camera_fixture_with_stamp(Some(BODY_STATE_VERSION));
     let first_stdout = ok_output(qualified_match(&fixture).output().expect("run"));
     assert!(
         !first_stdout.contains("destination realization:"),
