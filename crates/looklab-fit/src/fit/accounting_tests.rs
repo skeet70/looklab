@@ -230,6 +230,279 @@ fn joint_probe_curvature_is_positive_on_noisy_rows() {
     }
 }
 
+/// The zero-mode, full-row frame is binding even at a resumed endpoint whose
+/// nominal mode offset would support different grid coordinates.
+#[test]
+fn standalone_residual_frame_survives_resume_and_recertification() {
+    let mut data = dataset(&SynthConfig {
+        images: 2,
+        samples_per_image: 48,
+        ..SynthConfig::default()
+    });
+    data.images[1].exposure_mode = crate::types::ExposureModeId(1);
+    data.images[1].nominal_mode_offset = 0.75.try_into().unwrap();
+    let options = FitOptions {
+        early_samples_per_image: 8,
+        hessian_samples: 8,
+        max_sweeps: 1,
+        run_gcv: false,
+        ..FitOptions::default()
+    };
+    let problem = Problem::new_with(&data.images, None, &options).expect("problem");
+    let mut cold = initial_params(&problem, &options);
+    seed_exposure_gauge(&problem, &mut cold, true, true).expect("gauge");
+    assert_eq!(problem.nominal_mode_offsets[0].ev(), 0.75);
+    assert_eq!(cold.mode_offset(0), 0.0);
+    assert_eq!(cold.sigma(0), 1.5);
+    let full = uncertainty_residual_mask(&problem, &cold, ActiveColumns::ALL)
+        .expect("cold full-row support");
+    let early_images = subsample_images(&data.images, options.early_samples_per_image);
+    let early_problem = Problem::new_with(&early_images, None, &options).expect("early problem");
+    let mut early_cold = initial_params(&early_problem, &options);
+    seed_exposure_gauge(&early_problem, &mut early_cold, true, true).expect("early gauge");
+    let early = uncertainty_residual_mask(&early_problem, &early_cold, ActiveColumns::ALL)
+        .expect("early support");
+    cold.theta[problem.layout.mode_of(0)] = 0.75;
+    let nominal = uncertainty_residual_mask(&problem, &cold, ActiveColumns::ALL)
+        .expect("nominal-offset support");
+    let crossing = full
+        .free()
+        .iter()
+        .zip(nominal.free())
+        .position(|(&free, &shifted)| free && !shifted)
+        .expect("nominal mode must remove a cold free coordinate");
+    let omitted = full
+        .free()
+        .iter()
+        .zip(early.free())
+        .position(|(&free, &sampled)| free && !sampled)
+        .expect("early subsample must omit a cold free coordinate");
+    let residual = problem.layout.residual.clone();
+    cold.theta[residual.start + crossing] = 0.01;
+    cold.theta[residual.start + omitted] = 0.01;
+    let dynamic = uncertainty_residual_mask(&problem, &cold, ActiveColumns::ALL)
+        .expect("dynamic resume support");
+    assert!(!dynamic.free()[crossing]);
+    let checkpoint = checkpoint_state(
+        &problem,
+        &cold,
+        options.initial_lambdas,
+        STAGES.len() - 1,
+        options.max_sweeps,
+        1e-3,
+        &options,
+        &full,
+        &[],
+        false,
+    );
+    let (result, saved) = run_inner(
+        &data.images,
+        &options,
+        None,
+        Vec::new(),
+        None,
+        false,
+        None,
+        Some(&checkpoint),
+        FitMode::Main,
+        None,
+    )
+    .expect("resume and recertify");
+    assert_eq!(result.realization.exposure_offsets[0].offset, 0.75);
+    let endpoint = params_from_look(&problem, &result.look);
+    assert_eq!(endpoint.theta[residual.start + crossing], 0.01);
+    assert_eq!(endpoint.theta[residual.start + omitted], 0.01);
+    assert!(!full.has_pinned_value(&endpoint.theta[residual.clone()]));
+    let saved = saved.expect("nonstationary endpoint checkpoint");
+    assert_eq!(saved.residual_mask, full.free());
+    assert_eq!(&saved.theta[residual.clone()], &endpoint.theta[residual]);
+    let work = result
+        .diagnostics
+        .stationarity
+        .expect("recertification")
+        .work
+        .expect("resolved curvature frame");
+    assert_eq!(work.residual_coordinates, full.count());
+}
+
+/// A warm Look is projected onto each training set's own full-row frame before
+/// any step; the same Look can retain a coefficient in the parent fit but not
+/// in a fold. A zero step budget isolates initialization from optimization.
+#[test]
+fn standalone_warm_look_projects_into_each_training_frame() {
+    let data = dataset(&SynthConfig {
+        images: 2,
+        samples_per_image: 48,
+        ..SynthConfig::default()
+    });
+    let options = FitOptions {
+        sweep_budget: 0.0,
+        early_samples_per_image: 8,
+        hessian_samples: 8,
+        run_gcv: false,
+        ..FitOptions::default()
+    };
+    let subset = &data.images[..1];
+    let parent = Problem::new_with(&data.images, None, &options).expect("parent problem");
+    let fold = Problem::new_with(subset, None, &options).expect("fold problem");
+    let cold_frame = |problem: &Problem| {
+        let mut cold = initial_params(problem, &options);
+        seed_exposure_gauge(problem, &mut cold, true, true).expect("gauge");
+        let mask =
+            uncertainty_residual_mask(problem, &cold, ActiveColumns::ALL).expect("full support");
+        (cold, mask)
+    };
+    let (mut warm, parent_mask) = cold_frame(&parent);
+    let (_, fold_mask) = cold_frame(&fold);
+    let removed = parent_mask
+        .free()
+        .iter()
+        .zip(fold_mask.free())
+        .position(|(&parent, &fold)| parent && !fold)
+        .expect("fold must exclude a parent coordinate");
+    let retained = parent_mask
+        .free()
+        .iter()
+        .zip(fold_mask.free())
+        .position(|(&parent, &fold)| parent && fold)
+        .expect("both fits need a free coordinate");
+    let pinned = parent_mask
+        .free()
+        .iter()
+        .zip(fold_mask.free())
+        .position(|(&parent, &fold)| !parent && !fold)
+        .expect("both fits need a pinned coordinate");
+    for index in [removed, retained, pinned] {
+        warm.theta[parent.layout.residual.start + index] = 0.01;
+    }
+    let look = warm.look();
+    for (images, problem, mask, expected_removed) in [
+        (&data.images[..], &parent, &parent_mask, 0.01),
+        (subset, &fold, &fold_mask, 0.0),
+    ] {
+        let (result, state) = run_inner(
+            images,
+            &options,
+            None,
+            Vec::new(),
+            Some(&look),
+            false,
+            None,
+            None,
+            FitMode::Main,
+            None,
+        )
+        .expect("warm initialization");
+        let params = params_from_look(problem, &result.look);
+        let residual = problem.layout.residual.clone();
+        let coefficients = &params.theta[residual.clone()];
+        assert_eq!(coefficients[removed], expected_removed);
+        assert_eq!(coefficients[retained], 0.01);
+        assert_eq!(coefficients[pinned], 0.0);
+        assert!(!mask.has_pinned_value(coefficients));
+        let state = state.expect("budget checkpoint");
+        assert_eq!(&state.theta[residual.clone()], coefficients);
+        assert_eq!(state.residual_mask, mask.free());
+    }
+    // A mismatched frame and a nonzero pinned value are independently fatal
+    // to resume admission. Neither can silently retain the active marker.
+    let mut accepted = warm;
+    parent_mask.pin(&mut accepted.theta[parent.layout.residual.clone()]);
+    let checkpoint = checkpoint_state(
+        &parent,
+        &accepted,
+        options.initial_lambdas,
+        3,
+        0,
+        1e-3,
+        &options,
+        &parent_mask,
+        &[],
+        false,
+    );
+    let mut wrong_frame = checkpoint.clone();
+    wrong_frame.residual_mask[pinned] = true;
+    let mut wrong_value = checkpoint;
+    wrong_value.theta[parent.layout.residual.start + pinned] = 0.01;
+    for incompatible in [wrong_frame, wrong_value] {
+        let (result, state) = run_inner(
+            &data.images,
+            &options,
+            None,
+            Vec::new(),
+            None,
+            false,
+            None,
+            Some(&incompatible),
+            FitMode::Main,
+            None,
+        )
+        .expect("restart incompatible checkpoint");
+        let params = params_from_look(&parent, &result.look);
+        assert_eq!(params.theta[parent.layout.residual.start + retained], 0.0);
+        assert_eq!(params.theta[parent.layout.residual.start + pinned], 0.0);
+        let state = state.expect("cold restart checkpoint");
+        assert_eq!(state.stage, 0);
+        assert_eq!(state.residual_mask, parent_mask.free());
+    }
+}
+
+#[test]
+fn standalone_initial_guess_rejects_infeasible_native_rows_without_mutation() {
+    let data = dataset(&SynthConfig {
+        images: 2,
+        samples_per_image: 16,
+        ..SynthConfig::default()
+    });
+    let options = FitOptions::default();
+    let problem = Problem::new_with(&data.images, None, &options).expect("problem");
+    let (mut params, mask) = standalone_reference(&problem, &options).expect("checked start");
+    let index = problem.layout.residual.start
+        + mask
+            .free()
+            .iter()
+            .position(|&free| free)
+            .expect("free coefficient");
+    let mut feasible = params.clone();
+    feasible.theta[index] = 0.01;
+    let mut evaluations = 0;
+    let mut sample_evaluations = SampleEvaluations::default();
+    assert!(accept_standalone_guess(
+        &problem,
+        &mask,
+        &mut params,
+        feasible,
+        &mut evaluations,
+        &mut sample_evaluations,
+        "test-feasible",
+    ));
+    assert_eq!(params.theta[index], 0.01);
+    let admitted = params.theta.clone();
+    let mut infeasible = params.clone();
+    infeasible.theta[index] = 0.02;
+    infeasible.theta[problem.layout.image(0).start + 1] = 1000.0;
+    let pass = problem.pass(
+        &infeasible,
+        ActiveColumns::ALL,
+        &mut [],
+        false,
+        false,
+        false,
+        IntentFilter::NativeOnly,
+    );
+    assert!(pass.infeasible || !pass.cost.is_finite());
+    assert!(!accept_standalone_guess(
+        &problem,
+        &mask,
+        &mut params,
+        infeasible,
+        &mut evaluations,
+        &mut sample_evaluations,
+        "test-infeasible",
+    ));
+    assert_eq!(params.theta, admitted);
+}
+
 #[cfg(feature = "long-tests")]
 /// The per-seed gray-axis mean detects a coherent signed shift across exposures.
 /// Bonferroni-corrected integer-probe bounds detect localized bias at familywise 5%.
@@ -396,7 +669,7 @@ fn interior_barrier_does_not_bias_gray_axis_and_joint_sandwich_matches_replicate
             response: false,
             ..ActiveColumns::ALL
         };
-        let mask = uncertainty_residual_mask(&problem, &params, active).expect("residual mask");
+        let (_, mask) = standalone_reference(&problem, &options).expect("residual frame");
         let mut blocks = [make_joint_uncertainty_block(
             &problem.layout,
             active,

@@ -696,8 +696,8 @@ impl PlateauHistory {
 pub struct FitStateGeneration(pub u32);
 
 impl FitStateGeneration {
-    /// Shared capture nuisance constraints.
-    pub const CURRENT: Self = Self(14);
+    /// Standalone residual coordinates selected in a fixed cold-reference frame.
+    pub const CURRENT: Self = Self(15);
 }
 
 /// Everything needed to continue a fit that exhausted its budget.
@@ -706,6 +706,9 @@ pub struct FitState {
     #[serde(default)]
     pub generation: FitStateGeneration,
     pub theta: Vec<f64>,
+    /// The standalone residual-coordinate frame bound to this accepted state.
+    #[serde(default)]
+    pub residual_mask: Vec<bool>,
     pub lambdas: StageLambdas,
     /// Stage to resume at, and the first sweep within it.
     pub stage: usize,
