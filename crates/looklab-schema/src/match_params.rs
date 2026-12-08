@@ -259,6 +259,9 @@ impl MatchParams {
         if self.transform.version != manifest.input_transform_version {
             return Err("match transform version does not match the bundle");
         }
+        if manifest.body_realization_params_version != manifest.body_state_version.get() {
+            return Err("bundle body parameters do not match the body state version");
+        }
         Ok(())
     }
 
