@@ -353,8 +353,8 @@ pub struct FamilyNativeFit {
 pub struct FamilyNativeEndpoint(NativeStageMemo);
 
 impl FamilyNativeEndpoint {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.0.to_bytes()
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.0.to_verified_bytes()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {

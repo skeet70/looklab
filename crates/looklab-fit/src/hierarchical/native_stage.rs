@@ -58,6 +58,10 @@ impl NativeStageMemo {
             .expect("native-stage state has an infallible binary representation")
     }
 
+    pub(super) fn to_verified_bytes(&self) -> Result<Vec<u8>> {
+        encode_verified(&(FORMAT_VERSION, self.digest, self.start.as_ref()))
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let Some((&FORMAT_VERSION, payload)) = bytes.split_first() else {
             return Err(FitError::NativeStageMemo(
@@ -71,6 +75,94 @@ impl NativeStageMemo {
             return Err(FitError::NativeStageMemo("trailing data".to_owned()));
         }
         Ok(Self::new(digest, start))
+    }
+}
+
+fn encode_verified(state: &impl Serialize) -> Result<Vec<u8>> {
+    let bytes = postcard::to_allocvec(state)
+        .map_err(|error| FitError::NativeStageMemoWrite(error.to_string()))?;
+    verify_bytes(&bytes)?;
+    Ok(bytes)
+}
+
+fn verify_bytes(bytes: &[u8]) -> Result<()> {
+    let decoded = NativeStageMemo::from_bytes(bytes)
+        .map_err(|error| FitError::NativeStageMemoWrite(error.to_string()))?;
+    postcard::serialize_with_flavor(
+        &(FORMAT_VERSION, decoded.digest, decoded.start.as_ref()),
+        VerifyWriter(bytes),
+    )
+    .map_err(|_| FitError::NativeStageMemoWrite("round-trip changed the encoded state".to_owned()))
+}
+
+struct VerifyWriter<'a>(&'a [u8]);
+
+impl Flavor for VerifyWriter<'_> {
+    type Output = ();
+
+    fn try_push(&mut self, byte: u8) -> postcard::Result<()> {
+        self.try_extend(&[byte])
+    }
+
+    fn try_extend(&mut self, bytes: &[u8]) -> postcard::Result<()> {
+        if let Some(remaining) = self.0.strip_prefix(bytes) {
+            self.0 = remaining;
+            Ok(())
+        } else {
+            Err(postcard::Error::SerializeBufferFull)
+        }
+    }
+
+    fn finalize(self) -> postcard::Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(postcard::Error::SerializeBufferFull)
+        }
+    }
+}
+
+// Published covariance JSON omits an absent band matrix.
+pub(super) mod memo_response_covariance {
+    use std::borrow::Cow;
+
+    use looklab_model::file::{BandFactor, MissingResponseCovariance, ResponseCovarianceEstimate};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct MemoCovariance<'a> {
+        matrix: Cow<'a, [f64]>,
+        missing: Cow<'a, [MissingResponseCovariance]>,
+        band_factor: BandFactor,
+        band_matrix: Option<Cow<'a, [f64]>>,
+    }
+
+    pub(in crate::hierarchical) fn serialize<S: Serializer>(
+        value: &Option<ResponseCovarianceEstimate>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .as_ref()
+            .map(|value| MemoCovariance {
+                matrix: Cow::Borrowed(&value.matrix),
+                missing: Cow::Borrowed(&value.missing),
+                band_factor: value.band_factor,
+                band_matrix: value.band_matrix.as_deref().map(Cow::Borrowed),
+            })
+            .serialize(serializer)
+    }
+
+    pub(in crate::hierarchical) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<ResponseCovarianceEstimate>, D::Error> {
+        Ok(Option::<MemoCovariance>::deserialize(deserializer)?.map(|value| {
+            ResponseCovarianceEstimate {
+                matrix: value.matrix.into_owned(),
+                missing: value.missing.into_owned(),
+                band_factor: value.band_factor,
+                band_matrix: value.band_matrix.map(Cow::into_owned),
+            }
+        }))
     }
 }
 
@@ -360,8 +452,102 @@ pub(super) struct FamilyPublication {
     pub density: Density,
     pub output_space: RgbSpace,
     pub held_out: HeldOutEvidence,
-    #[serde(default)]
+    #[serde(with = "memo_holdout")]
     pub holdout_measurements: super::HoldoutMeasurements,
+}
+
+// Published holdout JSON omits an empty control exclusion list.
+mod memo_holdout {
+    use std::borrow::Cow;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::hierarchical::{HoldoutMeasurements, TransferCalibration, TransferMeasurement};
+    use crate::model_error::{
+        BodyHoldoutEvidence, FoldControlExclusion, HoldoutDiscrepancy, ModelErrorField,
+    };
+
+    #[derive(Serialize, Deserialize)]
+    struct MemoField<'a> {
+        post: Cow<'a, [[[f64; 3]; 3]]>,
+        evidence: Cow<'a, [bool]>,
+        held_out_mean_rms: Cow<'a, [f64]>,
+        bodies: Cow<'a, [usize]>,
+        repeats: Cow<'a, [usize]>,
+        control_exclusions: Cow<'a, [FoldControlExclusion]>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct MemoDiscrepancy<'a> {
+        field: MemoField<'a>,
+        bodies: Cow<'a, [BodyHoldoutEvidence]>,
+    }
+
+    impl<'a> From<&'a HoldoutDiscrepancy> for MemoDiscrepancy<'a> {
+        fn from(value: &'a HoldoutDiscrepancy) -> Self {
+            let field = &value.field;
+            Self {
+                field: MemoField {
+                    post: Cow::Borrowed(&field.post),
+                    evidence: Cow::Borrowed(&field.evidence),
+                    held_out_mean_rms: Cow::Borrowed(&field.held_out_mean_rms),
+                    bodies: Cow::Borrowed(&field.bodies),
+                    repeats: Cow::Borrowed(&field.repeats),
+                    control_exclusions: Cow::Borrowed(&field.control_exclusions),
+                },
+                bodies: Cow::Borrowed(&value.bodies),
+            }
+        }
+    }
+
+    impl From<MemoDiscrepancy<'_>> for HoldoutDiscrepancy {
+        fn from(value: MemoDiscrepancy<'_>) -> Self {
+            let field = value.field;
+            Self {
+                field: ModelErrorField {
+                    post: field.post.into_owned(),
+                    evidence: field.evidence.into_owned(),
+                    held_out_mean_rms: field.held_out_mean_rms.into_owned(),
+                    bodies: field.bodies.into_owned(),
+                    repeats: field.repeats.into_owned(),
+                    control_exclusions: field.control_exclusions.into_owned(),
+                },
+                bodies: value.bodies.into_owned(),
+            }
+        }
+    }
+
+    type MemoMeasurements<'a> = (
+        Option<MemoDiscrepancy<'a>>,
+        Option<(MemoDiscrepancy<'a>, TransferCalibration)>,
+    );
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &HoldoutMeasurements,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let measurements: MemoMeasurements<'_> = (
+            value.cohort.as_ref().map(Into::into),
+            value
+                .transfer
+                .as_ref()
+                .map(|transfer| ((&transfer.discrepancy).into(), transfer.calibration)),
+        );
+        measurements.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<HoldoutMeasurements, D::Error> {
+        let (cohort, transfer) = MemoMeasurements::deserialize(deserializer)?;
+        Ok(HoldoutMeasurements {
+            cohort: cohort.map(Into::into),
+            transfer: transfer.map(|(discrepancy, calibration)| TransferMeasurement {
+                discrepancy: discrepancy.into(),
+                calibration,
+            }),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -513,5 +699,373 @@ impl RecipeStart {
             })
             .collect();
         (realizations, contributors, sigma)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gauge::WbModeClass;
+    use crate::types::{ExposureModeId, ProbeEstimate};
+    use looklab_color::ucs::Ucs;
+    use looklab_model::file::{
+        BandFactor, ExposureOriginSd, MissingResponseCovariance, ResponseCovarianceAbsence,
+        ResponseCovarianceEstimate,
+    };
+    use looklab_model::realization::{
+        Affect, ControlResponse, ControlResponseModel, ControlSupport, ControlValue,
+        ControlValueEvidence, Delta, EvidenceKind, ExposureEffect, ExposureStep, Interaction,
+        LayerDelta, LayerKind, ModeOffset, ResponseComponent, ResponseParamId, Support,
+        ValueResponse, WbControlResponse, WbEffect, WbValueResponse,
+    };
+    use crate::model_error::{
+        BodyHoldoutEvidence, FoldControlExclusion, FoldControlExclusionReason, HoldoutDiscrepancy,
+        ModelErrorField, SingletonHoldoutPoint, UnsupportedHoldout,
+    };
+    use looklab_schema::{
+        BodyId, BodyRealizationId, CertificateOrigin, CertificateWork, ControlEpochId, ControlKey,
+        Nats, SimKey, StationarityBounds, StationarityCertificate,
+    };
+
+    fn response_model() -> ControlResponseModel {
+        let control = ControlKey::new("color").unwrap();
+        let value = ControlValue::Step(1);
+        let default = ControlValue::Step(0);
+        let delta = Delta {
+            layers: vec![LayerDelta {
+                layer: LayerKind::Chroma,
+                entries: vec![(1, 0.125)],
+            }],
+        };
+        ControlResponseModel {
+            body: BodyId::new("fujifilm/x-t5").unwrap(),
+            epoch: 1,
+            base_sim: SimKey::new("provia").unwrap(),
+            version: 1,
+            controls: vec![ControlResponse {
+                key: control.clone(),
+                default: default.clone(),
+                affects: vec![Affect::Chroma],
+                values: vec![ValueResponse {
+                    value: value.clone(),
+                    delta: delta.clone(),
+                }],
+            }],
+            interactions: vec![Interaction {
+                first: (control.clone(), value.clone()),
+                second: (ControlKey::new("sharpness").unwrap(), value.clone()),
+                delta,
+            }],
+            wb: WbEffect {
+                controls: vec![WbControlResponse {
+                    key: control.clone(),
+                    default: default.clone(),
+                    values: vec![WbValueResponse {
+                        value: value.clone(),
+                        log_gain: [0.125, 0.25],
+                    }],
+                }],
+                omega: [0.25, 0.5],
+            },
+            exposure: ExposureEffect {
+                modes: vec![ModeOffset {
+                    control: control.clone(),
+                    value: value.clone(),
+                    ev: -0.125,
+                }],
+                steps: vec![ExposureStep {
+                    key: control.clone(),
+                    default: 0,
+                    ev_per_step: 0.25,
+                }],
+            },
+            support: Support {
+                controls: vec![ControlSupport {
+                    key: control,
+                    default,
+                    observed: vec![value.clone()],
+                    evidence: vec![ControlValueEvidence {
+                        value,
+                        kind: EvidenceKind::Pinned,
+                    }],
+                }],
+            },
+        }
+    }
+
+    fn response_covariance(present: bool) -> ResponseCovarianceEstimate {
+        ResponseCovarianceEstimate {
+            matrix: vec![1.0],
+            missing: vec![MissingResponseCovariance {
+                parameter: ResponseParamId {
+                    control: ControlKey::new("color").unwrap(),
+                    value: ControlValue::Step(1),
+                    component: ResponseComponent::Chroma,
+                    feature: 1,
+                },
+                reason: ResponseCovarianceAbsence::InsufficientClusters,
+            }],
+            band_factor: BandFactor::new(2.0).unwrap(),
+            band_matrix: present.then(|| vec![2.0]),
+        }
+    }
+
+    fn probe(present: bool) -> ProbeEstimate {
+        ProbeEstimate {
+            id_hint: 1,
+            uncertainty_method: Default::default(),
+            calibration_covariance: Default::default(),
+            fit_covariance: Default::default(),
+            band_factor: BandFactor::new(2.0).unwrap(),
+            sampling_covariance: Default::default(),
+            post_covariance_state: Default::default(),
+            ucs: Ucs::new(50.0, 0.0, 0.0),
+            covariance: [[0.25; 3]; 3],
+            prior_covariance: present.then_some([[0.5; 3]; 3]),
+            sigma_de: 0.25,
+            post_ucs: Ucs::new(50.0, 0.5, 0.0),
+            post_covariance: [[0.125; 3]; 3],
+            post_sigma_de: 0.125,
+            bias_de: 0.5,
+            pre_clip_reliable: true,
+            gamut_edge: false,
+            density: 1.0,
+            supported_sigma: true,
+            supported_density: true,
+            supported_clusters: true,
+            supported_bias: true,
+            supported_evidence: true,
+            supported: true,
+            support_withheld: false,
+            clusters: 5,
+        }
+    }
+
+    #[test]
+    fn memo_roundtrips_holdout_measurements() {
+        use super::super::{
+            FirmwareId, HoldoutMeasurements, ProbeCovarianceAbsence, TransferCalibration,
+            TransferMeasurement,
+        };
+        for excluded in [false, true] {
+            let mut field = ModelErrorField::empty();
+            if excluded {
+                field.control_exclusions.push(FoldControlExclusion {
+                    fold: 1,
+                    control: ControlKey::new("color").unwrap(),
+                    reason: FoldControlExclusionReason::NoReferenceCapture,
+                    excluded_captures: 2,
+                });
+            }
+            let published = serde_json::to_value(&field).unwrap();
+            assert_eq!(published.get("control_exclusions").is_some(), excluded);
+            let discrepancy = HoldoutDiscrepancy {
+                field,
+                bodies: vec![BodyHoldoutEvidence {
+                    body: BodyId::new("fujifilm/x-t5").unwrap(),
+                    reserved_units: 1,
+                    captures: 2,
+                    supported_cells: 3,
+                    single_capture_cells: 1,
+                    singleton_points: vec![SingletonHoldoutPoint {
+                        post_index: 1,
+                        residual_mean: [0.125, -0.25, 0.5],
+                    }],
+                    unsupported: excluded.then_some(UnsupportedHoldout::OneHeldOutCapture),
+                }],
+            };
+            let family = LookId::new("provia").unwrap();
+            let body = BodyId::new("fujifilm/x-t5").unwrap();
+            let final_state = NativeFinalStage(
+                excluded.then(|| TrustRadius::checked(0.25).unwrap()),
+                excluded.then(|| TrustRadius::checked(0.5).unwrap()),
+                excluded.then_some(0.125),
+            );
+            let covariance = response_covariance(excluded);
+            let published = serde_json::to_value(&covariance).unwrap();
+            assert_eq!(published.get("band_matrix").is_some(), excluded);
+            let publication = FamilyPublication {
+                probes: ProbeUncertainty {
+                    exposure_origin_sd: excluded.then(|| ExposureOriginSd::checked(0.125).unwrap()),
+                    probes: vec![probe(excluded)],
+                    ids: vec![looklab_model::probes::v1().probes[0].id.clone()],
+                    supported_fraction: 0.5,
+                },
+                probe_covariance_absence: excluded
+                    .then_some(ProbeCovarianceAbsence::MultiFamilyComponent),
+                density: Density {
+                    s_bins: 1,
+                    hue_bins: 1,
+                    c_bins: 1,
+                    counts: vec![1.0],
+                    total: 1.0,
+                    floor: 0.125,
+                },
+                output_space: RgbSpace::Srgb,
+                held_out: HeldOutEvidence::Applied,
+                holdout_measurements: HoldoutMeasurements {
+                    cohort: Some(discrepancy.clone()),
+                    transfer: Some(TransferMeasurement {
+                        discrepancy: discrepancy.clone(),
+                        calibration: TransferCalibration::CohortPinned,
+                    }),
+                },
+            };
+            let absent_family = LookId::new("classic-negative").unwrap();
+            let absent_publication = FamilyPublication {
+                holdout_measurements: HoldoutMeasurements::default(),
+                ..publication.clone()
+            };
+            let mut memo = NativeStageMemo::new(
+                NativeStageDigest([13; 32]),
+                RecipeStart {
+                    state_indices: vec![vec![0]],
+                    groups: vec![vec![0]],
+                    gauges: vec![ComponentGauge {
+                        designated: looklab_body::BodyId::new(body.as_str()).unwrap(),
+                        exposure_mode: ExposureModeId(1),
+                        wb_mode: WbModeClass(1),
+                        anchored_delta: true,
+                    }],
+                    designated: vec![true],
+                    body_states: vec![BodyState {
+                        delta: looklab_body::Delta6::new([0.125; 6]).unwrap(),
+                        xi: vec![(ExposureModeId(1), 0.25)],
+                        omega: vec![(WbModeClass(1), [0.125, -0.25])],
+                    }],
+                    realization_states: vec![
+                        RealizationState {
+                            clip: 0.5,
+                            nuisances: vec![[0.125, -0.25, 0.5]],
+                            response: Some(response_model()),
+                            response_covariance: Some(covariance.clone()),
+                            coefficients: vec![0.25],
+                            damping: 0.125,
+                            pinned_look_exclusions: vec![Some(vec![1])],
+                        },
+                        RealizationState {
+                            clip: 0.5,
+                            nuisances: Vec::new(),
+                            response: None,
+                            response_covariance: None,
+                            coefficients: Vec::new(),
+                            damping: 0.125,
+                            pinned_look_exclusions: Vec::new(),
+                        },
+                    ],
+                    captures: vec![crate::CaptureNuisance {
+                        id: crate::CaptureId::Image([1; 16]),
+                        exposure: 0.125,
+                        wb_log_r: 0.25,
+                        wb_log_b: 0.5,
+                        covariance: [[0.125; 3]; 3],
+                    }],
+                    sigma: BTreeMap::from([(ContributorId(1), 0.125)]),
+                    estimated_noise: BTreeSet::from([ContributorId(1)]),
+                    firmware: BTreeMap::from([(
+                        FamilyFirmwareId {
+                            family: family.clone(),
+                            realization: BodyRealizationId {
+                                body: body.clone(),
+                                epoch: ControlEpochId::new(1),
+                                native_sim: SimKey::new("provia").unwrap(),
+                            },
+                            firmware: FirmwareId::new(body.clone(), ControlEpochId::new(1), "1.0")
+                                .unwrap(),
+                        },
+                        [0.125; FIRMWARE_PARAMETERS],
+                    )]),
+                    native_families: BTreeMap::from([(
+                        family.clone(),
+                        NativeFamily {
+                            theta: vec![0.125],
+                            lambdas: StageLambdas::default(),
+                            final_state: excluded.then_some(final_state),
+                            clip_k: 0.5,
+                        },
+                    )]),
+                    publications: BTreeMap::from([
+                        (family.clone(), publication),
+                        (absent_family.clone(), absent_publication),
+                    ]),
+                    look_map: BTreeMap::from([(
+                        family.clone(),
+                        Look::colorimetric_spline().unwrap(),
+                    )]),
+                    completed_outer: 1,
+                    last_body_decrement: excluded.then_some(0.125),
+                    evaluations: 2,
+                    remaining: 3.5,
+                    outer_iterations: 4,
+                    exhausted: false,
+                    last_change: 0.25,
+                    last_body_plateau: false,
+                    joint_certificate: excluded.then(|| StationarityReport {
+                        origin: CertificateOrigin::FinalStage,
+                        certificate: StationarityCertificate::CertifiedStationary { upper: Nats::ZERO },
+                        work: Some(CertificateWork {
+                            iterations: 1,
+                            relative_residual: Some(0.125),
+                            dim: 2,
+                            residual_coordinates: 1,
+                        }),
+                        bounds: Some(StationarityBounds {
+                            lower: Nats::ZERO,
+                            upper: Nats::checked(0.0005).unwrap(),
+                        }),
+                    }),
+                    joint_converged: false,
+                    joint_states: vec![final_state],
+                    fixed_endpoint: false,
+                    probes_bound: true,
+                    held_out_refit_failed: false,
+                },
+            );
+            let bytes = memo.to_verified_bytes().unwrap();
+            let decoded = NativeStageMemo::from_bytes(&bytes).unwrap();
+            let actual = &decoded.start.publications[&family].holdout_measurements;
+            let absent = &decoded.start.publications[&absent_family].holdout_measurements;
+            assert!(absent.cohort.is_none() && absent.transfer.is_none());
+            assert_eq!(actual.cohort.as_ref(), Some(&discrepancy));
+            assert_eq!(actual.transfer.as_ref().unwrap().discrepancy, discrepancy);
+            assert_eq!(
+                decoded.start.realization_states[0].response_covariance.as_ref(),
+                Some(&covariance)
+            );
+            assert_eq!(
+                decoded.start.realization_states[0].response,
+                Some(response_model())
+            );
+            assert!(decoded.start.realization_states[0].pinned_look_exclusions.is_empty());
+            assert_eq!(decoded.to_bytes(), bytes);
+            let start = Arc::get_mut(&mut memo.start).unwrap();
+            let mut report = StationarityReport {
+                origin: CertificateOrigin::FinalStage,
+                certificate: StationarityCertificate::CertifiedStationary { upper: Nats::ZERO },
+                work: Some(CertificateWork {
+                    iterations: 1,
+                    relative_residual: None,
+                    dim: 2,
+                    residual_coordinates: 1,
+                }),
+                bounds: None,
+            };
+            start.joint_certificate = Some(report);
+            let decoded = NativeStageMemo::from_bytes(&memo.to_verified_bytes().unwrap()).unwrap();
+            assert_eq!(decoded.start.joint_certificate, Some(report));
+            report.work = None;
+            Arc::get_mut(&mut memo.start).unwrap().joint_certificate = Some(report);
+            let decoded = NativeStageMemo::from_bytes(&memo.to_verified_bytes().unwrap()).unwrap();
+            assert_eq!(decoded.start.joint_certificate, Some(report));
+        }
+    }
+
+    #[test]
+    fn endpoint_write_rejects_non_roundtripping_state() {
+        let incomplete = (FORMAT_VERSION, NativeStageDigest([13; 32]));
+        assert!(matches!(
+            encode_verified(&incomplete),
+            Err(FitError::NativeStageMemoWrite(_))
+        ));
     }
 }

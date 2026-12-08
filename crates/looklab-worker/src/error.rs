@@ -122,6 +122,7 @@ pub(crate) fn terminal_fit_error(error: &looklab_fit::FitError) -> bool {
         | FitError::ResumeMismatch
         | FitError::NativeStageMismatch
         | FitError::NativeStageMemo(_)
+        | FitError::NativeStageMemoWrite(_)
         | FitError::RowContext(_)
         | FitError::Firmware(_)
         | FitError::MissingGauge(_)
