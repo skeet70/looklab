@@ -577,7 +577,7 @@ mod tests {
         ];
         let fallback_options = FitOptions {
             max_sweeps: 1,
-            ..options.clone()
+            ..options
         };
         let bootstrap = BootstrapOptions {
             resamples: 2,
