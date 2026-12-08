@@ -69,6 +69,8 @@ pub enum FitError {
     NativeStageMismatch,
     #[error("native-stage memo: {0}")]
     NativeStageMemo(String),
+    #[error("native-stage memo write failed: {0}")]
+    NativeStageMemoWrite(String),
     #[error("row context: {0}")]
     RowContext(String),
     #[error("firmware identity: {0}")]

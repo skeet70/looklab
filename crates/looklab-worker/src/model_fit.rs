@@ -2387,7 +2387,7 @@ async fn fit_pinned_family(
     sqlx::query("INSERT INTO model_family_native_endpoints
         (family, target_version, calibration_id, native_fingerprint, endpoint, previous_support) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(target.family.as_str()).bind(i64::from(target.version.get()))
-        .bind(calibration.to_hex()).bind(&fingerprint).bind(evaluated.endpoint.to_bytes())
+        .bind(calibration.to_hex()).bind(&fingerprint).bind(evaluated.endpoint.to_bytes()?)
         .bind(serde_json::to_string(&input.families[0].previous_support)?)
         .execute(&mut *tx).await?;
     scoped_work::fan_out_family(&mut tx, plan, &target, now).await?;

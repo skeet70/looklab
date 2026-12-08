@@ -983,6 +983,7 @@ struct RealizationState {
     clip: f64,
     nuisances: Vec<[f64; 3]>,
     response: Option<ControlResponseModel>,
+    #[serde(with = "native_stage::memo_response_covariance")]
     response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     coefficients: Vec<f64>,
     damping: f64,

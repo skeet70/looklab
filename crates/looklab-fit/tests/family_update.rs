@@ -506,8 +506,8 @@ fn family_update_free_coordinates_and_recipe_locality() {
     }
     assert!(native.fit.realizations[1].model.is_none());
 
-    let reconstructed =
-        FamilyNativeEndpoint::from_bytes(&native.endpoint.to_bytes()).expect("persisted endpoint");
+    let reconstructed = FamilyNativeEndpoint::from_bytes(&native.endpoint.to_bytes().unwrap())
+        .expect("persisted endpoint");
     let calibrated_recipe_contributor = ContributorId(92);
     let mut recipe_pin = pin.clone();
     recipe_pin
