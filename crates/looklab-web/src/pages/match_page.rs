@@ -677,7 +677,9 @@ pub fn MatchPage() -> impl IntoView {
             }
         } }}
         {move || running.get().then(|| view! { <p role="status">"Finding your camera’s closest match…"</p> })}
-        {move || error.get().map(|message| view! {
+        {move || error.get().map(|message| if no_supported_probes(&message) {
+            view! { <NoSupportedProbes/> }.into_any()
+        } else { view! {
             <div class="error" role="alert">
                 <strong>"No recipe found for these choices."</strong>
                 <p>{message}</p>
@@ -697,7 +699,7 @@ pub fn MatchPage() -> impl IntoView {
                     })}
                 </p>
             </div>
-        })}
+        }.into_any() })}
         </div>
     }
 }
@@ -1485,6 +1487,9 @@ pub fn MatchResultPage() -> impl IntoView {
                         <ui::Viewer lut_a=Signal::stored(lut) scene=Signal::stored(scene) label_a="Target look".to_owned()/>
                         <p>"Target look. Your camera’s result will appear when the calculation finishes."</p>
                     })}
+                }.into_any(),
+                Load::Failed(error) if no_supported_probes(&error) => view! {
+                    <NoSupportedProbes/>
                 }.into_any(),
                 Load::Failed(error) => view! {
                     <div class="error" role="alert">
