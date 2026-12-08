@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use looklab_match::{
@@ -9,12 +9,16 @@ use looklab_match::{
     SelectionMode,
 };
 use looklab_model::file::{LookDocument, LookKind};
-use looklab_publish::{ArtifactHash, SiteIndex, SiteReport, TargetEligibilitySnapshot};
+use looklab_publish::{
+    ArtifactHash, ArtifactName, SiteIndex, SiteReport, TargetEligibilitySnapshot, VersionManifest,
+    verify_artifact,
+};
 use looklab_schema::{
     ModelSubject, ModelVersionId, QualificationCapability, RealizationRevisionId,
 };
 
 pub(super) struct Assessments {
+    root: PathBuf,
     pub index: SiteIndex,
     pub reports: Vec<SiteReport>,
 }
@@ -133,7 +137,11 @@ pub(super) fn load(
             }
         }
     }
-    Ok(Some(Assessments { index, reports }))
+    Ok(Some(Assessments {
+        root: root.to_path_buf(),
+        index,
+        reports,
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,13 +168,37 @@ pub(super) fn validate_target(
         .iter()
         .find(|version| version.version == document.file.look.version)
         .ok_or_else(|| anyhow::anyhow!("the target version is not listed in the publication"))?;
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if ArtifactHash::of(&bytes) != version.sha256 || bytes.len() as u64 != version.bytes {
+    // The index's primary artifact may be the firmware card. The matching
+    // ZIP is a distinct artifact of the authenticated Look version manifest.
+    let manifest_path = assessments.root.join(version.manifest.as_str());
+    let manifest_bytes = std::fs::read(&manifest_path)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+    if ArtifactHash::of(&manifest_bytes) != version.manifest_sha256
+        || manifest_bytes.len() as u64 != version.manifest_bytes
+    {
         bail!(
-            "{} does not match the published target artifact",
-            path.display()
+            "{} does not match the published target manifest",
+            manifest_path.display()
         );
     }
+    let manifest: VersionManifest = serde_json::from_slice(&manifest_bytes)
+        .with_context(|| format!("decoding {}", manifest_path.display()))?;
+    if manifest.look != look.slug || manifest.version != version.version {
+        bail!("{} names another target version", manifest_path.display());
+    }
+    let primary = manifest
+        .artifact(&version.artifact)
+        .ok_or_else(|| anyhow::anyhow!("the target manifest does not list its primary artifact"))?;
+    if primary.sha256 != version.sha256 || primary.bytes != version.bytes {
+        bail!("the target manifest's primary artifact does not match the publication index");
+    }
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    verify_artifact(&manifest, &ArtifactName::new("look.looklab")?, &bytes).with_context(|| {
+        format!(
+            "{} does not match the published target artifact",
+            path.display()
+        )
+    })?;
     if usage == TargetUse::Replay {
         return Ok(());
     }
