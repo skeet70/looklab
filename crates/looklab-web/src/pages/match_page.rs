@@ -1181,7 +1181,8 @@ fn recipe_text(
         ));
         if matches!(
             entry.coverage,
-            looklab_match::ControlCoverage::PriorDriven | looklab_match::ControlCoverage::RecipeOnly
+            looklab_match::ControlCoverage::PriorDriven
+                | looklab_match::ControlCoverage::RecipeOnly
         ) && let Some(label) = entry.coverage.label()
         {
             text.push_str(&format!(", {label}"));

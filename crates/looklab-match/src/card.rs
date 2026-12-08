@@ -297,7 +297,10 @@ impl SettingsCard {
         let basis = self.response_covariance_basis;
         out.push_str(&format!(
             "response covariance: {} assessed, {} single-cluster, {} failed, {} not computed\n",
-            basis.assessed, basis.insufficient_clusters, basis.factorization_failed, basis.not_computed,
+            basis.assessed,
+            basis.insufficient_clusters,
+            basis.factorization_failed,
+            basis.not_computed,
         ));
         out.push_str(&format!("residual: {}\n", self.residual_summary));
         let joint = match self.joint_uncertainty {
