@@ -1399,6 +1399,8 @@ pub struct ReviewQueue {
     #[serde(default)]
     pub(crate) numerical_blockers: Vec<NumericalBlocker>,
     #[serde(default)]
+    pub fit_sample_notices: Vec<looklab_schema::FitSampleNotice>,
+    #[serde(default)]
     pub serial_reuse: Vec<SerialReuseFlag>,
     #[serde(default)]
     pub nominations: Vec<EndorsementNomination>,
@@ -1406,6 +1408,23 @@ pub struct ReviewQueue {
     pub manual_checks: Vec<looklab_schema::ManualCheckReview>,
     #[serde(default)]
     pub manual_conflicts: Vec<looklab_schema::ManualCheckConflict>,
+}
+
+pub(crate) fn fit_sample_notice_label(notice: &looklab_schema::FitSampleNotice) -> String {
+    let fit = &notice.fit;
+    let count = notice.counts.excluded.samples;
+    let samples = if count == 1 { "sample" } else { "samples" };
+    let verb = if count == 1 { "wasn't" } else { "weren't" };
+    match notice.counts.excluded.reason {
+        looklab_schema::SampleExclusionReason::PinnedLookDomain => format!(
+            "{} / {} / {} fit revision {}: {count} {samples} fell outside the Look's range and {verb} used ({} samples used)",
+            fit.realization.body,
+            fit.realization.native_sim.as_str(),
+            fit.target.to_key(),
+            fit.version.get(),
+            notice.counts.used,
+        ),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

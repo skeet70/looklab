@@ -783,6 +783,7 @@ pub struct NewRealizationRevision<'a> {
     pub realization_params_version: u32,
     pub control_response_version: u32,
     pub clip_k: f64,
+    pub fit_sample_counts: Option<looklab_schema::FitSampleCounts>,
     pub status: RealizationStatus,
     pub status_reason: Option<&'a str>,
     pub safety: CandidateSafety,
@@ -803,6 +804,7 @@ pub struct StoredRealizationRevision {
     pub realization_params_version: u32,
     pub control_response_version: u32,
     pub clip_k: f64,
+    pub fit_sample_counts: Option<looklab_schema::FitSampleCounts>,
     pub status: RealizationStatus,
     pub safety: CandidateSafety,
     pub artifacts: Vec<ArtifactBinding>,
@@ -1511,8 +1513,8 @@ pub async fn insert_realization_revision(
         "INSERT INTO model_realization_revisions
          (id, subject_key, body, version, family, target_version, body_state_version,
           input_transform_version, realization_params_version, control_response_version, clip_k,
-          status, status_reason, numerical, release_gates, created_at, estimator)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          status, status_reason, numerical, release_gates, created_at, estimator, fit_sample_counts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.as_str())
     .bind(subject_key.as_str())
@@ -1531,6 +1533,12 @@ pub async fn insert_realization_revision(
     .bind(revision.safety.release_gates.as_str())
     .bind(now)
     .bind(revision.estimator.as_str())
+    .bind(
+        revision
+            .fit_sample_counts
+            .map(|counts| serde_json::to_string(&counts))
+            .transpose()?,
+    )
     .execute(&mut *conn)
     .await?;
     for artifact in revision.artifacts {
@@ -1562,6 +1570,85 @@ pub async fn insert_realization_revision(
     Ok(version)
 }
 
+pub async fn record_realization_fit_contributions(
+    conn: &mut SqliteConnection,
+    id: &RealizationRevisionId,
+    stage: RealizationStage,
+    membership: &EvidenceMembership,
+) -> Result<()> {
+    for role in &membership.roles {
+        if role.role != EvidenceRole::Training {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO model_realization_fit_contributions (revision_id, contribution_id)
+             SELECT ?, id FROM contributions WHERE id = ? AND (? OR intent = 'native')",
+        )
+        .bind(id.as_str())
+        .bind(role.contribution.as_str())
+        .bind(stage == RealizationStage::Recipe)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn realization_fit_notices(
+    db: &SqlitePool,
+    contribution: Option<&ContributionRef>,
+) -> Result<Vec<looklab_schema::FitSampleNotice>> {
+    let query = if let Some(contribution) = contribution {
+        sqlx::query(
+            "SELECT r.subject_key, r.family, r.target_version, r.version, r.fit_sample_counts
+             FROM model_realization_fit_contributions c
+             JOIN model_realization_revisions r ON r.id = c.revision_id
+             WHERE c.contribution_id = ? AND r.status = 'candidate'
+               AND json_extract(r.fit_sample_counts, '$.excluded.samples') > 0
+             ORDER BY r.subject_key, r.version",
+        )
+        .bind(contribution.as_str())
+    } else {
+        sqlx::query(
+            "SELECT r.subject_key, r.family, r.target_version, r.version, r.fit_sample_counts
+             FROM model_realization_revisions r
+             WHERE r.status = 'candidate'
+               AND json_extract(r.fit_sample_counts, '$.excluded.samples') > 0
+             ORDER BY r.subject_key, r.version",
+        )
+    };
+    let rows = query.fetch_all(db).await?;
+    rows.iter()
+        .map(|row| {
+            let ModelSubject::BodyRealization { realization } =
+                parse_subject(row.try_get("subject_key")?)?
+            else {
+                return Err(StoreError::InvalidInput(
+                    "fit notice subject is not a body realization".to_owned(),
+                ));
+            };
+            let version = RealizationVersion::new(
+                u32::try_from(row.try_get::<i64, _>("version")?).unwrap_or(0),
+            )
+            .ok_or_else(|| StoreError::InvalidInput("invalid realization version".to_owned()))?;
+            let target = FamilyTargetId {
+                family: look_id(row.try_get("family")?)?,
+                version: TargetVersion::new(
+                    u32::try_from(row.try_get::<i64, _>("target_version")?).unwrap_or(0),
+                )
+                .ok_or_else(|| StoreError::InvalidInput("invalid target version".to_owned()))?,
+            };
+            Ok(looklab_schema::FitSampleNotice {
+                fit: looklab_schema::BodyRealizationVersionId {
+                    realization,
+                    version,
+                    target,
+                },
+                counts: serde_json::from_str(row.try_get("fit_sample_counts")?)?,
+            })
+        })
+        .collect()
+}
+
 pub async fn realization_revision(
     conn: &mut SqliteConnection,
     id: &RealizationRevisionId,
@@ -1570,6 +1657,7 @@ pub async fn realization_revision(
         "SELECT subject_key, version, family, target_version, body_state_version,
                 input_transform_version, realization_params_version, control_response_version,
                 clip_k, status, numerical, release_gates, estimator,
+                fit_sample_counts,
                 EXISTS (SELECT 1 FROM model_superseded_realization_estimators s
                         WHERE s.id = r.id) AS estimator_superseded,
                 EXISTS (SELECT 1 FROM model_dependency_generations g
@@ -1629,6 +1717,10 @@ pub async fn realization_revision(
         control_response_version: u32::try_from(row.try_get::<i64, _>("control_response_version")?)
             .unwrap_or(0),
         clip_k: row.try_get("clip_k")?,
+        fit_sample_counts: row
+            .try_get::<Option<&str>, _>("fit_sample_counts")?
+            .map(serde_json::from_str)
+            .transpose()?,
         status,
         safety,
         artifacts,

@@ -3224,6 +3224,7 @@ async fn persist_diagnostic(
         } else {
             0.03
         },
+        fit_sample_counts: None,
         status: RealizationStatus::Diagnostic,
         status_reason: Some("independent camera-local native diagnostic"),
         safety: CandidateSafety {
@@ -6608,6 +6609,8 @@ struct RealizationParametersView {
     model: Option<ControlResponseModel>,
     response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     recipe_fitted: bool,
+    native_sample_counts: looklab_schema::FitSampleCounts,
+    sample_counts: looklab_schema::FitSampleCounts,
     images: Vec<ImageNuisances>,
     captures: Vec<looklab_fit::RealizationCaptureNuisance>,
 }
@@ -6655,6 +6658,8 @@ impl FitOutput for looklab_fit::hierarchical::HierarchicalFit {
                 model: realization.model.clone(),
                 response_covariance: realization.response_covariance.clone(),
                 recipe_fitted: realization.recipe_fitted,
+                native_sample_counts: realization.native_sample_counts,
+                sample_counts: realization.sample_counts,
                 images: realization.images.clone(),
                 captures: realization.captures.clone(),
             })
@@ -6704,6 +6709,8 @@ impl FitOutput for looklab_fit::hierarchical::RealizationFit {
                 model: realization.model.clone(),
                 response_covariance: realization.response_covariance.clone(),
                 recipe_fitted: realization.recipe_fitted,
+                native_sample_counts: realization.native_sample_counts,
+                sample_counts: realization.sample_counts,
                 images: realization.images.clone(),
                 captures: realization.captures.clone(),
             })
@@ -6837,6 +6844,7 @@ async fn persist_realization<F: FitOutput>(
                 &native_edges,
                 native_warm.clip_k,
                 &family_firmware,
+                realization.native_sample_counts,
                 now,
             )
             .await?,
@@ -6882,6 +6890,7 @@ async fn persist_realization<F: FitOutput>(
         &published_edges,
         realization.clip_k,
         &family_firmware,
+        realization.sample_counts,
         now,
     )
     .await?;
@@ -6944,6 +6953,7 @@ async fn persist_one_revision(
     dependencies: &[DependencyRef],
     clip_k: f64,
     family_firmware: &[(FirmwareId, [f64; 2])],
+    sample_counts: looklab_schema::FitSampleCounts,
     now: i64,
 ) -> Result<RealizationVersion> {
     let (_, version) =
@@ -7044,13 +7054,26 @@ async fn persist_one_revision(
         } else {
             0.03
         },
+        fit_sample_counts: Some(sample_counts),
         status,
         status_reason: None,
         safety,
         artifacts: &artifacts,
         dependencies: &edges,
     };
-    Ok(model_store::insert_realization_revision(conn, &revision, now).await?)
+    let version = model_store::insert_realization_revision(conn, &revision, now).await?;
+    model_store::record_realization_fit_contributions(
+        conn,
+        &looklab_schema::RealizationRevisionId::for_version(&looklab_schema::BodyRealizationVersionId {
+            realization: member.realization.clone(),
+            version,
+            target: target.clone(),
+        }),
+        stage,
+        membership,
+    )
+    .await?;
+    Ok(version)
 }
 
 fn match_params(
@@ -8979,6 +9002,7 @@ camera_to_xyz:
                     realization_params_version: 1,
                     control_response_version: 1,
                     clip_k: 1.0,
+                    fit_sample_counts: None,
                     status: RealizationStatus::Candidate,
                     status_reason: None,
                     safety: CandidateSafety {
@@ -9855,6 +9879,192 @@ camera_to_xyz:
                 .await
                 .unwrap(),
             Some(fit_pin.sha256)
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_fit_publishes_excluded_and_used_sample_counts() {
+        use looklab_color::{RgbSpace, Xyz};
+        use looklab_model::{LookInput, Tone};
+        use looklab_samples::{SampleFlags, SampleSet};
+
+        let fixture = fixture().await;
+        insert_head(&fixture.pool, true).await;
+        let realization = second_realization();
+        let member = ScopeMember {
+            body: realization.body.clone(),
+            realization: realization.clone(),
+            scope: EvidenceScope::Experimental,
+            admission: None,
+        };
+        let seed = 0x5eed_0f11;
+        let data = looklab_fit::synth::dataset(&looklab_fit::synth::SynthConfig {
+            seed,
+            images: 1,
+            samples_per_image: 80,
+            noise_ucs: 0.2,
+            clip_k: 0.03,
+            space: RgbSpace::Srgb,
+            ..Default::default()
+        });
+        let mut image = data.images[0].clone();
+        let outside = [1.0e-6, 1.04e-6, 1.04e-6];
+        let mut header = image.samples.header().clone();
+        let mut in_rgb = image.samples.in_rgb().to_vec();
+        let mut out_rgb = image.samples.out_rgb().to_vec();
+        let mut density = image.samples.density_w().to_vec();
+        let mut flags = image.samples.flags().to_vec();
+        in_rgb.push(outside);
+        out_rgb.push([RgbSpace::Srgb.decode(1.0 / 255.0) as f32; 3]);
+        density.push(1.0);
+        flags.push(SampleFlags::NONE);
+        header.n = 81;
+        image.samples = SampleSet::new(header, in_rgb, out_rgb, density, flags)
+            .unwrap()
+            .into();
+        let mut look = Look::colorimetric_spline().unwrap();
+        let xyz = Xyz::from_array(image.transform.mul_vec(outside.map(f64::from)));
+        let values = look.layer_values(&LookInput::new(xyz));
+        let Tone::Spline { c0, beta } = look.tone else {
+            unreachable!();
+        };
+        look.tone = Tone::spline(c0 - values.t - 1e-6, beta).unwrap();
+        let artifacts = insert_target_manifest_for(&fixture, look.clone()).await;
+        let transform = InputTransform::prior(
+            looklab_body::BodyId::new(member.body.as_str()).unwrap(),
+            TransformVersion::new(1),
+            looklab_body::BodyPrior {
+                source: looklab_body::A0Source::Dng,
+                a0_a: image.transform,
+                a0_d65: image.transform,
+            },
+        );
+        let options = HierOptions {
+            fit: FitOptions {
+                seed,
+                max_samples_per_image: usize::MAX,
+                hessian_samples: usize::MAX,
+                max_sweeps: 20,
+                sweep_budget: f64::MAX,
+                run_gcv: false,
+                ..FitOptions::default()
+            },
+            outer_iterations: 3,
+            body_pin: BodyPin::Native(vec![BodyResume {
+                id: member.body.clone(),
+                state: BodyWarmStart {
+                    delta: transform.delta(),
+                    exposure: vec![],
+                    wb: vec![],
+                },
+            }]),
+            ..HierOptions::default()
+        };
+        let input = HierInput {
+            families: vec![FamilyData::pinned(fixture.target.clone(), look)],
+            bodies: vec![BodyData {
+                id: member.body.clone(),
+                transform: transform.clone(),
+                default_mode: ExposureModeId(0),
+                default_wb_mode: WbModeClass(0),
+                charts: vec![],
+                warm: None,
+                realizations: vec![RealizationData {
+                    id: realization.clone(),
+                    target: fixture.target.clone(),
+                    model: None,
+                    images: vec![HierImage {
+                        image,
+                        firmware: looklab_fit::hierarchical::FirmwareId::new(
+                            member.body.clone(),
+                            realization.epoch,
+                            "1.1",
+                        )
+                        .unwrap(),
+                        wb_mode: WbModeClass(0),
+                    }],
+                    warm: None,
+                }],
+            }],
+        };
+        let fit = fit_realizations(&input, &options).expect("pinned Look fit");
+        assert!(fit.numerically_publishable(), "{:?}", fit.diagnostics.limitations);
+        let gauge = store_binding(
+            &fixture.config,
+            &serde_json::to_vec(&gauge_artifact(&member.body)).unwrap(),
+            ArtifactRole::Gauge,
+        ).unwrap();
+        let transform_binding = store_binding(
+            &fixture.config,
+            &serde_json::to_vec(&transform).unwrap(),
+            ArtifactRole::InputTransform,
+        ).unwrap();
+        let mut tx = model_store::begin_immediate(&fixture.pool).await.unwrap();
+        let body_version = model_store::reserve_body_state(
+            &mut tx, &member.body, BodyStateStage::Native, 0,
+        ).await.unwrap();
+        model_store::insert_body_state(
+            &mut tx,
+            &BodyStateRecord {
+                body: member.body.clone(),
+                version: body_version,
+                stage: BodyStateStage::Native,
+                pins: BodyStatePins {
+                    profile: None,
+                    input_transform: transform_binding,
+                    body_params: ArtifactBinding {
+                        sha256: store_body_params(&fixture.config, &member.body),
+                        role: ArtifactRole::BodyRealizationParams,
+                    },
+                    gauge,
+                },
+                dependencies: vec![],
+            },
+            &[],
+            0,
+        ).await.unwrap();
+        let (version, _) = persist_realization(
+            &mut tx,
+            &fixture.config,
+            &fixture.target,
+            &member,
+            &ControlEvidence::default(),
+            &fit,
+            &BTreeMap::from([(
+                member.body.clone(),
+                PersistedBody {
+                    native: Some(body_version),
+                    published: body_version,
+                    gauge: gauge.sha256,
+                    transform_version: 1,
+                },
+            )]),
+            &artifacts,
+            &EvidenceMembership::default(),
+            &[],
+            &[],
+            &[],
+            RealizationWrites::Native,
+            None,
+            CandidateSafety {
+                numerical: SafetyCheck::Passed,
+                release_gates: SafetyCheck::Passed,
+            },
+            0,
+        ).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut conn = fixture.pool.acquire().await.unwrap();
+        let stored = model_store::realization_revision(
+            &mut conn,
+            &RealizationRevisionId::for_version(&BodyRealizationVersionId {
+                realization,
+                version: version.unwrap(),
+                target: fixture.target.clone(),
+            }),
+        ).await.unwrap().unwrap();
+        assert_eq!(
+            stored.fit_sample_counts,
+            Some(looklab_schema::FitSampleCounts::pinned_look_domain(80, 1))
         );
     }
 
@@ -11626,6 +11836,7 @@ camera_to_xyz:
             &[],
             NATIVE_CLIP_K,
             &[],
+            looklab_schema::FitSampleCounts::pinned_look_domain(24, 1),
             0,
         )
         .await
@@ -11635,6 +11846,17 @@ camera_to_xyz:
             version,
             target: target.clone(),
         };
+        let stored = model_store::realization_revision(
+            &mut conn,
+            &looklab_schema::RealizationRevisionId::for_version(&candidate),
+        )
+        .await
+        .expect("read revision")
+        .expect("persisted revision");
+        assert_eq!(
+            stored.fit_sample_counts,
+            Some(looklab_schema::FitSampleCounts::pinned_look_domain(24, 1))
+        );
         drop(conn);
 
         let subject = ModelSubject::BodyRealization {

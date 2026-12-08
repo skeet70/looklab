@@ -90,6 +90,8 @@ struct ContributionView {
     waiting: Option<ContributionWait>,
     #[serde(default)]
     uses: Vec<ScopedUseView>,
+    #[serde(default)]
+    fit_sample_notices: Vec<looklab_schema::FitSampleNotice>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -519,6 +521,9 @@ impl ActivitySummary {
             for use_ in &contribution.uses {
                 summary.note_use(use_);
             }
+            for notice in &contribution.fit_sample_notices {
+                push_unique(&mut summary.reasons, crate::data::fit_sample_notice_label(notice));
+            }
             if contribution.deferred() {
                 summary.deferred += contribution.images.len();
                 summary.deferred_until = summary.deferred_until.max(contribution.deferred_until);
@@ -790,6 +795,9 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                             }
                         };
                         let contribution_uses = contribution.uses.clone();
+                        let fit_notices = contribution.fit_sample_notices.iter()
+                            .map(crate::data::fit_sample_notice_label)
+                            .collect::<Vec<_>>();
                         let kept = if deferred || waiting_settings {
                             contribution
                                 .deferred_until
@@ -809,7 +817,7 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                                     <td>{kept.clone()}</td>
                                     <td>"—"</td>
                                     <td>"—"</td>
-                                    <td></td>
+                                    <td>{fit_notices.join("; ")}</td>
                                 </tr>
                             }.into_any()]
                         } else {
@@ -833,6 +841,7 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                                         .iter()
                                         .map(ScopedUseView::label)
                                         .chain(contribution_uses.iter().map(ScopedUseView::label))
+                                        .chain(fit_notices.iter().cloned())
                                         .collect::<Vec<_>>()
                                         .join("; ");
                                     let reason = match (image.reason, uses.is_empty()) {
@@ -1027,5 +1036,30 @@ mod tests {
             feedback.reasons,
             ["The shared Look fit could not make further progress."]
         );
+    }
+
+    #[test]
+    fn sample_exclusion_is_informational_for_a_counted_photo() {
+        let activity: ActivityView = serde_json::from_str(
+            r#"{"source":"send","created_at":1700000000,"contributions":[
+                {"id":"sample","status":"accepted","render_class":"colour","created_at":1700000000,
+                 "body_id":"fujifilm/x-t5","intent":"native",
+                 "images":[{"id":"photo","status":"accepted"}],
+                 "fit_sample_notices":[{"fit":{
+                     "realization":{"body":"fujifilm/x-t5","epoch":1,"native_sim":"classic_chrome"},
+                     "version":2,"target":{"family":"classic-chrome","version":1}
+                 },"counts":{"used":80,"excluded":{"reason":"PinnedLookDomain","samples":1}}}]}
+            ]}"#,
+        )
+        .unwrap();
+        let feedback = ActivitySummary::of(&activity).into_feedback();
+        assert_eq!(feedback.label, "Checked");
+        assert!(feedback.detail.contains("1 counted"));
+        let [notice] = feedback.reasons.as_slice() else {
+            panic!("expected one fit notice");
+        };
+        assert!(notice.contains("1 sample fell outside the Look's range and wasn't used"));
+        assert!(notice.contains("80 samples used"));
+        assert!(notice.contains("revision 2"));
     }
 }

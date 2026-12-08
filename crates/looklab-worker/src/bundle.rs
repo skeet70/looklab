@@ -747,6 +747,7 @@ mod tests {
                 realization_params_version: 1,
                 control_response_version: 1,
                 clip_k: 1.0,
+                fit_sample_counts: None,
                 status: if estimator == model_store::RealizationEstimator::Diagnostic {
                     RealizationStatus::Diagnostic
                 } else {

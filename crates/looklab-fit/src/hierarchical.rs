@@ -533,6 +533,8 @@ pub struct RealizationParameters {
     pub model: Option<ControlResponseModel>,
     pub response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     pub recipe_fitted: bool,
+    pub native_sample_counts: looklab_schema::FitSampleCounts,
+    pub sample_counts: looklab_schema::FitSampleCounts,
     /// LM damping at the returned state, for subject-bound resume.
     pub damping: f64,
 }
@@ -6360,6 +6362,33 @@ fn body_parameters(body: &BodyData, state: &BodyState) -> BodyParameters {
     }
 }
 
+fn realization_sample_counts(
+    realization: &RealizationData,
+    state: &RealizationState,
+    stage: FitStage,
+    options: &HierOptions,
+) -> looklab_schema::FitSampleCounts {
+    let mut used = 0;
+    let mut excluded = 0;
+    for (index, tag) in realization.images.iter().enumerate() {
+        if stage == FitStage::Native && tag.image.intent != ImageIntent::Native {
+            continue;
+        }
+        let counts = crate::problem::retained_sample_counts(
+            &tag.image,
+            tag.image.stage_weights.body(stage),
+            state.pinned_look_exclusions
+                .get(index)
+                .and_then(Option::as_deref)
+                .unwrap_or_default(),
+            &options.fit,
+        );
+        used += counts.used;
+        excluded += counts.excluded.samples;
+    }
+    looklab_schema::FitSampleCounts::pinned_look_domain(used, excluded)
+}
+
 fn realization_parameters(
     realization: &RealizationData,
     state: &RealizationState,
@@ -6414,6 +6443,13 @@ fn realization_parameters(
             }
         }
     }
+    let native_sample_counts =
+        realization_sample_counts(realization, state, FitStage::Native, options);
+    let sample_counts = if recipe_fitted {
+        realization_sample_counts(realization, state, FitStage::Published, options)
+    } else {
+        native_sample_counts
+    };
     RealizationParameters {
         id: realization.id.clone(),
         target: realization.target.clone(),
@@ -6428,6 +6464,8 @@ fn realization_parameters(
             state.response_covariance.clone()
         },
         recipe_fitted,
+        native_sample_counts,
+        sample_counts,
         damping: state.damping,
     }
 }
@@ -11313,6 +11351,10 @@ mod feasibility_trial_tests {
                 samples: 1,
             }]
         );
+        assert_eq!(
+            fit.realizations[0].sample_counts,
+            looklab_schema::FitSampleCounts::pinned_look_domain(80, 1)
+        );
         assert!(
             fit.numerically_publishable(),
             "{:?}",
@@ -11324,6 +11366,37 @@ mod feasibility_trial_tests {
         assert_eq!(
             resumed.diagnostics.sample_exclusions,
             fit.diagnostics.sample_exclusions
+        );
+        assert_eq!(resumed.realizations[0].sample_counts, fit.realizations[0].sample_counts);
+    }
+
+    #[test]
+    fn pinned_look_counts_no_rows_used_when_only_zero_weight_rows_remain() {
+        let (mut input, _) = fixture(1, 0);
+        let body = &mut input.bodies[0];
+        let image = &mut body.realizations[0].images[1].image;
+        let mut weights = vec![0.0; image.samples.n()];
+        *weights.last_mut().unwrap() = 1.0;
+        image.sample_trust = Some(weights.into());
+        let mut look = Look::colorimetric_spline().expect("colorimetric spline");
+        let rgb = image.samples.in_rgb().last().unwrap().map(f64::from);
+        let xyz = looklab_color::Xyz::from_array(image.transform.mul_vec(rgb));
+        let values = look.layer_values(&looklab_model::LookInput::new(xyz));
+        let Tone::Spline { c0, beta } = look.tone else {
+            unreachable!()
+        };
+        look.tone = Tone::spline(c0 - values.t - 1e-6, beta).expect("pinned tone");
+        input.families[0].mode = FamilyMode::Pinned(Box::new(look));
+        let mut options = options();
+        options.body_pin = BodyPin::Native(vec![BodyResume {
+            id: body.id.clone(),
+            state: BodyState::initial(body).to_warm(),
+        }]);
+        options.fit.max_sweeps = 20;
+        let fit = fit_realizations(&input, &options).expect("pinned Look fit");
+        assert_eq!(
+            fit.realizations[0].sample_counts,
+            looklab_schema::FitSampleCounts::pinned_look_domain(80, 1)
         );
     }
 }

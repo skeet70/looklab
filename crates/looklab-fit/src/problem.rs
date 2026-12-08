@@ -243,6 +243,68 @@ pub(crate) fn has_likelihood_mass(
     }
 }
 
+pub(crate) fn retained_sample_counts(
+    image: &FitImage,
+    weights: Option<&crate::types::ImageWeights>,
+    exclusions: &[usize],
+    options: &FitOptions,
+) -> looklab_schema::FitSampleCounts {
+    let (trust, sample_trust) = weights.map_or(
+        (image.trust_weight, image.sample_trust.as_deref()),
+        |weights| (weights.trust_weight, weights.sample_trust.as_deref()),
+    );
+    let n = image.samples.n();
+    if trust <= 0.0 || n == 0 {
+        return looklab_schema::FitSampleCounts::pinned_look_domain(0, 0);
+    }
+    let hint = image.exposure_hint.clamp(-8.0, 8.0);
+    let hint_scale = libm::pow(2.0, hint + image.nominal_mode_offset.ev());
+    let rgb = image.samples.in_rgb();
+    let density = image.samples.density_w();
+    let mut ordinal = 0;
+    let mut excluded = 0;
+    let mut retained = 0;
+    let mut had_mass = false;
+    let mut retained_mass = false;
+    let mut visit = |index: usize| {
+        let rgb = rgb[index].map(f64::from);
+        if !eligible(
+            &prior_input(image.transform, rgb, hint_scale),
+            image.transform,
+            rgb,
+            hint,
+            image.nominal_mode_offset,
+            options,
+        ) {
+            return;
+        }
+        let positive = density[index] > 0.0
+            && sample_trust.is_none_or(|weights| weights[index] > 0.0);
+        had_mass |= positive;
+        if exclusions.binary_search(&ordinal).is_ok() {
+            excluded += 1;
+        } else {
+            retained += 1;
+            retained_mass |= positive;
+        }
+        ordinal += 1;
+    };
+    if exclusions.is_empty() && n <= options.max_samples_per_image {
+        (0..n).for_each(&mut visit);
+    } else {
+        sample_order(image, options)
+            .into_iter()
+            .for_each(|index| visit(index as usize));
+    }
+    if !had_mass {
+        return looklab_schema::FitSampleCounts::pinned_look_domain(0, 0);
+    }
+    looklab_schema::FitSampleCounts::pinned_look_domain(
+        if retained_mass { retained } else { 0 },
+        excluded,
+    )
+}
+
 fn sample_order(image: &FitImage, options: &FitOptions) -> Vec<u32> {
     let n = image.samples.n();
     let take = n.min(options.max_samples_per_image);

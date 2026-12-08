@@ -2626,6 +2626,7 @@ async fn fit_recipe(
         &dependencies,
         warm.clip_k,
         &firmware,
+        parameters.sample_counts,
         now,
     )
     .await?;

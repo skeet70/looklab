@@ -282,6 +282,7 @@ async fn insert_revision(
             realization_params_version: 1,
             control_response_version: 1,
             clip_k: 1.0,
+            fit_sample_counts: None,
             status,
             status_reason: None,
             safety: CandidateSafety {
