@@ -827,9 +827,8 @@ fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String
     let has_measurements =
         comparison.delta_e.count > 0 && comparison.delta_e.count >= comparison.delta_e.excluded;
     let estimate = if has_measurements {
-        ui::ClosenessEstimate::new(
+        ui::ClosenessEstimate::point(
             comparison.delta_e.median,
-            [comparison.delta_e.median, comparison.delta_e.median],
             comparison.delta_e.p95,
             ui::EstimateConfidence::EarlyEstimate,
         )
@@ -926,7 +925,9 @@ fn ComparisonSummary(comparison: Arc<Comparison>, a_name: String, b_name: String
     };
     view! {
         <section class="compare-summary" aria-label="Comparison summary">
-            <div class="compare-summary-line"><p>{summary}</p>{estimate.map(|estimate| view! { <ui::Closeness estimate/> })}</div>
+            <div class="compare-summary-line"><p>{summary}</p>{estimate.map(|estimate| view! {
+                <ui::Closeness estimate additional_detail="The p95 describes differences across the compared probes. No uncertainty interval was calculated for this comparison.".to_owned()/>
+            })}</div>
             <div class="compare-breakdown">{rows}</div>
         </section>
     }

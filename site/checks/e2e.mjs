@@ -2374,6 +2374,15 @@ async function compareViews() {
       const cdp = await page.context().newCDPSession(page);
       await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
     }
+    // The fit-free synthetic match document has a supported comparison domain.
+    await page.goto(`${options.origin}/compare?a=synthetic-match&av=1.0.0&b=synthetic-match&bv=1.0.0`);
+    const score = page.locator('.compare-summary .closeness-label');
+    await score.click({ timeout: 120_000 });
+    check((await score.innerText()).includes('Indistinguishable'), 'Compare retains the exact self-comparison label');
+    const comparisonDetails = await page.locator('.compare-summary .closeness-details').innerText();
+    check(comparisonDetails.includes('Median 0.00; p95 0.00 ΔE (CAM16-UCS).'), 'Compare retains both probe quantiles');
+    check(comparisonDetails.includes('No uncertainty interval was calculated for this comparison.'), 'Compare does not invent an uncertainty interval');
+    check(!comparisonDetails.includes('90% band'), 'Compare has no fabricated interval endpoints');
     for (const [size, viewport] of Object.entries(VIEWPORTS)) {
       await page.setViewportSize(viewport);
       for (const colorScheme of ['dark', 'light']) {

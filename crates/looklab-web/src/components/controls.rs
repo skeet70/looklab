@@ -186,92 +186,46 @@ pub enum EstimateConfidence {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClosenessEstimate {
     median: DeltaE,
-    band: Option<[DeltaE; 2]>,
     p95: DeltaE,
     confidence: EstimateConfidence,
 }
 
 impl ClosenessEstimate {
-    pub fn new(
-        median: f64,
-        band: [f64; 2],
-        p95: f64,
-        confidence: EstimateConfidence,
-    ) -> Option<Self> {
-        let median = DeltaE::new(median)?;
-        let band = [DeltaE::new(band[0])?, DeltaE::new(band[1])?];
-        let p95 = DeltaE::new(p95)?;
-        (band[0].get() <= median.get()
-            && median.get() <= band[1].get()
-            && median.get() <= p95.get())
-        .then_some(Self {
-            median,
-            band: Some(band),
-            p95,
-            confidence,
-        })
-    }
-
     /// A median and p95 alone do not identify an uncertainty interval.
     pub fn point(median: f64, p95: f64, confidence: EstimateConfidence) -> Option<Self> {
         let median = DeltaE::new(median)?;
         let p95 = DeltaE::new(p95)?;
         (median.get() <= p95.get()).then_some(Self {
             median,
-            band: None,
             p95,
             confidence,
         })
     }
 
     pub fn label(self) -> String {
-        let label = match self.band {
-            Some([low, high]) if closeness_level(low) != closeness_level(high) => format!(
-                "{} to {}",
-                closeness_level(high).label(),
-                closeness_level(low).label().to_lowercase()
-            ),
-            _ => closeness_level(self.median).label().to_owned(),
-        };
+        let label = closeness_level(self.median).label();
         match self.confidence {
-            EstimateConfidence::Established => label,
+            EstimateConfidence::Established => label.to_owned(),
             EstimateConfidence::EarlyEstimate => format!("{label} (early estimate)"),
         }
     }
 
-    fn details(self, additional_detail: Option<&str>) -> String {
-        let mut numbers = match self.band {
-            Some([low, high]) => format!(
-                "Median {:.2}; 90% band {:.2} to {:.2}; p95 {:.2} ΔE (CAM16-UCS).",
-                self.median.get(),
-                low.get(),
-                high.get(),
-                self.p95.get()
-            ),
-            None => format!(
-                "Median {:.2}; p95 {:.2} ΔE (CAM16-UCS).",
-                self.median.get(),
-                self.p95.get()
-            ),
-        };
-        if let Some(detail) = additional_detail {
-            numbers.push(' ');
-            numbers.push_str(detail);
-        }
-        numbers
+    fn details(self, additional_detail: &str) -> String {
+        format!(
+            "Median {:.2}; p95 {:.2} ΔE (CAM16-UCS). {additional_detail}",
+            self.median.get(),
+            self.p95.get()
+        )
     }
 }
 
 /// Qualitative closeness with uncertainty available by hover, focus or tap.
 #[component]
-pub fn Closeness(
-    estimate: ClosenessEstimate,
-    #[prop(optional)] additional_detail: Option<String>,
-) -> impl IntoView {
+pub fn Closeness(estimate: ClosenessEstimate, additional_detail: String) -> impl IntoView {
     let hovered = RwSignal::new(false);
     let focused = RwSignal::new(false);
     let expanded = RwSignal::new(false);
-    let numbers = estimate.details(additional_detail.as_deref());
+    let numbers = estimate.details(&additional_detail);
     view! {
         <span class="closeness" on:mouseenter=move |_| hovered.set(true) on:mouseleave=move |_| hovered.set(false)>
             <button type="button" class="closeness-label" aria-expanded=move || expanded.get().to_string()
@@ -293,7 +247,7 @@ mod closeness_tests {
         let estimate = ClosenessEstimate::point(1.46, 2.19, EstimateConfidence::EarlyEstimate)
             .expect("valid score");
         assert_eq!(estimate.label(), "Nearly identical (early estimate)");
-        let details = estimate.details(Some("Overall match uncertainty has not been measured."));
+        let details = estimate.details("Overall match uncertainty has not been measured.");
         assert_eq!(
             details,
             "Median 1.46; p95 2.19 ΔE (CAM16-UCS). Overall match uncertainty has not been measured."
@@ -301,17 +255,13 @@ mod closeness_tests {
     }
 
     #[test]
-    fn a_supplied_interval_still_spans_closeness_labels() {
-        let estimate =
-            ClosenessEstimate::new(1.46, [1.0, 4.0], 4.5, EstimateConfidence::Established)
-                .expect("valid overall interval");
+    fn comparison_score_reports_probe_quantiles_without_an_interval() {
+        let estimate = ClosenessEstimate::point(3.25, 5.75, EstimateConfidence::EarlyEstimate)
+            .expect("valid comparison");
+        assert_eq!(estimate.label(), "Close (early estimate)");
         assert_eq!(
-            estimate.label(),
-            "Noticeable difference to nearly identical"
-        );
-        assert_eq!(
-            estimate.details(None),
-            "Median 1.46; 90% band 1.00 to 4.00; p95 4.50 ΔE (CAM16-UCS)."
+            estimate.details("The p95 describes differences across the compared probes. No uncertainty interval was calculated for this comparison."),
+            "Median 3.25; p95 5.75 ΔE (CAM16-UCS). The p95 describes differences across the compared probes. No uncertainty interval was calculated for this comparison."
         );
     }
 }
