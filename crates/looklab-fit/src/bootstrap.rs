@@ -146,7 +146,10 @@ fn refit(
 fn certified_predictions(
     result: &FitResult,
 ) -> std::result::Result<Vec<looklab_color::ucs::Ucs>, Option<StationarityCertificate>> {
-    let certificate = result.diagnostics.stationarity.map(|report| report.certificate);
+    let certificate = result
+        .diagnostics
+        .stationarity
+        .map(|report| report.certificate);
     if result.diagnostics.converged
         && certificate.is_some_and(StationarityCertificate::is_certified_stationary)
     {
@@ -177,7 +180,15 @@ pub fn published_uncertainty(
         estimate_refit_covariances(look, images, groups, sandwich, options, bootstrap, model)?;
     let model = estimate_model_error(images, groups, model, options, clip_k)?;
     Ok(compose_published_uncertainty(
-        covariances, look, sandwich, density, options, space, clip_k, previous, model,
+        covariances,
+        look,
+        sandwich,
+        density,
+        options,
+        space,
+        clip_k,
+        previous,
+        model,
     ))
 }
 
