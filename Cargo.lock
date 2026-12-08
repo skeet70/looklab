@@ -3062,6 +3062,7 @@ dependencies = [
  "ciborium",
  "clap",
  "jpeg-encoder",
+ "looklab-body",
  "looklab-color",
  "looklab-export",
  "looklab-fit",
