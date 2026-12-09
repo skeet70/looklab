@@ -467,7 +467,7 @@ fn streaming_group_matches_encoded_samples_for_different_crops_and_spaces() {
     let mut group = StreamingGroup::begin(&raw_bytes, raw, members[0], &prior(), seed, &params, 3)
         .expect("reference");
     for jpeg in &members[1..] {
-        group.observe(jpeg).expect("observe member");
+        assert!(group.observe(jpeg).expect("observe member").is_none());
     }
     let selection = group.finish().expect("select shared pixels");
     for (index, jpeg) in members.iter().enumerate() {
@@ -491,6 +491,47 @@ fn streaming_group_matches_encoded_samples_for_different_crops_and_spaces() {
         OutputSpace::AdobeRgb
     );
     assert_ne!(expected[0].samples.out_rgb(), expected[1].samples.out_rgb());
+}
+
+#[test]
+fn rejected_stream_member_leaves_the_exact_singleton_selection() {
+    let raw_bytes = color_space_tiff(1);
+    let raw = raw_from(&scene(), [2.0, 1.0, 1.5]);
+    let first = jpeg_bytes_from(&scene(), 95);
+    let flat = Image3::new(
+        WIDTH,
+        HEIGHT,
+        vec![[0.3, 0.3, 0.3]; (WIDTH * HEIGHT) as usize],
+    )
+    .expect("dimensions match");
+    let wrong = jpeg_bytes_from(&flat, 95);
+    let params = params();
+    let seed = fixed_seed(0x44);
+    let expected = prepare_group_with_decoded_raw(
+        &raw_bytes,
+        raw.clone(),
+        &[first.as_slice()],
+        &prior(),
+        seed,
+        &params,
+    )
+    .expect("accepted singleton");
+    let mut group = StreamingGroup::begin(&raw_bytes, raw, &first, &prior(), seed, &params, 2)
+        .expect("reference");
+    assert!(matches!(
+        group.observe(&wrong),
+        Ok(Some(
+            PrepError::AlignNoOverlap | PrepError::AlignLowCorrelation { .. }
+        ))
+    ));
+    let selection = group.finish().expect("all members attempted");
+    let actual = selection.sample(0, &first).expect("accepted sample");
+    assert_eq!(actual, expected[0]);
+    assert!(actual.samples.header().rerender_group.is_none());
+    assert!(matches!(
+        selection.sample(1, &wrong),
+        Err(PrepError::GroupMemberIndex { index: 1 })
+    ));
 }
 
 #[test]
@@ -518,7 +559,7 @@ fn streaming_group_rejects_wrong_member_count_index_and_changed_bytes() {
         })
     ));
     let mut group = begin(2).expect("reference");
-    group.observe(&second).expect("second member");
+    assert!(group.observe(&second).expect("second member").is_none());
     assert!(matches!(
         group.observe(&first),
         Err(PrepError::GroupMemberCount {

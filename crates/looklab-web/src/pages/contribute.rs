@@ -357,15 +357,75 @@ fn reject_priority_controls(
     validation
 }
 
-/// The included batches whose required values are still missing or invalid, in
-/// batch order.
+/// Reproduced settings describe the render that is already on disk; changing
+/// an entered value cannot make an unsupported spatial effect disappear.
+fn spatial_problems<'a>(
+    group: &'a ContributionGroup,
+    schema: Option<&'a looklab_schema::ControlSchema>,
+    entries: &'a [MenuSetting],
+) -> impl Iterator<Item = String> + 'a {
+    group
+        .reproduced
+        .iter()
+        .map(|(key, step)| (key.as_str(), *step))
+        .chain(entries.iter().filter_map(move |entry| {
+            let key = entry.key.as_str();
+            (!group
+                .reproduced
+                .iter()
+                .any(|(known, step)| known == key && *step == entry.step))
+            .then_some((key, entry.step))
+        }))
+        .filter_map(move |(key, step)| {
+            if group.is_monochrome() {
+                return None;
+            }
+            let control = control_for(schema, &group.fields.firmware, key)?;
+            if !step_allowed(control, step) || control.spatial_step_tolerated(step) {
+                return None;
+            }
+            let value = match control.scalar_at(step)? {
+                looklab_schema::ScalarValue::Number(value) => rational_text(value),
+                looklab_schema::ScalarValue::Text(value) => enum_value_label(&value),
+                looklab_schema::ScalarValue::Bool(true) => "On".to_owned(),
+                looklab_schema::ScalarValue::Bool(false) => "Off".to_owned(),
+            };
+            Some(format!(
+                "{} {value} is a valid camera setting but is not currently usable by spatially independent colour fitting. Leave out these renders and retain the rest.",
+                control_label(key)
+            ))
+        })
+}
+
+/// The included batches with missing, invalid or currently unsupported
+/// settings, in batch order.
 ///
-/// B&W batches without monochrome model development consent are left out of the
-/// send, so their missing values do not block the step.
+/// B&W batches without monochrome model development consent do not block the
+/// step. Consented B&W batches defer spatial effects instead of rejecting them.
 fn missing_required_values(
     set: &BatchSet,
     catalog: Option<&GroupCatalog>,
     schema_attempted: bool,
+) -> Vec<MissingRequired> {
+    required_values_missing(set, catalog, schema_attempted, true)
+}
+
+/// Historical prepared drafts can still send unchanged unconditionally with
+/// respect to the new spatial preflight; the server rejects unsupported
+/// batches and the sender continues with the remaining ones.
+fn missing_required_values_for_prepared(
+    set: &BatchSet,
+    catalog: Option<&GroupCatalog>,
+    schema_attempted: bool,
+) -> Vec<MissingRequired> {
+    required_values_missing(set, catalog, schema_attempted, false)
+}
+
+fn required_values_missing(
+    set: &BatchSet,
+    catalog: Option<&GroupCatalog>,
+    schema_attempted: bool,
+    check_spatial: bool,
 ) -> Vec<MissingRequired> {
     set.groups()
         .iter()
@@ -384,6 +444,9 @@ fn missing_required_values(
             );
             let validation = reject_priority_controls(validation, group.dr_priority);
             let mut problems = validation.problems;
+            if check_spatial {
+                problems.extend(spatial_problems(group, schema, &validation.entries));
+            }
             if schema_attempted
                 && group.camera_ready
                 && schema.is_none()
@@ -1245,6 +1308,158 @@ async fn save_prepared(
     Ok(())
 }
 
+/// Retry only captures with an alignment omission or fatal capture failure.
+fn retry_pairing(pairing: &PairingPlan, failures: &[FailureRow]) -> PairingPlan {
+    let mut retry = pairing.clone();
+    retry
+        .groups
+        .retain(|pair| is_retry_affected(pair, failures));
+    retry
+}
+
+fn is_retry_affected(pair: &looklab_wasm::PairGroup, failures: &[FailureRow]) -> bool {
+    failures.iter().any(|row| {
+        row.name == pair.raw
+            || (row.kind == FailureKind::Alignment && pair.jpegs.contains(&row.name))
+    })
+}
+
+struct RetryPrepared {
+    snapshot: RestoredPrepared,
+    sources: Vec<Option<u32>>,
+    replaced: usize,
+}
+
+fn merge_retry(
+    old: RestoredPrepared,
+    fresh: RestoredPrepared,
+    pairing: &PairingPlan,
+) -> RetryPrepared {
+    // A failed retry cannot erase previously prepared renders. Never mix
+    // old and new samples within a RAW: they may use different positions.
+    let replaced: HashSet<_> = pairing
+        .groups
+        .iter()
+        .filter(|pair| {
+            let renders: HashSet<_> = fresh
+                .groups
+                .iter()
+                .filter(|group| group.raw == pair.raw)
+                .flat_map(|group| &group.renders)
+                .collect();
+            !renders.is_empty()
+                && old
+                    .groups
+                    .iter()
+                    .filter(|group| group.raw == pair.raw)
+                    .flat_map(|group| &group.renders)
+                    .all(|render| renders.contains(render))
+        })
+        .map(|pair| pair.raw.as_str())
+        .collect();
+    // Keep old group positions where possible so unchanged chunks need no
+    // IndexedDB read or write. A recovered entirely omitted capture appends.
+    let mut replacements = HashMap::<String, Vec<ProcessedGroup>>::new();
+    for group in fresh.groups {
+        if replaced.contains(group.raw.as_str()) {
+            replacements
+                .entry(group.raw.clone())
+                .or_default()
+                .push(group);
+        }
+    }
+    let mut groups = Vec::new();
+    let mut sources = Vec::new();
+    for (index, group) in old.groups.into_iter().enumerate() {
+        if !replaced.contains(group.raw.as_str()) {
+            groups.push(group);
+            sources.push(Some(index as u32));
+        } else if let Some(fresh) = replacements.remove(&group.raw) {
+            sources.extend(std::iter::repeat_n(None, fresh.len()));
+            groups.extend(fresh);
+        }
+    }
+    for pair in &pairing.groups {
+        if let Some(fresh) = replacements.remove(&pair.raw) {
+            sources.extend(std::iter::repeat_n(None, fresh.len()));
+            groups.extend(fresh);
+        }
+    }
+    let mut seeds = old.seeds;
+    seeds.retain(|row| !replaced.contains(row.name.as_str()));
+    seeds.extend(
+        fresh
+            .seeds
+            .into_iter()
+            .filter(|row| replaced.contains(row.name.as_str())),
+    );
+    let belongs_to_replaced = |row: &FailureRow| {
+        pairing.groups.iter().any(|pair| {
+            replaced.contains(pair.raw.as_str())
+                && (row.name == pair.raw || pair.jpegs.contains(&row.name))
+        })
+    };
+    let mut failures = old.failures;
+    failures.retain(|row| !belongs_to_replaced(row));
+    merge_failure_rows(
+        &mut failures,
+        fresh
+            .failures
+            .into_iter()
+            .filter(belongs_to_replaced)
+            .collect(),
+    );
+    RetryPrepared {
+        snapshot: RestoredPrepared {
+            groups,
+            seeds,
+            failures,
+        },
+        sources,
+        replaced: replaced.len(),
+    }
+}
+
+async fn save_retry(
+    store: StoredValue<ContributionDraftStore, LocalStorage>,
+    old_count: u32,
+    retry: &RetryPrepared,
+    draft: &ContributionDraft,
+) -> Result<(), String> {
+    let sources = js_sys::Array::new();
+    for (group, source) in retry.snapshot.groups.iter().zip(&retry.sources) {
+        if let Some(index) = source {
+            sources.push(&wasm_bindgen::JsValue::from(*index));
+        } else {
+            let images = prepared_images(std::iter::once(group)).await?;
+            let bytes = postcard::to_allocvec(&DraftPreparedGroup {
+                raw: group.raw.clone(),
+                renders: group.renders.clone(),
+                images,
+                bytes_in: group.bytes_in,
+                millis: group.millis,
+                memory: group.memory,
+            })
+            .map_err(|error| error.to_string())?;
+            sources.push(&js_sys::Uint8Array::from(bytes.as_slice()));
+        }
+    }
+    let header = serde_json::to_string(&PreparedHeader {
+        version: PREPARED_DRAFT_VERSION,
+        group_count: sources.length(),
+        seeds: retry.snapshot.seeds.clone(),
+        failures: retry.snapshot.failures.clone(),
+    })
+    .map_err(|error| error.to_string())?;
+    let settings = serde_json::to_string(draft).map_err(|error| error.to_string())?;
+    let pending =
+        store.with_value(|store| store.replace_prepared(old_count, &sources, &header, &settings));
+    wasm_bindgen_futures::JsFuture::from(pending)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
 /// Stream finished binary groups without constructing a second whole-drop
 /// buffer. The old JSON form is accepted for drafts saved by earlier builds.
 async fn read_prepared(
@@ -1654,6 +1869,9 @@ pub(crate) struct ProcessedGroup {
 pub(crate) struct SeedRow {
     pub(crate) name: String,
     pub(crate) seed: [u8; 32],
+    /// Exact alignment and sampling order; historical drafts lack this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) accepted_jpegs: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1662,6 +1880,7 @@ pub(crate) enum FailureKind {
     Other,
     EditorExport,
     Resaved,
+    Alignment,
 }
 
 impl FailureKind {
@@ -1957,6 +2176,13 @@ pub fn ContributePage() -> impl IntoView {
         batches.with(|set| missing_required_values(set, catalog.as_ref(), attempted))
     });
     let required_blocked = Signal::derive(move || !required_missing.get().is_empty());
+    let prepared_required_blocked = Signal::derive(move || {
+        let catalog = catalog.get();
+        let attempted = catalog_attempted.get();
+        batches.with(|set| {
+            !missing_required_values_for_prepared(set, catalog.as_ref(), attempted).is_empty()
+        })
+    });
     let focus_field = RwSignal::new(None::<(BatchId, String)>);
     let batch_epoch = RwSignal::new(0_u64);
     let manuals = RwSignal::new(BTreeMap::<String, looklab_publish::ManualPage>::new());
@@ -2705,7 +2931,7 @@ pub fn ContributePage() -> impl IntoView {
         .is_empty()
         {
             message.set(Some(
-                "Enter a valid value for every missing camera setting before processing."
+                "Resolve the highlighted camera settings or leave out the affected batches before processing."
                     .to_owned(),
             ));
             current.set(StepIndex(1));
@@ -2803,6 +3029,113 @@ pub fn ContributePage() -> impl IntoView {
         });
     };
 
+    let retry_affected = move |_: web_sys::MouseEvent| {
+        if busy.get_untracked()
+            || frozen.get_untracked()
+            || !prepared_saved.get_untracked()
+            || required_blocked.get_untracked()
+            || current.get_untracked() != StepIndex(3)
+        {
+            return;
+        }
+        let Some(pairing) = plan.get_untracked() else {
+            return;
+        };
+        let old_failures = failures.get_untracked();
+        let pairing = retry_pairing(&pairing, &old_failures);
+        let batches = batches.get_untracked();
+        let mut excluded_rows: Vec<_> = old_failures
+            .iter()
+            .filter(|row| row.kind.is_render_exclusion())
+            .cloned()
+            .collect();
+        merge_failure_rows(&mut excluded_rows, batches.unresolved_rows());
+        let pairing = without_excluded_renders(&pairing, &excluded_rows);
+        if pairing.groups.is_empty() {
+            return;
+        }
+        let files = all_files.get_untracked();
+        let count = worker_count.get_untracked().max(1);
+        let old = RestoredPrepared {
+            groups: processed.get_untracked(),
+            seeds: seeds.get_untracked(),
+            failures: old_failures,
+        };
+        let old_count = old.groups.len() as u32;
+        let total = pairing.groups.len();
+        busy.set(true);
+        current.set(StepIndex(2));
+        preparation_progress.set((0, total));
+        preparation_detail.set(String::new());
+        message.set(Some(
+            "Retrying only affected captures. Your other prepared samples are unchanged."
+                .to_owned(),
+        ));
+        spawn_local(async move {
+            let progress = move |detail: Option<&str>| {
+                if busy.try_get_untracked().is_none() {
+                    return false;
+                }
+                if let Some(detail) = detail {
+                    preparation_detail.set(detail.to_owned());
+                } else {
+                    preparation_progress.update(|(done, _)| *done += 1);
+                }
+                true
+            };
+            let result =
+                run_files_progress(&pairing, &batches, &files, count, Some(&progress)).await;
+            if busy.try_get_untracked().is_none() {
+                return;
+            }
+            match result {
+                Ok((groups, seed_rows, failure_rows)) => {
+                    let fresh = RestoredPrepared {
+                        groups,
+                        seeds: seed_rows,
+                        failures: failure_rows,
+                    };
+                    let retry = merge_retry(old, fresh, &pairing);
+                    if retry.replaced == 0 {
+                        message.set(Some("No affected capture could be replaced without losing accepted JPEGs. Existing prepared samples are unchanged.".to_owned()));
+                    } else {
+                        let draft = ContributionDraft {
+                            files: draft_files.get_untracked(),
+                            batches: batches.groups().to_vec(),
+                            version: PREPARED_DRAFT_VERSION,
+                            snapshot_version: Some(snapshot_version.get_untracked()),
+                        };
+                        let (map, display_points) = inspect_processed(&retry.snapshot.groups).await;
+                        if busy.try_get_untracked().is_none() {
+                            return;
+                        }
+                        let saved = save_retry(draft_store, old_count, &retry, &draft).await;
+                        if busy.try_get_untracked().is_none() {
+                            return;
+                        }
+                        match saved {
+                            Ok(()) => {
+                                coverage.set(map);
+                                points.set(display_points);
+                                processed.set(retry.snapshot.groups);
+                                seeds.set(retry.snapshot.seeds);
+                                failures.set(retry.snapshot.failures);
+                                message.set(Some(format!(
+                                    "Reprepared {} of {total} affected captures. Other prepared samples are unchanged.",
+                                    retry.replaced
+                                )));
+                            }
+                            Err(error) => message.set(Some(format!("Could not save the retry. Existing prepared samples are unchanged: {error}"))),
+                        }
+                    }
+                }
+                Err(error) => message.set(Some(error)),
+            }
+            current.set(StepIndex(3));
+            busy.set(false);
+        });
+    };
+
     let batch_serial = move |id: BatchId| {
         batches.with_untracked(|set| {
             let group = set.get(id)?;
@@ -2853,8 +3186,12 @@ pub fn ContributePage() -> impl IntoView {
             if processed.with_untracked(Vec::is_empty) {
                 return;
             }
-            if !missing_required_values(&set, catalog.as_ref(), catalog_attempted.get_untracked())
-                .is_empty()
+            if !missing_required_values_for_prepared(
+                &set,
+                catalog.as_ref(),
+                catalog_attempted.get_untracked(),
+            )
+            .is_empty()
             {
                 message.set(Some(
                     "A camera setting needs a valid value before sending.".to_owned(),
@@ -3034,8 +3371,31 @@ pub fn ContributePage() -> impl IntoView {
         let entries = seeds
             .get()
             .into_iter()
-            .filter_map(|row| LocalImageKey::new(&row.name).map(|key| (key, row.seed)))
-            .collect::<Vec<_>>();
+            .map(|row| {
+                let key = LocalImageKey::new(&row.name)
+                    .ok_or_else(|| format!("Invalid local RAW key: {}", row.name))?;
+                let members = row
+                    .accepted_jpegs
+                    .map(|names| {
+                        names
+                            .into_iter()
+                            .map(|name| {
+                                LocalImageKey::new(&name)
+                                    .ok_or_else(|| format!("Invalid local JPEG key: {name}"))
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?;
+                Ok((key, row.seed, members))
+            })
+            .collect::<Result<Vec<_>, String>>();
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                message.set(Some(error));
+                return;
+            }
+        };
         match looklab_wasm::build_seed_file(PRIOR_VERSION, &entries) {
             Ok(json) => {
                 if let Err(error) =
@@ -3162,7 +3522,7 @@ pub fn ContributePage() -> impl IntoView {
             {move || plan.get().map(|pairing| view! {
                 <Pairing plan=pairing batches=batches catalog=catalog/>
             })}
-            <p>"Photos with matching camera model, firmware, built-in look and readable rendering settings form a batch. Select a batch to check its settings, or leave out batches with unresolved settings. Large selections can be sent together after one review."</p>
+            <p>"Photos with matching camera model, firmware, built-in look and readable rendering settings form a batch. Select a batch to check its settings, or leave out batches with unresolved or unsupported settings. Large selections can be sent together after one review."</p>
             <Show when=move || batches.with(|set| set.monochrome_tally().total > 0)>
                     <div class="monochrome-consent">
                         <p class="warn" role="status">{move || {
@@ -3207,7 +3567,7 @@ pub fn ContributePage() -> impl IntoView {
                 let count = missing.len();
                 (!missing.is_empty()).then(|| view! {
                     <div class="required-fields" id="required-fields" role="alert">
-                        <p>"These batches cannot be processed until every required camera setting has a value the camera allows. Check:"</p>
+                        <p>"These batches have missing or invalid settings, or valid settings that looklab cannot currently use for colour fitting. Check:"</p>
                         <ul>
                             {missing.into_iter().map(|missing| {
                                 let MissingRequired { batch, fields, problems } = missing;
@@ -3242,7 +3602,7 @@ pub fn ContributePage() -> impl IntoView {
                                 }
                             }).collect_view()}
                         </ul>
-                        <p>"If you don't know these settings, you can leave those batches out and prepare the remaining photos instead."</p>
+                        <p>"If you don't know a setting or the actual render uses an unsupported setting, leave those batches out and prepare the remaining photos instead."</p>
                         <button type="button" disabled=move || busy.get() on:click=move |_| {
                             let missing = required_missing.get_untracked();
                             batches.update(|set| set.leave_unresolved(&missing));
@@ -3255,7 +3615,7 @@ pub fn ContributePage() -> impl IntoView {
                 let (count, renders) = batches.with(BatchSet::unresolved_counts);
                 (count > 0).then(|| view! {
                     <div class="notice" role="status">
-                        <p>{format!("{count} {} ({renders} {}) left out because required settings were unresolved. These renders will not be prepared or sent.", if count == 1 { "batch" } else { "batches" }, if renders == 1 { "render" } else { "renders" })}</p>
+                        <p>{format!("{count} {} ({renders} {}) left out due to unresolved or unsupported settings. These renders will not be prepared or sent.", if count == 1 { "batch" } else { "batches" }, if renders == 1 { "render" } else { "renders" })}</p>
                         <button type="button" disabled=move || busy.get() on:click=move |_| {
                             batches.update(BatchSet::restore_unresolved);
                             invalidate_preparation.run(());
@@ -3308,7 +3668,7 @@ pub fn ContributePage() -> impl IntoView {
                             batches.with(|set| {
                                 set.get(id).map_or_else(String::new, |group| {
                                     let photos = group.raws.len();
-                                    let status = if group.excluded_unresolved.is_some() { " — left out (settings unresolved)" } else { "" };
+                                    let status = if group.excluded_unresolved.is_some() { " — left out (settings)" } else { "" };
                                     format!("Batch {}: {photos} {}, {}{status}", id.0, if photos == 1 { "photo" } else { "photos" }, if group.fields.sim.is_empty() { "no look set".to_owned() } else { title_case_words(&group.fields.sim) })
                                 })
                             })
@@ -3442,16 +3802,30 @@ pub fn ContributePage() -> impl IntoView {
                 let mut rows = failures.get();
                 let (count, renders) = batches.with(BatchSet::unresolved_counts);
                 merge_failure_rows(&mut rows, batches.with(BatchSet::unresolved_rows));
+                let alignment_omissions = rows.iter().filter(|row| row.kind == FailureKind::Alignment).count();
                 (!rows.is_empty()).then(|| view! {
                     <section class="excluded" aria-label="Excluded files">
                         <h3>"Files left out"</h3>
                         {(count > 0).then(|| view! {
-                            <p>{format!("{count} {} ({renders} {}) left out because required settings were unresolved.", if count == 1 { "batch" } else { "batches" }, if renders == 1 { "render" } else { "renders" })}</p>
+                            <p>{format!("{count} {} ({renders} {}) left out due to unresolved or unsupported settings.", if count == 1 { "batch" } else { "batches" }, if renders == 1 { "render" } else { "renders" })}</p>
+                        })}
+                        {(alignment_omissions > 0).then(|| view! {
+                            <p>{format!("{alignment_omissions} {} failed alignment and were left out.", if alignment_omissions == 1 { "JPEG" } else { "JPEGs" })}</p>
+                            <p>"After sending the accepted photos, you can try an omitted JPEG with its original RAW as a new, separate contribution. Do not resubmit the already accepted JPEGs."</p>
                         })}
                         {excluded_files(rows)}
                     </section>
                 })
             }}
+            <div hidden=move || frozen.get() || !plan.with(|plan| plan.as_ref().is_some_and(|plan| {
+                failures.with(|rows| plan.groups.iter().any(|pair| is_retry_affected(pair, rows)))
+            }))>
+                <p>"Retrying prepares every eligible JPEG paired with an affected RAW together, using fresh shared samples. It does not reprocess unaffected captures or change approved contributions."</p>
+                <button type="button" on:click=retry_affected
+                    disabled=move || busy.get() || frozen.get() || !prepared_saved.get() || required_blocked.get()>
+                    "Retry affected captures"
+                </button>
+            </div>
             <Disclosure summary="See exactly what's sent".to_owned()>
             <h3>"Payload inspector"</h3>
             <p>
@@ -3547,11 +3921,16 @@ pub fn ContributePage() -> impl IntoView {
             </table>
             </Disclosure>
             <button class="button-primary" on:click=move |_| current.set(StepIndex(4))
-                disabled=move || busy.get() || (!frozen.get() && required_blocked.get())>"Continue to send"</button>
+                disabled=move || busy.get() || (!frozen.get() && prepared_required_blocked.get())>"Continue to send"</button>
         </section>
         <section class="step" hidden=move || stage.get() != Stage::Send>
             <h2>"Send your samples"</h2>
             <p>"Sign in or create a profile, then send the approved samples. Large selections are sent in smaller requests automatically. You can pause, close this page and resume later."</p>
+            {move || (!frozen.get() && !prepared_required_blocked.get() && required_blocked.get()).then(|| view! {
+                <p class="warn" role="status">
+                    "Some previously prepared renders use valid camera settings that looklab cannot currently use for colour fitting. Your samples will be sent unchanged; batches the server rejects will remain in this draft, and sending will continue with the other valid batches."
+                </p>
+            })}
             {move || batches.with(|set| set.groups().iter().any(|group| group.is_sent() && group.dr_priority.is_some())).then(|| view! {
                 <p>"By sending, you agree to retention of DR-P samples and recorded evidence for up to 180 days to investigate this camera mode. They will not be used in fitting or matching."</p>
             })}
@@ -5152,8 +5531,9 @@ enum PairOutcome {
     Prepared {
         groups: Vec<ProcessedGroup>,
         seed: SeedRow,
+        omissions: Vec<FailureRow>,
     },
-    Failed(FailureRow),
+    Failed(Vec<FailureRow>),
     /// Every JPEG in the pair was left out, so there is nothing to prepare.
     Skipped,
 }
@@ -5308,7 +5688,8 @@ async fn prepare_pair(
             Err("Preparation stopped.".to_owned())
         }
     };
-    let result: Result<(Vec<ProcessedGroup>, [u8; 32]), String> = async {
+    let mut omissions = Vec::new();
+    let result: Result<(Vec<ProcessedGroup>, SeedRow), String> = async {
         let start = performance_now();
         let raw = find_file(files, &pair.raw)
             .ok_or_else(|| "the RAW is no longer available".to_owned())?;
@@ -5325,9 +5706,7 @@ async fn prepare_pair(
             })
             .collect::<Result<Vec<_>, String>>()?;
         let total = renders.len();
-        let Some((first, _)) = renders.first() else {
-            return Err("no JPEG is paired with this RAW".to_owned());
-        };
+        let mut accepted = Vec::with_capacity(total);
         let mut seed = [0u8; 32];
         let crypto = web_sys::window()
             .and_then(|window| window.crypto().ok())
@@ -5335,37 +5714,59 @@ async fn prepare_pair(
         crypto
             .get_random_values_with_u8_array(&mut seed)
             .map_err(|_| "crypto.getRandomValues failed".to_owned())?;
-        report(format!(
-            "{}: reading RAW and checking JPEG 1 of {total}",
-            pair.raw
-        ))?;
-        let raw_bytes = raw.bytes().await?;
-        let first_bytes = first.bytes().await?;
-        let reply = worker
-            .call(
-                module_fn_id(ModuleFunction::BeginPrepare),
-                begin_prepare_request(raw_bytes, first_bytes, PRIOR_VERSION, seed, total as u32),
-            )
-            .await
-            .map_err(|error| error.message())?;
-        decode_prepare_stage_reply(&reply.bytes).map_err(|error| error.to_string())?;
-        for (index, (file, _)) in renders.iter().enumerate().skip(1) {
+        for (index, (file, _)) in renders.iter().enumerate() {
             report(format!(
-                "{}: checking JPEG {} of {total}",
+                "{}: checking {} ({}/{total}; {} accepted, {} omitted)",
                 pair.raw,
-                index + 1
+                file.name(),
+                index + 1,
+                accepted.len(),
+                omissions.len()
             ))?;
-            let reply = worker
-                .call(
-                    module_fn_id(ModuleFunction::ObserveJpeg),
-                    observe_jpeg_request(file.bytes().await?),
-                )
-                .await
-                .map_err(|error| format!("{}: {}", file.name(), error.message()))?;
-            decode_prepare_stage_reply(&reply.bytes)
-                .map_err(|error| format!("{}: {error}", file.name()))?;
+            let reply = if accepted.is_empty() {
+                // A rejected first JPEG leaves no active group. The next
+                // reference starts with only the remaining candidates.
+                worker
+                    .call(
+                        module_fn_id(ModuleFunction::BeginPrepare),
+                        begin_prepare_request(
+                            raw.bytes().await?,
+                            file.bytes().await?,
+                            PRIOR_VERSION,
+                            seed,
+                            (total - index) as u32,
+                        ),
+                    )
+                    .await
+            } else {
+                worker
+                    .call(
+                        module_fn_id(ModuleFunction::ObserveJpeg),
+                        observe_jpeg_request(file.bytes().await?),
+                    )
+                    .await
+            }
+            .map_err(|error| format!("{}: {}", file.name(), error.message()))?;
+            match decode_prepare_stage_reply(&reply.bytes)
+                .map_err(|error| format!("{}: {error}", file.name()))?
+            {
+                None => accepted.push(index),
+                Some(message) => omissions.push(FailureRow {
+                    name: file.name().to_owned(),
+                    message,
+                    kind: FailureKind::Alignment,
+                }),
+            }
         }
-        report(format!("{}: selecting shared samples", pair.raw))?;
+        if accepted.is_empty() {
+            return Err("no JPEG passed independent alignment".to_owned());
+        }
+        report(format!(
+            "{}: selecting shared samples for {} accepted JPEGs ({} omitted)",
+            pair.raw,
+            accepted.len(),
+            omissions.len()
+        ))?;
         let reply = worker
             .call(
                 module_fn_id(ModuleFunction::FinishPrepare),
@@ -5373,15 +5774,27 @@ async fn prepare_pair(
             )
             .await
             .map_err(|error| error.message())?;
-        decode_prepare_stage_reply(&reply.bytes).map_err(|error| error.to_string())?;
+        if let Some(message) =
+            decode_prepare_stage_reply(&reply.bytes).map_err(|error| error.to_string())?
+        {
+            return Err(message);
+        }
 
         let mut groups: Vec<ProcessedGroup> = Vec::new();
         let mut slots: HashMap<BatchId, usize> = HashMap::new();
-        for (index, (render, (file, batch))) in jpegs.iter().zip(renders).enumerate() {
+        let accepted_names = accepted
+            .iter()
+            .map(|&index| jpegs[index].as_str().to_owned())
+            .collect();
+        for (index, original_index) in accepted.into_iter().enumerate() {
+            let render = &jpegs[original_index];
+            let (file, batch) = renders[original_index];
             report(format!(
-                "{}: sampling JPEG {} of {total}",
+                "{}: sampling {} (accepted JPEG {}; {} omitted)",
                 pair.raw,
-                index + 1
+                file.name(),
+                index + 1,
+                omissions.len()
             ))?;
             let reply = worker
                 .call(
@@ -5427,27 +5840,39 @@ async fn prepare_pair(
         for group in &mut groups {
             group.memory = worker.memory();
         }
-        Ok((groups, seed))
+        Ok((
+            groups,
+            SeedRow {
+                name: pair.raw.clone(),
+                seed,
+                accepted_jpegs: Some(accepted_names),
+            },
+        ))
     }
     .await;
     match result {
         Ok((groups, seed)) => PairOutcome::Prepared {
             groups,
-            seed: SeedRow {
-                name: pair.raw.clone(),
-                seed,
-            },
+            seed,
+            omissions,
         },
-        Err(error) => pair_failed(pair, error),
+        Err(error) => {
+            omissions.push(pair_failure_row(pair, error));
+            PairOutcome::Failed(omissions)
+        }
     }
 }
 
 fn pair_failed(pair: &looklab_wasm::PairGroup, message: String) -> PairOutcome {
-    PairOutcome::Failed(FailureRow {
+    PairOutcome::Failed(vec![pair_failure_row(pair, message)])
+}
+
+fn pair_failure_row(pair: &looklab_wasm::PairGroup, message: String) -> FailureRow {
+    FailureRow {
         name: pair.raw.clone(),
         message: format!("All JPEGs paired with this RAW were left out: {message}"),
         kind: FailureKind::Other,
-    })
+    }
 }
 
 fn lane_indices(count: usize, lanes: usize) -> Vec<Vec<usize>> {
@@ -5606,11 +6031,13 @@ async fn run_files_progress(
             PairOutcome::Prepared {
                 groups: prepared,
                 seed,
+                omissions,
             } => {
                 groups.extend(prepared);
                 seed_rows.push(seed);
+                failures.extend(omissions);
             }
-            PairOutcome::Failed(row) => failures.push(row),
+            PairOutcome::Failed(rows) => failures.extend(rows),
             PairOutcome::Skipped => {}
         }
     }
@@ -5953,6 +6380,101 @@ mod tests {
     }
 
     #[test]
+    fn retry_replaces_a_whole_capture_without_touching_unaffected_or_failed_retries() {
+        let group = |raw: &str, names: &[&str], byte: u8| ProcessedGroup {
+            raw: raw.to_owned(),
+            renders: names
+                .iter()
+                .map(|name| RenderFile::new(name).unwrap())
+                .collect(),
+            batch: BatchId(1),
+            images: names.iter().map(|_| summary()).collect(),
+            blobs: names
+                .iter()
+                .map(|_| PreparedBlob::from_bytes(vec![byte]).unwrap())
+                .collect(),
+            bytes_in: 1,
+            millis: 1.0,
+            memory: 0,
+        };
+        let seed = |raw: &str, names: &[&str], byte: u8| SeedRow {
+            name: raw.to_owned(),
+            seed: [byte; 32],
+            accepted_jpegs: Some(names.iter().map(|name| (*name).to_owned()).collect()),
+        };
+        let omission = |name: &str| FailureRow {
+            name: name.to_owned(),
+            message: "alignment rejected".to_owned(),
+            kind: FailureKind::Alignment,
+        };
+        let pairing = PairingPlan {
+            groups: [
+                ("a.raf", vec!["a.jpg", "a.jpeg"]),
+                ("b.raf", vec!["b.jpg"]),
+                ("c.raf", vec!["c.jpg", "c.jpeg"]),
+            ]
+            .into_iter()
+            .map(|(raw, names)| looklab_wasm::PairGroup {
+                raw: raw.to_owned(),
+                jpegs: names.into_iter().map(str::to_owned).collect(),
+            })
+            .collect(),
+            unpaired: Vec::new(),
+            facts: Vec::new(),
+        };
+        let unchanged = group("b.raf", &["b.jpg"], 2);
+        let failed_retry = group("c.raf", &["c.jpg"], 3);
+        let old = RestoredPrepared {
+            groups: vec![
+                group("a.raf", &["a.jpg"], 1),
+                unchanged.clone(),
+                failed_retry.clone(),
+            ],
+            seeds: vec![
+                seed("a.raf", &["a.jpg"], 1),
+                seed("b.raf", &["b.jpg"], 2),
+                seed("c.raf", &["c.jpg"], 3),
+            ],
+            failures: vec![omission("a.jpeg"), omission("c.jpeg")],
+        };
+        let retry_plan = retry_pairing(&pairing, &old.failures);
+        assert_eq!(
+            retry_plan
+                .groups
+                .iter()
+                .map(|pair| pair.raw.as_str())
+                .collect::<Vec<_>>(),
+            ["a.raf", "c.raf"]
+        );
+        assert_eq!(retry_plan.groups[0].jpegs, ["a.jpg", "a.jpeg"]);
+        let new_group = group("a.raf", &["a.jpg", "a.jpeg"], 9);
+        let fresh = RestoredPrepared {
+            groups: vec![new_group.clone(), group("c.raf", &["c.jpeg"], 8)],
+            seeds: vec![
+                seed("a.raf", &["a.jpg", "a.jpeg"], 9),
+                seed("c.raf", &["c.jpeg"], 8),
+            ],
+            failures: vec![omission("c.jpg")],
+        };
+        let retry = merge_retry(old, fresh, &retry_plan);
+        assert_eq!(retry.replaced, 1);
+        assert_eq!(retry.sources, vec![None, Some(1), Some(2)]);
+        assert_eq!(
+            retry.snapshot.groups,
+            vec![new_group, unchanged, failed_retry]
+        );
+        assert_eq!(
+            retry.snapshot.seeds,
+            vec![
+                seed("b.raf", &["b.jpg"], 2),
+                seed("c.raf", &["c.jpg"], 3),
+                seed("a.raf", &["a.jpg", "a.jpeg"], 9),
+            ]
+        );
+        assert_eq!(retry.snapshot.failures, vec![omission("c.jpeg")]);
+    }
+
+    #[test]
     fn prepared_chunk_and_legacy_draft_restore_the_same_exact_group() {
         let routing = BatchSet::from_readings(&[reading("a.raf", "fujifilm", "x-t5", "provia", 0)]);
         let render = routing.groups()[0].renders[0].clone();
@@ -5995,6 +6517,7 @@ mod tests {
         let seeds = vec![SeedRow {
             name: "a.raf".to_owned(),
             seed: [4; 32],
+            accepted_jpegs: None,
         }];
         let failures = vec![FailureRow {
             name: "b.jpg".to_owned(),
@@ -6555,6 +7078,93 @@ mod tests {
                 }],
                 problems: Vec::new(),
             }]
+        );
+    }
+
+    #[test]
+    fn spatial_colour_gate_leaves_out_only_unsupported_renders() {
+        let schema = looklab_schema::validate_control_schema(
+            r#"
+body: fujifilm/x100vi
+epochs:
+  - id: 1
+    firmware: { from: "0", to: "1.31" }
+    native_sims:
+      - key: provia
+        look: provia
+        makernote: { tag: FilmMode, value: 0 }
+    exposure_modes: [{ key: dr100 }]
+    controls:
+      - key: clarity
+        type: int
+        range: [-5, 5]
+        step: 1
+        default: 0
+        look_affecting: false
+        spatial: true
+        tolerated: [0]
+        makernote: { tag: Clarity, encoding: { scale: 1000 } }
+      - key: grain
+        type: enum
+        values: [strong, weak, off]
+        default: off
+        look_affecting: false
+        spatial: true
+        tolerated: [off]
+      - key: noise_reduction
+        type: int
+        range: [-4, 4]
+        step: 1
+        default: 0
+        look_affecting: false
+        spatial: true
+        tolerated: any
+    solve_plan: []
+"#,
+        )
+        .unwrap();
+        let catalog = x_m1_catalog(schema);
+        let group = |id, clarity, grain, name| {
+            let controls = format!("clarity={clarity}\ngrain={grain}\nnoise_reduction=-4");
+            let mut group = required_group(BatchId(id), &[], &controls);
+            group.fields.body = "fujifilm/x100vi".to_owned();
+            group.fields.firmware = "1.31".to_owned();
+            group.reproduced = vec![("clarity".to_owned(), clarity)];
+            group.renders = vec![RenderFile::new(name).unwrap()];
+            group
+        };
+        let bad = group(1, 3, 2, "a-clarity.jpg");
+        let good = group(2, 0, 2, "a-provia.jpg");
+        let grain = group(3, 0, 1, "a-grain.jpg");
+        let mut set = BatchSet::from_groups(vec![bad.clone(), good, grain]);
+        let missing = missing_required_values(&set, Some(&catalog), true);
+        assert_eq!(
+            missing.iter().map(|issue| issue.batch).collect::<Vec<_>>(),
+            vec![BatchId(1), BatchId(3)]
+        );
+        assert!(missing[0].fields.is_empty());
+        assert!(missing[0].problems[0].contains("Clarity 3 is a valid camera setting"));
+        assert!(missing[1].problems[0].contains("Grain Weak"));
+        // A historical draft already holding these prepared bytes still uses
+        // the original required-setting gate, then reconciles server rejections.
+        assert!(missing_required_values_for_prepared(&set, Some(&catalog), true).is_empty());
+        set.leave_unresolved(&missing);
+        assert!(missing_required_values(&set, Some(&catalog), true).is_empty());
+        assert_eq!(set.sendable_count(), 1);
+        assert!(set.get(BatchId(2)).unwrap().is_sent());
+        assert_eq!(
+            set.unresolved_rows()
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a-clarity.jpg", "a-grain.jpg"]
+        );
+        let mut changed = bad;
+        changed.fields.controls = "clarity=0\ngrain=2\nnoise_reduction=-4".to_owned();
+        let set = BatchSet::from_groups(vec![changed]);
+        assert_eq!(
+            missing_required_values(&set, Some(&catalog), true),
+            vec![missing[0].clone()]
         );
     }
 

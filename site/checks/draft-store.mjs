@@ -66,6 +66,24 @@ try {
     if (await store.settings() !== 'prepared draft' || await store.samples() !== 'obsolete samples') {
       throw new Error('preparation header and settings were not both committed');
     }
+    await store.beginPrepared();
+    await store.putPreparedGroup(0, new Uint8Array([10]));
+    await store.putPreparedGroup(1, new Uint8Array([20]));
+    const header = JSON.stringify({ group_count: 2 });
+    await store.finishPrepared(2, header, 'before retry');
+    const replacement = JSON.stringify({ group_count: 2, retry: true });
+    if (!await rejected(store.replacePrepared(2, [1, () => {}], replacement, 'failed retry'))) {
+      throw new Error('uncloneable retry group accepted');
+    }
+    if (await store.samples() !== header || await store.settings() !== 'before retry' ||
+        (await store.preparedGroup(0))[0] !== 10 || (await store.preparedGroup(1))[0] !== 20) {
+      throw new Error('failed capture retry modified the prepared snapshot');
+    }
+    await store.replacePrepared(2, [1, new Uint8Array([30])], replacement, 'after retry');
+    if (await store.samples() !== replacement || await store.settings() !== 'after retry' ||
+        (await store.preparedGroup(0))[0] !== 20 || (await store.preparedGroup(1))[0] !== 30) {
+      throw new Error('capture retry did not preserve moved group and replace capture atomically');
+    }
     store.schedule('original draft', false);
     await store.settings();
     if (await store.samples() !== undefined || await store.preparedGroup(0) !== undefined) {
@@ -88,6 +106,7 @@ try {
     if (!await rejected(store.beginPrepared())) throw new Error('journal did not guard preparation reset');
     if (!await rejected(store.putPreparedGroup(0, new Uint8Array([9])))) throw new Error('journal did not guard prepared chunks');
     if (!await rejected(store.finishPrepared(1, 'wrong samples', 'wrong draft'))) throw new Error('journal did not guard prepared header');
+    if (!await rejected(store.replacePrepared(1, [new Uint8Array([9])], 'wrong samples', 'wrong draft'))) throw new Error('journal did not guard capture retry');
     store.schedule('wrong draft', false);
     store.flush();
     if (await store.settings() !== 'frozen draft') throw new Error('stale settings replaced frozen draft');

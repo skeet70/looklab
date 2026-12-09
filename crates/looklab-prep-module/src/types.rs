@@ -232,4 +232,9 @@ pub enum Response {
     ParseEnvelope(Box<ParseEnvelopeResponse>),
     PrepareStage,
     SampleJpeg(PreparedImageView),
+    /// The attempted first-pass JPEG did not align. Earlier accepted
+    /// observations remain active; a rejected reference leaves no group.
+    AlignmentRejected {
+        message: String,
+    },
 }

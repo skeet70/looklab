@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use looklab_schema::{
     Control, ControlSchema, ControlType, Epoch, FirmwareVersion, LookId, MakernoteValues,
-    MappingError, MonoFilter, ScalarValue, Tolerated, applicable_controls, classify_card_render,
-    classify_render, validate_body, validate_control_schema,
+    MappingError, MonoFilter, applicable_controls, classify_card_render, classify_render,
+    validate_body, validate_control_schema,
 };
 use looklab_upload::{
     BodyId, CommunitySnapshotVersion, ControlKey, ControlSettings, ManifestMetadata, RenderClass,
@@ -392,15 +392,8 @@ fn validate_settings_inner(
         if !step_in_range(control, entry.step.get()) {
             return Err(SettingsProblem::StepOutOfRange(entry.key.clone()));
         }
-        if !deferred
-            && control.spatial
-            && let Some(Tolerated::Values(allowed)) = control.tolerated.as_ref()
-        {
-            let value = scalar_at(control, entry.step.get())
-                .ok_or_else(|| SettingsProblem::StepOutOfRange(entry.key.clone()))?;
-            if !allowed.contains(&value) {
-                return Err(SettingsProblem::SpatialNotTolerated(entry.key.clone()));
-            }
+        if !deferred && !control.spatial_step_tolerated(entry.step.get()) {
+            return Err(SettingsProblem::SpatialNotTolerated(entry.key.clone()));
         }
     }
 
@@ -456,7 +449,8 @@ pub(crate) fn validate_physical_settings(
             if !step_in_range(control, entry.step.get()) {
                 return Err(SettingsProblem::StepOutOfRange(entry.key.clone()));
             }
-            scalar_at(control, entry.step.get())
+            control
+                .scalar_at(entry.step.get())
                 .ok_or_else(|| SettingsProblem::StepOutOfRange(entry.key.clone()))
         };
         if physical(signed)? != physical(active)? {
@@ -800,22 +794,6 @@ fn step_in_range(control: &Control, step: i64) -> bool {
             let steps = control.steps();
             !steps.is_empty() && steps.contains(&step)
         }
-    }
-}
-
-fn scalar_at(control: &Control, step: i64) -> Option<ScalarValue> {
-    match control.kind {
-        ControlType::Enum => control
-            .values
-            .as_ref()?
-            .get(usize::try_from(step).ok()?)
-            .map(|value| ScalarValue::Text(value.to_string())),
-        ControlType::Bool => match step {
-            0 => Some(ScalarValue::Bool(false)),
-            1 => Some(ScalarValue::Bool(true)),
-            _ => None,
-        },
-        ControlType::Int | ControlType::Decimal => control.value_at(step).map(ScalarValue::Number),
     }
 }
 

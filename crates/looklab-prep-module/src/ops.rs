@@ -101,7 +101,9 @@ pub(crate) struct BeginPrepareInput<'a> {
     pub(crate) members: u32,
 }
 
-pub(crate) fn begin_prepare(request: BeginPrepareInput<'_>) -> Result<StreamingGroup, ModuleError> {
+pub(crate) fn begin_prepare(
+    request: BeginPrepareInput<'_>,
+) -> Result<Result<StreamingGroup, String>, ModuleError> {
     if request.members == 0 {
         return Err(ModuleError::prep("a group needs at least one JPEG"));
     }
@@ -110,7 +112,7 @@ pub(crate) fn begin_prepare(request: BeginPrepareInput<'_>) -> Result<StreamingG
         .map_err(ModuleError::prep)?;
     let prior = prior_transform(&request.prior, &decoded)?;
     let seed = sampling_seed(request.seed, prior.version())?;
-    StreamingGroup::begin(
+    match StreamingGroup::begin(
         request.raw,
         decoded,
         request.first_jpeg,
@@ -118,8 +120,14 @@ pub(crate) fn begin_prepare(request: BeginPrepareInput<'_>) -> Result<StreamingG
         seed,
         &request.params,
         request.members as usize,
-    )
-    .map_err(ModuleError::prep)
+    ) {
+        Ok(group) => Ok(Ok(group)),
+        Err(
+            error @ (looklab_prep::PrepError::AlignNoOverlap
+            | looklab_prep::PrepError::AlignLowCorrelation { .. }),
+        ) => Ok(Err(error.to_string())),
+        Err(error) => Err(ModuleError::prep(error)),
+    }
 }
 
 #[derive(Deserialize)]

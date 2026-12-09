@@ -305,4 +305,35 @@ impl Control {
     pub fn value_at(&self, step_index: i64) -> Option<Rational> {
         step_value(self.step.as_ref(), step_index)
     }
+
+    /// Converts an in-range signed step to its physical value, including
+    /// enum indices and booleans.
+    pub fn scalar_at(&self, step: i64) -> Option<ScalarValue> {
+        match self.kind {
+            ControlType::Enum => self
+                .values
+                .as_ref()?
+                .get(usize::try_from(step).ok()?)
+                .map(|value| ScalarValue::Text(value.to_string())),
+            ControlType::Bool => match step {
+                0 => Some(ScalarValue::Bool(false)),
+                1 => Some(ScalarValue::Bool(true)),
+                _ => None,
+            },
+            ControlType::Int | ControlType::Decimal => self.value_at(step).map(ScalarValue::Number),
+        }
+    }
+
+    /// Whether an in-range step can be used for spatially independent
+    /// colour fitting. Deferred monochrome intake does not apply this gate.
+    pub fn spatial_step_tolerated(&self, step: i64) -> bool {
+        if self.spatial
+            && let Some(Tolerated::Values(allowed)) = self.tolerated.as_ref()
+        {
+            self.scalar_at(step)
+                .is_some_and(|value| allowed.contains(&value))
+        } else {
+            true
+        }
+    }
 }

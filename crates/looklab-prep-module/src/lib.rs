@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version of the postcard request and response contract behind `ll_call`.
-pub const MODULE_ABI_VERSION: u32 = 5;
+pub const MODULE_ABI_VERSION: u32 = 6;
 
 const BUILD_ID_TABLE: &[u8] = concat!(
     "looklab-prep-module/",
@@ -158,6 +158,7 @@ enum PrepareState {
         group: StreamingGroup,
         members: u32,
         observed: u32,
+        accepted: u32,
     },
     Sampling {
         selection: StreamingSelection,
@@ -166,7 +167,7 @@ enum PrepareState {
     },
 }
 
-/// Per-worker preparation state. Any failed call abandons the active group.
+/// Per-worker preparation state. Fatal calls abandon the active group.
 #[derive(Default)]
 pub struct StatefulDispatcher {
     active: Option<PrepareState>,
@@ -186,11 +187,15 @@ impl StatefulDispatcher {
                 drop(active);
                 let request = request::<ops::BeginPrepareInput<'_>>(Function::BeginPrepare, input)?;
                 let members = request.members;
-                let group = ops::begin_prepare(request)?;
+                let group = match ops::begin_prepare(request)? {
+                    Ok(group) => group,
+                    Err(message) => return Ok(Response::AlignmentRejected { message }),
+                };
                 self.active = Some(PrepareState::Observing {
                     group,
                     members,
                     observed: 1,
+                    accepted: 1,
                 });
                 Ok(Response::PrepareStage)
             }
@@ -199,6 +204,7 @@ impl StatefulDispatcher {
                     mut group,
                     members,
                     observed,
+                    accepted,
                 }) = active
                 else {
                     return Err(state_error("no group awaiting JPEG observation"));
@@ -207,19 +213,27 @@ impl StatefulDispatcher {
                     return Err(state_error("all group JPEGs have already been observed"));
                 }
                 let request = request::<ops::ObserveJpegInput<'_>>(Function::ObserveJpeg, input)?;
-                group.observe(request.jpeg).map_err(ModuleError::prep)?;
+                let rejection = group.observe(request.jpeg).map_err(ModuleError::prep)?;
+                let accepted = accepted + u32::from(rejection.is_none());
                 self.active = Some(PrepareState::Observing {
                     group,
                     members,
                     observed: observed + 1,
+                    accepted,
                 });
-                Ok(Response::PrepareStage)
+                Ok(match rejection {
+                    Some(error) => Response::AlignmentRejected {
+                        message: error.to_string(),
+                    },
+                    None => Response::PrepareStage,
+                })
             }
             Some(Function::FinishPrepare) => {
                 let Some(PrepareState::Observing {
                     group,
                     members,
                     observed,
+                    accepted,
                 }) = active
                 else {
                     return Err(state_error("no group awaiting selection"));
@@ -231,7 +245,7 @@ impl StatefulDispatcher {
                 let selection = group.finish().map_err(ModuleError::prep)?;
                 self.active = Some(PrepareState::Sampling {
                     selection,
-                    members,
+                    members: accepted,
                     next: 0,
                 });
                 Ok(Response::PrepareStage)

@@ -20,6 +20,7 @@ mod validate;
 mod verify_payload;
 
 pub use body_transform::{BodyTransform, TransformFile};
+pub use verify_payload::VerifiedPartialDelivery;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

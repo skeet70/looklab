@@ -1211,16 +1211,20 @@ epochs:
         };
         let validate = |clarity| {
             let settings = ControlSettings::new(
-                [("clarity", clarity), ("highlight_tone", 0), ("noise_reduction", -4)]
-                    .into_iter()
-                    .map(|(key, step)| {
-                        ControlEntry::new(
-                            ControlKey::new(key).unwrap(),
-                            StepIndex::new(step),
-                            SettingSource::Reproduced,
-                        )
-                    })
-                    .collect(),
+                [
+                    ("clarity", clarity),
+                    ("highlight_tone", 0),
+                    ("noise_reduction", -4),
+                ]
+                .into_iter()
+                .map(|(key, step)| {
+                    ControlEntry::new(
+                        ControlKey::new(key).unwrap(),
+                        StepIndex::new(step),
+                        SettingSource::Reproduced,
+                    )
+                })
+                .collect(),
             )
             .unwrap();
             validate_settings(
@@ -1248,7 +1252,9 @@ epochs:
         );
         assert_eq!(
             validate(6),
-            Err(SettingsProblem::StepOutOfRange(ControlKey::new("clarity").unwrap()))
+            Err(SettingsProblem::StepOutOfRange(
+                ControlKey::new("clarity").unwrap()
+            ))
         );
     }
 

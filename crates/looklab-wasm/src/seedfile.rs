@@ -5,19 +5,21 @@ use serde::Serialize;
 
 use crate::error::FacadeError;
 
+type SeedRecord = (LocalImageKey, [u8; 32], Option<Vec<LocalImageKey>>);
+
 /// The local seed file `looklab verify-payload` reads.
-pub fn build_seed_file(
-    prior_version: u32,
-    entries: &[(LocalImageKey, [u8; 32])],
-) -> Result<String, FacadeError> {
+pub fn build_seed_file(prior_version: u32, entries: &[SeedRecord]) -> Result<String, FacadeError> {
     let wire = SeedFileWire {
         format: SEED_FORMAT,
         prior_transform_version: prior_version,
         entries: entries
             .iter()
-            .map(|(key, seed)| SeedEntryWire {
+            .map(|(key, seed, accepted_jpegs)| SeedEntryWire {
                 key: key.as_str(),
                 seed: to_hex(seed),
+                accepted_jpegs: accepted_jpegs
+                    .as_ref()
+                    .map(|members| members.iter().map(LocalImageKey::as_str).collect()),
             })
             .collect(),
     };
@@ -38,6 +40,8 @@ struct SeedFileWire<'a> {
 struct SeedEntryWire<'a> {
     key: &'a str,
     seed: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accepted_jpegs: Option<Vec<&'a str>>,
 }
 
 fn to_hex(bytes: &[u8; 32]) -> String {

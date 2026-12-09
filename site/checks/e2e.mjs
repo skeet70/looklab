@@ -18,7 +18,7 @@ const USAGE = `usage: node site/checks/e2e.mjs [options]
                                __EGL_VENDOR_LIBRARY_FILENAMES for Mesa's
                                libEGL_mesa, EGL_PLATFORM=surfaceless and
                                MESA_LOADER_DRIVER_OVERRIDE=swrast
-  --flow all|match|contribute|required-fields|dr-priority|all-bw|durable-resume|large-intake|stream-prep|pages|flatness|propose|developers|compare|account|lazy
+  --flow all|match|contribute|required-fields|dr-priority|all-bw|durable-resume|batch-rejection|large-intake|stream-prep|pages|flatness|propose|developers|compare|account|lazy
   --origin URL                 stub server origin (default http://localhost:8099)
   --out DIR                    artifact directory (default /tmp/looklab-e2e)
   --state DIR                  stub server state, must match --state (default /tmp/looklab-stub-state)
@@ -1265,14 +1265,14 @@ async function durableResume() {
     // The label is also visible while actively driving, but is disabled then.
     await page.getByRole('button', { name: 'Discard unsent remainder', exact: true }).waitFor({ timeout: 120_000 });
     check(attempts === 2 && accepted.length === 1, 'durable-resume: only the first of two attempted batches reached the server');
-    await page.getByText('1 of 2 photos received; 1 remaining', { exact: true }).waitFor();
+    await page.getByText('1 of 2 photos received; 0 rejected; 1 pending', { exact: true }).waitFor();
     check(await optionalControls.count() === 0, 'durable-resume: optional settings remain frozen while paused');
     await page.getByRole('button', { name: 'Review approved samples', exact: true }).click();
     check(await page.locator('.payload-summary').textContent() === approvedSummary, 'durable-resume: paused review has the same approved samples');
     await page.getByRole('button', { name: 'Continue to send', exact: true }).click();
     await page.reload();
     await resume.waitFor({ timeout: 120_000 });
-    await page.getByText('1 of 2 photos received; 1 remaining', { exact: true }).waitFor({ timeout: 120_000 });
+    await page.getByText('1 of 2 photos received; 0 rejected; 1 pending', { exact: true }).waitFor({ timeout: 120_000 });
     check(attempts === 2, 'durable-resume: reloading preserves the receipt and does not send until instructed');
     if (options['expire-send']) {
       // Only this test profile's original send is touched. The server and
@@ -1328,6 +1328,83 @@ print(json.dumps([dict(row) for row in rows]))
     await contender?.close();
     await close(session);
     await patchHar(harPath, session.bodies);
+  }
+}
+
+// A definitive validation rejection must not strand independent, already
+// approved batches. Use actual preparation, session and receipts; inject one
+// rejected upload response before it reaches the test server.
+async function batchRejection() {
+  const session = await open(VIEWPORTS.desktop, `${options.out}/session-rejected.har`);
+  const { page } = session;
+  const pageErrors = [];
+  page.on('pageerror', error => pageErrors.push(String(error)));
+  let rejectedPrefix;
+  let attempts = 0;
+  const receipts = [];
+  const prefix = body => {
+    check(body.subarray(0, 6).toString('ascii') === 'LLUPLD', 'batch-rejection: canonical envelope');
+    const lengthOffset = 44 + body.readUInt32LE(40);
+    return body.subarray(0, lengthOffset + 4 + body.readUInt32LE(lengthOffset));
+  };
+  try {
+    await page.goto(`${options.origin}/contribute`);
+    await page.getByRole('heading', { name: 'Help build looks', exact: true }).waitFor();
+    const variants = [
+      await renderWithTag('rejection-highlight-1', 0x1041, 0x0010),
+      await renderWithTag('rejection-highlight-2', 0x1041, 0x0020),
+    ];
+    await page.locator('.drop-zone button:not(:disabled)').filter({ hasText: 'Choose files' }).waitFor();
+    await page.setInputFiles('.drop-zone input[type=file]:not([webkitdirectory])', [options.raw, options.jpeg, ...variants]);
+    await page.getByRole('heading', { name: /^\d+ pairs? found$/ }).waitFor({ timeout: 120_000 });
+    check(await page.locator('.batch-choice').count() === 3, 'batch-rejection: three independent settings batches of the same RAW');
+    await page.getByRole('button', { name: 'Process locally', exact: true }).click();
+    await page.getByRole('heading', { name: /Review what/ }).waitFor({ timeout: 900_000 });
+    check((await page.locator('.payload-summary').textContent()).includes('3 colour renders'), 'batch-rejection: all three renders prepared and approved');
+    await page.getByRole('button', { name: 'Continue to send', exact: true }).click();
+    await page.getByRole('button', { name: 'Sign in', exact: true }).first().click();
+    await page.getByRole('button', { name: 'Create a profile', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Sign in to looklab' }).waitFor({ state: 'hidden', timeout: 60_000 });
+    await page.locator('.account-menu summary').waitFor({ timeout: 60_000 });
+    await page.route('**/api/upload', async route => {
+      attempts += 1;
+      const body = route.request().postDataBuffer();
+      if (attempts === 2) {
+        rejectedPrefix = Buffer.from(prefix(body));
+        await route.fulfill({
+          status: 400,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'SCHEMA_INVALID', reason: 'SPATIAL_NOT_TOLERATED' }),
+        });
+        return;
+      }
+      if (attempts === 4) {
+        check(prefix(body).equals(rejectedPrefix), 'batch-rejection: retry uses the originally approved batch, send manifest and nonce');
+      }
+      const response = await route.fetch();
+      check(response.status() === 201, 'batch-rejection: real server receipt');
+      receipts.push((await response.json()).contribution_id);
+      await route.fulfill({ response });
+    });
+    await page.getByRole('button', { name: 'Send contribution', exact: true }).click();
+    const partial = page.getByText('2 of 3 photos received; 1 rejected; 0 pending', { exact: true });
+    await partial.waitFor({ timeout: 300_000 });
+    const retry = page.getByRole('button', { name: 'Retry rejected batches', exact: true });
+    await retry.waitFor();
+    check(attempts === 3 && receipts.length === 2, 'batch-rejection: valid batch after rejection received without intervention');
+    await page.getByText(/SPATIAL_NOT_TOLERATED/).first().waitFor();
+    await page.screenshot({ path: `${options.out}/batch-rejection-partial.png`, fullPage: true });
+    await page.reload();
+    await partial.waitFor({ timeout: 120_000 });
+    await retry.waitFor();
+    check(attempts === 3, 'batch-rejection: reload retains receipts and rejection without uploading');
+    await retry.click();
+    await page.getByRole('heading', { name: 'Thanks, your samples are in', exact: true }).waitFor({ timeout: 300_000 });
+    check(attempts === 4 && receipts.length === 3 && new Set(receipts).size === 3, 'batch-rejection: only the rejected batch retried and all three distinct receipts received');
+    check(pageErrors.length === 0, `batch-rejection: no uncaught browser error (${pageErrors.join('; ')})`);
+    return { attempts, received: receipts.length, rejected: 1, reload_preserved: true };
+  } finally {
+    await close(session);
   }
 }
 
@@ -1387,9 +1464,9 @@ async function largeIntake() {
   }
 }
 
-// Real preparation of three captures. The middle capture fails on the
-// second sampling reply, so the already sampled first JPEG must not survive.
-// The last capture must prepare on a fresh worker, without losing the first.
+// The first reference and the last capture's second JPEG are typed alignment
+// rejections. The middle capture instead traps on its second sampling reply:
+// its already sampled JPEG must not survive, nor poison the next capture.
 async function streamPrep() {
   const session = await open(VIEWPORTS.desktop);
   const { page, problems } = session;
@@ -1400,6 +1477,7 @@ async function streamPrep() {
       window.__streamPrepCalls = calls;
       let workerId = 0;
       let capture = 0;
+      let retryReference = false;
       window.Worker = class extends NativeWorker {
         constructor(url, options) {
           super(url, options);
@@ -1410,7 +1488,7 @@ async function streamPrep() {
         postMessage(message, transfer) {
           if (this.streamPrep && message.type === 'call' && message.fn >= 8 && message.fn <= 11) {
             if (message.fn === 8) {
-              capture += 1;
+              if (!retryReference) capture += 1;
               this.samples = 0;
             }
             const entry = {
@@ -1418,9 +1496,30 @@ async function streamPrep() {
               worker: this.workerId,
               length: message.bytes.byteLength,
               transferred: transfer?.includes(message.bytes.buffer) ?? false,
+              capture,
+              sampleIndex: message.fn === 11 ? message.bytes[0] : null,
+              members: message.fn === 8 ? message.bytes.at(-1) : null,
             };
             calls.push(entry);
-            if (message.fn === 11 && ++this.samples === 2 && capture === 2) {
+            if (!window.__streamPrepFaultsDisabled && ((message.fn === 8 && capture === 1 && !retryReference) ||
+                (message.fn === 9 && capture === 3))) {
+              retryReference = message.fn === 8;
+              // postcard Ok(Response::AlignmentRejected { message }).
+              const reason = new TextEncoder().encode('injected independent alignment rejection');
+              const bytes = Uint8Array.of(0, 9, reason.length, ...reason);
+              queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
+                data: { type: 'result', bytes, memory: 0 },
+              })));
+              return;
+            }
+            retryReference = false;
+            // The real module sees only the accepted subset of capture 3:
+            // the scripted observe reply below stands in for an attempted,
+            // rejected member. The trace still checks the UI sent both.
+            if (!window.__streamPrepFaultsDisabled && message.fn === 8 && capture === 3) {
+              message.bytes[message.bytes.length - 1] = 1;
+            }
+            if (!window.__streamPrepFaultsDisabled && message.fn === 11 && ++this.samples === 2 && capture === 2) {
               // Behave like a worker reporting a poisoned WASM instance.
               queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
                 data: { type: 'error', message: 'injected decoder trap', trap: true },
@@ -1439,14 +1538,14 @@ async function streamPrep() {
     const dropped = [];
     const fixtureDir = `${options.out}/stream-prep-${randomUUID()}`;
     await mkdir(fixtureDir);
-    for (let capture = 1; capture <= 3; capture += 1) {
+    for (let capture = 1; capture <= 4; capture += 1) {
       const stem = `${fixtureDir}/stream-capture-${capture}`;
       const raw = `${stem}.${rawExtension}`;
       const first = `${stem}.jpg`;
       await linkOrCopy(options.raw, raw);
       await linkOrCopy(options.jpeg, first);
       dropped.push(raw, first);
-      if (capture < 3) {
+      {
         const other = `${stem}.jpeg`;
         await linkOrCopy(variant, other);
         dropped.push(other);
@@ -1456,7 +1555,7 @@ async function streamPrep() {
     await page.getByRole('heading', { name: 'Help build looks', exact: true }).waitFor();
     await page.locator('.drop-zone button:not(:disabled)').filter({ hasText: 'Choose files' }).waitFor();
     await page.setInputFiles('.drop-zone input[type=file]:not([webkitdirectory])', dropped);
-    await page.getByRole('heading', { name: '3 pairs found', exact: true }).waitFor({ timeout: 120_000 });
+    await page.getByRole('heading', { name: '4 pairs found', exact: true }).waitFor({ timeout: 120_000 });
     await page.getByText('Processing options', { exact: true }).click();
     await page.locator('#workers').selectOption('1');
     await page.evaluate(() => {
@@ -1477,18 +1576,29 @@ async function streamPrep() {
     await page.getByRole('heading', { name: /Review what/ }).waitFor({ timeout: 900_000 });
     const summary = await page.locator('.payload-summary').textContent();
     const progress = await page.evaluate(() => window.__streamPrepProgress);
-    check(progress.some(text => /sampling JPEG 2 of 2/.test(text)), 'stream-prep: visible within-group progress');
-    check(summary.includes('3 colour renders'), `stream-prep: intact first and last captures, no partially prepared middle capture (${summary})`);
+    check(progress.some(text => /sampling .*accepted JPEG 2/.test(text)), 'stream-prep: visible within-group progress');
+    check(progress.some(text => /1 accepted, 1 omitted/.test(text) || /1 accepted JPEGs \(1 omitted\)/.test(text)), 'stream-prep: counts alignment omissions in progress');
+    check(summary.includes('4 colour renders'), `stream-prep: accepted siblings and the unaffected fourth capture only (${summary})`);
     const excluded = page.getByRole('region', { name: 'Excluded files' });
+    const rejected = excluded.locator('summary').filter({ hasText: /injected independent alignment rejection/ });
+    await rejected.waitFor();
+    await rejected.click();
+    const omitted = (await excluded.innerText()).match(/stream-capture-[13]\.jpe?g/g) ?? [];
+    check(new Set(omitted).size === 2, 'stream-prep: individually identifies both rejected JPEGs');
     const failedCapture = excluded.locator('summary').filter({ hasText: /All JPEGs paired with this RAW were left out/ });
     await failedCapture.waitFor();
     await failedCapture.click();
     await excluded.getByText('stream-capture-2.raf', { exact: true }).waitFor();
     const trace = await page.evaluate(() => window.__streamPrepCalls);
-    check(trace.map(entry => entry.fn).join(',') === '8,9,10,11,11,8,9,10,11,11,8,10,11',
-      `stream-prep: all captures use ordered two-pass stages (${trace.map(entry => entry.fn)})`);
+    check(trace.map(entry => entry.fn).join(',') === '8,8,10,11,8,9,10,11,11,8,9,10,11,8,9,10,11,11',
+      `stream-prep: recovery and ordered two-pass stages (${trace.map(entry => entry.fn)})`);
+    check(trace.filter(entry => entry.fn === 11).map(entry => entry.sampleIndex).join(',') === '0,0,1,0,0,1',
+      'stream-prep: sample indices compact after either kind of alignment rejection');
+    check(trace.filter(entry => entry.fn === 8).map(entry => entry.members).join(',') === '2,1,2,2,2',
+      'stream-prep: rejected reference reduces the next begin member count');
+    check(trace[0].worker === trace[1].worker, 'stream-prep: typed rejected reference is retried on the same worker');
     check(trace.every(entry => entry.transferred), 'stream-prep: each request transfers its backing buffer');
-    check(trace[10].worker !== trace[9].worker, 'stream-prep: poisoned worker is not reused');
+    check(trace[9].worker !== trace[8].worker, 'stream-prep: poisoned worker is not reused');
     const jpegLimit = Math.max((await stat(options.jpeg)).size, (await stat(variant)).size);
     check(trace.filter(entry => entry.fn === 9 || entry.fn === 11).every(entry => entry.length <= jpegLimit + 128),
       'stream-prep: observe and sample calls contain only one JPEG');
@@ -1499,9 +1609,41 @@ async function streamPrep() {
     await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === 'Continue to send')?.disabled);
     await page.reload();
     await page.getByRole('heading', { name: /Review what/ }).waitFor({ timeout: 120_000 });
-    check((await page.locator('.payload-summary').textContent()).includes('3 colour renders'), 'stream-prep: completed captures survive draft restore');
+    check((await page.locator('.payload-summary').textContent()).includes('4 colour renders'), 'stream-prep: completed captures survive draft restore');
+    await page.getByRole('button', { name: 'Continue to send', exact: true }).click();
+    const [seedDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('button:has-text("Export seed file")'),
+    ]);
+    const seedFile = JSON.parse(await readFile(await seedDownload.path(), 'utf8'));
+    check(seedFile.entries.length === 3 && seedFile.entries.every(entry =>
+      entry.accepted_jpegs.length === (entry.key.includes('stream-capture-4') ? 2 : 1) &&
+      entry.accepted_jpegs.every(name => !omitted.includes(name))
+    ), 'stream-prep: restored seed sidecar preserves exact accepted membership and excludes rejected JPEGs');
+    // Disable the test worker's injected faults, then retry through the actual UI.
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
+    await page.getByRole('heading', { name: /Review what/ }).waitFor();
+    await page.evaluate(() => { window.__streamPrepFaultsDisabled = true; });
+    await page.getByRole('button', { name: 'Retry affected captures', exact: true }).click();
+    await page.locator('.payload-summary').filter({ hasText: '8 colour renders' }).waitFor({ timeout: 900_000 });
+    const retryTrace = await page.evaluate(() => window.__streamPrepCalls);
+    check(retryTrace.filter(entry => entry.fn === 8).length === 3, 'stream-prep retry: only the three affected RAWs are decoded again');
+    await page.getByRole('button', { name: 'Continue to send', exact: true }).click();
+    const [retriedSeedDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('button:has-text("Export seed file")'),
+    ]);
+    const retriedSeedFile = JSON.parse(await readFile(await retriedSeedDownload.path(), 'utf8'));
+    check(retriedSeedFile.entries.length === 4 && retriedSeedFile.entries.every(entry =>
+      entry.accepted_jpegs.length === 2
+    ), 'stream-prep retry: all four groups retain two members after successful retry');
+    for (const before of seedFile.entries) {
+      const after = retriedSeedFile.entries.find(entry => entry.key === before.key);
+      check(after && (before.key.includes('stream-capture-4') ? after.seed === before.seed : after.seed !== before.seed),
+        'stream-prep retry: unaffected seed preserved and retried captures use fresh seeds');
+    }
     check(problems.length === 0, `stream-prep: no page errors (${problems.join('; ')})`);
-    return { calls: trace.length, prepared_renders: 3 };
+    return { calls: trace.length, prepared_renders: 4, retried_renders: 8 };
   } finally {
     await close(session);
   }
@@ -3138,6 +3280,9 @@ if (options.flow === 'durable-resume') {
   if (process.argv.includes('--verifier')) {
     await verifyContributionPayload('resume', result.durable_resume);
   }
+}
+if (options.flow === 'batch-rejection') {
+  result.batch_rejection = await batchRejection();
 }
 if (options.flow === 'large-intake') {
   result.large_intake = await largeIntake();

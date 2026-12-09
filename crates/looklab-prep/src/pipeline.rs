@@ -357,6 +357,7 @@ pub struct StreamingGroup {
     seed: SamplingSeed,
     params: PrepParams,
     members: usize,
+    attempted: usize,
     exposure_hint_ev: f32,
     fingerprints: Vec<[u8; 32]>,
 }
@@ -391,40 +392,50 @@ impl StreamingGroup {
             seed,
             params: params.clone(),
             members,
+            attempted: 1,
             exposure_hint_ev,
             fingerprints: vec![Sha256::digest(first_jpeg).into()],
         })
     }
 
-    /// Observe the next JPEG in group order.
-    pub fn observe(&mut self, jpeg: &[u8]) -> Result<(), PrepError> {
-        if self.fingerprints.len() == self.members {
+    /// Observe the next JPEG in group order. An alignment rejection counts
+    /// as an attempt but leaves the shared mask and accepted members unchanged.
+    pub fn observe(&mut self, jpeg: &[u8]) -> Result<Option<PrepError>, PrepError> {
+        if self.attempted == self.members {
             return Err(PrepError::GroupMemberCount {
                 expected: self.members,
-                observed: self.fingerprints.len() + 1,
+                observed: self.attempted + 1,
             });
         }
         let (member, _) = decode_group_plane(jpeg)?;
-        self.pending.observe(&member, &self.params)?;
-        drop(member);
-        self.fingerprints.push(Sha256::digest(jpeg).into());
-        Ok(())
+        match self.pending.observe(&member, &self.params) {
+            Ok(()) => {
+                self.fingerprints.push(Sha256::digest(jpeg).into());
+                self.attempted += 1;
+                Ok(None)
+            }
+            Err(error @ (PrepError::AlignNoOverlap | PrepError::AlignLowCorrelation { .. })) => {
+                self.attempted += 1;
+                Ok(Some(error))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Choose the shared shuffled sample set only after every member has
-    /// contributed to the common overlap mask.
+    /// been attempted, using the common overlap of accepted members alone.
     pub fn finish(self) -> Result<StreamingSelection, PrepError> {
-        if self.fingerprints.len() != self.members {
+        if self.attempted != self.members {
             return Err(PrepError::GroupMemberCount {
                 expected: self.members,
-                observed: self.fingerprints.len(),
+                observed: self.attempted,
             });
         }
         let shared = self.pending.finish(
             &self.prior,
             GroupOptions {
                 exposure_hint_ev: self.exposure_hint_ev,
-                members: self.members,
+                members: self.fingerprints.len(),
                 chart: None,
             },
             self.seed,
@@ -826,8 +837,13 @@ fn prepare_selection<J: JpegPixels + ?Sized>(
 ) -> Result<SelectionState, PrepError> {
     let reference = *members.first().ok_or(PrepError::NoJpeg)?;
     let mut pending = PendingSelection::begin(prepared_raw, reference, params)?;
-    for member in &members[1..] {
-        pending.observe(*member, params)?;
+    for (index, member) in members[1..].iter().enumerate() {
+        pending
+            .observe(*member, params)
+            .map_err(|source| PrepError::MemberAlignment {
+                index: index + 2,
+                message: source.to_string(),
+            })?;
     }
     if let Some(region) = options.chart {
         pending.mask.exclude_region(&chart_exclusion(
@@ -913,11 +929,7 @@ impl PendingSelection {
             member,
             &params.align,
             (self.scale_x, self.scale_y),
-        )
-        .map_err(|source| PrepError::MemberAlignment {
-            index: self.alignments.len() + 1,
-            message: source.to_string(),
-        })?;
+        )?;
         self.mask.exclude_outside(&jpeg_overlap(
             &alignment,
             member.width(),

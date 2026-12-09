@@ -408,6 +408,56 @@ export class ContributionDraftStore {
             }).then(() => { this.preparedNext = null; });
         });
     }
+    // Replace a finished, unsigned snapshot. A numeric source reuses a saved
+    // group; bytes denote a newly prepared group. Read moved sources before
+    // overwriting anything, and commit the new header and chunks together.
+    replacePrepared(oldCount, sources, text, draft) {
+        this.flush();
+        return this.enqueue(() => this.guardedWrite(false, (store, abort) => {
+            const header = store.get("prepared");
+            header.onsuccess = () => {
+                try {
+                    if (JSON.parse(header.result).group_count !== oldCount) {
+                        throw new Error("Prepared snapshot changed before retry");
+                    }
+                    const moved = new Map();
+                    let pending = 0;
+                    const commit = () => {
+                        for (const [index, source] of sources.entries()) {
+                            if (typeof source !== "number") {
+                                store.put(source, ["prepared-group", index]);
+                            } else if (source !== index) {
+                                store.put(moved.get(source), ["prepared-group", index]);
+                            }
+                        }
+                        if (sources.length < oldCount) {
+                            store.delete(IDBKeyRange.bound(
+                                ["prepared-group", sources.length], ["prepared-group", oldCount - 1]));
+                        }
+                        store.put(text, "prepared");
+                        store.put(draft, "draft");
+                    };
+                    for (const [index, source] of sources.entries()) {
+                        if (typeof source !== "number" || source === index) continue;
+                        pending++;
+                        const request = store.get(["prepared-group", source]);
+                        request.onsuccess = () => {
+                            try {
+                                if (request.result === undefined) throw new Error("Missing prepared group");
+                                moved.set(source, request.result);
+                                if (--pending === 0) commit();
+                            } catch (error) {
+                                abort(error);
+                            }
+                        };
+                    }
+                    if (pending === 0) commit();
+                } catch (error) {
+                    abort(error);
+                }
+            };
+        }));
+    }
     read(key) {
         return this.enqueue(() => this.transaction("readonly", store => store.get(key)));
     }
@@ -481,6 +531,14 @@ extern "C" {
     pub(crate) fn finish_prepared(
         this: &ContributionDraftStore,
         count: u32,
+        text: &str,
+        draft: &str,
+    ) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = replacePrepared)]
+    pub(crate) fn replace_prepared(
+        this: &ContributionDraftStore,
+        old_count: u32,
+        sources: &js_sys::Array,
         text: &str,
         draft: &str,
     ) -> js_sys::Promise;

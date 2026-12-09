@@ -58,6 +58,8 @@ impl fmt::Debug for SamplingSeed {
 pub struct SeedEntry {
     pub key: LocalImageKey,
     pub seed: SamplingSeed,
+    /// Ordered members that participated in group sampling, or None for legacy replay.
+    pub accepted_jpegs: Option<Vec<LocalImageKey>>,
 }
 
 /// The local JSON seed file that makes the payload reproducible byte for byte.
@@ -81,6 +83,8 @@ struct SeedFileWire {
 struct SeedEntryWire {
     key: String,
     seed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_jpegs: Option<Vec<String>>,
 }
 
 impl SeedFile {
@@ -100,7 +104,32 @@ impl SeedFile {
         for (index, entry) in wire.entries.into_iter().enumerate() {
             let key = LocalImageKey::new(&entry.key).ok_or(PrepError::SeedFileEntry { index })?;
             let seed = parse_hex(&entry.seed).ok_or(PrepError::SeedFileEntry { index })?;
-            file.insert(key, SamplingSeed(seed));
+            if let Some(names) = entry.accepted_jpegs {
+                let members = names
+                    .iter()
+                    .map(|name| LocalImageKey::new(name))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(PrepError::SeedFileEntry { index })?;
+                if members.is_empty()
+                    || members
+                        .iter()
+                        .any(|member| member.kind() != crate::pair::FileKind::Jpeg)
+                    || members
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        != members.len()
+                    || file.seed_for(&key).is_some()
+                {
+                    return Err(PrepError::SeedFileEntry { index });
+                }
+                file.insert_with_members(key, SamplingSeed(seed), members);
+            } else {
+                if file.members_for(&key).is_some() {
+                    return Err(PrepError::SeedFileEntry { index });
+                }
+                file.insert(key, SamplingSeed(seed));
+            }
         }
         Ok(file)
     }
@@ -115,6 +144,12 @@ impl SeedFile {
                 .map(|entry| SeedEntryWire {
                     key: entry.key.as_str().to_owned(),
                     seed: to_hex(&entry.seed.0),
+                    accepted_jpegs: entry.accepted_jpegs.as_ref().map(|members| {
+                        members
+                            .iter()
+                            .map(|member| member.as_str().to_owned())
+                            .collect()
+                    }),
                 })
                 .collect(),
         };
@@ -123,10 +158,34 @@ impl SeedFile {
 
     /// Inserts or replaces the seed of `key`, keeping the entries in key order.
     pub fn insert(&mut self, key: LocalImageKey, seed: SamplingSeed) {
-        let index = self.entries.binary_search_by(|entry| entry.key.cmp(&key));
-        match index {
-            Ok(index) => self.entries[index].seed = seed,
-            Err(index) => self.entries.insert(index, SeedEntry { key, seed }),
+        self.insert_entry(SeedEntry {
+            key,
+            seed,
+            accepted_jpegs: None,
+        });
+    }
+
+    /// Inserts or replaces a seed with its exact ordered JPEG membership.
+    pub fn insert_with_members(
+        &mut self,
+        key: LocalImageKey,
+        seed: SamplingSeed,
+        accepted_jpegs: Vec<LocalImageKey>,
+    ) {
+        self.insert_entry(SeedEntry {
+            key,
+            seed,
+            accepted_jpegs: Some(accepted_jpegs),
+        });
+    }
+
+    fn insert_entry(&mut self, entry: SeedEntry) {
+        match self
+            .entries
+            .binary_search_by(|candidate| candidate.key.cmp(&entry.key))
+        {
+            Ok(index) => self.entries[index] = entry,
+            Err(index) => self.entries.insert(index, entry),
         }
     }
 
@@ -135,6 +194,13 @@ impl SeedFile {
             .binary_search_by(|entry| entry.key.cmp(key))
             .ok()
             .map(|index| self.entries[index].seed)
+    }
+
+    pub fn members_for(&self, key: &LocalImageKey) -> Option<&[LocalImageKey]> {
+        self.entries
+            .binary_search_by(|entry| entry.key.cmp(key))
+            .ok()
+            .and_then(|index| self.entries[index].accepted_jpegs.as_deref())
     }
 
     pub fn entries(&self) -> &[SeedEntry] {

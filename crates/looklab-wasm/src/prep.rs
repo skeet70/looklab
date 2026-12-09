@@ -326,9 +326,10 @@ pub fn decode_prepare_reply(bytes: &[u8]) -> Result<PrepareResponse, FacadeError
     }
 }
 
-pub fn decode_prepare_stage_reply(bytes: &[u8]) -> Result<(), FacadeError> {
+pub fn decode_prepare_stage_reply(bytes: &[u8]) -> Result<Option<String>, FacadeError> {
     match decode_reply(bytes)? {
-        Response::PrepareStage => Ok(()),
+        Response::PrepareStage => Ok(None),
+        Response::AlignmentRejected { message } => Ok(Some(message)),
         other => Err(FacadeError::Reply(format!(
             "prepare stage reply came back as {}",
             response_name(&other)
@@ -409,6 +410,7 @@ fn response_name(response: &Response) -> &'static str {
         Response::ParseEnvelope(_) => "parse",
         Response::PrepareStage => "prepare stage",
         Response::SampleJpeg(_) => "sample JPEG",
+        Response::AlignmentRejected { .. } => "alignment rejected",
     }
 }
 
@@ -437,6 +439,33 @@ pub fn serial_ascii_from_metadata(metadata: &looklab_meta::ParsedMetadata) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_stage_distinguishes_alignment_rejection_from_protocol_failure() {
+        let encode =
+            |response| postcard::to_allocvec(&Ok::<Response, ModuleError>(response)).unwrap();
+        assert_eq!(
+            decode_prepare_stage_reply(&encode(Response::PrepareStage)).unwrap(),
+            None
+        );
+        let message = "JPEG does not overlap RAW".to_owned();
+        assert_eq!(
+            decode_prepare_stage_reply(&encode(Response::AlignmentRejected {
+                message: message.clone(),
+            }))
+            .unwrap(),
+            Some(message)
+        );
+        let fatal = postcard::to_allocvec(&Err::<Response, ModuleError>(ModuleError::Prep {
+            message: "decoder error".to_owned(),
+        }))
+        .unwrap();
+        assert!(matches!(
+            decode_prepare_stage_reply(&fatal),
+            Err(FacadeError::Module(ModuleError::Prep { .. }))
+        ));
+        assert!(decode_prepare_stage_reply(&[255]).is_err());
+    }
 
     fn version_reply(version: looklab_prep_module::VersionResponse) -> Vec<u8> {
         postcard::to_allocvec(&Ok::<Response, ModuleError>(Response::Version(version)))

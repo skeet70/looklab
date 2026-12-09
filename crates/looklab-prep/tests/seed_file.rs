@@ -35,6 +35,55 @@ fn seed_file_round_trips_through_json() {
 }
 
 #[test]
+fn legacy_seed_json_preserves_all_member_replay() {
+    let json = r#"{"format":"looklab-seeds/1","prior_transform_version":3,"entries":[{"key":"A.RAF","seed":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#;
+    let file = SeedFile::from_json(json).unwrap();
+    assert_eq!(file.members_for(&key("A.RAF")), None);
+    let original: serde_json::Value = serde_json::from_str(json).unwrap();
+    let roundtrip: serde_json::Value = serde_json::from_str(&file.to_json().unwrap()).unwrap();
+    assert_eq!(roundtrip, original);
+}
+
+#[test]
+fn exact_seed_members_round_trip_in_recorded_order() {
+    let json = r#"{"format":"looklab-seeds/1","prior_transform_version":3,"entries":[{"key":"A.RAF","seed":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","accepted_jpegs":["Z.JPG","B.JPG"]}]}"#;
+    let file = SeedFile::from_json(json).unwrap();
+    assert_eq!(
+        file.members_for(&key("A.RAF")),
+        Some(&[key("Z.JPG"), key("B.JPG")][..])
+    );
+    let mut inserted = SeedFile::new(PriorTransformVersion::new(3));
+    let seed = file.seed_for(&key("A.RAF")).unwrap();
+    inserted.insert_with_members(key("A.RAF"), seed, vec![key("Z.JPG"), key("B.JPG")]);
+    assert_eq!(inserted, file);
+    assert_eq!(
+        SeedFile::from_json(&inserted.to_json().unwrap()).unwrap(),
+        file
+    );
+    inserted.insert(key("A.RAF"), seed);
+    assert_eq!(inserted.members_for(&key("A.RAF")), None);
+}
+
+#[test]
+fn exact_seed_members_reject_empty_ambiguous_or_unsafe_names() {
+    for members in [
+        "[]",
+        r#"["A.JPG","A.JPG"]"#,
+        r#"["A.JPG"," A.JPG "]"#,
+        r#"["../A.JPG"]"#,
+        r#"["A.RAF"]"#,
+    ] {
+        let json = format!(
+            r#"{{"format":"looklab-seeds/1","prior_transform_version":3,"entries":[{{"key":"A.RAF","seed":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","accepted_jpegs":{members}}}]}}"#
+        );
+        assert!(matches!(
+            SeedFile::from_json(&json),
+            Err(PrepError::SeedFileEntry { index: 0 })
+        ));
+    }
+}
+
+#[test]
 fn seed_file_entries_are_sorted() {
     let mut file = SeedFile::new(PriorTransformVersion::new(1));
     file.insert(key("B.RAF"), seed());

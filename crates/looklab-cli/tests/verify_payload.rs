@@ -1473,6 +1473,18 @@ fn run_files(
     extra: &[&str],
     files: &[&Path],
 ) -> (bool, String) {
+    let (status, output) = run_files_status(fixture, hars, state, intent_args, extra, files);
+    (status == Some(0), output)
+}
+
+fn run_files_status(
+    fixture: &Fixture,
+    hars: &[&Path],
+    state: &Path,
+    intent_args: &[&str],
+    extra: &[&str],
+    files: &[&Path],
+) -> (Option<i32>, String) {
     let mut command = Command::cargo_bin("looklab").expect("built binary");
     command
         .args(["verify-payload", "--seeds"])
@@ -1502,7 +1514,7 @@ fn run_files(
     let output = command.output().expect("command runs");
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
-    (output.status.success(), text)
+    (output.status.code(), text)
 }
 
 fn run_minimal(fixture: &Fixture, har: &Path, state: &Path) -> (bool, String) {
@@ -2484,6 +2496,130 @@ fn send_status_explains_ambiguous_retry_and_partial_resume() {
         let (success, output) = run(fixture, &[har.as_path()], &state_path(name));
         assert_eq!(success, expected, "{name}: {output}");
     }
+}
+
+#[test]
+fn verified_payload_with_definitively_rejected_batch_has_partial_exit_status() {
+    use looklab_upload::SendState;
+    let fixture = simulation_fixture();
+    let (provia, chrome) = simulation_batches(fixture);
+    let first_hash = manifest_hash(&provia.manifest);
+    let second_hash = manifest_hash(&chrome.manifest);
+    let send = SendManifest::canonical(vec![first_hash, second_hash]).unwrap();
+    let nonce = provia.nonce;
+    let signature = provia.sign(&Challenge::for_send(&nonce, &send_manifest_hash(&send)));
+    let first = provia.body_with(&nonce, &send, &signature);
+    let second = chrome.body_with(&nonce, &send, &signature);
+    let url = status_url(&nonce, &send);
+    let rejection = json!({"error":"SCHEMA_INVALID","reason":"SPATIAL_NOT_TOLERATED"});
+    let first_receipt = json!({"contribution_id":"00000000-0000-4000-8000-000000000002"});
+    let terminal = receipt_snapshot(&send, SendState::Terminal, Some(first_hash));
+    let build = || {
+        HarBuilder::new()
+            .sign_in(&provia)
+            .upload(first.clone())
+            .response(201, first_receipt.clone())
+    };
+    let rejected = || {
+        build()
+            .upload(second.clone())
+            .response(400, rejection.clone())
+    };
+    let files = std::iter::once(fixture.raw.as_path())
+        .chain(fixture.jpegs.iter().map(PathBuf::as_path))
+        .collect::<Vec<_>>();
+    let check = |name: &str, builder: HarBuilder, expected: i32| {
+        let har = har_path(name, &builder.json());
+        let (status, output) = run_files_status(
+            fixture,
+            &[har.as_path()],
+            &state_path(name),
+            &["--intent", "native"],
+            &[],
+            &files,
+        );
+        assert_eq!(status, Some(expected), "{name}: {output}");
+        if expected == 2 {
+            assert!(output.contains("Payload: verified"), "{output}");
+            assert!(
+                output.contains("Delivery: partial — 1 received, 1 definitively rejected"),
+                "{output}"
+            );
+        } else {
+            assert!(!output.contains("Delivery: partial"), "{output}");
+            if expected == 0 {
+                assert!(output.contains("\nPASS"), "{output}");
+            }
+        }
+    };
+    let terminal_proof =
+        |builder: HarBuilder| builder.get_signed(&url).response(200, json!(terminal));
+    check("definitive-terminal-partial", terminal_proof(rejected()), 2);
+    check(
+        "definitive-open-unverified",
+        rejected().get_signed(&url).response(
+            200,
+            json!(receipt_snapshot(&send, SendState::Open, Some(first_hash))),
+        ),
+        1,
+    );
+    check(
+        "definitive-unknown-error",
+        terminal_proof(
+            build()
+                .upload(second.clone())
+                .response(400, json!({"error":"POW_INVALID"})),
+        ),
+        1,
+    );
+    check(
+        "definitive-transport-unknown",
+        terminal_proof(build().upload(second.clone()).response(-1, Value::Null)),
+        1,
+    );
+    check("definitive-unattempted", terminal_proof(build()), 1);
+    check(
+        "definitive-duplicate",
+        terminal_proof(
+            rejected()
+                .upload(second.clone())
+                .response(400, rejection.clone()),
+        ),
+        1,
+    );
+    let mut contradiction = terminal.clone();
+    contradiction
+        .batches
+        .iter_mut()
+        .find(|item| item.hash == second_hash)
+        .unwrap()
+        .receipt = Some(looklab_upload::SendBatchReceipt {
+        contribution_id: "00000000-0000-4000-8000-000000000003".to_owned(),
+        received_at: 1_700_000_000,
+    });
+    check(
+        "definitive-contradicted-receipt",
+        rejected()
+            .get_signed(&url)
+            .response(200, json!(contradiction)),
+        1,
+    );
+    let next_nonce = Nonce::from_bytes([0x99; 32]);
+    let next_send = SendManifest::canonical(vec![second_hash]).unwrap();
+    let next_sig = chrome.sign(&Challenge::for_send(
+        &next_nonce,
+        &send_manifest_hash(&next_send),
+    ));
+    check(
+        "definitive-later-unique-receipt",
+        terminal_proof(rejected())
+            .upload(chrome.body_with(&next_nonce, &next_send, &next_sig))
+            .response(
+                201,
+                json!({"contribution_id":"00000000-0000-4000-8000-000000000003"}),
+            ),
+        0,
+    );
 }
 
 #[test]

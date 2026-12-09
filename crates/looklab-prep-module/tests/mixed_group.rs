@@ -172,7 +172,7 @@ fn begin_request(raw: Vec<u8>, first_jpeg: Vec<u8>, members: u32) -> BeginPrepar
 }
 
 #[test]
-fn streaming_matches_one_shot_for_mixed_cropped_renders() {
+fn streaming_rejection_preserves_the_exact_accepted_group() {
     let raw = dng();
     let base = raw_image(&RawlerDecoder.decode(&raw).unwrap());
     let toned = sepia(&base);
@@ -189,13 +189,40 @@ fn streaming_matches_one_shot_for_mixed_cropped_renders() {
         priority_jpeg(jpeg(&grey(&base)), 1),
         priority_jpeg(jpeg(&cropped), 2),
     ];
+    let wrong = jpeg(&Image3::new(64, 64, vec![[0.3; 3]; 64 * 64]).unwrap());
     let expected = prepare_views(raw.clone(), jpegs.clone(), PrepParams::default());
     let mut dispatcher = StatefulDispatcher::default();
+    assert!(matches!(
+        stream_call(
+            &mut dispatcher,
+            Function::BeginPrepare,
+            &begin_request(raw.clone(), wrong.clone(), 5),
+        ),
+        Ok(Response::AlignmentRejected { .. })
+    ));
+    assert!(matches!(
+        stream_call(
+            &mut dispatcher,
+            Function::ObserveJpeg,
+            &ObserveJpegRequest {
+                jpeg: jpegs[0].clone()
+            },
+        ),
+        Err(ModuleError::PrepareState { .. })
+    ));
     stage(
         &mut dispatcher,
         Function::BeginPrepare,
-        &begin_request(raw, jpegs[0].clone(), 3),
+        &begin_request(raw, jpegs[0].clone(), 4),
     );
+    assert!(matches!(
+        stream_call(
+            &mut dispatcher,
+            Function::ObserveJpeg,
+            &ObserveJpegRequest { jpeg: wrong },
+        ),
+        Ok(Response::AlignmentRejected { .. })
+    ));
     for jpeg in &jpegs[1..] {
         stage(
             &mut dispatcher,

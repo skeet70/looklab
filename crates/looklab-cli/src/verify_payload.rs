@@ -189,11 +189,22 @@ pub struct VerifyPayloadArgs {
     pub files: Vec<PathBuf>,
 }
 
+/// All audited payloads verified, but at least one item was definitively not received.
+#[derive(Debug, thiserror::Error)]
+#[error("payload verified but delivery is partial")]
+pub struct VerifiedPartialDelivery;
+
 pub fn run(args: &VerifyPayloadArgs) -> Result<()> {
     let findings = verify(args)?;
     print_report(&findings);
     if findings.status() == Status::Fail {
         bail!("payload verification failed");
+    }
+    if findings.partial_delivery.is_some() {
+        if findings.status() != Status::Pass {
+            bail!("partial delivery cannot be certified until payload review is resolved");
+        }
+        return Err(VerifiedPartialDelivery.into());
     }
     Ok(())
 }
@@ -211,6 +222,13 @@ struct Findings {
     review: Vec<String>,
     failures: Vec<String>,
     session_token: bool,
+    partial_delivery: Option<PartialDelivery>,
+}
+
+#[derive(Debug)]
+struct PartialDelivery {
+    received: usize,
+    rejected: usize,
 }
 
 impl Findings {
@@ -242,7 +260,17 @@ fn print_report(findings: &Findings) {
         println!("{line}");
     }
     match findings.status() {
-        Status::Pass => println!("\nPASS"),
+        Status::Pass => {
+            if let Some(delivery) = &findings.partial_delivery {
+                println!("\nPayload: verified");
+                println!(
+                    "Delivery: partial — {} received, {} definitively rejected",
+                    delivery.received, delivery.rejected
+                );
+            } else {
+                println!("\nPASS");
+            }
+        }
         Status::Review => {
             println!("\nREVIEW NEEDED");
             for item in &findings.review {
@@ -1671,6 +1699,46 @@ struct ParsedUpload {
     order: usize,
     response: Option<i32>,
     contribution_id: Option<String>,
+    definitive_batch_rejection: bool,
+}
+
+/// Match the sender's definitive, batch-local validation errors. A bare 400
+/// (or a response requiring re-preparation) is not a rejection of this item.
+fn is_definitive_batch_rejection(status: Option<i32>, body: Option<&serde_json::Value>) -> bool {
+    status == Some(400)
+        && body.is_some_and(|body| {
+            body.get("action").and_then(serde_json::Value::as_str) != Some("reload_and_prepare")
+                && matches!(
+                    body.get("error").and_then(serde_json::Value::as_str),
+                    Some("SCHEMA_INVALID" | "BODY_UNKNOWN" | "RENDER_CLASS_MISMATCH")
+                )
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn only_batch_local_http_400_can_be_definitive() {
+    for error in ["SCHEMA_INVALID", "BODY_UNKNOWN", "RENDER_CLASS_MISMATCH"] {
+        let body = serde_json::json!({ "error": error });
+        assert!(is_definitive_batch_rejection(Some(400), Some(&body)));
+        assert!(!is_definitive_batch_rejection(Some(500), Some(&body)));
+        let body = serde_json::json!({ "error": error, "action": "reload_and_prepare" });
+        assert!(!is_definitive_batch_rejection(Some(400), Some(&body)));
+    }
+    for error in [
+        "POW_INVALID",
+        "SNAPSHOT_UNKNOWN",
+        "SNAPSHOT_TOO_OLD",
+        "ENVELOPE_VERSION_UNSUPPORTED",
+        "SESSION_EXPIRED",
+        "SEND_EXPIRED",
+        "SEND_REPLAYED",
+        "MALFORMED_ENVELOPE",
+    ] {
+        let body = serde_json::json!({ "error": error });
+        assert!(!is_definitive_batch_rejection(Some(400), Some(&body)));
+    }
+    assert!(!is_definitive_batch_rejection(Some(400), None));
 }
 
 fn parse_upload(
@@ -1728,19 +1796,23 @@ fn parse_upload(
         UploadEnvelope::V4(envelope) => Some(envelope.assertion.credential_id.clone()),
         UploadEnvelope::Session(_) => None,
     };
+    let response = entry.response.as_ref().and_then(|response| response.status);
+    let response_json = entry
+        .response
+        .as_ref()
+        .and_then(response_body)
+        .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
     Some(ParsedUpload {
         envelope,
         body,
         session,
         credential_id,
         order,
-        response: entry.response.as_ref().and_then(|response| response.status),
-        contribution_id: entry
-            .response
+        response,
+        contribution_id: response_json
             .as_ref()
-            .and_then(response_body)
-            .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
             .and_then(|body| body.get("contribution_id")?.as_str().map(str::to_owned)),
+        definitive_batch_rejection: is_definitive_batch_rejection(response, response_json.as_ref()),
     })
 }
 
@@ -1794,6 +1866,19 @@ struct ReceiptAttempt {
     batch: Option<usize>,
     response: Option<i32>,
     contribution_id: Option<String>,
+    definitive_batch_rejection: bool,
+}
+
+struct OutstandingReceipt {
+    item: [u8; 32],
+    nonce: [u8; 32],
+    terminal_order: usize,
+    /// A unique, captured, definitively rejected batch attempt, if any.
+    rejected_batch: Option<usize>,
+}
+
+fn valid_contribution_id(id: Option<&str>) -> bool {
+    id.is_some_and(|id| looklab_server::ContributionId::try_from(id).is_ok())
 }
 
 /// Re-signing or solving fresh work does not change the batch's serial field.
@@ -1841,6 +1926,7 @@ fn reconcile_receipts(
                 batch: Some(index),
                 response: upload.response,
                 contribution_id: upload.contribution_id.clone(),
+                definitive_batch_rejection: upload.definitive_batch_rejection,
             });
     }
     for confirmation in confirmations {
@@ -1854,6 +1940,7 @@ fn reconcile_receipts(
                 batch: None,
                 response: confirmation.response,
                 contribution_id: None,
+                definitive_batch_rejection: false,
             });
     }
     let mut resolutions = BTreeMap::new();
@@ -1870,7 +1957,8 @@ fn reconcile_receipts(
             findings.fail("requests for one batch hash carry different serial fields");
         }
     }
-    let mut outstanding = Vec::<([u8; 32], usize)>::new();
+    let mut outstanding = Vec::new();
+    let mut missing_signed_attempt = false;
     let mut owner = None;
     for snapshot in statuses {
         if owner.is_some_and(|id| id != &snapshot.status.credential_id) {
@@ -1898,6 +1986,12 @@ fn reconcile_receipts(
             .chain(manifest.attestations.iter().map(|hash| *hash.as_bytes()))
             .collect();
         let found: BTreeSet<[u8; 32]> = attempts.iter().map(|attempt| attempt.hash).collect();
+        missing_signed_attempt |= found != declared;
+        findings.note(format!(
+            "{label}: {} signed item(s), {} captured request attempt(s)",
+            declared.len(),
+            attempts.len()
+        ));
         if !found.is_subset(&declared) {
             findings.fail(format!(
                 "{label}: a request names an item outside the send manifest"
@@ -2021,7 +2115,8 @@ fn reconcile_receipts(
                 accepted.entry(attempt.hash).or_default().push((
                     attempt.order,
                     attempt.response == Some(if attempt.batch.is_some() { 201 } else { 200 })
-                        && (attempt.batch.is_none() || attempt.contribution_id.is_some()),
+                        && (attempt.batch.is_none()
+                            || valid_contribution_id(attempt.contribution_id.as_deref())),
                 ));
             }
             continue;
@@ -2044,7 +2139,7 @@ fn reconcile_receipts(
             }
             if let Some(success) = successful.first() {
                 if success.batch.is_some()
-                    && (success.contribution_id.is_none()
+                    && (!valid_contribution_id(success.contribution_id.as_deref())
                         || received.get(&item).is_some_and(|(_, (id, _))| {
                             Some(id) != success.contribution_id.as_ref()
                         }))
@@ -2089,7 +2184,20 @@ fn reconcile_receipts(
             } else if let Some((order, SendState::Terminal)) =
                 terminal.filter(|(order, _)| *order > last)
             {
-                outstanding.push((item, order));
+                let mut item_attempts = attempts.iter().filter(|attempt| attempt.hash == item);
+                let rejected_batch = item_attempts.next().and_then(|attempt| {
+                    (attempt.definitive_batch_rejection
+                        && attempt.contribution_id.is_none()
+                        && item_attempts.next().is_none())
+                    .then_some(attempt.batch)
+                    .flatten()
+                });
+                outstanding.push(OutstandingReceipt {
+                    item,
+                    nonce,
+                    terminal_order: order,
+                    rejected_batch,
+                });
             } else {
                 findings.fail(format!("{label}: item {} is missing from the HAR's authoritative receipts; the send is not fully verified (a batch may appear more than once)", hex(&item)));
                 complete = false;
@@ -2099,13 +2207,47 @@ fn reconcile_receipts(
             resolutions.insert(nonce, resolution);
         }
     }
-    for (item, terminal_order) in outstanding {
-        if !accepted
-            .get(&item)
-            .is_some_and(|orders| orders.len() == 1 && orders[0].0 > terminal_order && orders[0].1)
-        {
-            findings.fail(format!("batch or attestation {} is missing from the HAR after terminal send status; no unique later receipt", hex(&item)));
+    let mut rejected = BTreeSet::new();
+    for outstanding in outstanding {
+        let item = outstanding.item;
+        if accepted.get(&item).is_some_and(|orders| {
+            orders.len() == 1 && orders[0].0 > outstanding.terminal_order && orders[0].1
+        }) {
+            // A uniquely received later attempt supersedes this earlier failure.
+            continue;
         }
+        if !accepted.contains_key(&item)
+            && let Some(index) = outstanding.rejected_batch
+            && let Some(resolution) = resolutions.get_mut(&outstanding.nonce)
+            && rejected.insert(item)
+        {
+            // Count the reproduced rejection exactly once for payload coverage,
+            // but separately from received items for delivery.
+            resolution.batches.insert(index);
+            findings.note(format!(
+                "send {}: batch {} was definitively rejected and has no receipt in subsequent terminal status",
+                hex(&outstanding.nonce[..4]),
+                hex(&item)
+            ));
+        } else {
+            findings.fail(format!("batch or attestation {} is missing from the HAR after terminal send status; no unique later receipt or definitive batch rejection", hex(&item)));
+        }
+    }
+    if !rejected.is_empty() {
+        if missing_signed_attempt
+            || accepted
+                .values()
+                .any(|orders| orders.len() != 1 || !orders[0].1)
+            || uploads
+                .iter()
+                .any(|upload| upload.envelope.version() == VERSION_V4)
+        {
+            findings.fail("partial delivery requires a unique explicit receipt or definitive rejection for every signed item");
+        }
+        findings.partial_delivery = Some(PartialDelivery {
+            received: accepted.len(),
+            rejected: rejected.len(),
+        });
     }
     resolutions
 }
@@ -3463,6 +3605,18 @@ fn reproduce(
 ) -> Vec<ReproducedImage> {
     let version = seeds.prior_transform_version().get();
     let mut images = Vec::new();
+    let mut names = BTreeMap::new();
+    for file in groups.iter().flat_map(Group::files) {
+        *names.entry(file.name.trim()).or_insert(0usize) += 1;
+    }
+    if seeds.entries().iter().any(|entry| {
+        entry.accepted_jpegs.is_some()
+            && !groups
+                .iter()
+                .any(|group| group.raw.name.trim() == entry.key.as_str())
+    }) {
+        findings.fail("the seed file records accepted JPEGs for a RAW not supplied");
+    }
     for group in groups {
         findings.note("");
         findings.note(group.raw.name.clone());
@@ -3474,11 +3628,18 @@ fn reproduce(
             findings.fail(format!("the seed file has no entry for {}", group.raw.name));
             continue;
         };
-        if group.jpegs.is_empty() {
+        let jpegs = match group.replay_jpegs(seeds.members_for(&key), &names) {
+            Ok(jpegs) => jpegs,
+            Err(error) => {
+                findings.fail(format!("{}: {error}", group.raw.name));
+                continue;
+            }
+        };
+        if jpegs.is_empty() {
             findings.note("  no render to prepare");
             continue;
         }
-        match module.prepare(group, version, *seed.as_bytes()) {
+        match module.prepare(&group.raw, &jpegs, version, *seed.as_bytes()) {
             Ok(response) => {
                 findings.note(format!("  prepared {} image(s)", response.images.len()));
                 for image in response.images {
@@ -3844,7 +4005,8 @@ impl ModuleHost {
 
     fn prepare(
         &self,
-        group: &Group,
+        raw: &InputFile,
+        jpegs: &[&InputFile],
         prior_version: u32,
         seed: [u8; 32],
     ) -> Result<PrepareResponse, ModuleFailure> {
@@ -3855,11 +4017,10 @@ impl ModuleHost {
         let params = PrepParams::default();
         if self.version.module_abi_version < 5 {
             let request = PrepareRequest {
-                raw: group.raw.read_bytes()?,
-                jpegs: group
-                    .jpegs
+                raw: raw.read_bytes()?,
+                jpegs: jpegs
                     .iter()
-                    .map(InputFile::read_bytes)
+                    .map(|jpeg| jpeg.read_bytes())
                     .collect::<Result<_, _>>()?,
                 prior,
                 seed,
@@ -3880,20 +4041,20 @@ impl ModuleHost {
                 )),
             };
         }
-        let members = u32::try_from(group.jpegs.len())
+        let members = u32::try_from(jpegs.len())
             .map_err(|_| ModuleFailure::Protocol("too many JPEGs".to_owned()))?;
         instance.stage(
             Function::BeginPrepare,
             BeginPrepareRequest {
-                raw: group.raw.read_bytes()?,
-                first_jpeg: group.jpegs[0].read_bytes()?,
+                raw: raw.read_bytes()?,
+                first_jpeg: jpegs[0].read_bytes()?,
                 prior,
                 seed,
                 params,
                 members,
             },
         )?;
-        for jpeg in &group.jpegs[1..] {
+        for jpeg in &jpegs[1..] {
             instance.stage(
                 Function::ObserveJpeg,
                 ObserveJpegRequest {
@@ -3902,8 +4063,8 @@ impl ModuleHost {
             )?;
         }
         instance.stage(Function::FinishPrepare, FinishPrepareRequest)?;
-        let mut images = Vec::with_capacity(group.jpegs.len());
-        for (index, jpeg) in group.jpegs.iter().enumerate() {
+        let mut images = Vec::with_capacity(jpegs.len());
+        for (index, jpeg) in jpegs.iter().enumerate() {
             match instance.request(
                 Function::SampleJpeg,
                 SampleJpegRequest {
@@ -3987,8 +4148,15 @@ impl ModuleInstance {
         function: Function,
         request: T,
     ) -> Result<(), ModuleFailure> {
-        match self.request(function, request)? {
+        Self::expect_stage(function, self.request(function, request)?)
+    }
+
+    fn expect_stage(function: Function, response: Response) -> Result<(), ModuleFailure> {
+        match response {
             Response::PrepareStage => Ok(()),
+            Response::AlignmentRejected { .. } => Err(ModuleFailure::Protocol(format!(
+                "an expected JPEG was rejected for alignment during {function:?}"
+            ))),
             _ => Err(ModuleFailure::Protocol(format!(
                 "unexpected reply to {function:?}"
             ))),
@@ -4056,6 +4224,152 @@ struct Group {
 impl Group {
     fn files(&self) -> impl Iterator<Item = &InputFile> {
         std::iter::once(&self.raw).chain(&self.jpegs)
+    }
+
+    /// Legacy records replay all supplied JPEGs. Explicit membership uses only
+    /// uniquely named files in this supplied RAW group, in the recorded order.
+    fn replay_jpegs(
+        &self,
+        accepted: Option<&[LocalImageKey]>,
+        supplied_names: &BTreeMap<&str, usize>,
+    ) -> Result<Vec<&InputFile>> {
+        let Some(accepted) = accepted else {
+            return Ok(self.jpegs.iter().collect());
+        };
+        if supplied_names.get(self.raw.name.trim()) != Some(&1) {
+            bail!("the recorded RAW name is ambiguous among the supplied files");
+        }
+        let mut seen = BTreeSet::new();
+        let mut jpegs = Vec::with_capacity(accepted.len());
+        for key in accepted {
+            if !seen.insert(key) {
+                bail!("the seed file records duplicate accepted JPEGs");
+            }
+            if supplied_names.get(key.as_str()) != Some(&1) {
+                bail!("a recorded JPEG is missing or ambiguous among the supplied files");
+            }
+            let jpeg = self
+                .jpegs
+                .iter()
+                .find(|jpeg| jpeg.name.trim() == key.as_str())
+                .context("a recorded JPEG does not belong to its supplied RAW group")?;
+            jpegs.push(jpeg);
+        }
+        if jpegs.is_empty() {
+            bail!("the seed file records no accepted JPEGs");
+        }
+        Ok(jpegs)
+    }
+}
+
+#[cfg(test)]
+mod replay_membership_tests {
+    use super::*;
+
+    fn input(name: &str) -> InputFile {
+        InputFile {
+            name: name.to_owned(),
+            path: PathBuf::from(name),
+            parsed: None,
+        }
+    }
+
+    fn group(raw: &str, jpegs: &[&str]) -> Group {
+        Group {
+            raw: input(raw),
+            jpegs: jpegs.iter().map(|name| input(name)).collect(),
+        }
+    }
+
+    fn supplied_names(groups: &[Group]) -> BTreeMap<&str, usize> {
+        let mut names = BTreeMap::new();
+        for file in groups.iter().flat_map(Group::files) {
+            *names.entry(file.name.trim()).or_insert(0) += 1;
+        }
+        names
+    }
+
+    fn keys(names: &[&str]) -> Vec<LocalImageKey> {
+        names
+            .iter()
+            .map(|name| LocalImageKey::new(name).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn replay_uses_exact_recorded_subset_and_order() {
+        let groups = [group("A.RAF", &["A.JPG", "B.JPG", "C.JPG"])];
+        let names = supplied_names(&groups);
+        let legacy = groups[0].replay_jpegs(None, &names).unwrap();
+        assert_eq!(
+            legacy
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>(),
+            ["A.JPG", "B.JPG", "C.JPG"]
+        );
+        let exact = groups[0]
+            .replay_jpegs(Some(&keys(&["C.JPG", "B.JPG"])), &names)
+            .unwrap();
+        assert_eq!(
+            exact
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>(),
+            ["C.JPG", "B.JPG"]
+        );
+    }
+
+    #[test]
+    fn replay_rejects_missing_duplicate_or_mispaired_members() {
+        let groups = [
+            group("A.RAF", &["A.JPG", "D.JPG", "D.JPG"]),
+            group("B.RAF", &["B.JPG"]),
+        ];
+        let names = supplied_names(&groups);
+        for members in [
+            &["missing.JPG"][..],
+            &["D.JPG"][..],
+            &["A.JPG", "A.JPG"][..],
+            &["B.JPG"][..],
+            &[][..],
+        ] {
+            assert!(
+                groups[0]
+                    .replay_jpegs(Some(&keys(members)), &names)
+                    .is_err()
+            );
+        }
+        let groups = [group("A.RAF", &["A.JPG"]), group("B.RAF", &["A.JPG"])];
+        assert!(
+            groups[0]
+                .replay_jpegs(Some(&keys(&["A.JPG"])), &supplied_names(&groups))
+                .is_err()
+        );
+        let groups = [group("A.RAF", &["A.JPG"]), group("A.RAF", &["B.JPG"])];
+        assert!(
+            groups[0]
+                .replay_jpegs(Some(&keys(&["A.JPG"])), &supplied_names(&groups))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn exact_replay_fails_on_alignment_rejection() {
+        // ABI 5 success uses the same Result and Response tags in ABI 6.
+        let success = decode_module_response::<Response>(&[0, 7]).unwrap();
+        ModuleInstance::expect_stage(Function::ObserveJpeg, success).unwrap();
+        let rejection = postcard::to_allocvec(&Ok::<_, ModuleError>(Response::AlignmentRejected {
+            message: "no overlap".to_owned(),
+        }))
+        .unwrap();
+        assert!(
+            ModuleInstance::expect_stage(
+                Function::ObserveJpeg,
+                decode_module_response(&rejection).unwrap()
+            )
+            .is_err()
+        );
     }
 }
 
