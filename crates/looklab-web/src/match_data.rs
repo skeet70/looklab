@@ -345,9 +345,9 @@ async fn inputs_for_bundle(
             continue;
         }
         let (scope, summary) = data::bundle_qualification(index, page, sim, selection).await?;
-        if scope == SelectionScope::Unassessed {
+        if scope == SelectionScope::Unassessed && effective_mode == SelectionScope::Qualified {
             blockers.push(format!(
-                "{} has no current settings model for this camera.",
+                "{} was not independently checked for a recommendation without a reference photo.",
                 data::sim_name(&sim.native_sim)
             ));
             continue;
@@ -973,7 +973,7 @@ async fn scoped_inputs_from_permalink(
         {
             let report = data::report(&index, id).await?;
             Some(
-                ControlsReport::from_pinned_summary(&report.summary, &pinned.realization)
+                ControlsReport::from_pinned_replay_summary(&report.summary, &pinned.realization)
                     .map_err(|error| error.to_string())?,
             )
         } else {
@@ -1036,6 +1036,12 @@ async fn scoped_inputs_from_permalink(
         looklab_match::SelectionMode::Qualified => SelectionScope::Qualified,
         looklab_match::SelectionMode::Experimental => SelectionScope::Experimental,
     };
+    if controls
+        .iter()
+        .any(|report| !report.rule_revision.supports_unaided_controls_matching())
+    {
+        notices.push("This saved recommendation uses an older report that was not independently checked for a recommendation without a reference photo.".to_owned());
+    }
     let excluded = excluded_sims(&manifest);
     let destination = destination_scope(scope, &excluded);
     Ok(ScopedInputs {

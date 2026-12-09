@@ -72,7 +72,7 @@ Use the canonical independent mean-response discrepancy and support evidence in 
 
 ### 5.2 Controls and matching
 
-Use the canonical [realization and matching contract](04-matching-and-export.md#2-realization-model-on-a-body-stock-firmware). Preserve the P2.2 observed-JPEG and P2.3 settings-recovery estimands. Do not turn interpolation, defaults or independent single-control checks into empirical evidence for untested settings/combinations.
+Use the canonical [realization and matching contract](04-matching-and-export.md#2-realization-model-on-a-body-stock-firmware). P2.2 uses unaided observed-JPEG prediction and P2.3 searches without a capture correction inferred from the target at its true settings. A distinct reference-assisted protocol could assess a separate same-RAW default JPEG, but it does not qualify an ordinary recommendation. The scored-JPEG-conditioned protocol remains a conditional diagnostic, not a current controls qualification. Do not turn interpolation, defaults or independent single-control checks into empirical evidence for untested settings/combinations.
 
 ### 5.3 Cross-body pooling
 
@@ -123,7 +123,7 @@ Permanent checks must assert caller-visible outcomes, not helper wiring or copie
 2. Two epochs, and two sims mapped to the same family, preserve separate schema/control scope and attempts. New scope does not inherit qualification or erase an applicable parent gate lineage.
 3. A preparation-ready camera remains contributable and discoverable without a release allowlist. A numerically valid, gate-passing realization against a publishable pinned target is explicitly usable for experimental matching without empirical qualification. Otherwise show its exact blocker and permitted diagnostics. A new family on a non-reference camera can seed one provisional canonical target without qualification or automatic root admission.
 4. Default-only data qualifies no nondefault control; endpoint/interpolation support qualifies no untested interval or interaction. Qualified matching refuses an out-of-scope claim and offers the experimental path.
-5. Same-RAW re-renders never cross assessment partitions. Reports expose conditional nuisance treatment without claiming independent absolute calibration.
+5. Same-RAW re-renders never cross assessment partitions. Reports bind the actual candidate's holdout membership and expose conditional native nuisance treatment without claiming independent absolute calibration. An absent or empty reserved partition must not be invented by rehashing the current pool; new evidence must be independently established. Erroneous exposure curves that would pass after conditioning on the scored render fail unaided assessment, while an honest control still passes.
 6. Adding experimental data leaves qualified targets, gauges, support, contributor-noise/reputation/weighting state and selections unchanged, including when contributors and Look tags overlap.
 7. Promotion requires applicable evidence and gates, then occurs automatically. Cohort admission schedules a qualified fit instead of copying experimental coefficients.
 8. Failed, nonconverged and gate-rejected replacements preserve valid predecessors and expose diagnostics without publishing accepted artifacts.

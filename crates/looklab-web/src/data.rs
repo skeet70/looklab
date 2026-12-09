@@ -1264,13 +1264,13 @@ pub async fn bundle_qualification(
         })
         .and_then(|projection| projection.selected_report)
     else {
-        return Ok((selection.scope, None));
+        return Ok((if selection.scope == SelectionScope::Qualified { SelectionScope::Unassessed } else { selection.scope }, None));
     };
     let report = report(index, &report_id).await?;
     if report.applicability.is_current() && report_is_passing_controls(&report.summary) {
         Ok((selection.scope, Some(report.summary)))
     } else {
-        Ok((selection.scope, None))
+        Ok((SelectionScope::Unassessed, None))
     }
 }
 
@@ -1343,8 +1343,7 @@ fn invalidation_reason_label(reason: looklab_schema::InvalidationReason) -> &'st
 }
 
 pub fn report_is_passing_controls(report: &PublishedReportSummary) -> bool {
-    report.capability == looklab_schema::QualificationCapability::ControlsMatching
-        && report.outcome == looklab_schema::AssessmentOutcome::Pass
+    report.supports_unaided_controls_matching()
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

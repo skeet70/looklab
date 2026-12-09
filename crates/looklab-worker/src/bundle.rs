@@ -647,8 +647,14 @@ async fn select(
                     && matches!(&projection.selected_candidate,
                         Some(ModelVersionId::BodyRealization { realization })
                             if RealizationRevisionId::for_version(realization) == revision.id)
-                    && let Some(report) = projection.selected_report
-                    && model_store::report_applicable(conn, &report).await?
+                    && model_store::qualified_selection(
+                        conn,
+                        &subject,
+                        projection.capability,
+                        &projection.scope_key,
+                    )
+                    .await?
+                    .is_some()
                 {
                     choice.qualified = Some(index);
                     break;

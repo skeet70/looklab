@@ -1236,6 +1236,14 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
                 use_: bundle.use_,
                 bundle: bundle.bundle,
                 scope: match bundle.use_ {
+                    ProjectionUse::QualifiedMatch
+                        if bundle.applicability
+                            == (Applicability::Invalidated {
+                                reason: InvalidationReason::RuleReinterpretation,
+                            }) =>
+                    {
+                        SelectionScope::Unassessed
+                    }
                     ProjectionUse::QualifiedMatch => SelectionScope::Qualified,
                     ProjectionUse::ExperimentalMatch | ProjectionUse::Preview => {
                         SelectionScope::Experimental

@@ -14,7 +14,7 @@ use crate::assessment::{
 };
 use crate::model_assessment::artifacts::LoadedRealization;
 use crate::model_assessment::evidence::{self, Evidence};
-use crate::model_assessment::predict::{condition_nuisances, observed_ucs, output_space};
+use crate::model_assessment::predict::{ExactModel, Nuisance, observed_ucs, output_space};
 
 pub(crate) fn run(
     mut binding: AssessmentBinding,
@@ -51,11 +51,8 @@ pub(crate) fn run(
         {
             continue;
         }
-        let is_assessment = evidence.assessment_groups.contains(&image.group);
-        if !is_assessment {
-            if !evidence.training_groups.contains(&image.group) {
-                continue;
-            }
+        // Do not hide a training/assessment overlap from the protocol.
+        if evidence.training_groups.contains(&image.group) {
             training.push(SettingObservation {
                 group: image.group.clone(),
                 settings: image.settings.clone(),
@@ -63,150 +60,50 @@ pub(crate) fn run(
                 wb_mode: Some(image.context.wb_mode.clone()),
                 source: EvidenceSource::Observed,
             });
+        }
+        if !evidence.assessment_groups.contains(&image.group) {
             continue;
         }
         assessed.push(image.point());
         let transform = pool_image
             .transform
             .mul(&loaded.transform.delta().transform());
-        let exposure_mode = crate::pool::exposure_mode_key(
-            &evidence.pool.resources.schema,
-            epoch_id,
-            &image.settings,
-        )
-        .map_err(|error| error.to_string())?;
-        let realization = loaded.model.realize(
-            &image.settings,
-            &image.context.firmware,
-            &image.context.wb_mode,
-            &exposure_mode,
-        )?;
-        let nuisance = loaded
-            .capture_nuisance(pool_image.capture_id())
-            .unwrap_or_else(|| {
-                condition_nuisances(
-                    &loaded.model,
-                    &realization,
-                    transform,
-                    &pool_image.samples,
-                    &pool_image.admitted,
-                    space,
-                )
-            });
-        let admitted: Vec<usize> = pool_image
+        let admitted_count = pool_image
+            .admitted
+            .iter()
+            .filter(|admitted| **admitted)
+            .count();
+        let stride = admitted_count.div_ceil(max_samples_per_image.max(1)).max(1);
+        let sample_indices: Vec<_> = pool_image
             .admitted
             .iter()
             .enumerate()
             .filter_map(|(index, admitted)| (*admitted).then_some(index))
+            .step_by(stride)
             .collect();
-        let stride = admitted.len().div_ceil(max_samples_per_image.max(1));
-        let recovery_settings = default_settings
+        let recovery_defaults = default_settings
             .as_ref()
             .filter(|settings| image.settings != **settings && recoveries.len() < 8);
-        let sample_indices = admitted.iter().copied().step_by(stride.max(1));
-        let mut observed_samples = Vec::new();
-        let mut predicted_samples = Vec::new();
-        for index in sample_indices.clone() {
-            let (predicted, input) = loaded.model.predict_camera(
-                &realization,
-                transform,
-                pool_image.samples.in_rgb()[index].map(f64::from),
-                nuisance,
-            );
-            let observed = observed_ucs(&pool_image.samples, index, space);
-            let Some(cell) = evidence::cell_for_scene(input.xyz) else {
-                continue;
-            };
-            cells.insert(cell.clone());
+        let start = held_out.len();
+        if let Some(recovery) = score_capture(
+            &loaded.model,
+            &evidence.pool.resources.schema,
+            epoch,
+            image,
+            transform,
+            &pool_image.samples,
+            &sample_indices,
+            recovery_defaults,
+            &mut held_out,
+        )? {
+            recoveries.push(recovery);
+        }
+        if held_out.len() > start {
             evaluated.insert(image.pool_index);
-            if recovery_settings.is_some() {
-                observed_samples.push(observed);
-                predicted_samples.push(predicted);
-            }
-            held_out.push(ObservedJpeg {
-                group: image.group.clone(),
-                settings: image.settings.clone(),
-                firmware: Some(image.context.firmware.clone()),
-                wb_mode: Some(image.context.wb_mode.clone()),
-                cell,
-                predicted,
-                observed,
-                source: EvidenceSource::Observed,
-            });
+            cells.extend(held_out[start..].iter().map(|row| row.cell.clone()));
         }
         if controls_fitted {
             collect_claims(epoch, image, &mut claims);
-        }
-        if let Some(default_settings) = recovery_settings
-            && !observed_samples.is_empty()
-        {
-            let sample_indices: Vec<usize> = sample_indices.collect();
-            let recovered = recover_settings(
-                &loaded.model,
-                &image.context.firmware,
-                &image.context.wb_mode,
-                &nuisance,
-                transform,
-                &pool_image.samples,
-                &sample_indices,
-                space,
-                &evidence.pool.resources.schema,
-                epoch,
-                default_settings,
-            )?;
-            let recovered_exposure = crate::pool::exposure_mode_key(
-                &evidence.pool.resources.schema,
-                epoch_id,
-                &recovered,
-            )
-            .map_err(|error| error.to_string())?;
-            let recovered_realization = loaded.model.realize(
-                &recovered,
-                &image.context.firmware,
-                &image.context.wb_mode,
-                &recovered_exposure,
-            )?;
-            let recovered_predictions: Vec<Ucs> = sample_indices
-                .iter()
-                .map(|index| {
-                    loaded
-                        .model
-                        .predict_camera(
-                            &recovered_realization,
-                            transform,
-                            pool_image.samples.in_rgb()[*index].map(f64::from),
-                            nuisance,
-                        )
-                        .0
-                })
-                .collect();
-            let true_errors: Vec<f64> = predicted_samples
-                .iter()
-                .zip(&observed_samples)
-                .map(|(predicted, observed)| delta_e_ucs(*predicted, *observed))
-                .collect();
-            let recovered_errors: Vec<f64> = recovered_predictions
-                .iter()
-                .zip(&observed_samples)
-                .map(|(predicted, observed)| delta_e_ucs(*predicted, *observed))
-                .collect();
-            let base = observed_samples
-                .first()
-                .copied()
-                .unwrap_or_else(|| mean(&observed_samples));
-            let true_error = median(&true_errors).unwrap_or(f64::NAN);
-            let recovered_error = median(&recovered_errors).unwrap_or(f64::NAN);
-            recoveries.push(RecoveryObservation {
-                group: image.group.clone(),
-                true_settings: image.settings.clone(),
-                recovered_settings: recovered,
-                firmware: Some(image.context.firmware.clone()),
-                wb_mode: Some(image.context.wb_mode.clone()),
-                predicted_true: Ucs::new(base.j + true_error, base.a, base.b),
-                observed_true: base,
-                predicted_recovered: Ucs::new(base.j + recovered_error, base.a, base.b),
-                source: EvidenceSource::Observed,
-            });
         }
     }
     if assessed.is_empty() {
@@ -240,6 +137,110 @@ pub(crate) fn run(
         }),
         evaluated.into_iter().collect(),
     ))
+}
+
+/// Predict with the pinned body/realization only. Ordinary matching has no
+/// capture-specific JPEG from which to estimate exposure or WB corrections.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit pinned inputs and output rows"
+)]
+fn score_capture(
+    model: &ExactModel,
+    schema: &looklab_schema::ControlSchema,
+    epoch: &Epoch,
+    image: &evidence::EvidenceImage,
+    transform: looklab_color::Mat3,
+    samples: &looklab_samples::SampleSet,
+    probe: &[usize],
+    recovery_defaults: Option<&Settings>,
+    held_out: &mut Vec<ObservedJpeg>,
+) -> Result<Option<RecoveryObservation>, String> {
+    let space = model.space();
+    let exposure_mode = crate::pool::exposure_mode_key(schema, epoch.id, &image.settings)
+        .map_err(|error| error.to_string())?;
+    let realization = model.realize(
+        &image.settings,
+        &image.context.firmware,
+        &image.context.wb_mode,
+        &exposure_mode,
+    )?;
+    let mut true_errors = Vec::new();
+    let mut observed_samples = Vec::new();
+    for &index in probe {
+        let (predicted, input) = model.predict_camera(
+            &realization,
+            transform,
+            samples.in_rgb()[index].map(f64::from),
+            Nuisance::default(),
+        );
+        let observed = observed_ucs(samples, index, space);
+        // Use the same input-only probe indices for every candidate in the
+        // recovery search, regardless of the true setting's realized cells.
+        if recovery_defaults.is_some() {
+            observed_samples.push(observed);
+            true_errors.push(delta_e_ucs(predicted, observed));
+        }
+        if let Some(cell) = evidence::cell_for_scene(input.xyz) {
+            held_out.push(ObservedJpeg {
+                group: image.group.clone(),
+                settings: image.settings.clone(),
+                firmware: Some(image.context.firmware.clone()),
+                wb_mode: Some(image.context.wb_mode.clone()),
+                cell,
+                predicted,
+                observed,
+                source: EvidenceSource::Observed,
+            });
+        }
+    }
+    let Some(defaults) = recovery_defaults.filter(|_| !probe.is_empty()) else {
+        return Ok(None);
+    };
+    let recovered = recover_settings(
+        model,
+        &image.context.firmware,
+        &image.context.wb_mode,
+        transform,
+        samples,
+        probe,
+        &observed_samples,
+        schema,
+        epoch,
+        defaults,
+    )?;
+    let recovered_exposure = crate::pool::exposure_mode_key(schema, epoch.id, &recovered)
+        .map_err(|error| error.to_string())?;
+    let recovered_realization = model.realize(
+        &recovered,
+        &image.context.firmware,
+        &image.context.wb_mode,
+        &recovered_exposure,
+    )?;
+    let recovered_errors: Vec<f64> = probe
+        .iter()
+        .zip(&observed_samples)
+        .map(|(&index, observed)| {
+            let (predicted, _) = model.predict_camera(
+                &recovered_realization,
+                transform,
+                samples.in_rgb()[index].map(f64::from),
+                Nuisance::default(),
+            );
+            delta_e_ucs(predicted, *observed)
+        })
+        .collect();
+    Ok(Some(RecoveryObservation {
+        group: image.group.clone(),
+        true_settings: image.settings.clone(),
+        recovered_settings: recovered,
+        firmware: Some(image.context.firmware.clone()),
+        wb_mode: Some(image.context.wb_mode.clone()),
+        true_median_de: median(&true_errors).ok_or("nonfinite true-setting recovery error")?,
+        recovered_median_de: median(&recovered_errors)
+            .ok_or("nonfinite recovered-setting error")?,
+        source: EvidenceSource::Observed,
+    }))
 }
 
 fn collect_claims(
@@ -278,22 +279,17 @@ fn collect_claims(
 
 #[allow(clippy::too_many_arguments)]
 fn recover_settings(
-    model: &crate::model_assessment::predict::ExactModel,
+    model: &ExactModel,
     firmware: &looklab_schema::FirmwareId,
     wb_mode: &looklab_schema::WbModeKey,
-    nuisance: &crate::model_assessment::predict::Nuisance,
     transform: looklab_color::Mat3,
     samples: &looklab_samples::SampleSet,
     probe: &[usize],
-    space: looklab_fit::RgbSpace,
+    observed: &[Ucs],
     schema: &looklab_schema::ControlSchema,
     epoch: &Epoch,
     default_settings: &Settings,
 ) -> Result<Settings, String> {
-    let observed: Vec<Ucs> = probe
-        .iter()
-        .map(|index| observed_ucs(samples, *index, space))
-        .collect();
     let mut settings = default_settings.clone();
     for _ in 0..2 {
         for control in &epoch.controls {
@@ -311,13 +307,13 @@ fn recover_settings(
                 let realization = model.realize(&trial, firmware, wb_mode, &exposure_mode)?;
                 let errors: Vec<f64> = probe
                     .iter()
-                    .zip(&observed)
+                    .zip(observed)
                     .map(|(index, target)| {
                         let (predicted, _) = model.predict_camera(
                             &realization,
                             transform,
                             samples.in_rgb()[*index].map(f64::from),
-                            *nuisance,
+                            Nuisance::default(),
                         );
                         delta_e_ucs(predicted, *target)
                     })
@@ -369,14 +365,5 @@ fn default_settings(epoch: &Epoch) -> Settings {
     settings
 }
 
-fn mean(values: &[Ucs]) -> Ucs {
-    if values.is_empty() {
-        return Ucs::new(0.0, 0.0, 0.0);
-    }
-    let count = values.len() as f64;
-    Ucs::new(
-        values.iter().map(|value| value.j).sum::<f64>() / count,
-        values.iter().map(|value| value.a).sum::<f64>() / count,
-        values.iter().map(|value| value.b).sum::<f64>() / count,
-    )
-}
+#[cfg(test)]
+mod prediction_conditioning;

@@ -46,6 +46,8 @@ fn assessed(
         plan,
         report.capability,
         report.outcome,
+        &report.provenance.rule_revision,
+        false,
         &report.scope,
         &report.supported_mask,
         None,
@@ -94,7 +96,8 @@ fn report(
             assessed_domain: DomainId::new("supported-probes").expect("domain"),
         },
         provenance: ReportProvenance {
-            rule_revision: RuleRevision::new("controls-matching/1").expect("rule"),
+            rule_revision: RuleRevision::new(looklab_schema::CONTROLS_MATCHING_UNAIDED_RULE)
+                .expect("rule"),
             fitter: SourceRef::new("looklab-fit@dev").expect("source"),
             evaluator: SourceRef::new("looklab-model@dev").expect("source"),
             model: SourceRef::new("looklab-model@dev").expect("source"),

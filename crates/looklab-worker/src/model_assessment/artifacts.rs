@@ -307,11 +307,16 @@ pub(crate) fn read_binding(
         .map_err(|error| format!("{} {}: {error}", role.as_str(), binding.sha256.to_hex()))
 }
 
+pub(crate) struct FitMembershipEvidence {
+    pub membership: model_store::EvidenceMembership,
+    pub fit_rows: std::collections::BTreeSet<looklab_schema::ImageRef>,
+}
+
 pub(crate) async fn private_membership(
     pool: &SqlitePool,
     config: &WorkerConfig,
     revision: &StoredRealizationRevision,
-) -> Result<Option<model_store::EvidenceMembership>, String> {
+) -> Result<Option<FitMembershipEvidence>, String> {
     let mut conn = pool.acquire().await.map_err(|error| error.to_string())?;
     let artifacts = model_store::artifacts(&mut conn, "realization_revision", revision.id.as_str())
         .await
@@ -323,10 +328,54 @@ pub(crate) async fn private_membership(
     else {
         return Ok(None);
     };
-    let bytes = read_binding(config, binding, ArtifactRole::EvidenceMembership)?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| format!("evidence membership does not decode: {error}"))
+    use sha2::{Digest, Sha256};
+    let verified = |binding: &ArtifactBinding| -> Result<Vec<u8>, String> {
+        let bytes = read_binding(config, binding, binding.role)?;
+        if looklab_schema::Sha256Hex::from_bytes(Sha256::digest(&bytes).into()) != binding.sha256 {
+            return Err("fit membership artifact hash does not match its immutable pin".to_owned());
+        }
+        Ok(bytes)
+    };
+    let membership: model_store::EvidenceMembership =
+        serde_json::from_slice(&verified(binding)?)
+            .map_err(|error| format!("evidence membership does not decode: {error}"))?;
+    // The fit resume was serialized from the same pre-persist membership. A
+    // standalone report inventory is not proof of the candidate's fit split.
+    let fit = artifacts
+        .iter()
+        .find(|artifact| artifact.role == ArtifactRole::FitResume)
+        .ok_or_else(|| "missing fit resume membership pin".to_owned())?;
+    #[derive(Deserialize)]
+    struct FitMembership {
+        membership: model_store::EvidenceMembership,
+        state: FitMembershipState,
+    }
+    #[derive(Deserialize)]
+    struct FitMembershipState {
+        fit_rows: Vec<looklab_schema::ImageRef>,
+    }
+    let fit: FitMembership = serde_json::from_slice(&verified(fit)?)
+        .map_err(|error| format!("fit resume membership does not decode: {error}"))?;
+    if fit.membership != membership {
+        return Err("fit resume and private membership inventories disagree".to_owned());
+    }
+    let fit_rows: std::collections::BTreeSet<_> = fit.state.fit_rows.iter().cloned().collect();
+    if fit_rows.is_empty()
+        || fit_rows.len() != fit.state.fit_rows.len()
+        || fit_rows.iter().any(|image| {
+            !membership.blobs.iter().any(|blob| {
+                &blob.image == image && blob.role == model_store::EvidenceRole::Training
+            })
+        })
+    {
+        return Err(
+            "fit row inventory is empty, duplicated or inconsistent with membership".to_owned(),
+        );
+    }
+    Ok(Some(FitMembershipEvidence {
+        membership,
+        fit_rows,
+    }))
 }
 
 pub(crate) fn output_encoding(space: RgbSpace) -> OutputEncoding {

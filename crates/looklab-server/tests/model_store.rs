@@ -22,7 +22,7 @@ use looklab_server::model_store::{
     FamilyCohortInapplicable, FamilyCohortState, FamilyProjectionOutcome, FamilySeed,
     FamilySelection, FamilySelectionOutcome, FamilySelectionRef, FamilySelectionRefOwned, JobLease,
     NewBundleRevision, NewRealizationRevision, NumericalSources, RealizationSelection,
-    RealizationStage, SelectionOutcome, SelectionRef, StoreError,
+    RealizationStage, SelectionOutcome, SelectionRef, SelectionRejection, StoreError,
 };
 use looklab_server::{JobId, open_database};
 use sqlx::SqlitePool;
@@ -321,9 +321,16 @@ async fn selection_snapshot(
         .expect("snapshot")
 }
 
-fn provenance() -> ReportProvenance {
+fn provenance(capability: QualificationCapability) -> ReportProvenance {
     ReportProvenance {
-        rule_revision: RuleRevision::new("rule/1").expect("rule"),
+        rule_revision: RuleRevision::new(
+            if capability == QualificationCapability::ControlsMatching {
+                looklab_schema::CONTROLS_MATCHING_UNAIDED_RULE
+            } else {
+                "rule/1"
+            },
+        )
+        .expect("rule"),
         fitter: SourceRef::new("fit@1").expect("fitter"),
         evaluator: SourceRef::new("evaluator@1").expect("evaluator"),
         model: SourceRef::new("model@1").expect("model"),
@@ -379,7 +386,7 @@ fn pass_report(
         candidate,
         capability,
         scope,
-        provenance: provenance(),
+        provenance: provenance(capability),
         outcome: AssessmentOutcome::Pass,
         metrics,
         native_discrepancy: Default::default(),
@@ -1585,6 +1592,57 @@ async fn qualified_selection_requires_the_exact_scope_and_pass() {
     running_job(&pool, &job).await;
     let snapshot = selection_snapshot(&mut conn, &revision, Some(&report_id)).await;
     let scope_key = assessed.key();
+    let mut legacy = report.clone();
+    legacy.provenance.rule_revision =
+        RuleRevision::new("controls-matching/1").expect("legacy rule");
+    let legacy_id = model_store::insert_report(
+        &mut conn,
+        &legacy,
+        &[transform_dependency()],
+        &[],
+        &EvidenceMembership::default(),
+        0,
+    )
+    .await
+    .expect("historical report");
+    let legacy_snapshot = selection_snapshot(&mut conn, &revision, Some(&legacy_id)).await;
+    let rejected = model_store::select_realization(
+        &mut conn,
+        &RealizationSelection {
+            subject: &key,
+            sources: &test_sources(),
+            expected_anchor: None,
+            use_: ProjectionUse::QualifiedMatch,
+            capability: QualificationCapability::ControlsMatching,
+            scope_key: &scope_key,
+            revision: &revision,
+            target: &target,
+            report: Some(&legacy_id),
+            supersedes: &[],
+            expected: ExpectedSelection::Absent,
+            lease: JobLease {
+                job: &job,
+                attempts: 1,
+            },
+            snapshot: &legacy_snapshot,
+            observed_pending: PendingGeneration::new(0),
+        },
+        0,
+    )
+    .await
+    .expect("historical selection");
+    assert_eq!(
+        rejected,
+        SelectionOutcome::Rejected(SelectionRejection::ReportInapplicable(legacy_id))
+    );
+    assert_eq!(
+        model_store::report(&mut conn, &legacy_id)
+            .await
+            .expect("legacy lookup")
+            .expect("retained report")
+            .report,
+        legacy
+    );
     let selected = model_store::select_realization(
         &mut conn,
         &RealizationSelection {
@@ -1632,6 +1690,187 @@ async fn qualified_selection_requires_the_exact_scope_and_pass() {
         .await
         .expect("other scope")
         .is_none()
+    );
+
+    let bundle = MatchBundleRevision {
+        id: MatchBundleRevisionId::from_digest([0; 32]),
+        body: body("fujifilm/x-t5"),
+        epoch: ControlEpochId::new(1),
+        schema_snapshot_version: 1,
+        input_transform_version: 1,
+        body_state_version: BodyStateVersion::new(1).expect("body state"),
+        body_realization_params_version: 1,
+        sims: vec![BundleSimEntry {
+            native_sim: SimKey::new("classic_chrome").expect("sim"),
+            realization: revision.clone(),
+            family_version: target.clone(),
+            base_artifact: Sha256Hex::from_bytes([2; 32]),
+            control_response: Sha256Hex::from_bytes([3; 32]),
+            covariance: None,
+            control_response_version: 1,
+            clip_k: 1.0,
+            realization_params_version: 1,
+            body_params: Some(Sha256Hex::from_bytes([6; 32])),
+            realization_params: None,
+            weights: None,
+        }],
+        excluded: Vec::new(),
+        manifest_hash: MatchBundleRevisionId::from_digest([0; 32]),
+        producer: SourceRef::new("worker@1").expect("producer"),
+        created_at: 0,
+    }
+    .sealed();
+    let bundle_id = model_store::insert_bundle_revision(
+        &mut conn,
+        &NewBundleRevision {
+            body: &bundle.body,
+            epoch: 1,
+            manifest: &bundle.manifest(),
+            artifacts: &[],
+            dependencies: &[transform_dependency()],
+        },
+        0,
+    )
+    .await
+    .expect("bundle");
+    let bundle_dependencies =
+        model_store::dependencies(&mut conn, "bundle_revision", &bundle_id.to_hex())
+            .await
+            .expect("bundle dependencies");
+    let bundle_snapshot = model_store::dependency_snapshot(&mut conn, &bundle_dependencies)
+        .await
+        .expect("bundle snapshot");
+    let sources = test_sources();
+    let select_bundle = model_store::BundleSelection {
+        body: &bundle.body,
+        epoch: 1,
+        use_: ProjectionUse::QualifiedMatch,
+        id: &bundle_id,
+        expected: None,
+        lease: JobLease {
+            job: &job,
+            attempts: 1,
+        },
+        sources: &sources,
+        snapshot: &bundle_snapshot,
+    };
+    assert_eq!(
+        model_store::select_bundle(&mut conn, &select_bundle, 0)
+            .await
+            .expect("selection"),
+        BundleSelectionOutcome::Selected
+    );
+
+    // A stored projection from the older protocol cannot restore the old pass.
+    sqlx::query(
+        "UPDATE model_current_projections SET selected_report_id = ? WHERE selected_report_id = ?",
+    )
+    .bind(legacy_id.to_hex())
+    .bind(report_id.to_hex())
+    .execute(&mut *conn)
+    .await
+    .expect("legacy projection");
+    sqlx::query("UPDATE model_bundle_sim_current SET report_id = ? WHERE report_id = ?")
+        .bind(legacy_id.to_hex())
+        .bind(report_id.to_hex())
+        .execute(&mut *conn)
+        .await
+        .expect("legacy bundle pin");
+
+    // Restore the predecessor's effective view before running the upgrade over
+    // a qualified-only head, as it existed before the unaided protocol.
+    let (_, predecessor_view) = include_str!("../migrations/0049_bundle_sim_selections.sql")
+        .split_once("CREATE VIEW model_effective_bundle_sims AS")
+        .expect("predecessor view");
+    sqlx::raw_sql(&format!("DROP VIEW model_effective_bundle_sims; CREATE VIEW model_effective_bundle_sims AS {predecessor_view}"))
+        .execute(&mut *conn).await.expect("predecessor view");
+    sqlx::raw_sql(include_str!(
+        "../migrations/0061_unaided_controls_matching.sql"
+    ))
+    .execute(&mut *conn)
+    .await
+    .expect("protocol upgrade");
+    let projection = model_store::current_projection(
+        &mut conn,
+        &key,
+        ProjectionUse::QualifiedMatch,
+        QualificationCapability::ControlsMatching,
+        &scope_key,
+    )
+    .await
+    .expect("projection")
+    .expect("historical projection");
+    assert!(!projection.applicability.is_current());
+    assert!(
+        model_store::qualified_selection(
+            &mut conn,
+            &key,
+            QualificationCapability::ControlsMatching,
+            &scope_key
+        )
+        .await
+        .expect("qualified lookup")
+        .is_none()
+    );
+    let served = model_store::current_bundle_sims(&mut conn)
+        .await
+        .expect("served sims");
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].selection.bundle, bundle_id);
+    assert_eq!(served[0].selection.use_, ProjectionUse::ExperimentalMatch);
+    assert_eq!(served[0].report, None);
+    assert_eq!(
+        model_store::bundle_revision(&mut conn, &bundle_id)
+            .await
+            .expect("historical bundle")
+            .expect("retained bundle")
+            .revision,
+        bundle
+    );
+
+    let qualified = QualifiedRealization {
+        key,
+        revision,
+        report: report_id,
+        scope_key,
+    };
+    assert_eq!(
+        select_qualified(
+            &mut conn,
+            &qualified,
+            &target,
+            &job,
+            ExpectedSelection::Selected(SelectionRef {
+                revision: &qualified.revision,
+                report: Some(&legacy_id)
+            }),
+            1
+        )
+        .await,
+        SelectionOutcome::Selected,
+    );
+    assert_eq!(
+        model_store::select_bundle(
+            &mut conn,
+            &model_store::BundleSelection {
+                expected: Some(&bundle_id),
+                ..select_bundle
+            },
+            1
+        )
+        .await
+        .expect("renewed bundle"),
+        BundleSelectionOutcome::Selected
+    );
+    assert!(
+        model_store::current_bundle_sims(&mut conn)
+            .await
+            .expect("served sims")
+            .iter()
+            .any(|selection| {
+                selection.selection.use_ == ProjectionUse::QualifiedMatch
+                    && selection.report == Some(report_id)
+            })
     );
 
     let mut product = report;

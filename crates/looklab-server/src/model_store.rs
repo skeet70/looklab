@@ -2588,7 +2588,7 @@ pub async fn report_applicable(conn: &mut SqliteConnection, id: &ModelReportId) 
     report_holds(conn, id, ReportUse::Served).await
 }
 
-/// Every dependency of the report is unrevoked and at the generation it recorded.
+/// Every dependency is current, and any controls report uses the current unaided protocol.
 pub async fn report_current(conn: &mut SqliteConnection, id: &ModelReportId) -> Result<bool> {
     report_holds(conn, id, ReportUse::Commit).await
 }
@@ -2598,11 +2598,19 @@ async fn report_holds(
     id: &ModelReportId,
     use_: ReportUse,
 ) -> Result<bool> {
-    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_reports WHERE id = ?")
+    let row = sqlx::query("SELECT capability, rule_revision FROM model_reports WHERE id = ?")
         .bind(id.to_hex())
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await?;
-    if exists == 0 {
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    if use_ == ReportUse::Commit
+        && row.try_get::<&str, _>("capability")?
+            == QualificationCapability::ControlsMatching.as_str()
+        && row.try_get::<&str, _>("rule_revision")?
+            != looklab_schema::CONTROLS_MATCHING_UNAIDED_RULE
+    {
         return Ok(false);
     }
     if report_invalidated(conn, id).await? {
@@ -4433,6 +4441,12 @@ pub async fn qualified_selection(
     if stored.report.candidate != *candidate
         || !matches!(stored.report.outcome, AssessmentOutcome::Pass)
         || stored.report.capability != capability
+        || (capability == QualificationCapability::ControlsMatching
+            && !stored
+                .report
+                .provenance
+                .rule_revision
+                .supports_unaided_controls_matching())
         || stored.report.scope.key() != *scope_key
         || !report_applicable(conn, &report_id).await?
     {

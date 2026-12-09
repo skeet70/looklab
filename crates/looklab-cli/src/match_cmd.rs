@@ -252,6 +252,7 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
         selection.as_ref(),
         assessments.as_ref(),
         Some(output_encoding),
+        false,
     )?;
     let (probes, probe_indices) = qualification::probes(&domains)?;
     if document.file.probe_set != ProbeSetVersion::V1 {
@@ -1344,6 +1345,7 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
         permalink.selection.as_ref(),
         assessments.as_ref(),
         camera_output,
+        true,
     )?;
     let (first_probes, first_indices) = qualification::probes(&domains)?;
     let requested_points = looklab_model::probes::v1().probes.len();
@@ -1407,7 +1409,17 @@ pub fn run_verify(args: &VerifyArgs) -> Result<()> {
     let updated = models[winner_index].with_crm(fitted)?;
     let next_calibration = permalink.calibration.merged(&first.sim, &scales)?;
     let next_mode = permalink.selection.as_ref().map(|selection| {
-        if next_calibration.is_empty() {
+        let historical_controls = assessments.as_ref().is_some_and(|assessments| {
+            assessments.reports.iter().any(|report| {
+                report.summary.capability
+                    == looklab_schema::QualificationCapability::ControlsMatching
+                    && !report
+                        .summary
+                        .rule_revision
+                        .supports_unaided_controls_matching()
+            })
+        });
+        if next_calibration.is_empty() && !historical_controls {
             selection.mode
         } else {
             SelectionMode::Experimental

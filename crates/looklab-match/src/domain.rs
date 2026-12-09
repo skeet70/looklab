@@ -33,6 +33,8 @@ impl AssessedDomain {
         plan: &Plan,
         capability: QualificationCapability,
         outcome: AssessmentOutcome,
+        rule_revision: &looklab_schema::RuleRevision,
+        historical_replay: bool,
         scope: &looklab_schema::ReportScope,
         supported_mask: &looklab_schema::SupportedMask,
         requested_firmware: Option<&FirmwareId>,
@@ -49,6 +51,11 @@ impl AssessedDomain {
             return Err(MatchError::Schema(format!(
                 "controls report outcome is {outcome:?}, not pass"
             )));
+        }
+        if !historical_replay && !rule_revision.supports_unaided_controls_matching() {
+            return Err(MatchError::Schema(
+                "the controls report was not independently checked for a recommendation without a reference photo".to_owned(),
+            ));
         }
         if scope.combination_basis != CombinationBasis::Enumerated {
             return Err(MatchError::Schema(

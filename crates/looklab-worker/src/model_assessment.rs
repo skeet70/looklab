@@ -429,9 +429,11 @@ async fn run_camera(
             },
         ) if realization == &version.realization => {
             let revision = load_revision(pool, version).await?;
-            let membership = private_membership(pool, config, &revision)
-                .await
-                .map_err(WorkerError::Data)?;
+            let membership = private_membership(pool, config, &revision).await;
+            let membership_error = membership.as_ref().err().cloned();
+            let (membership, fit_rows) = membership.ok().flatten().map_or((None, None), |fit| {
+                (Some(fit.membership), Some(fit.fit_rows))
+            });
             let loaded = match load_realization(pool, config, version).await {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -456,8 +458,9 @@ async fn run_camera(
                 pool,
                 config,
                 version,
-                &revision,
                 membership.as_ref(),
+                fit_rows.as_ref(),
+                &loaded,
                 reassess_selected,
             )
             .await
@@ -508,9 +511,18 @@ async fn run_camera(
                         .collect::<Vec<_>>(),
                 );
             }
-            if !loaded_evidence.holdout_snapshot.is_empty() {
+            {
                 let mut hash = Sha256::new();
                 hash.update(provenance.partition_policy.as_bytes());
+                for artifact in &revision.artifacts {
+                    if matches!(
+                        artifact.role,
+                        looklab_schema::ArtifactRole::EvidenceMembership
+                            | looklab_schema::ArtifactRole::FitResume
+                    ) {
+                        hash.update(artifact.sha256.as_bytes());
+                    }
+                }
                 serde_json::to_writer(&mut hash, &loaded_evidence.holdout_snapshot)?;
                 provenance.partition_policy = Sha256Hex::from_bytes(hash.finalize().into());
             }
@@ -561,6 +573,15 @@ async fn run_camera(
                         .report
                         .limitations
                         .extend(calibration_limitations(pool, version, &revision).await?);
+                    if let Some(reason) = membership_error
+                        .as_ref()
+                        .or(loaded_evidence.membership_limitation.as_ref())
+                    {
+                        assessment
+                            .report
+                            .limitations
+                            .push(limitation(reason.clone()));
+                    }
                     crate::assessment::refresh_report_identity(&mut assessment);
                     let failed = assessment.report.outcome == AssessmentOutcome::Fail;
                     let rescore = if capability == QualificationCapability::NativePrediction
@@ -1357,59 +1378,58 @@ fn evidence_membership(
     evaluated: &[usize],
 ) -> EvidenceMembership {
     let mut membership = stored.cloned().unwrap_or_default();
-    if membership.groups.is_empty() {
-        for image in &evidence.images {
-            membership.groups.push(EvidenceGroup {
-                group: image.group.clone(),
-                role: if evidence.assessment_groups.contains(&image.group) {
-                    EvidenceRole::Assessment
-                } else {
-                    EvidenceRole::Training
-                },
-            });
-        }
-    }
-    if membership.blobs.is_empty() {
-        for image in &evidence.images {
-            let pool_image = &evidence.pool.images[image.pool_index];
-            let role = if evidence.assessment_groups.contains(&image.group) {
-                EvidenceRole::Assessment
-            } else {
-                EvidenceRole::Training
-            };
-            if let Ok(image_ref) =
-                looklab_schema::ImageRef::new(pool_image.image.id.as_str().to_owned())
-            {
-                membership.blobs.push(EvidenceBlob {
-                    image: image_ref,
-                    samples_hash: Sha256Hex::from_bytes(pool_image.image.samples_hash),
-                    role,
-                });
-            }
-            if let Ok(contribution) =
-                looklab_schema::ContributionRef::new(pool_image.contribution.id.as_str())
-                && !membership
-                    .roles
-                    .iter()
-                    .any(|assignment| assignment.contribution == contribution)
-            {
-                membership
-                    .roles
-                    .push(EvidenceRoleAssignment { contribution, role });
-            }
-        }
-    }
     let mut images = BTreeSet::new();
     let mut contributions = BTreeSet::new();
     for index in evaluated {
         let pool_image = &evidence.pool.images[*index];
         if let Ok(image) = looklab_schema::ImageRef::new(pool_image.image.id.as_str().to_owned()) {
             images.insert(image);
+            // A demonstrably post-fit independent assessment has no row in
+            // the original fit membership; bind the exact evaluated sample.
+            if !membership
+                .blobs
+                .iter()
+                .any(|blob| blob.image.as_str() == pool_image.image.id.as_str())
+            {
+                membership.blobs.push(EvidenceBlob {
+                    image: looklab_schema::ImageRef::new(pool_image.image.id.as_str())
+                        .expect("validated evidence image"),
+                    samples_hash: Sha256Hex::from_bytes(pool_image.image.samples_hash),
+                    role: EvidenceRole::Assessment,
+                });
+            }
         }
         if let Ok(contribution) =
             looklab_schema::ContributionRef::new(pool_image.contribution.id.as_str())
         {
             contributions.insert(contribution);
+            if !membership
+                .roles
+                .iter()
+                .any(|role| role.contribution.as_str() == pool_image.contribution.id.as_str())
+            {
+                membership.roles.push(EvidenceRoleAssignment {
+                    contribution: looklab_schema::ContributionRef::new(
+                        pool_image.contribution.id.as_str(),
+                    )
+                    .expect("validated contribution"),
+                    role: EvidenceRole::Assessment,
+                });
+            }
+        }
+        if let Some(image) = evidence
+            .images
+            .iter()
+            .find(|image| image.pool_index == *index)
+            && !membership
+                .groups
+                .iter()
+                .any(|group| group.group == image.group)
+        {
+            membership.groups.push(EvidenceGroup {
+                group: image.group.clone(),
+                role: EvidenceRole::Assessment,
+            });
         }
     }
     membership.evaluated_images = images.into_iter().collect();

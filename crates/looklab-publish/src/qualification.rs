@@ -138,6 +138,14 @@ impl PublishedReportSummary {
             artifacts,
         }
     }
+
+    /// A pass under the input policy used for current unaided recommendations.
+    /// Historical summaries remain readable regardless of their rule revision.
+    pub fn supports_unaided_controls_matching(&self) -> bool {
+        self.capability == QualificationCapability::ControlsMatching
+            && self.outcome == AssessmentOutcome::Pass
+            && self.rule_revision.supports_unaided_controls_matching()
+    }
 }
 
 /// A public proof summary of a target's eligibility; dependency rows stay private.

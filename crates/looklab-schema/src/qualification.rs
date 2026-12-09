@@ -135,6 +135,19 @@ text_id!(
     /// A versioned qualification rule, for example `native-prediction/1`.
     RuleRevision
 );
+
+/// The current recommendation protocol, which evaluates ordinary matching without
+/// supplying the scored reference photo or its capture-specific corrections.
+/// Earlier `controls-matching/1` reports have legacy conditional or unknown
+/// conditioning and are historical evidence, not unaided qualification.
+pub const CONTROLS_MATCHING_UNAIDED_RULE: &str = "controls-matching/2-unaided";
+
+impl RuleRevision {
+    /// Whether this explicitly versioned protocol supports current unaided matching.
+    pub fn supports_unaided_controls_matching(&self) -> bool {
+        self.as_str() == CONTROLS_MATCHING_UNAIDED_RULE
+    }
+}
 text_id!(
     /// A probe-set identity.
     ProbeSetId

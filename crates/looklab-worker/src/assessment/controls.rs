@@ -47,9 +47,10 @@ pub struct RecoveryObservation {
     pub recovered_settings: Settings,
     pub firmware: Option<FirmwareId>,
     pub wb_mode: Option<WbModeKey>,
-    pub predicted_true: Ucs,
-    pub observed_true: Ucs,
-    pub predicted_recovered: Ucs,
+    /// Median absolute post-clip ΔE over the same capture probes at the true
+    /// and recovered settings, with no scored-render conditioning.
+    pub true_median_de: f64,
+    pub recovered_median_de: f64,
     pub source: EvidenceSource,
 }
 
@@ -385,16 +386,17 @@ pub fn assess_controls(input: ControlsAssessmentInput) -> ProtocolAssessment {
             ));
             continue;
         }
-        if !finite_ucs(recovery.predicted_true)
-            || !finite_ucs(recovery.predicted_recovered)
-            || !finite_ucs(recovery.observed_true)
+        if !recovery.true_median_de.is_finite()
+            || !recovery.recovered_median_de.is_finite()
+            || recovery.true_median_de < 0.0
+            || recovery.recovered_median_de < 0.0
         {
             execution = true;
             continue;
         }
         recovery_total += 1;
-        let true_error = delta_e_ucs(recovery.predicted_true, recovery.observed_true);
-        let recovered_error = delta_e_ucs(recovery.predicted_recovered, recovery.observed_true);
+        let true_error = recovery.true_median_de;
+        let recovered_error = recovery.recovered_median_de;
         let within_steps = epoch_schema.controls.iter().all(|control| {
             if !control.look_affecting {
                 return true;
@@ -460,7 +462,7 @@ pub fn assess_controls(input: ControlsAssessmentInput) -> ProtocolAssessment {
     metric(&mut metrics, MetricKey::Coverage, coverage);
     if !eligible.is_empty() {
         limitations.push(limitation(
-            "observed-JPEG re-render error, not latent mean-response uncertainty",
+            "unaided observed-JPEG re-render error at pinned body and realization parameters; no scored-JPEG or per-capture exposure/WB conditioning",
         ));
     }
 
@@ -538,7 +540,12 @@ pub fn matching_scope_covers(
     cell: &CellId,
 ) -> bool {
     let combination = setting_combination(settings, epoch);
-    report.outcome == looklab_schema::AssessmentOutcome::Pass
+    report
+        .provenance
+        .rule_revision
+        .supports_unaided_controls_matching()
+        && report.capability == QualificationCapability::ControlsMatching
+        && report.outcome == looklab_schema::AssessmentOutcome::Pass
         && report.supported_mask.contains(cell)
         && report
             .scope

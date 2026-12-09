@@ -49,7 +49,7 @@ pub const P19_DISAGREEMENT_MEDIAN_DE: f64 = 2.0;
 pub const P43_BAND_COVERAGE: f64 = 0.85;
 
 pub const NATIVE_PREDICTION_RULE: &str = "native-prediction/2";
-pub const CONTROLS_MATCHING_RULE: &str = "controls-matching/1";
+pub const CONTROLS_MATCHING_RULE: &str = looklab_schema::CONTROLS_MATCHING_UNAIDED_RULE;
 pub const CROSS_BODY_RULE: &str = "cross-body-admission/1";
 pub const ENGINE_COVERAGE_RULE: &str = "engine-coverage/1";
 

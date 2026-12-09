@@ -68,6 +68,7 @@ pub struct ControlsReport {
     pub candidate: BodyRealizationVersionId,
     pub capability: QualificationCapability,
     pub outcome: AssessmentOutcome,
+    pub rule_revision: looklab_schema::RuleRevision,
     pub scope: ReportScope,
     pub supported_mask: SupportedMask,
 }
@@ -77,6 +78,17 @@ impl ControlsReport {
     /// A report that is not a passing controls report, or whose subject is not
     /// the body realization its candidate names.
     pub fn from_summary(
+        summary: &looklab_publish::PublishedReportSummary,
+    ) -> Result<Self, FacadeError> {
+        if !summary.rule_revision.supports_unaided_controls_matching() {
+            return Err(FacadeError::Input(
+                "the controls report was not independently checked for a recommendation without a reference photo".to_owned(),
+            ));
+        }
+        Self::from_historical_summary(summary)
+    }
+
+    fn from_historical_summary(
         summary: &looklab_publish::PublishedReportSummary,
     ) -> Result<Self, FacadeError> {
         if summary.capability != QualificationCapability::ControlsMatching {
@@ -114,6 +126,7 @@ impl ControlsReport {
             candidate: candidate.clone(),
             capability: summary.capability,
             outcome: summary.outcome,
+            rule_revision: summary.rule_revision.clone(),
             scope: summary.scope.clone(),
             supported_mask: summary.supported_mask.clone(),
         })
@@ -125,6 +138,26 @@ impl ControlsReport {
         summary: &looklab_publish::PublishedReportSummary,
         realization: &BodyRealizationVersionId,
     ) -> Result<Self, FacadeError> {
+        Self::validate_pinned_candidate(summary, realization)?;
+        Self::from_summary(summary)
+    }
+
+    /// Decode a report pinned by a historical saved recipe, not a new recommendation.
+    ///
+    /// # Errors
+    /// A non-passing report or different candidate.
+    pub fn from_pinned_replay_summary(
+        summary: &looklab_publish::PublishedReportSummary,
+        realization: &BodyRealizationVersionId,
+    ) -> Result<Self, FacadeError> {
+        Self::validate_pinned_candidate(summary, realization)?;
+        Self::from_historical_summary(summary)
+    }
+
+    fn validate_pinned_candidate(
+        summary: &looklab_publish::PublishedReportSummary,
+        realization: &BodyRealizationVersionId,
+    ) -> Result<(), FacadeError> {
         let ModelVersionId::BodyRealization {
             realization: candidate,
         } = &summary.candidate
@@ -139,7 +172,7 @@ impl ControlsReport {
                 candidate.realization.native_sim, realization.realization.native_sim
             )));
         }
-        Self::from_summary(summary)
+        Ok(())
     }
 }
 
@@ -512,6 +545,7 @@ impl Case {
     fn domains(
         &self,
         plan: &Plan,
+        historical_replay: bool,
     ) -> Result<std::collections::BTreeMap<SimKey, AssessedDomain>, FacadeError> {
         let Some(selection) = &self.inputs.selection else {
             return Ok(std::collections::BTreeMap::new());
@@ -574,6 +608,8 @@ impl Case {
                     plan,
                     report.capability,
                     report.outcome,
+                    &report.rule_revision,
+                    historical_replay,
                     &report.scope,
                     &report.supported_mask,
                     selection.firmware.as_ref(),
@@ -703,7 +739,7 @@ impl Case {
 pub fn run_match(message: &MatchRequest) -> Result<MatchReply, FacadeError> {
     let case = Case::new(&message.inputs)?;
     let plan = case.plan()?;
-    let domains = case.domains(&plan)?;
+    let domains = case.domains(&plan, case.inputs.recipe.is_some())?;
     let scoped = case.probes(&domains)?;
     let mode = case
         .inputs
@@ -814,7 +850,7 @@ pub fn run_match(message: &MatchRequest) -> Result<MatchReply, FacadeError> {
 pub fn run_verify(message: &VerifyRequestMessage) -> Result<VerifyReply, FacadeError> {
     let case = Case::new(&message.inputs)?;
     let plan = case.plan()?;
-    let domains = case.domains(&plan)?;
+    let domains = case.domains(&plan, true)?;
     let scoped = case.probes(&domains)?;
     let mode = case
         .inputs
@@ -866,7 +902,13 @@ pub fn run_verify(message: &VerifyRequestMessage) -> Result<VerifyReply, FacadeE
         .selection
         .as_ref()
         .is_some_and(|selection| selection.mode == SelectionMode::Qualified)
-        && !next_calibration.is_empty();
+        && (!next_calibration.is_empty()
+            || case.inputs.selection.as_ref().is_some_and(|selection| {
+                selection
+                    .controls
+                    .iter()
+                    .any(|report| !report.rule_revision.supports_unaided_controls_matching())
+            }));
     let next_mode = case.inputs.selection.as_ref().map(|selection| {
         if downgraded {
             SelectionMode::Experimental
@@ -1480,7 +1522,8 @@ mod tests {
                 assessed_bodies: vec![candidate.realization.body.clone()],
                 assessed_domain: DomainId::new("supported-probes").expect("domain"),
             },
-            rule_revision: RuleRevision::new("controls-matching/1").expect("rule revision"),
+            rule_revision: RuleRevision::new(looklab_schema::CONTROLS_MATCHING_UNAIDED_RULE)
+                .expect("rule revision"),
             outcome: AssessmentOutcome::Pass,
             metrics: ReportMetrics::new(),
             native_discrepancy: Default::default(),
@@ -1626,6 +1669,37 @@ mod tests {
         let permalink = Permalink::parse(&reply.permalink).expect("permalink");
         assert_eq!(permalink.selection, Some(fixture.selection.clone()));
         assert_eq!(permalink.sim, fixture.sim.to_string());
+    }
+
+    #[test]
+    fn legacy_controls_pass_can_replay_a_saved_recipe_but_not_recommend_one() {
+        let mut fixture = qualified_request();
+        fixture.message.inputs.metric = ScoringMetric::RenderedPostClipV1;
+        fixture.message.inputs.output_encoding = Some(OutputEncoding::Srgb);
+        let current = crate::run_match(&fixture.wire()).expect("current unaided match");
+        fixture
+            .message
+            .inputs
+            .selection
+            .as_mut()
+            .expect("selection")
+            .controls[0]
+            .rule_revision = RuleRevision::new("controls-matching/1").expect("historical rule");
+        let error = crate::run_match(&fixture.wire()).expect_err("legacy recommendation");
+        assert!(error.to_string().contains("without a reference photo"));
+        fixture.message.inputs.recipe = Some(RecipePin {
+            sim: fixture.sim.clone(),
+            settings: fixture.settings.clone(),
+            response_method: Default::default(),
+        });
+        let replay = crate::run_match(&fixture.wire()).expect("historical replay");
+        assert_eq!(replay.results[0].settings, current.results[0].settings);
+        assert_eq!(
+            Permalink::parse(&replay.permalink)
+                .expect("permalink")
+                .selection,
+            Some(fixture.selection)
+        );
     }
 
     #[test]

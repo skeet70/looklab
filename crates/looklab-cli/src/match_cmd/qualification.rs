@@ -259,6 +259,7 @@ pub(super) fn domains(
     selection: Option<&SelectionContext>,
     assessments: Option<&Assessments>,
     output: Option<looklab_schema::OutputEncoding>,
+    historical_replay: bool,
 ) -> Result<BTreeMap<looklab_schema::SimKey, AssessedDomain>> {
     let Some(selection) = selection.filter(|selection| selection.mode == SelectionMode::Qualified)
     else {
@@ -316,6 +317,8 @@ pub(super) fn domains(
             plan,
             report.capability,
             report.outcome,
+            &report.rule_revision,
+            historical_replay,
             &report.scope,
             &report.supported_mask,
             selection.firmware.as_ref(),

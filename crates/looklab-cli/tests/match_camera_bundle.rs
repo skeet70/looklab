@@ -208,7 +208,14 @@ fn report(
             candidate,
             capability,
             scope,
-            rule_revision: RuleRevision::new("looklab-tests/1").expect("rule revision"),
+            rule_revision: RuleRevision::new(
+                if capability == QualificationCapability::ControlsMatching {
+                    looklab_schema::CONTROLS_MATCHING_UNAIDED_RULE
+                } else {
+                    "looklab-tests/1"
+                },
+            )
+            .expect("rule revision"),
             outcome: AssessmentOutcome::Pass,
             metrics: ReportMetrics::new(),
             native_discrepancy: Default::default(),
