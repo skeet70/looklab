@@ -95,11 +95,19 @@ impl ExactModel {
         self.crm.is_some()
     }
 
+    /// Root admission requires explicit table membership, including for historical models.
     pub(crate) fn supports_firmware(&self, firmware: &FirmwareId) -> bool {
         self.realization_params
             .firmware
             .iter()
             .any(|entry| &entry.firmware == firmware)
+    }
+
+    /// Ordinary assessment uses the same firmware selection law as realization.
+    pub(crate) fn can_predict_firmware(&self, firmware: &FirmwareId) -> bool {
+        self.realization_params
+            .firmware_offset(Some(firmware))
+            .is_ok()
     }
 
     pub(crate) fn conditional_firmware(&self) -> bool {

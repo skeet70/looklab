@@ -502,7 +502,7 @@ pub(crate) async fn load(
             // Retain the training membership proof even when the native
             // endpoint did not certify this firmware for prediction.
         }
-        if !loaded.model.supports_firmware(&context.firmware) {
+        if !loaded.model.can_predict_firmware(&context.firmware) {
             continue;
         }
         if !is_training {
