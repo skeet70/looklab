@@ -376,7 +376,14 @@ fn prepared_image<J: JpegPixels>(
     let samples = sample_member(shared, &jpeg, alignment, frame)?;
     let sanitized = match &rendering {
         Some((jpeg_sanitized, _)) => merge_rendering(raw_sanitized, jpeg_sanitized),
-        None => raw_sanitized.clone(),
+        None => {
+            let mut sanitized = raw_sanitized.clone();
+            if let Some(look) = sanitized.look.as_mut() {
+                // Priority describes this JPEG's processing, never the RAW's capture settings.
+                look.dr_priority = None;
+            }
+            sanitized
+        }
     };
     let removed = removed_union(raw_removed, rendering.as_ref().map(|(_, removed)| removed));
     Ok(PreparedImage {

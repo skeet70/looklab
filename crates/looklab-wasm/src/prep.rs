@@ -63,6 +63,7 @@ impl IntentChoice {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrepSummary {
     pub metadata: looklab_upload::ManifestMetadata,
+    pub dr_priority: Option<looklab_meta::DrPriorityEvidence>,
     pub removed: Vec<String>,
     pub rerender_group: Option<[u8; 16]>,
     pub alignment: looklab_prep_module::AlignmentSummary,
@@ -74,6 +75,7 @@ pub fn summarize(images: &[PreparedImageView]) -> Vec<PrepSummary> {
         .iter()
         .map(|image| PrepSummary {
             metadata: image.metadata.clone(),
+            dr_priority: image.dr_priority,
             removed: image.removed.clone(),
             rerender_group: image.rerender_group,
             alignment: image.alignment,
@@ -206,6 +208,7 @@ pub fn build_manifest_request(
             .iter()
             .map(|image| ManifestImageInput {
                 metadata: image.metadata.clone(),
+                dr_priority: image.dr_priority,
                 rerender_group: image.rerender_group,
                 blob: image.blob.clone(),
                 kind: BlobKind::Samples,
@@ -235,26 +238,8 @@ pub fn build_send_manifest_request(
     Ok(postcard::to_allocvec(&request).expect("send manifest request is encodable"))
 }
 
-pub fn encode_envelope_request(
-    nonce: [u8; 32],
-    send_manifest_bytes: Vec<u8>,
-    manifest_bytes: Vec<u8>,
-    session_signature: looklab_upload::SessionSignature,
-    pow: [u64; looklab_upload::POW_K],
-    serial: Option<Vec<u8>>,
-    blobs: Vec<Vec<u8>>,
-) -> Result<Vec<u8>, FacadeError> {
-    let request = EncodeEnvelopeRequest {
-        nonce: Nonce::from_slice(&nonce)
-            .ok_or_else(|| FacadeError::Input("nonce is not 32 bytes".to_owned()))?,
-        send_manifest_bytes,
-        manifest_bytes,
-        session_signature,
-        pow,
-        serial,
-        blobs,
-    };
-    Ok(postcard::to_allocvec(&request).expect("envelope request is encodable"))
+pub fn encode_envelope_request(request: EncodeEnvelopeRequest) -> Vec<u8> {
+    postcard::to_allocvec(&request).expect("envelope request is encodable")
 }
 
 pub fn solve_pow_request(

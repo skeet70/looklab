@@ -3,11 +3,11 @@
 //! and PoW can be checked before the strict parse; that parser stays authoritative.
 
 use looklab_upload::{
-    BatchManifest, Challenge, Limits, MAGIC, ManifestHash, Nonce, POW_K, PowSolutions,
-    SESSION_SIGNATURE_LEN, SendManifest, SendManifestHash, SessionSignature, VERSION,
-    canonical_send_manifest_bytes, send_manifest_hash,
+    BatchManifest, Challenge, EnvelopeError, Limits, MAGIC, ManifestHash, Nonce, POW_K,
+    PowSolutions, SESSION_SIGNATURE_LEN, SendManifest, SendManifestHash, SessionSignature, VERSION,
+    VERSION_V6, canonical_send_manifest_bytes, manifest_hash_bytes, parse_manifest_versioned,
+    send_manifest_hash,
 };
-use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
 pub struct EnvelopeHeader {
@@ -56,7 +56,7 @@ pub fn parse_header(bytes: &[u8], limits: &Limits) -> Result<EnvelopeHeader, Hea
         return Err(HeaderError::NotAnEnvelope);
     }
     let version = u16::from_le_bytes([bytes[6], bytes[7]]);
-    if version != VERSION {
+    if !matches!(version, VERSION | VERSION_V6) {
         return Err(HeaderError::UnsupportedVersion(version));
     }
     let nonce_bytes = take(bytes, 8, 32)?;
@@ -88,18 +88,13 @@ pub fn parse_header(bytes: &[u8], limits: &Limits) -> Result<EnvelopeHeader, Hea
         return Err(HeaderError::ManifestTooLong);
     }
     let manifest_bytes = take(bytes, manifest_offset + 4, manifest_len)?;
-    let (manifest, rest) = postcard::take_from_bytes::<BatchManifest>(manifest_bytes)
-        .map_err(|_| HeaderError::ManifestInvalid)?;
-    if !rest.is_empty() {
-        return Err(HeaderError::ManifestInvalid);
-    }
-    if manifest.images.is_empty() || manifest.images.len() > limits.max_images {
-        return Err(HeaderError::ImageCountOutOfRange);
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(manifest_bytes);
-    let digest = hasher.finalize();
-    let manifest_hash = ManifestHash::from_bytes(digest.into());
+    let (manifest, _) =
+        parse_manifest_versioned(version, manifest_bytes, limits).map_err(|error| match error {
+            EnvelopeError::ImageCountOutOfRange { .. } => HeaderError::ImageCountOutOfRange,
+            EnvelopeError::ManifestTooLong { .. } => HeaderError::ManifestTooLong,
+            _ => HeaderError::ManifestInvalid,
+        })?;
+    let manifest_hash = manifest_hash_bytes(manifest_bytes);
     if !send_manifest.contains(&manifest_hash) {
         return Err(HeaderError::ManifestInvalid);
     }

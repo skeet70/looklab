@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use clap::{Args, ValueEnum};
-use looklab_meta::{ParsedMetadata, RawSerial};
+use looklab_meta::{DrPriorityEvidence, ParsedMetadata, RawSerial};
 use looklab_prep::{LocalImageKey, PrepParams, RawFormat, SeedFile};
 use looklab_prep_module::{
     BuildManifestRequest, BuildManifestResponse, Function, ManifestImageInput, ModuleError,
@@ -27,19 +27,21 @@ use looklab_schema::{
     settings_from_makernote_for, sim_from_makernote, validate_manual_catalog,
 };
 use looklab_server::StatusToken;
-use looklab_server::body_schema::{Bodies, BodyRecord, resolve_epoch, validate_settings};
+use looklab_server::body_schema::{
+    Bodies, BodyRecord, resolve_epoch, validate_priority_settings, validate_settings,
+};
 use looklab_upload::{
     BatchManifest, BlobKind, BodyId, CardDeclaration, Challenge, CommunitySnapshotVersion,
     ContributionKind, ControlEntry, ControlKey, ControlSettings, DEFAULT_MAX_ATTESTATIONS,
     DEFAULT_MAX_BATCHES, Envelope, EnvelopeParts, EnvelopeV4, ExpectedAssertion, FirmwareId,
     FirmwareVersion, FirmwareVersionString, Intent, Limits, LookSlug, ManifestHash, ManifestImage,
     ManifestMetadata, ManualModeration, ManualWithdrawalRequest, MonochromeAuthorization, Nonce,
-    PowParams, RawSerial as UploadSerial, RenderClass, RequestDomain, SendManifest, SendState,
-    SendStatus, SessionPublicKey, SessionSignature, SignatureAlgorithm, StepIndex,
-    StructuralVerdict, TopOriginReview, VERSION, VERSION_V4, WebAuthnAssertion,
-    canonical_manifest_bytes, canonical_send_manifest_bytes, check_structure, encode_envelope,
-    parse_envelope_strict, parse_envelope_v4, request_digest, send_manifest_hash,
-    verify as verify_pow,
+    PendingMode, PowParams, RawSerial as UploadSerial, RenderClass, RequestDomain, SendManifest,
+    SendState, SendStatus, SessionPublicKey, SessionSignature, SignatureAlgorithm, StepIndex,
+    StructuralVerdict, TopOriginReview, VERSION, VERSION_V4, VERSION_V6, WebAuthnAssertion,
+    canonical_manifest_bytes, canonical_send_manifest_bytes, check_structure,
+    encode_envelope_versioned, parse_envelope_strict, parse_envelope_v4, request_digest,
+    send_manifest_hash, verify as verify_pow,
 };
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
@@ -1052,6 +1054,7 @@ struct DerivationInputs<'a> {
     card: bool,
     card_family: Option<&'a LookId>,
     card_render_class: Option<RenderClass>,
+    dr_priority: bool,
 }
 
 fn derive_batch(
@@ -1232,8 +1235,12 @@ fn derive_one(
             source: SettingSource::Reproduced,
             tag: setting.source.name(),
         })
+        .filter(|setting| !inputs.dr_priority || !priority_overrides(&setting.key))
         .collect();
     for (key, step) in inputs.declarations {
+        if inputs.dr_priority && priority_overrides(key) {
+            continue;
+        }
         let applicable = reach.mapped.contains(key)
             || reach.unmapped.contains(key)
             || reach.spatial.contains(key);
@@ -1261,6 +1268,9 @@ fn derive_one(
     required.dedup();
     if !inputs.card || deferred {
         for missing in required {
+            if inputs.dr_priority && priority_overrides(missing) {
+                continue;
+            }
             if sources.iter().any(|setting| &setting.key == missing) {
                 continue;
             }
@@ -1300,7 +1310,12 @@ fn derive_one(
     } else {
         Some(family.clone())
     };
-    validate_settings(
+    let validate = if inputs.dr_priority {
+        validate_priority_settings
+    } else {
+        validate_settings
+    };
+    validate(
         record,
         firmware_text,
         &native_sim,
@@ -1324,6 +1339,13 @@ fn derive_one(
         settings,
         settings_sources: sources,
     })
+}
+
+fn priority_overrides(key: &ControlKey) -> bool {
+    matches!(
+        key.as_str(),
+        "dynamic_range" | "highlight_tone" | "shadow_tone"
+    )
 }
 
 fn schema_render_class(render_class: SchemaRenderClass) -> RenderClass {
@@ -1522,90 +1544,98 @@ struct Service<'a> {
 #[derive(Debug)]
 struct ReproducedImage {
     metadata: ManifestMetadata,
+    dr_priority: Option<DrPriorityEvidence>,
     rerender_group: Option<[u8; 16]>,
     blob: Vec<u8>,
     blob_sha256: [u8; 32],
 }
 
 enum UploadEnvelope {
-    V5(Envelope),
+    Session(Envelope),
     V4(EnvelopeV4),
 }
 
 impl UploadEnvelope {
     fn version(&self) -> u16 {
         match self {
-            Self::V5(_) => VERSION,
+            Self::Session(envelope) => envelope.version,
             Self::V4(_) => VERSION_V4,
         }
     }
 
     fn nonce(&self) -> Nonce {
         match self {
-            Self::V5(envelope) => envelope.nonce,
+            Self::Session(envelope) => envelope.nonce,
             Self::V4(envelope) => envelope.nonce,
         }
     }
 
     fn send_manifest(&self) -> &SendManifest {
         match self {
-            Self::V5(envelope) => &envelope.send_manifest,
+            Self::Session(envelope) => &envelope.send_manifest,
             Self::V4(envelope) => &envelope.send_manifest,
         }
     }
 
     fn send_manifest_bytes(&self) -> &[u8] {
         match self {
-            Self::V5(envelope) => &envelope.send_manifest_bytes,
+            Self::Session(envelope) => &envelope.send_manifest_bytes,
             Self::V4(envelope) => &envelope.send_manifest_bytes,
         }
     }
 
     fn manifest(&self) -> &BatchManifest {
         match self {
-            Self::V5(envelope) => &envelope.manifest,
+            Self::Session(envelope) => &envelope.manifest,
             Self::V4(envelope) => &envelope.manifest,
+        }
+    }
+
+    fn pending_mode(&self) -> Option<&PendingMode> {
+        match self {
+            Self::Session(envelope) => envelope.pending_mode.as_ref(),
+            Self::V4(_) => None,
         }
     }
 
     fn manifest_bytes(&self) -> &[u8] {
         match self {
-            Self::V5(envelope) => &envelope.manifest_bytes,
+            Self::Session(envelope) => &envelope.manifest_bytes,
             Self::V4(envelope) => &envelope.manifest_bytes,
         }
     }
 
     fn manifest_hash(&self) -> ManifestHash {
         match self {
-            Self::V5(envelope) => envelope.manifest_hash(),
+            Self::Session(envelope) => envelope.manifest_hash(),
             Self::V4(envelope) => envelope.manifest_hash(),
         }
     }
 
     fn challenge(&self) -> Challenge {
         match self {
-            Self::V5(envelope) => envelope.challenge(),
+            Self::Session(envelope) => envelope.challenge(),
             Self::V4(envelope) => envelope.challenge(),
         }
     }
 
     fn pow_challenge(&self) -> Challenge {
         match self {
-            Self::V5(envelope) => envelope.pow_challenge(),
+            Self::Session(envelope) => envelope.pow_challenge(),
             Self::V4(envelope) => envelope.pow_challenge(),
         }
     }
 
     fn blobs(&self) -> &[Vec<u8>] {
         match self {
-            Self::V5(envelope) => &envelope.blobs,
+            Self::Session(envelope) => &envelope.blobs,
             Self::V4(envelope) => &envelope.blobs,
         }
     }
 
     fn session_signature(&self) -> Option<&SessionSignature> {
         match self {
-            Self::V5(envelope) => Some(&envelope.session_signature),
+            Self::Session(envelope) => Some(&envelope.session_signature),
             Self::V4(_) => None,
         }
     }
@@ -1625,7 +1655,7 @@ fn parse_any_envelope(
     if peek_version(body) == Some(VERSION_V4) {
         parse_envelope_v4(body, &Limits::default()).map(UploadEnvelope::V4)
     } else {
-        parse_envelope_strict(body, &Limits::default()).map(UploadEnvelope::V5)
+        parse_envelope_strict(body, &Limits::default()).map(UploadEnvelope::Session)
     }
 }
 
@@ -1694,7 +1724,7 @@ fn parse_upload(
     ));
     let credential_id = match &envelope {
         UploadEnvelope::V4(envelope) => Some(envelope.assertion.credential_id.clone()),
-        UploadEnvelope::V5(_) => None,
+        UploadEnvelope::Session(_) => None,
     };
     Some(ParsedUpload {
         envelope,
@@ -1766,7 +1796,8 @@ struct ReceiptAttempt {
 
 /// Re-signing or solving fresh work does not change the batch's serial field.
 fn same_batch_serial(left: &ParsedUpload, right: &ParsedUpload) -> bool {
-    let (UploadEnvelope::V5(left), UploadEnvelope::V5(right)) = (&left.envelope, &right.envelope)
+    let (UploadEnvelope::Session(left), UploadEnvelope::Session(right)) =
+        (&left.envelope, &right.envelope)
     else {
         return false;
     };
@@ -1828,7 +1859,7 @@ fn reconcile_receipts(
     let mut batch_payloads = BTreeMap::new();
     for upload in uploads
         .iter()
-        .filter(|upload| upload.envelope.version() == VERSION)
+        .filter(|upload| upload.envelope.version() != VERSION_V4)
     {
         let hash = upload.envelope.manifest_hash();
         if let Some(previous) = batch_payloads.insert(hash, upload)
@@ -1855,7 +1886,7 @@ fn reconcile_receipts(
         if uploads.iter().any(|upload| {
             upload.envelope.nonce().as_bytes() == &nonce && upload.envelope.version() == VERSION_V4
         }) {
-            // Historical sends cannot use v5 reconciliation evidence.
+            // Historical sends cannot use session-protocol reconciliation evidence.
             continue;
         }
         let declared: BTreeSet<[u8; 32]> = manifest
@@ -2135,25 +2166,36 @@ fn verify_send(
         .copied()
         .filter(|&index| parsed[index].envelope.version() == VERSION_V4)
         .collect();
-    let v5: Vec<usize> = indices
+    let session_batches: Vec<usize> = indices
         .iter()
         .copied()
-        .filter(|&index| parsed[index].envelope.version() == VERSION)
+        .filter(|&index| parsed[index].envelope.version() != VERSION_V4)
         .collect();
+    let v6_count = session_batches
+        .iter()
+        .filter(|&&index| parsed[index].envelope.version() == VERSION_V6)
+        .count();
+    let v5_count = session_batches.len() - v6_count;
     if v4.is_empty() {
-        findings.note(format!(
-            "  {} version-5 batch(es), one send challenge",
-            v5.len()
-        ));
-    } else if v5.is_empty() {
+        if v5_count > 0 {
+            findings.note(format!(
+                "  {v5_count} version-5 batch(es), one send challenge"
+            ));
+        }
+        if v6_count > 0 {
+            findings.note(format!(
+                "  {v6_count} version-6 batch(es), one send challenge"
+            ));
+        }
+    } else if session_batches.is_empty() {
         findings.note(format!(
             "  {} version-4 batch(es) (superseded), one shared assertion",
             v4.len()
         ));
     } else {
         findings.note(format!(
-            "  {} version-5 batch(es) and {} version-4 batch(es) (superseded), reported separately",
-            v5.len(),
+            "  {} version-5 batch(es), {} version-6 batch(es) and {} version-4 batch(es) (superseded), reported separately",
+            v5_count, v6_count,
             v4.len()
         ));
     }
@@ -2181,8 +2223,8 @@ fn verify_send(
         );
     }
 
-    if !v5.is_empty() {
-        for &index in &v5 {
+    if !session_batches.is_empty() {
+        for &index in &session_batches {
             let upload = &parsed[index];
             if let Some(key) = upload.session {
                 verify_session_signature(
@@ -2191,7 +2233,7 @@ fn verify_send(
                     upload
                         .envelope
                         .session_signature()
-                        .expect("a version-5 envelope carries a session signature"),
+                        .expect("a session-protocol envelope carries a session signature"),
                     label,
                     findings,
                 );
@@ -2764,7 +2806,12 @@ fn verify_upload(
     counts: bool,
 ) {
     let envelope = &upload.envelope;
-    let selected = select_images(envelope.manifest(), service.reproduced, findings);
+    let selected = select_images(
+        envelope.manifest(),
+        envelope.pending_mode(),
+        service.reproduced,
+        findings,
+    );
     let images = selected.as_ref().map(|indices| {
         indices
             .iter()
@@ -2787,6 +2834,32 @@ fn verify_upload(
             images.len(),
             service.reproduced.len()
         ));
+        let expected_mode = if envelope.version() == VERSION_V6 {
+            let evidence = images
+                .iter()
+                .map(|image| image.dr_priority.filter(|evidence| evidence.is_present()))
+                .collect::<Option<Vec<_>>>();
+            if let Some(evidence) = evidence {
+                Some(PendingMode::DynamicRangePriority(evidence))
+            } else {
+                findings
+                    .fail("version-6 upload lacks DR Priority evidence in the reproduced JPEGs");
+                None
+            }
+        } else {
+            if images.iter().any(|image| {
+                image
+                    .dr_priority
+                    .is_some_and(|evidence| evidence.is_present())
+            }) {
+                findings.note("  WARNING: legacy ordinary manifest: DR Priority evidence is present in the source JPEGs but was not represented by this historical protocol");
+            }
+            None
+        };
+        if envelope.pending_mode() != expected_mode.as_ref() {
+            findings
+                .fail("the manifest's DR Priority evidence does not match the reproduced JPEGs");
+        }
         match upload_declared(service, images, findings) {
             Some(declared) => {
                 let card_family = match &declared.intent {
@@ -2803,6 +2876,7 @@ fn verify_upload(
                     card_family: card_family.as_ref(),
                     card_render_class: matches!(declared.intent, Intent::Card(_))
                         .then_some(envelope.manifest().render_class),
+                    dr_priority: envelope.version() == VERSION_V6,
                 };
                 let derived = derive_batch(
                     images,
@@ -2848,6 +2922,7 @@ fn verify_upload(
 /// The reproduced images one upload names, in its manifest's order.
 fn select_images(
     manifest: &BatchManifest,
+    pending_mode: Option<&PendingMode>,
     reproduced: &[ReproducedImage],
     findings: &mut Findings,
 ) -> Option<Vec<usize>> {
@@ -2859,10 +2934,15 @@ fn select_images(
     let mut selected = Vec::with_capacity(manifest.images.len());
     let mut last: Option<usize> = None;
     for (position, recorded) in manifest.images.iter().enumerate() {
+        let evidence =
+            pending_mode.map(|PendingMode::DynamicRangePriority(evidence)| evidence[position]);
+        let matches = |image: &ReproducedImage| {
+            image.matches(recorded) && evidence.is_none_or(|raw| image.dr_priority == Some(raw))
+        };
         let matching: Vec<usize> = reproduced
             .iter()
             .enumerate()
-            .filter(|(index, image)| !used[*index] && image.matches(recorded))
+            .filter(|(index, image)| !used[*index] && matches(image))
             .map(|(index, _)| index)
             .collect();
         let Some(&chosen) = matching
@@ -2870,10 +2950,14 @@ fn select_images(
             .find(|&&index| last.is_none_or(|last| index > last))
         else {
             if matching.is_empty() {
-                if reproduced.iter().any(|image| image.matches(recorded)) {
+                if reproduced.iter().any(matches) {
                     findings.fail(format!(
                         "image {position} repeats a reproduced image; one upload carries each prepared image once"
                     ));
+                } else if evidence.is_some()
+                    && reproduced.iter().any(|image| image.matches(recorded))
+                {
+                    findings.fail(format!("image {position}: the manifest's DR Priority evidence does not match the reproduced JPEGs"));
                 } else {
                     findings.fail(format!(
                         "image {position} does not match any reproduced image; its blob, metadata or re-render group differs"
@@ -2937,6 +3021,11 @@ fn check_images(
             .iter()
             .map(|image| ManifestImageInput {
                 metadata: image.metadata.clone(),
+                dr_priority: if envelope.version() == VERSION_V6 {
+                    image.dr_priority
+                } else {
+                    None
+                },
                 rerender_group: image.rerender_group,
                 blob: image.blob.clone(),
                 kind: BlobKind::Samples,
@@ -2946,7 +3035,15 @@ fn check_images(
     };
     match service.module.build_manifest(&request) {
         Ok(response) => {
-            if response.manifest_bytes == manifest_bytes && manifest == expected {
+            let expected_version = if envelope.version() == VERSION_V4 {
+                VERSION
+            } else {
+                envelope.version()
+            };
+            if response.version == expected_version
+                && response.manifest_bytes == manifest_bytes
+                && manifest == expected
+            {
                 findings.note("  manifest: reproduced and declared fields match, byte for byte");
             } else {
                 findings.fail(format!(
@@ -3214,7 +3311,7 @@ fn webauthn_line(service: &Service<'_>, algorithm: SignatureAlgorithm) -> String
 fn check_pow(envelope: &UploadEnvelope, service: &Service<'_>, findings: &mut Findings) {
     let n_images = u32::try_from(envelope.manifest().images.len()).unwrap_or(u32::MAX);
     let pow = match envelope {
-        UploadEnvelope::V5(envelope) => &envelope.pow,
+        UploadEnvelope::Session(envelope) => &envelope.pow,
         UploadEnvelope::V4(envelope) => &envelope.pow,
     };
     match verify_pow(&envelope.pow_challenge(), n_images, &service.pow, pow) {
@@ -3238,7 +3335,7 @@ fn check_serial(upload: &ParsedUpload, service: &Service<'_>, findings: &mut Fin
     let mut matched = None;
     for (name, serial) in &candidates {
         let bytes = match &upload.envelope {
-            UploadEnvelope::V5(envelope) => {
+            UploadEnvelope::Session(envelope) => {
                 let parts = EnvelopeParts {
                     nonce: envelope.nonce,
                     send_manifest: &envelope.send_manifest,
@@ -3248,7 +3345,7 @@ fn check_serial(upload: &ParsedUpload, service: &Service<'_>, findings: &mut Fin
                     serial: *serial,
                     blobs: &envelope.blobs,
                 };
-                encode_envelope(&parts)
+                encode_envelope_versioned(&parts, envelope.pending_mode.as_ref())
             }
             UploadEnvelope::V4(envelope) => encode_envelope_v4(envelope, *serial),
         };
@@ -3394,6 +3491,7 @@ fn reproduce(
                     images.push(ReproducedImage {
                         blob_sha256: sha256(&image.blob),
                         metadata: image.metadata,
+                        dr_priority: image.dr_priority,
                         rerender_group: image.rerender_group,
                         blob: image.blob,
                     });

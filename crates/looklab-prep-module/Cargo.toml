@@ -24,6 +24,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 jpeg-encoder.workspace = true
+serde_json.workspace = true
 wasmtime.workspace = true
 
 [lints]

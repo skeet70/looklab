@@ -1321,6 +1321,7 @@ pub struct ImageFeed {
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ContributionWait {
     SettingsMapping,
+    DynamicRangePriority,
     InputTransform { source: &'static str },
     NumericalProgress { message: &'static str },
 }
@@ -1412,6 +1413,7 @@ struct FeedRow {
     image_status: Option<String>,
     reason: Option<String>,
     rms_de: Option<f64>,
+    pending_priority: bool,
 }
 
 pub async fn status_feed(
@@ -1430,6 +1432,8 @@ pub async fn status_feed(
                         SELECT 1 FROM published_input_transforms t WHERE t.body = c.body_id
                     ) THEN 1 ELSE 0 END AS missing_transform,
                 EXISTS (SELECT 1 FROM unmapped_contributions w WHERE w.contribution_id = c.id AND w.waiting = 1) AS waiting_settings,
+                EXISTS (SELECT 1 FROM contribution_images pi WHERE pi.contribution_id = c.id
+                        AND json_type(pi.meta, '$.dynamic_range_priority') = 'object') AS pending_priority,
                 (SELECT b.kind FROM model_numerical_blockers b
                  JOIN model_subjects s ON s.key = b.subject_key
                  LEFT JOIN model_calibration_schedule cs ON b.kind = 'calibration' AND cs.scope = b.scope
@@ -1490,7 +1494,13 @@ pub async fn status_feed(
                     sim_key: feedback_sim(row.sim_key)?,
                     new_camera: row.new_camera,
                     body_rejected: row.body_rejected,
-                    waiting: if row.waiting_settings && !row.body_rejected {
+                    waiting: if row.pending_priority
+                        && status == ContributionStatus::Quarantined
+                        && row.deferred_until.is_some()
+                        && !row.body_rejected
+                    {
+                        Some(ContributionWait::DynamicRangePriority)
+                    } else if row.waiting_settings && !row.body_rejected {
                         Some(ContributionWait::SettingsMapping)
                     } else {
                         (row.missing_transform
@@ -1856,6 +1866,13 @@ pub async fn withdraw(
         .await?;
         discard_unmapped_tags(&mut tx, contribution_id).await?;
         crate::model_events::contribution_withdrawn(&mut tx, contribution_id, now_unix()).await?;
+        sqlx::query(
+            "UPDATE contribution_images SET meta = json_remove(meta, '$.dynamic_range_priority')
+             WHERE contribution_id = ? AND json_type(meta, '$.dynamic_range_priority') IS NOT NULL",
+        )
+        .bind(contribution_id.as_str())
+        .execute(&mut *tx)
+        .await?;
         let withdrawal_id = WithdrawalId::new();
         sqlx::query(
             "INSERT INTO withdrawals (id, contribution_id, credential_id, requested_at, delete_after, status)

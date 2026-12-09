@@ -85,6 +85,74 @@ fn control(prefill: &looklab_wasm::SettingsPrefill, key: &str) -> Option<i64> {
 }
 
 #[test]
+fn dr_priority_evidence_supersedes_only_ordinary_dr_and_tone_controls() {
+    let schema = include_str!("../../../data/bodies/fujifilm-x-t4.yaml");
+    let ordinary = [
+        (0x1401, FujiValue::Short(0)),
+        (0x1403, FujiValue::Short(100)),
+        (0x1040, FujiValue::SLong(8)),
+        (0x1041, FujiValue::SLong(-24)),
+    ];
+    let jpeg = render_jpeg(Some("Digital Camera X-T4 Ver1.10"), &ordinary);
+    let prefill = prefill_settings(schema, &[("ordinary.jpg", &jpeg)]).expect("prefill");
+    assert_eq!(prefill.dr_priority, None);
+    assert_eq!(control(&prefill, "dynamic_range"), Some(0));
+    assert_eq!(control(&prefill, "highlight_tone"), Some(3));
+    assert_eq!(control(&prefill, "shadow_tone"), Some(-1));
+    assert!(prefill.unmapped.iter().any(|key| key == "color"));
+
+    let mut pending = ordinary.to_vec();
+    pending.extend([(0x1443, FujiValue::Short(1)), (0x1444, FujiValue::Short(2))]);
+    let jpeg = render_jpeg(Some("Digital Camera X-T4 Ver1.10"), &pending);
+    let prefill = prefill_settings(schema, &[("pending.jpg", &jpeg)]).expect("prefill");
+    assert_eq!(
+        prefill.dr_priority,
+        Some(looklab_meta::DrPriorityEvidence {
+            selector: Some(1),
+            auto_strength: Some(2),
+            fixed_strength: None,
+        })
+    );
+    for key in ["dynamic_range", "highlight_tone", "shadow_tone"] {
+        assert_eq!(control(&prefill, key), None);
+        assert!(!prefill.unmapped.iter().any(|name| name == key));
+        assert!(
+            !prefill
+                .unavailable
+                .iter()
+                .any(|problem| problem.contains(key))
+        );
+    }
+    assert!(prefill.unmapped.iter().any(|key| key == "color"));
+
+    let jpeg = render_jpeg(
+        Some("Digital Camera X-T4 Ver1.10"),
+        &[
+            (0x1401, FujiValue::Short(0)),
+            (0x1443, FujiValue::Short(1)),
+            (0x1444, FujiValue::Short(2)),
+        ],
+    );
+    let missing = prefill_settings(schema, &[("pending.jpg", &jpeg)]).expect("prefill");
+    for key in ["dynamic_range", "highlight_tone", "shadow_tone"] {
+        assert!(!missing.unmapped.iter().any(|name| name == key));
+        assert!(
+            !missing
+                .unavailable
+                .iter()
+                .any(|problem| problem.contains(key))
+        );
+    }
+    assert!(missing.unmapped.iter().any(|key| key == "color"));
+    assert!(
+        missing
+            .unavailable
+            .iter()
+            .any(|problem| problem.contains("`color`"))
+    );
+}
+
+#[test]
 fn a_shared_raw_reads_each_renders_own_sim_and_settings() {
     let raw = metadata_fixtures::build_raf_with_firmware(
         &render_jpeg(

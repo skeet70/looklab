@@ -27,7 +27,9 @@ pub mod worker_abi;
 pub use card::{CardCheckError, check_card};
 pub use dto::{MatchReply, VerifyReply};
 pub use error::FacadeError;
-pub use looklab_prep_module::{AlignmentSummary, PowParamsSpec, PreparedImageView};
+pub use looklab_prep_module::{
+    AlignmentSummary, EncodeEnvelopeRequest, PowParamsSpec, PreparedImageView,
+};
 pub use looklab_upload::SessionSignature;
 pub use manual::{
     ManualConfirmationEnvelope, ManualModerationEnvelope, build_manual_confirmation,

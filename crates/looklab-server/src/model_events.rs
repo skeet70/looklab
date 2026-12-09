@@ -217,6 +217,8 @@ async fn receipt_subjects(
          JOIN model_subjects s ON s.body = c.body_id
                               AND s.native_sim = COALESCE(i.native_sim, c.sim_key)
          WHERE c.id = ?1 AND c.render_class = 'colour' AND c.intent != ?3
+           AND NOT EXISTS (SELECT 1 FROM contribution_images pi WHERE pi.contribution_id = c.id
+                           AND json_type(pi.meta, '$.dynamic_range_priority') = 'object')
            AND NOT EXISTS (SELECT 1 FROM model_photo_fit_scopes WHERE contribution_id = c.id)",
     )
     .bind(contribution.as_str())

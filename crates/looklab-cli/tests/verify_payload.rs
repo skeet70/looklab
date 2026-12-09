@@ -18,10 +18,11 @@ use looklab_upload::{
     BatchManifest, BlobKind, BodyId, CardDeclaration, Challenge, CommunitySnapshotVersion,
     ContributionKind, ControlEntry, ControlKey, ControlSettings, EnvelopeParts, FirmwareId,
     FirmwareVersion, FirmwareVersionString, Intent, MAGIC, ManifestHash, ManifestImage,
-    MonochromeAuthorization, Nonce, POW_K, PowParams, RawSerial, RenderClass, RequestDomain,
-    RerenderGroupId, SendManifest, SessionPublicKey, SessionSignature, SettingSource, SimKey,
-    StepIndex, Tagged, VERSION_V4, WebAuthnAssertion, canonical_manifest_bytes,
-    canonical_send_manifest_bytes, encode_envelope, manifest_hash, parse_render_tag,
+    MonochromeAuthorization, Nonce, POW_K, PendingMode, PowParams, RawSerial, RenderClass,
+    RequestDomain, RerenderGroupId, SendManifest, SessionPublicKey, SessionSignature,
+    SettingSource, SimKey, StepIndex, Tagged, VERSION, VERSION_V4, VERSION_V6, WebAuthnAssertion,
+    canonical_manifest_bytes, canonical_manifest_bytes_for, canonical_send_manifest_bytes,
+    encode_envelope_versioned, manifest_hash, manifest_hash_bytes, parse_render_tag,
     request_digest, send_manifest_hash, solve,
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
@@ -132,6 +133,20 @@ fn monochrome_fixture() -> &'static Fixture {
     static FIXTURE: LazyLock<Fixture> = LazyLock::new(|| {
         build_fixture("verify-payload-monochrome", None, |renders| {
             renders[1] = with_fuji_tag(&renders[1], 0x1003, 0x0500);
+        })
+    });
+    &FIXTURE
+}
+
+/// Preserve the ordinary DR and tone tags, but add conflicting priority evidence
+/// by repurposing the fixture's otherwise unused warning tags.
+fn priority_fixture() -> &'static Fixture {
+    static FIXTURE: LazyLock<Fixture> = LazyLock::new(|| {
+        build_fixture("verify-payload-priority", None, |renders| {
+            for render in renders {
+                *render = rewrite_fuji_tag(render, 0x1300, 0x1443, 1);
+                *render = rewrite_fuji_tag(render, 0x1301, 0x1444, 2);
+            }
         })
     });
     &FIXTURE
@@ -411,6 +426,10 @@ fn with_render_tag(jpeg: &[u8], token: &str) -> Vec<u8> {
 
 /// Sets a Fujifilm makernote `u16` tag in a JPEG's EXIF.
 fn with_fuji_tag(jpeg: &[u8], tag: u16, value: u16) -> Vec<u8> {
+    rewrite_fuji_tag(jpeg, tag, tag, value)
+}
+
+fn rewrite_fuji_tag(jpeg: &[u8], tag: u16, new_tag: u16, value: u16) -> Vec<u8> {
     let segment = exif_segment(jpeg).expect("EXIF segment");
     let start = segment.as_ptr() as usize - jpeg.as_ptr() as usize;
     let tiff = &segment[10..];
@@ -476,6 +495,7 @@ fn with_fuji_tag(jpeg: &[u8], tag: u16, value: u16) -> Vec<u8> {
                 );
                 let mut patched = jpeg.to_vec();
                 let base = start + 10 + offset;
+                patched[base + at..base + at + 2].copy_from_slice(&new_tag.to_le_bytes());
                 patched[base + at + 8..base + at + 10].copy_from_slice(&value.to_le_bytes());
                 return patched;
             }
@@ -704,6 +724,7 @@ fn card_extra(fixture: &Fixture, family: &str) -> Vec<String> {
 #[derive(Clone)]
 struct Site {
     manifest: BatchManifest,
+    pending_mode: Option<PendingMode>,
     blobs: Vec<Vec<u8>>,
     credential_id: Vec<u8>,
     origin: String,
@@ -749,6 +770,7 @@ impl Site {
                 settings: settings(),
                 images,
             },
+            pending_mode: None,
             blobs: fixture
                 .images
                 .iter()
@@ -789,6 +811,9 @@ impl Site {
             .map(|&index| self.blobs[index].clone())
             .collect();
         self.manifest.images = images;
+        if let Some(PendingMode::DynamicRangePriority(evidence)) = self.pending_mode.as_mut() {
+            *evidence = indices.iter().map(|&index| evidence[index]).collect();
+        }
         self.blobs = blobs;
         self
     }
@@ -801,6 +826,39 @@ impl Site {
     fn with_settings(mut self, settings: ControlSettings) -> Self {
         self.manifest.settings = settings;
         self
+    }
+
+    fn with_priority(mut self, fixture: &Fixture) -> Self {
+        self.pending_mode = Some(PendingMode::DynamicRangePriority(
+            fixture
+                .images
+                .iter()
+                .map(|image| image.dr_priority.expect("DR Priority"))
+                .collect(),
+        ));
+        self.manifest.settings = ControlSettings::new(
+            self.manifest
+                .settings
+                .entries()
+                .iter()
+                .filter(|setting| {
+                    !matches!(
+                        setting.key.as_str(),
+                        "dynamic_range" | "highlight_tone" | "shadow_tone"
+                    )
+                })
+                .cloned()
+                .collect(),
+        )
+        .expect("unique settings");
+        self
+    }
+
+    fn hash(&self) -> ManifestHash {
+        manifest_hash_bytes(&canonical_manifest_bytes_for(
+            &self.manifest,
+            self.pending_mode.as_ref(),
+        ))
     }
 
     fn with_monochrome(mut self, sim: &str) -> Self {
@@ -956,8 +1014,7 @@ impl Site {
 
     fn body(&self) -> Vec<u8> {
         let nonce = self.nonce;
-        let send =
-            SendManifest::canonical(vec![manifest_hash(&self.manifest)]).expect("send manifest");
+        let send = SendManifest::canonical(vec![self.hash()]).expect("send manifest");
         let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
         let signature = self.sign(&challenge);
         self.body_with(&nonce, &send, &signature)
@@ -969,7 +1026,7 @@ impl Site {
         send: &SendManifest,
         signature: &SessionSignature,
     ) -> Vec<u8> {
-        let challenge = Challenge::new(nonce, &manifest_hash(&self.manifest));
+        let challenge = Challenge::new(nonce, &self.hash());
         let pow = solve(&challenge, self.manifest.images.len() as u32, &POW, 0)
             .expect("proof-of-work solves");
         let serial = self
@@ -985,7 +1042,7 @@ impl Site {
             serial: serial.as_ref(),
             blobs: &self.blobs,
         };
-        encode_envelope(&parts)
+        encode_envelope_versioned(&parts, self.pending_mode.as_ref())
     }
 }
 
@@ -1071,10 +1128,7 @@ fn send_har(sites: &[&Site]) -> HarBuilder {
 /// The manifest covers every site; only `uploaded` batches are in the HAR.
 fn send_har_of(sites: &[&Site], uploaded: &[usize]) -> HarBuilder {
     let nonce = Nonce::from_bytes([0x42; 32]);
-    let hashes = sites
-        .iter()
-        .map(|site| manifest_hash(&site.manifest))
-        .collect::<Vec<_>>();
+    let hashes = sites.iter().map(|site| site.hash()).collect::<Vec<_>>();
     let send = SendManifest::canonical(hashes).expect("send manifest");
     let first = sites[0];
     let signature = first.sign(&Challenge::for_send(&nonce, &send_manifest_hash(&send)));
@@ -1596,6 +1650,108 @@ fn reproduces_a_cropped_upload_and_passes() {
     let fixture = cropped_fixture();
     let site = Site::from_fixture(fixture);
     assert_upload_passes(fixture, &site, "cropped");
+}
+
+#[test]
+fn priority_payload_reproduces_raw_conflict_and_rejects_wrong_mode() {
+    let fixture = priority_fixture();
+    let ordinary = Site::from_fixture(fixture);
+    let priority = ordinary.clone().with_priority(fixture);
+    assert_ne!(priority.hash(), ordinary.hash());
+    let Some(PendingMode::DynamicRangePriority(evidence)) = &priority.pending_mode else {
+        panic!("typed priority evidence")
+    };
+    assert!(evidence.iter().all(|raw| raw.selector == Some(1)
+        && raw.auto_strength == Some(2)
+        && raw.fixed_strength.is_none()));
+    let bytes = priority.body();
+    assert_eq!(&bytes[6..8], &VERSION_V6.to_le_bytes());
+    assert_upload_passes(fixture, &priority, "priority-roundtrip");
+
+    // An old recorded ordinary send is still audited as ordinary, not treated
+    // as a lossless representation of the priority mode.
+    let har = har_path("priority-legacy", &default_har(&ordinary).json());
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("priority-legacy"));
+    assert!(
+        success && output.contains("legacy ordinary manifest"),
+        "{output}"
+    );
+
+    let mut wrong = priority.clone();
+    let Some(PendingMode::DynamicRangePriority(raw)) = wrong.pending_mode.as_mut() else {
+        panic!("typed priority evidence")
+    };
+    for evidence in raw {
+        evidence.auto_strength = Some(1);
+    }
+    let har = har_path("priority-wrong", &default_har(&wrong).json());
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("priority-wrong"));
+    assert!(
+        !success && output.contains("DR Priority evidence does not match"),
+        "{output}"
+    );
+
+    // A version-only downgrade must not cause the extension to be discarded.
+    let mut downgraded = bytes;
+    downgraded[6..8].copy_from_slice(&VERSION.to_le_bytes());
+    let har = har_path(
+        "priority-downgrade",
+        &HarBuilder::new()
+            .sign_in(&priority)
+            .upload(downgraded)
+            .json(),
+    );
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("priority-downgrade"));
+    assert!(
+        !success && output.contains("not the canonical envelope"),
+        "{output}"
+    );
+}
+
+#[test]
+fn mixed_version_send_reconciles_priority_receipt_and_retry() {
+    use looklab_upload::SendState;
+    let fixture = priority_fixture();
+    let legacy = Site::from_fixture(fixture).only(&[1]);
+    let priority = Site::from_fixture(fixture)
+        .with_priority(fixture)
+        .only(&[0]);
+    let send = SendManifest::canonical(vec![priority.hash(), legacy.hash()]).unwrap();
+    let nonce = priority.nonce;
+    let signature = priority.sign(&Challenge::for_send(&nonce, &send_manifest_hash(&send)));
+    let first = priority.body_with(&nonce, &send, &signature);
+    let second = legacy.body_with(&nonce, &send, &signature);
+    let har = HarBuilder::new()
+        .sign_in(&priority)
+        .upload(first.clone())
+        .response(-1, Value::Null)
+        .get_signed(&status_url(&nonce, &send))
+        .response(
+            200,
+            json!(receipt_snapshot(
+                &send,
+                SendState::Open,
+                Some(priority.hash())
+            )),
+        )
+        .upload(first)
+        .response(409, json!({"error":"SEND_REPLAYED"}))
+        .upload(second)
+        .response(
+            201,
+            json!({"contribution_id":"00000000-0000-4000-8000-000000000003"}),
+        );
+    let har = har_path("priority-mixed-retry", &har.json());
+    let (success, output) = run(
+        fixture,
+        &[har.as_path()],
+        &state_path("priority-mixed-retry"),
+    );
+    assert!(success, "{output}");
+    assert!(
+        output.contains("version-6 batch(es)") && output.contains("version-5 batch(es)"),
+        "{output}"
+    );
 }
 
 #[test]

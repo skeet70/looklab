@@ -156,27 +156,27 @@ cameras:
     category: rendering
     availability: available
     domain:
-      type: integer
-      min: -2
-      max: 4
-      step: 1
+      type: rational
+      min: '-2'
+      max: '4'
+      step: '1/2'
     citations:
     - source: fuji-x100vi-manual
       locator: IMAGE QUALITY SETTING (Still Photography) > TONE CURVE
-    notes: Set through the TONE CURVE item.
+    notes: Set through the TONE CURVE item; the menu illustration shows half-step ticks between the labeled integers.
   - key: shadow_tone
     label: TONE CURVE (SHADOWS)
     category: rendering
     availability: available
     domain:
-      type: integer
-      min: -2
-      max: 4
-      step: 1
+      type: rational
+      min: '-2'
+      max: '4'
+      step: '1/2'
     citations:
     - source: fuji-x100vi-manual
       locator: IMAGE QUALITY SETTING (Still Photography) > TONE CURVE
-    notes: Set through the TONE CURVE item.
+    notes: Set through the TONE CURVE item; the menu illustration shows half-step ticks between the labeled integers.
   - key: saturation
     label: COLOR
     category: rendering

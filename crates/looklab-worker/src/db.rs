@@ -959,6 +959,13 @@ pub async fn expire_deferred_contribution(
         .execute(&mut *tx)
         .await?;
     looklab_server::contribution_identity_changed(&mut tx, contribution, now).await?;
+    sqlx::query(
+        "UPDATE contribution_images SET meta = json_remove(meta, '$.dynamic_range_priority')
+         WHERE contribution_id = ? AND json_type(meta, '$.dynamic_range_priority') IS NOT NULL",
+    )
+    .bind(contribution.as_str())
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(true)
 }

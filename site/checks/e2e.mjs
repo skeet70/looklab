@@ -18,7 +18,7 @@ const USAGE = `usage: node site/checks/e2e.mjs [options]
                                __EGL_VENDOR_LIBRARY_FILENAMES for Mesa's
                                libEGL_mesa, EGL_PLATFORM=surfaceless and
                                MESA_LOADER_DRIVER_OVERRIDE=swrast
-  --flow all|match|contribute|required-fields|all-bw|durable-resume|large-intake|pages|flatness|propose|developers|compare|account|lazy
+  --flow all|match|contribute|required-fields|dr-priority|all-bw|durable-resume|large-intake|pages|flatness|propose|developers|compare|account|lazy
   --origin URL                 stub server origin (default http://localhost:8099)
   --out DIR                    artifact directory (default /tmp/looklab-e2e)
   --state DIR                  stub server state, must match --state (default /tmp/looklab-stub-state)
@@ -140,7 +140,7 @@ async function renderWithTag(name, tag, value) {
   return renderWithTags(name, [[tag, value]]);
 }
 
-async function renderWithTags(name, tags) {
+async function renderWithTags(name, tags, renamed = new Map()) {
   const path = `${options.out}/${name}.jpg`;
   const bytes = await readFile(options.jpeg);
   const remaining = new Map(tags);
@@ -185,8 +185,9 @@ async function renderWithTags(name, tags) {
       const tag = patched.readUInt16LE(fieldAt);
       if (!remaining.has(tag)) continue;
       const value = remaining.get(tag);
-      if (little) patched.writeUInt16LE(value, fieldAt + 8);
-      else patched.writeUInt16BE(value, fieldAt + 8);
+      // Fujifilm MakerNote fields are little-endian independently of EXIF TIFF.
+      patched.writeUInt16LE(value, fieldAt + 8);
+      if (renamed.has(tag)) patched.writeUInt16LE(renamed.get(tag), fieldAt);
       remaining.delete(tag);
     }
     if (remaining.size) {
@@ -1381,6 +1382,101 @@ async function largeIntake() {
     await page.getByRole('button', { name: 'Leave out 1 unresolved batch (1 render)', exact: true }).click();
     check(await process.isEnabled(), 'large-intake: leaving the unresolved render out again enables preparation');
     return { batches: 66, ready: 65 };
+  } finally {
+    await close(session);
+  }
+}
+
+async function drPriority() {
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(options.origin).hostname)) {
+    throw new Error('the DR-P send check must use a local stub server');
+  }
+  const session = await open(VIEWPORTS.desktop);
+  const { page, problems } = session;
+  try {
+    // Replace the ordinary mode and value fields without changing the TIFF
+    // structure or image bytes. The X-S10 fixture has both SHORT fields.
+    const priority = await renderWithTags('priority-retain', [[0x1402, 1], [0x1403, 2]],
+      new Map([[0x1402, 0x1443], [0x1403, 0x1444]]));
+    const missing = await renderWithTags('ordinary-missing-range', [[0x1402, 0x9999], [0x1403, 0x9999]]);
+    await page.goto(`${options.origin}/contribute`);
+    await page.getByRole('heading', { name: 'Help build looks', exact: true }).waitFor();
+    await page.locator('.drop-zone button:not(:disabled)').filter({ hasText: 'Choose files' }).waitFor();
+    await page.setInputFiles('.drop-zone input[type=file]:not([webkitdirectory])', [options.raw, priority, missing]);
+    await page.getByRole('heading', { name: /^\d+ pairs? found$/ }).waitFor({ timeout: 120_000 });
+    const choices = page.locator('.batch-choice');
+    check(await choices.count() === 2, 'DR-P and ordinary missing range form separate batches for the same RAW');
+    const process = page.getByRole('button', { name: 'Process locally', exact: true });
+    await page.locator('.required-fields').waitFor({ timeout: 30_000 });
+    check(await process.isDisabled(), 'ordinary missing range still gates preparation');
+    const editor = page.locator('.batch-editor');
+    let retained = false;
+    for (const choice of await choices.all()) {
+      await choice.click();
+      if ((await editor.innerText()).includes('DR-P recorded')) {
+        retained = true;
+        check((await editor.innerText()).includes('auto-named strength 0x1444 = Some(2)'), 'DR-P shows exact unresolved strength evidence');
+        for (const key of ['dynamic_range', 'highlight_tone', 'shadow_tone']) {
+          check(await editor.locator(`[data-key="${key}"]`).count() === 0, `DR-P omits disabled ${key}`);
+        }
+      } else {
+        const range = editor.locator('.unmapped-controls select[data-key="dynamic_range"]');
+        await range.selectOption({ label: 'DR100' });
+      }
+      const fields = editor.locator('.unmapped-controls .menu-setting');
+      for (let index = 0; index < await fields.count(); index += 1) {
+        const field = fields.nth(index);
+        if (await field.locator('[data-key]').getAttribute('data-key') !== 'dynamic_range') await fillControl(field);
+      }
+    }
+    check(retained, 'DR-P evidence is visible');
+    check(await process.isEnabled(), 'both groups are ready once ordinary settings are declared');
+    await process.click();
+    await page.getByRole('heading', { name: /Review what/ }).waitFor({ timeout: 900_000 });
+    const summary = await page.locator('.payload-summary').textContent();
+    check(summary.includes('1 colour render') && summary.includes('1 DR-P render'), 'review separates retained DR-P from usable colour');
+    await page.getByText(/These samples and evidence are retained for up to 180 days/).waitFor();
+    check(await page.locator('.batch-serial li').count() === 1, 'only ordinary batch offers serial linking');
+    // Review appears before the draft write finishes; wait for a user-visible
+    // preparation gate rather than racing its IndexedDB transaction.
+    await page.waitForFunction(() => [...document.querySelectorAll('button')].some(
+      button => button.textContent.trim() === 'Continue to send' && !button.disabled));
+    await page.reload();
+    await page.getByRole('heading', { name: /Review what/ }).waitFor({ timeout: 120_000 });
+    check(await page.locator('.payload-summary').textContent() === summary, 'prepared draft restores exact mixed-mode review');
+    await page.getByRole('button', { name: 'Continue to send', exact: true }).click();
+    await page.getByText(/By sending, you agree to retention of DR-P samples/).waitFor();
+    await page.getByRole('button', { name: 'Sign in', exact: true }).first().click();
+    await page.getByRole('button', { name: 'Create a profile', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Sign in to looklab' }).waitFor({ state: 'hidden', timeout: 60_000 });
+    await page.locator('.account-menu summary').waitFor({ timeout: 60_000 });
+    const versions = [];
+    page.on('request', request => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/upload') {
+        versions.push(request.postDataBuffer().readUInt16LE(6));
+      }
+    });
+    // Simulate the actual old nonce shape without changing the server itself.
+    const nonceRoute = '**/api/nonce';
+    const hideCapability = async route => {
+      const response = await route.fetch();
+      const body = await response.json();
+      delete body.upload_versions;
+      await route.fulfill({ response, json: body });
+    };
+    await page.route(nonceRoute, hideCapability);
+    await page.getByRole('button', { name: 'Send contribution', exact: true }).click();
+    await page.getByText(/server doesn't yet accept every selected upload format/).waitFor({ timeout: 60_000 });
+    check(versions.length === 0, 'legacy nonce capability blocks all selected batches before uploading any ordinary render');
+    await page.unroute(nonceRoute, hideCapability);
+    await page.getByRole('button', { name: /^(Resume sending|Send contribution)$/ }).click();
+    await page.getByRole('heading', { name: 'Thanks, your samples are in', exact: true }).waitFor({ timeout: 300_000 });
+    check(JSON.stringify(versions.sort()) === '[5,6]', 'mixed send uploads one ordinary V5 and one pending V6 envelope');
+    await page.getByRole('main').getByRole('link', { name: 'Your contributions', exact: true }).click();
+    await page.getByText(/DR-P renders retained until/).waitFor({ timeout: 60_000 });
+    check((await page.locator('.contribution-activity').innerText()).includes('not yet used in fitting or matching'), 'status shows retained pending mode and real expiry');
+    check(problems.length === 0, `DR-P flow has no page errors (${problems.join('; ')})`);
+    return { summary };
   } finally {
     await close(session);
   }
@@ -2928,6 +3024,9 @@ if (options.flow === 'large-intake') {
 }
 if (options.flow === 'required-fields') {
   result.required_fields = await requiredFields();
+}
+if (options.flow === 'dr-priority') {
+  result.dr_priority = await drPriority();
 }
 if (options.flow === 'all-bw') {
   options['bw-all'] = true;

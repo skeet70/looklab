@@ -3080,7 +3080,7 @@ async fn the_manifest_snapshot_version_decides_which_settings_are_reproducible()
     })
     .await;
 
-    let declared_color = with_source(&valid_settings(), declared("color", 7));
+    let declared_color = with_source(&valid_settings(), declared("color", 3));
     let (old, blobs) = manifest_at(CommunitySnapshotVersion::new(2), declared_color.clone());
     let (status, body) = server.upload_manifest(&old, &blobs, None).await;
     assert_eq!(status, StatusCode::CREATED, "v2 upload: {body}");
@@ -10654,3 +10654,8 @@ async fn unbound_legacy_recipe_settings_do_not_poison_current_authority() {
     let reply: serde_json::Value = serde_json::from_slice(&bytes).expect("recipes json");
     assert_eq!(reply, serde_json::json!([]));
 }
+
+#[path = "server/priority.rs"]
+mod priority;
+#[path = "server/tone_authority.rs"]
+mod tone_authority;

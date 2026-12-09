@@ -1385,6 +1385,7 @@ pub struct QueueProposal {
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub(crate) enum ContributionWait {
     SettingsMapping,
+    DynamicRangePriority,
     InputTransform { source: String },
     NumericalProgress { message: String },
 }

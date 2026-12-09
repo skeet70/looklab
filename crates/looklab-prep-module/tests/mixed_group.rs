@@ -10,6 +10,26 @@ use looklab_prep_module::{
 use looklab_raw::{DecodedRaw, Orientation, RawDecoder, RawlerDecoder};
 use looklab_samples::{InputSpace, OutputSpace, SampleSet};
 
+#[path = "../../looklab-meta/tests/support/mod.rs"]
+mod metadata_fixtures;
+
+fn priority_jpeg(mut jpeg: Vec<u8>, strength: u16) -> Vec<u8> {
+    use metadata_fixtures::{FujiValue, Value, build_jpeg, build_makernote, build_tiff};
+    let meta = build_jpeg(&build_tiff(
+        &[(0x010f, Value::Ascii("FUJIFILM".to_owned()))],
+        &[(
+            0x927c,
+            Value::Undefined(build_makernote(&[
+                (0x1443, FujiValue::Short(1)),
+                (0x1444, FujiValue::Short(strength)),
+            ])),
+        )],
+        None,
+    ));
+    jpeg.splice(2..2, meta[2..meta.len() - 2].iter().copied());
+    jpeg
+}
+
 fn dng() -> Vec<u8> {
     include_bytes!("../../../fixtures/canon-eos-60d.dng").to_vec()
 }
@@ -125,6 +145,17 @@ fn prepare_views(raw: Vec<u8>, jpegs: Vec<Vec<u8>>, params: PrepParams) -> Vec<P
 fn prepare(raw: Vec<u8>, jpegs: Vec<Vec<u8>>) -> Vec<SampleSet> {
     let images = prepare_views(raw, jpegs, PrepParams::default());
     assert_eq!(images.len(), 3);
+    assert_eq!(images[0].dr_priority, None);
+    for (image, strength) in images[1..].iter().zip([1, 2]) {
+        assert_eq!(
+            image.dr_priority,
+            Some(looklab_meta::DrPriorityEvidence {
+                selector: Some(1),
+                auto_strength: Some(strength),
+                fixed_strength: None,
+            })
+        );
+    }
     images
         .iter()
         .map(|image| {
@@ -156,7 +187,11 @@ fn synthetic() -> Vec<SampleSet> {
     let base = raw_image(&decoded);
     prepare(
         raw,
-        vec![jpeg(&base), jpeg(&grey(&base)), jpeg(&sepia(&base))],
+        vec![
+            jpeg(&base),
+            priority_jpeg(jpeg(&grey(&base)), 1),
+            priority_jpeg(jpeg(&sepia(&base)), 2),
+        ],
     )
 }
 

@@ -411,12 +411,14 @@ An upload is **one `application/octet-stream` body** in a single canonical encod
 
 ```
 magic            "LLUPLD"   6 bytes
-version          u16 = 5
+version          u16 = 5 or 6
 nonce            [u8; 32]                    // server-issued, one per send
 send_manifest    len:u32 + postcard(SendManifest)
 manifest         len:u32 + postcard(BatchManifest)
                  // fixed-schema structs only (no free-form maps): per image, its
                  // sanitized metadata, rerender_group, and blob sha256
+                 // v6 only: typed pending-mode extension with one DR-P evidence
+                 // record per image, in manifest order; included in the batch hash
 signature        64 bytes                    // ECDSA P-256 over the send challenge
 pow              k:u8 = 16, then k × u64 solutions
 serial           tag:u8 (0 = absent, 1 = present) [+ len:u8 + ASCII bytes (≤ 64)]
@@ -430,19 +432,25 @@ The WebAuthn block is gone. The 64-byte session signature is ECDSA P-256 over `H
 
 Envelope version 5 carries this layout. Version 4 bytes are rejected before nonce consumption with `426 Upgrade Required` and `{"error":"ENVELOPE_VERSION_UNSUPPORTED","action":"reload_and_prepare"}`; the page maps that response to its reload message, so the owner reloads and prepares a fresh send rather than reusing the old signature. No compatibility shim or automatic retry exists. `verify-payload` still reads version 4 for one release, so historical HARs keep verifying.
 
+Version 6 is reserved for positively identified or conflicting Fujifilm Dynamic Range Priority evidence whose processing is not yet modelled. It appends a versioned, typed extension to the ordinary batch manifest, with one record of the priority selector and the two priority strength tags (including absence) for each image. The full canonical bytes, including the extension and its image order, determine the batch hash. Ordinary batches retain exactly the version 5 encoding; the two versions may belong to one reviewed send. The nonce response advertises supported upload versions; a drop containing version 6 batches does not start sending to a server that cannot receive them. No version 6 batch is downgraded to version 5.
+
 One nonce identifies one send instance. Every batch and confirmation request carries the same send manifest and a session token for the send's credential; each upload carries a 64-byte session-key signature over `H(nonce ‖ send manifest hash)`. The server binds the send instance to the token's credential and the send manifest hash. Proof of work stays per photo batch, bound to `H(nonce ‖ batch manifest hash)` ([05 §9](05-trust-and-integrity.md)). A confirmation may reserve the send before its photo batches arrive. The server tracks both collections and rejects mismatched, duplicate, completed, expired or withdrawn sends. Accepted photo batches are retained if a later optional confirmation fails. The same content approved under a fresh nonce is a new send.
 
 A single reviewed drop may require multiple bounded send instances. The client preserves the prepared sample bytes, re-render groups, canonical batch manifests and selected optional declarations in its local draft, and signs each send using its current session key. Before issuing the first request in an instance, it durably records its nonce, manifest hash and item membership. The signed owner-only `GET /api/send-status/{nonce}/{manifest_hash}` returns the credential, whether the send is open, terminal or withdrawn, remaining lifetime, and per-item hashes and committed receipt IDs. The receipt and data commit atomically; an unestablished nonce has empty item lists, and a mismatched binding is not a receipt. After a lost response the client reconciles this instance before retrying its pending items. It uses a fresh nonce for unreceived photo batches only after the old instance is authoritatively terminal; a withdrawn instance is never retried. The limits, signatures and proof of work are unchanged. No raw file identity, seed, filename or session secret is added to the protocol.
 
 The server parses this strictly and rejects anything non-canonical. All of it is produced by the `looklab-wasm` module; JavaScript only moves those bytes between the module, the session key and `fetch` ([AGENTS.md](../AGENTS.md)).
 
-The prep module advertises postcard ABI 3 and a build identity derived from that ABI, the preparation version, and the envelope and send-manifest versions. The page checks the module's version reply before its first operation and does not send that operation when the identities differ, asking the owner to reload and prepare again. The `ll_alloc`, `ll_free` and `ll_call` exports are unchanged.
+The prep module advertises postcard ABI 4 and a build identity derived from that ABI, the preparation version, and the supported envelope and send-manifest versions. The page checks the module's version reply before its first operation and does not send that operation when the identities differ, asking the owner to reload and prepare again. The `ll_alloc`, `ll_free` and `ll_call` exports are unchanged.
 
 `BatchManifest` carries `community_snapshot_version`. For a body present in that snapshot, the server checks settings against its schema, not the current one. An unknown snapshot fails with `SNAPSHOT_UNKNOWN` and one older than the retained snapshots fails with `SNAPSHOT_TOO_OLD`. For a camera absent from the signed snapshot, the server uses its own draft schema or the registration made with that schema. It stores the resolved schema snapshot separately from the signed version. Each settings entry carries its source, `reproduced` or `declared` ([07 §4](07-contribution.md)).
+
+The physical meaning of a signed control index is determined by its named schema. If the active schema would reinterpret the index, intake requires a new preparation against that schema rather than silently changing the setting. Approval of a schema edit that would reinterpret existing active evidence requires an explicit compatible migration or repair; a changed step size is not a reinterpretation of the existing signed bytes.
 
 `BatchManifest` also carries the signed `render_class` and optional monochrome model-development authorization. The server checks classification against the named schema and every image's sanitized rendering metadata before accepting a batch; changing the batch's label cannot route known monochrome measurements into colour analysis. The sample-blob format remains version 1.
 
 The signed `sim_key` value `unresolved` is reserved for a camera with no settings source and cannot be a schema simulation key. Such a batch signs no control settings and retains the existing sanitized metadata fields; the server derives its settings and render class when a mapping lands. Monochrome measurements still require explicit authorization. The field layout and envelope version do not change.
+
+DR-P is not an unresolved simulation or an ordinary DR setting. A pending-mode receipt keeps the real simulation, independent valid settings and whitelisted priority evidence, without ordinary dynamic range or highlight/shadow declarations for the overridden controls. It stays outside all numerical use, identity merging and trust credit; the sample retention deadline is 180 days, and the contributor can withdraw. A mapping change alone does not promote this receipt into fitting.
 
 Manual confirmations use canonical JSON request bytes from `looklab-wasm` carrying `{ nonce, session_signature, send_manifest, confirmation }`; whitespace, alternate escapes, field-order changes and unknown fields are rejected. Their attestation hashes bind the canonical confirmation payloads. A standalone send follows the same credential and anti-abuse rules; it grants no photo contribution or scientific credit.
 

@@ -232,6 +232,61 @@ fn keeps_unrecognized_values_with_their_tag() {
 }
 
 #[test]
+fn preserves_priority_raw_short_tags_without_decoding_strength() {
+    for (tags, expected) in [
+        (
+            vec![
+                (0x1443, support::FujiValue::Short(1)),
+                (0x1444, support::FujiValue::Short(2)),
+            ],
+            looklab_meta::DrPriorityEvidence {
+                selector: Some(1),
+                auto_strength: Some(2),
+                fixed_strength: None,
+            },
+        ),
+        (
+            vec![
+                (0x1443, support::FujiValue::Short(0)),
+                (0x1444, support::FujiValue::Short(0xffff)),
+                (0x1445, support::FujiValue::Short(1)),
+                (0x1402, support::FujiValue::Short(1)),
+            ],
+            looklab_meta::DrPriorityEvidence {
+                selector: Some(0),
+                auto_strength: Some(0xffff),
+                fixed_strength: Some(1),
+            },
+        ),
+        (
+            vec![(0x1445, support::FujiValue::Short(0))],
+            looklab_meta::DrPriorityEvidence {
+                selector: None,
+                auto_strength: None,
+                fixed_strength: Some(0),
+            },
+        ),
+    ] {
+        let tiff = support::build_tiff(
+            &[],
+            &[(
+                0x927c,
+                support::Value::Undefined(support::build_makernote(&tags)),
+            )],
+            None,
+        );
+        let parsed = parse_tiff(&tiff).expect("synthetic TIFF");
+        let look = &parsed.fuji.as_ref().expect("maker note").look;
+        assert_eq!(look.dr_priority, Some(expected));
+        if expected.selector == Some(0) {
+            assert_eq!(look.dynamic_range_setting.as_ref().unwrap().raw, 1);
+        }
+        assert!(expected.is_present());
+    }
+    assert_eq!(makernote_look().dr_priority, None);
+}
+
+#[test]
 fn maker_note_version_is_not_firmware() {
     let makernote =
         support::build_makernote(&[(0x0000, support::FujiValue::Undefined(b"0130".to_vec()))]);

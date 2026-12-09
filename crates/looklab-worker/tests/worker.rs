@@ -3796,6 +3796,87 @@ async fn unmapped_intake_stays_out_of_weights_and_expires_only_at_its_current_de
 }
 
 #[tokio::test]
+async fn pending_priority_expiry_discards_only_its_mode_evidence() {
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 2,
+        samples_per_image: 200,
+        ..SynthConfig::default()
+    });
+    let owner = add_credential(worker, "new", 0.5).await;
+    let (ordinary, _) = add_contribution(worker, &owner, &dataset, &[0], 100).await;
+    let (priority, _) = add_contribution(worker, &owner, &dataset, &[1], 100).await;
+    let before = looklab_worker::db::images(worker.pool(), &priority)
+        .await
+        .unwrap();
+    let original: serde_json::Value = serde_json::from_str(&before[0].meta_json).unwrap();
+    sqlx::query(
+        "UPDATE contributions SET status = 'quarantined', serial_hmac = NULL,
+         deferred_until = 200 WHERE id = ?",
+    )
+    .bind(priority.as_str())
+    .execute(worker.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE contribution_images SET status = 'quarantined',
+         meta = json_set(meta, '$.dynamic_range_priority', json('{\"mode\":1,\"strength\":2}'))
+         WHERE contribution_id = ?",
+    )
+    .bind(priority.as_str())
+    .execute(worker.pool())
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO deferred_expiries (id, contribution_id, due_at) VALUES (?, ?, 200)")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(priority.as_str())
+        .execute(worker.pool())
+        .await
+        .unwrap();
+
+    let body = BodyId::new(BODY).unwrap();
+    let pool = looklab_worker::db::body_pool(worker.pool(), &body)
+        .await
+        .unwrap();
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].0.id, ordinary);
+    assert!(
+        !looklab_worker::db::expire_deferred_contribution(worker.pool(), &priority, 199)
+            .await
+            .unwrap()
+    );
+    let held = looklab_worker::db::images(worker.pool(), &priority)
+        .await
+        .unwrap();
+    let held_meta: serde_json::Value = serde_json::from_str(&held[0].meta_json).unwrap();
+    assert!(held_meta.get("dynamic_range_priority").is_some());
+    assert!(
+        looklab_worker::db::expire_deferred_contribution(worker.pool(), &priority, 200)
+            .await
+            .unwrap()
+    );
+    let expired = looklab_worker::db::images(worker.pool(), &priority)
+        .await
+        .unwrap();
+    let expired_meta: serde_json::Value = serde_json::from_str(&expired[0].meta_json).unwrap();
+    assert_eq!(expired_meta, original);
+    assert_eq!(
+        looklab_worker::db::contribution(worker.pool(), &priority)
+            .await
+            .unwrap()
+            .status,
+        looklab_worker::db::ContributionStatus::Withdrawn
+    );
+    let pool = looklab_worker::db::body_pool(worker.pool(), &body)
+        .await
+        .unwrap();
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].0.id, ordinary);
+}
+
+#[tokio::test]
 async fn editor_exports_leave_the_pool_and_fit_weights_unchanged() {
     let control = fixture().await;
     let mixed = fixture().await;

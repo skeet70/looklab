@@ -378,6 +378,17 @@ fn activity_panel(activity: ActivityView) -> impl IntoView {
         })
         .filter_map(|contribution| Some((contribution.id.clone(), contribution.deferred_until?)))
         .collect::<Vec<_>>();
+    let priority_expiries = activity
+        .contributions
+        .iter()
+        .filter(|contribution| {
+            matches!(
+                contribution.waiting,
+                Some(ContributionWait::DynamicRangePriority)
+            )
+        })
+        .filter_map(|contribution| Some((contribution.images.len(), contribution.deferred_until?)))
+        .collect::<Vec<_>>();
     let technical = activity.contributions;
     view! {
         <section class="panel contribution-activity">
@@ -390,6 +401,9 @@ fn activity_panel(activity: ActivityView) -> impl IntoView {
                     format_day(until)
                 )}</p>
             })}
+            {priority_expiries.into_iter().map(|(count, until)| view! {
+                <p class="muted">{format!("{count} DR-P renders retained until {} to investigate this camera mode. Not yet used in fitting or matching.", format_day(until))}</p>
+            }).collect_view()}
             {renewals.into_iter().map(|(id, until)| view! {
                 <RetentionRenewal id until/>
             }).collect_view()}
@@ -444,6 +458,7 @@ struct ActivitySummary {
     waiting: usize,
     waiting_settings: usize,
     waiting_for_fit: usize,
+    priority: usize,
     pinned_unused: usize,
     used_fits: Vec<String>,
     measured_uses: usize,
@@ -478,6 +493,13 @@ impl ActivitySummary {
             if contribution.status == ContributionStatus::Withdrawn {
                 summary.withdrawn_contributions += 1;
                 summary.withdrawn += contribution.images.len();
+                continue;
+            }
+            if matches!(
+                contribution.waiting,
+                Some(ContributionWait::DynamicRangePriority)
+            ) {
+                summary.priority += contribution.images.len();
                 continue;
             }
             if matches!(
@@ -657,6 +679,12 @@ impl ActivitySummary {
                 self.waiting_for_fit
             ));
         }
+        if self.priority > 0 {
+            counts.push(format!(
+                "{} DR-P recorded; not yet used in fitting or matching",
+                self.priority
+            ));
+        }
         if self.pinned_unused > 0 {
             counts.push(format!(
                 "{} received, not used for this fit",
@@ -687,6 +715,7 @@ impl ActivitySummary {
             || self.body_rejected > 0
             || self.waiting_settings > 0
             || self.waiting_for_fit > 0
+            || self.priority > 0
             || self.pinned_unused > 0
         {
             "Received"
@@ -806,8 +835,11 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                         let received = format_date(contribution.created_at);
                         let deferred = contribution.deferred();
                         let waiting_settings = matches!(contribution.waiting, Some(ContributionWait::SettingsMapping));
+                        let priority = matches!(contribution.waiting, Some(ContributionWait::DynamicRangePriority));
                         let status = if contribution.status == ContributionStatus::Withdrawn {
                             contribution.status.as_str().to_owned()
+                        } else if priority {
+                            "DR-P recorded; not yet used in fitting or matching".to_owned()
                         } else if contribution.body_rejected {
                             "Received, unused: camera registration rejected".to_owned()
                         } else if waiting_settings {
@@ -837,7 +869,7 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                         for notice in &contribution.pinned_capture_notices {
                             push_unique(&mut fit_notices, crate::data::pinned_capture_status(notice).to_owned());
                         }
-                        let kept = if deferred || waiting_settings {
+                        let kept = if deferred || waiting_settings || priority {
                             contribution
                                 .deferred_until
                                 .map(format_date)
@@ -866,6 +898,8 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                                 .map(|image| {
                                     let image_status = if waiting_settings {
                                         "Not checked yet".to_owned()
+                                    } else if priority {
+                                        "Retained pending mode support".to_owned()
                                     } else if deferred {
                                         "received, awaiting monochrome analysis".to_owned()
                                     } else {
@@ -1051,6 +1085,32 @@ mod tests {
         assert_eq!(
             feedback.reasons,
             ["The fit could not finish with the current measurements."]
+        );
+    }
+
+    #[test]
+    fn retained_priority_is_not_counted_as_bad_measurement_or_fit_wait() {
+        let activity: ActivityView = serde_json::from_str(
+            r#"{"source":"send","created_at":1700000000,"contributions":[
+                {"id":"sample","status":"quarantined","render_class":"colour","created_at":1700000000,
+                 "body_id":"fujifilm/x100vi","intent":"native","deferred_until":1715552000,
+                 "waiting":{"reason":"dynamic_range_priority"},
+                 "images":[{"id":"photo","status":"quarantined"}]},
+                {"id":"ordinary","status":"accepted","render_class":"colour","created_at":1700000000,
+                 "body_id":"fujifilm/x100vi","intent":"native",
+                 "images":[{"id":"ordinary-photo","status":"accepted"}]}
+            ]}"#,
+        ).unwrap();
+        let summary = ActivitySummary::of(&activity);
+        assert_eq!(summary.priority, 1);
+        assert_eq!(summary.accepted, 1);
+        assert_eq!(summary.quarantined, 0);
+        assert_eq!(summary.waiting_for_fit, 0);
+        assert!(
+            summary
+                .status_line()
+                .1
+                .contains("DR-P recorded; not yet used in fitting or matching")
         );
     }
 

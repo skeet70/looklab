@@ -2,6 +2,7 @@
 //! Batch manifest: fixed-schema, postcard-encoded, canonical by field order
 //! ([docs/03 §2.3](../../../docs/03-data-model.md)).
 
+use looklab_meta::DrPriorityEvidence;
 use looklab_samples::RerenderGroupId;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
@@ -91,6 +92,31 @@ pub struct BatchManifest {
     pub community_snapshot_version: CommunitySnapshotVersion,
     pub settings: ControlSettings,
     pub images: Vec<ManifestImage>,
+}
+
+/// Typed per-render evidence that holds a batch out of the ordinary control fit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingMode {
+    DynamicRangePriority(Vec<DrPriorityEvidence>),
+}
+
+impl PendingMode {
+    pub(crate) fn valid_for(&self, manifest: &BatchManifest) -> bool {
+        match self {
+            Self::DynamicRangePriority(evidence) => {
+                evidence.len() == manifest.images.len()
+                    && evidence.first().is_some_and(|first| {
+                        first.is_present() && evidence.iter().all(|item| item == first)
+                    })
+                    && !manifest.settings.entries().iter().any(|entry| {
+                        matches!(
+                            entry.key.as_str(),
+                            "dynamic_range" | "highlight_tone" | "shadow_tone"
+                        )
+                    })
+            }
+        }
+    }
 }
 
 /// The controls of the named snapshot, by source category.
@@ -248,8 +274,27 @@ pub fn canonical_manifest_bytes(manifest: &BatchManifest) -> Vec<u8> {
     postcard::to_allocvec(manifest).expect("a manifest has no unserializable value")
 }
 
+/// Version 5 bytes remain unchanged; version 6 appends a versioned typed extension.
+pub fn canonical_manifest_bytes_for(
+    manifest: &BatchManifest,
+    pending_mode: Option<&PendingMode>,
+) -> Vec<u8> {
+    let mut bytes = canonical_manifest_bytes(manifest);
+    if let Some(mode) = pending_mode {
+        bytes.extend(
+            postcard::to_allocvec(&(crate::VERSION_V6, mode))
+                .expect("a pending mode has no unserializable value"),
+        );
+    }
+    bytes
+}
+
 pub fn manifest_hash(manifest: &BatchManifest) -> ManifestHash {
-    let digest = Sha256::digest(canonical_manifest_bytes(manifest));
+    manifest_hash_bytes(&canonical_manifest_bytes(manifest))
+}
+
+pub fn manifest_hash_bytes(manifest_bytes: &[u8]) -> ManifestHash {
+    let digest = Sha256::digest(manifest_bytes);
     let mut bytes = [0u8; 32];
     bytes.copy_from_slice(&digest);
     ManifestHash::from_bytes(bytes)

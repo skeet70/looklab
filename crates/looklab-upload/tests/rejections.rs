@@ -37,7 +37,7 @@ fn rejects_bad_magic() {
 #[test]
 fn rejects_unsupported_version() {
     let fixture = Fixture::new();
-    for version in [1, 3] {
+    for version in [1, 3, 7] {
         let mut bytes = fixture.bytes();
         write_u16(&mut bytes, fixture.offsets().version, version);
         assert!(matches!(

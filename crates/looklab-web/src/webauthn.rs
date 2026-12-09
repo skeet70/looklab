@@ -60,6 +60,7 @@ pub struct NonceReply {
     pub expires_in_seconds: u64,
     pub rp_id: RpId,
     pub pow: Option<PowParameters>,
+    pub upload_versions: Vec<u16>,
 }
 
 /// What one authorized JSON action carries besides its own fields.
@@ -105,6 +106,8 @@ struct NonceWire {
     rp_id: String,
     #[serde(default)]
     pow: Option<PowWire>,
+    #[serde(default)]
+    upload_versions: Vec<u16>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +142,11 @@ pub async fn fetch_nonce() -> Result<NonceReply, String> {
             iterations: pow.iterations,
             difficulty_bits_per_image: pow.difficulty_bits_per_image,
         }),
+        upload_versions: if wire.upload_versions.is_empty() {
+            vec![5]
+        } else {
+            wire.upload_versions
+        },
     })
 }
 
@@ -798,7 +806,7 @@ impl UploadError {
     pub fn message(&self) -> String {
         match self {
             Self::ReloadRequired => {
-                "This page is out of date. Reload it, then prepare and send your photos again."
+                "This page or camera settings snapshot is out of date. Reload to reconcile your send; prepare only any remaining photos again if required."
                     .to_owned()
             }
             Self::RateLimited => "The server is busy. Wait before sending again.".to_owned(),
@@ -821,22 +829,32 @@ impl UploadError {
 }
 
 fn upload_error(status: u16, body: &str) -> UploadError {
-    let code = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
-    if status == 426 || code.as_deref() == Some("ENVELOPE_VERSION_UNSUPPORTED") {
+    let response = serde_json::from_str::<serde_json::Value>(body).ok();
+    let code = response
+        .as_ref()
+        .and_then(|value| value.get("error")?.as_str());
+    if response
+        .as_ref()
+        .and_then(|value| value.get("action")?.as_str())
+        == Some("reload_and_prepare")
+        || status == 426
+        || matches!(
+            code,
+            Some("ENVELOPE_VERSION_UNSUPPORTED" | "SNAPSHOT_TOO_OLD")
+        )
+    {
         return UploadError::ReloadRequired;
     }
-    if status == 429 || code.as_deref() == Some("RATE_LIMITED") {
+    if status == 429 || code == Some("RATE_LIMITED") {
         return UploadError::RateLimited;
     }
-    if matches!(code.as_deref(), Some("NONCE_EXPIRED" | "SEND_EXPIRED")) {
+    if matches!(code, Some("NONCE_EXPIRED" | "SEND_EXPIRED")) {
         return UploadError::NonceExpired;
     }
-    if code.as_deref() == Some("SESSION_EXPIRED") || code.as_deref() == Some("TOKEN_UNKNOWN") {
+    if code == Some("SESSION_EXPIRED") || code == Some("TOKEN_UNKNOWN") {
         return UploadError::Rejected("Sign in again to send your photos.".to_owned());
     }
-    if code.as_deref() == Some("CREDENTIAL_BLOCKED") {
+    if code == Some("CREDENTIAL_BLOCKED") {
         return UploadError::Rejected(
             "This profile cannot send new contributions. Existing uploads can still be withdrawn from the status link."
                 .to_owned(),
@@ -1114,6 +1132,20 @@ mod tests {
         );
         assert_eq!(error, UploadError::ReloadRequired);
         assert!(error.message().contains("Reload"));
+    }
+
+    #[test]
+    fn stale_snapshot_asks_for_reload_and_prepare() {
+        let error = upload_error(
+            409,
+            r#"{"error":"SNAPSHOT_TOO_OLD","action":"reload_and_prepare"}"#,
+        );
+        assert!(error.requires_reload());
+        let error = upload_error(
+            400,
+            r#"{"error":"SCHEMA_INVALID","action":"reload_and_prepare"}"#,
+        );
+        assert!(error.requires_reload());
     }
 
     #[test]

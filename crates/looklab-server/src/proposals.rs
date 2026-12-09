@@ -1608,6 +1608,11 @@ pub(crate) async fn record_review(
     };
     let prepared = prepare_snapshot(state, edit, &donations).await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    if decision == ModDecision::Approve
+        && let Some(scope) = SettingsScope::of(&validated)
+    {
+        guard_physical_settings(state, &mut tx, scope.body, &prepared).await?;
+    }
     admin::decide_recording_job_in(
         &mut tx,
         actor,
@@ -1631,6 +1636,63 @@ pub(crate) async fn record_review(
     tx.commit().await?;
     publish_prepared(state, proposal, &prepared).await?;
     Ok(Some(prepared.record()))
+}
+
+/// Scope-only mapping reviews can retain their historical provenance. A
+/// physical lattice edit must not reinterpret an already retained receipt's
+/// normalized indices, which are tied to its interpretation snapshot.
+async fn guard_physical_settings(
+    state: &AppState,
+    conn: &mut SqliteConnection,
+    body: &looklab_schema::BodyId,
+    prepared: &PreparedSnapshot,
+) -> Result<(), ProposalError> {
+    let bodies = state.bodies.read().await;
+    let Some(previous) = bodies.get(body) else {
+        return Ok(());
+    };
+    let path = prepared.staging.join(schema_export_path(body));
+    let document = std::fs::read_to_string(&path)
+        .map_err(|error| ProposalError::Snapshot(error.to_string()))?;
+    let proposed = looklab_schema::validate_control_schema(&document)
+        .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
+    let rows: Vec<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT id, firmware_version, COALESCE(schema_snapshot_version, community_snapshot_version),
+                normalized_settings
+         FROM contributions WHERE body_id = ? AND status IN ('accepted', 'pending')",
+    )
+    .bind(body.as_str())
+    .fetch_all(conn)
+    .await?;
+    for (id, firmware, version, json) in rows {
+        if crate::body_schema::same_physical_lattice(&previous.schema, &proposed, &firmware) {
+            continue;
+        }
+        let version = CommunitySnapshotVersion::new(
+            u64::try_from(version).map_err(|_| ProposalError::Corrupt)?,
+        );
+        let historical = bodies
+            .at(version)
+            .ok()
+            .and_then(|records| records.get(body.as_str()));
+        let settings: looklab_upload::ControlSettings =
+            serde_json::from_str(&json).map_err(|_| ProposalError::Corrupt)?;
+        if !historical.is_some_and(|record| {
+            crate::body_schema::validate_physical_settings(
+                &record.schema,
+                &proposed,
+                &firmware,
+                &settings,
+            )
+            .is_ok()
+        }) {
+            let _ = std::fs::remove_dir_all(&prepared.staging);
+            return Err(ProposalError::InvalidPayload(format!(
+                "the physical control lattice would reinterpret retained receipt {id}; approval requires an explicit evidence migration"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Drops a rejected proposal's upload and queues its file for deletion.

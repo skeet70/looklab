@@ -6,14 +6,14 @@ use looklab_samples::{
 };
 use looklab_upload::{
     BatchManifest, BlobKind, BodyId, CommunitySnapshotVersion, ContributionKind, Intent, Limits,
-    ManifestMetadata, MonochromeAuthorization, POW_K, RenderClass, SessionSignature, SimKey,
+    ManifestMetadata, MonochromeAuthorization, Nonce, POW_K, RenderClass, SessionSignature, SimKey,
 };
 use looklab_wasm::prep::ModuleFunction;
 use looklab_wasm::{
-    AlignmentSummary, ControlSetting, GroupSettings, IntentChoice, PreparedImageView,
-    build_manifest_request, build_send_manifest_request, decode_build_manifest_reply,
-    decode_build_send_manifest_reply, decode_encode_reply, decode_parse_reply,
-    encode_envelope_request, module_fn_id, parse_envelope_request,
+    AlignmentSummary, ControlSetting, EncodeEnvelopeRequest, GroupSettings, IntentChoice,
+    PreparedImageView, build_manifest_request, build_send_manifest_request,
+    decode_build_manifest_reply, decode_build_send_manifest_reply, decode_encode_reply,
+    decode_parse_reply, encode_envelope_request, module_fn_id, parse_envelope_request,
 };
 
 fn call(function: ModuleFunction, request: &[u8]) -> Vec<u8> {
@@ -68,6 +68,7 @@ fn image(blob: Vec<u8>) -> PreparedImageView {
     PreparedImageView {
         blob,
         metadata: metadata(),
+        dr_priority: None,
         removed: Vec::new(),
         rerender_group: None,
         alignment: AlignmentSummary {
@@ -152,16 +153,16 @@ fn envelope_construction_is_deterministic_and_round_trips() {
 
     let blob = sample_blob();
     let signature = SessionSignature::from_bytes([2; 64]);
-    let request = encode_envelope_request(
-        nonce,
-        send.send_manifest_bytes.clone(),
-        manifest.manifest_bytes.clone(),
-        signature,
-        [0; POW_K],
-        None,
-        vec![blob],
-    )
-    .expect("request builds");
+    let request = encode_envelope_request(EncodeEnvelopeRequest {
+        version: manifest.version,
+        nonce: Nonce::from_bytes(nonce),
+        send_manifest_bytes: send.send_manifest_bytes.clone(),
+        manifest_bytes: manifest.manifest_bytes.clone(),
+        session_signature: signature,
+        pow: [0; POW_K],
+        serial: None,
+        blobs: vec![blob],
+    });
     let first = decode_encode_reply(&call(ModuleFunction::EncodeEnvelope, &request))
         .expect("envelope encodes");
     let second = decode_encode_reply(&call(ModuleFunction::EncodeEnvelope, &request))

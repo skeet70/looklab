@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::serial::RawSerial;
 use crate::types::ImageNumber;
@@ -41,10 +41,13 @@ pub enum FujiTag {
     ImageGeneration,
     ImageCount,
     SequenceNumber,
+    DRangePriority,
+    DRangePriorityAuto,
+    DRangePriorityFixed,
 }
 
 impl FujiTag {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 27] = [
         Self::Version,
         Self::InternalSerialNumber,
         Self::Sharpness,
@@ -69,6 +72,9 @@ impl FujiTag {
         Self::ImageGeneration,
         Self::ImageCount,
         Self::SequenceNumber,
+        Self::DRangePriority,
+        Self::DRangePriorityAuto,
+        Self::DRangePriorityFixed,
     ];
 
     /// Both noise-reduction tags share one ExifTool name; this returns the
@@ -105,6 +111,9 @@ impl FujiTag {
             Self::DevelopmentDynamicRange => 0x1403,
             Self::ImageGeneration => 0x1436,
             Self::ImageCount => 0x1438,
+            Self::DRangePriority => 0x1443,
+            Self::DRangePriorityAuto => 0x1444,
+            Self::DRangePriorityFixed => 0x1445,
         }
     }
 
@@ -134,6 +143,9 @@ impl FujiTag {
             Self::ImageGeneration => "ImageGeneration",
             Self::ImageCount => "ImageCount",
             Self::SequenceNumber => "SequenceNumber",
+            Self::DRangePriority => "DRangePriority",
+            Self::DRangePriorityAuto => "DRangePriorityAuto",
+            Self::DRangePriorityFixed => "DRangePriorityFixed",
         }
     }
 }
@@ -180,6 +192,20 @@ impl WhiteBalanceFineTune {
     }
 }
 
+/// Raw Fujifilm D-Range Priority tag values, without interpreting strength names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrPriorityEvidence {
+    pub selector: Option<u16>,
+    pub auto_strength: Option<u16>,
+    pub fixed_strength: Option<u16>,
+}
+
+impl DrPriorityEvidence {
+    pub fn is_present(&self) -> bool {
+        self.selector.is_some() || self.auto_strength.is_some() || self.fixed_strength.is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct LookSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +216,8 @@ pub struct LookSettings {
     pub dynamic_range_setting: Option<ParsedTag<DynamicRangeSetting>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub development_dynamic_range: Option<ParsedTag<DevelopmentDynamicRange>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dr_priority: Option<DrPriorityEvidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saturation: Option<ParsedTag<ColorSaturation>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -592,6 +620,12 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<FujiMakernote> {
     let entries = read_entries(bytes, offset)?;
     let find = |id: u16| entries.iter().find(|entry| entry.tag == id);
 
+    let dr_priority = DrPriorityEvidence {
+        selector: find(0x1443).and_then(FujiEntry::u16),
+        auto_strength: find(0x1444).and_then(FujiEntry::u16),
+        fixed_strength: find(0x1445).and_then(FujiEntry::u16),
+    };
+
     let look = LookSettings {
         film_mode: tagged_u16(find(0x1401), FujiTag::FilmMode, decode_film_mode),
         dynamic_range: tagged_u16(find(0x1400), FujiTag::DynamicRange, decode_dynamic_range),
@@ -605,6 +639,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<FujiMakernote> {
             FujiTag::DevelopmentDynamicRange,
             |raw| Some(DevelopmentDynamicRange(raw)),
         ),
+        dr_priority: dr_priority.is_present().then_some(dr_priority),
         saturation: tagged_u16(find(0x1003), FujiTag::Saturation, decode_saturation),
         white_balance: tagged_u16(find(0x1002), FujiTag::WhiteBalance, decode_white_balance),
         white_balance_fine_tune: find(0x100a).and_then(|entry| {

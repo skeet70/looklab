@@ -295,6 +295,12 @@ pub enum SettingsProblem {
     SpatialNotTolerated(ControlKey),
     #[error(transparent)]
     Source(#[from] SettingsSourceError),
+    #[error(
+        "control `{0}` has a different physical value in the active schema; prepare your originals again"
+    )]
+    ChangedPhysicalValue(ControlKey),
+    #[error("control `{0}` is overridden by Dynamic Range Priority")]
+    PriorityOverride(ControlKey),
 }
 
 pub fn validate_settings(
@@ -306,12 +312,78 @@ pub fn validate_settings(
     card: bool,
     deferred: bool,
 ) -> Result<(), SettingsProblem> {
+    validate_settings_inner(
+        record,
+        firmware,
+        sim_key,
+        family,
+        settings,
+        SettingsChecks {
+            card,
+            deferred,
+            priority: false,
+        },
+    )
+}
+
+pub fn validate_priority_settings(
+    record: &BodyRecord,
+    firmware: &str,
+    sim_key: &SimKey,
+    family: Option<&LookId>,
+    settings: &ControlSettings,
+    card: bool,
+    deferred: bool,
+) -> Result<(), SettingsProblem> {
+    validate_settings_inner(
+        record,
+        firmware,
+        sim_key,
+        family,
+        settings,
+        SettingsChecks {
+            card,
+            deferred,
+            priority: true,
+        },
+    )
+}
+
+fn priority_overrides(key: &ControlKey) -> bool {
+    matches!(
+        key.as_str(),
+        "dynamic_range" | "highlight_tone" | "shadow_tone"
+    )
+}
+
+struct SettingsChecks {
+    card: bool,
+    deferred: bool,
+    priority: bool,
+}
+
+fn validate_settings_inner(
+    record: &BodyRecord,
+    firmware: &str,
+    sim_key: &SimKey,
+    family: Option<&LookId>,
+    settings: &ControlSettings,
+    checks: SettingsChecks,
+) -> Result<(), SettingsProblem> {
+    let SettingsChecks {
+        card,
+        deferred,
+        priority,
+    } = checks;
     let epoch = resolve_epoch(&record.schema, firmware).ok_or(SettingsProblem::NoEpoch)?;
     let sim = epoch
         .native_sim(sim_key)
         .ok_or_else(|| SettingsProblem::UnknownSim(sim_key.clone()))?;
 
     for entry in settings.entries() {
+        if priority && priority_overrides(&entry.key) {
+            return Err(SettingsProblem::PriorityOverride(entry.key.clone()));
+        }
         let control = epoch
             .controls
             .iter()
@@ -332,7 +404,12 @@ pub fn validate_settings(
         }
     }
 
-    let controls = applicable_controls(epoch, family.unwrap_or(&sim.look));
+    let mut controls = applicable_controls(epoch, family.unwrap_or(&sim.look));
+    if priority {
+        controls.mapped.retain(|key| !priority_overrides(key));
+        controls.unmapped.retain(|key| !priority_overrides(key));
+        controls.spatial.retain(|key| !priority_overrides(key));
+    }
     validate_setting_sources(
         settings,
         card && !deferred,
@@ -348,6 +425,78 @@ pub fn validate_settings(
         },
     )?;
     Ok(())
+}
+
+/// Step indices are signed, not physical values. Accept a stale index only
+/// when both firmware epochs give it exactly the same physical meaning.
+pub fn validate_stale_settings(
+    signed: &BodyRecord,
+    active: &BodyRecord,
+    firmware: &str,
+    settings: &ControlSettings,
+) -> Result<(), SettingsProblem> {
+    validate_physical_settings(&signed.schema, &active.schema, firmware, settings)
+}
+
+pub(crate) fn validate_physical_settings(
+    signed: &ControlSchema,
+    active: &ControlSchema,
+    firmware: &str,
+    settings: &ControlSettings,
+) -> Result<(), SettingsProblem> {
+    let signed = resolve_epoch(signed, firmware).ok_or(SettingsProblem::NoEpoch)?;
+    let active = resolve_epoch(active, firmware).ok_or(SettingsProblem::NoEpoch)?;
+    for entry in settings.entries() {
+        let physical = |epoch: &Epoch| {
+            let control = epoch
+                .controls
+                .iter()
+                .find(|c| c.key == entry.key)
+                .ok_or_else(|| SettingsProblem::UnknownControl(entry.key.clone()))?;
+            if !step_in_range(control, entry.step.get()) {
+                return Err(SettingsProblem::StepOutOfRange(entry.key.clone()));
+            }
+            scalar_at(control, entry.step.get())
+                .ok_or_else(|| SettingsProblem::StepOutOfRange(entry.key.clone()))
+        };
+        if physical(signed)? != physical(active)? {
+            return Err(SettingsProblem::ChangedPhysicalValue(entry.key.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Ignore mapping provenance, tolerances and defaults: only the physical
+/// lattice of a firmware epoch matters for interpreting stored indices.
+pub(crate) fn same_physical_lattice(
+    previous: &ControlSchema,
+    proposed: &ControlSchema,
+    firmware: &str,
+) -> bool {
+    match (
+        resolve_epoch(previous, firmware),
+        resolve_epoch(proposed, firmware),
+    ) {
+        (None, None) => true,
+        (Some(old), Some(new)) => {
+            old.controls.len() == new.controls.len()
+                && old.controls.iter().all(|a| {
+                    new.controls.iter().any(|b| {
+                        a.key == b.key
+                            && a.range == b.range
+                            && a.step == b.step
+                            && a.values == b.values
+                            && (a.kind == b.kind
+                                || matches!(
+                                    (a.kind, b.kind),
+                                    (ControlType::Int, ControlType::Decimal)
+                                        | (ControlType::Decimal, ControlType::Int)
+                                ))
+                    })
+                })
+        }
+        _ => false,
+    }
 }
 
 /// The normalized `mono_filter` value of a monochrome settings map.

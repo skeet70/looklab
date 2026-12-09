@@ -29,6 +29,7 @@ pub struct NonceResponse {
     expires_in_seconds: u64,
     rp_id: String,
     pow: crate::config::PowConfig,
+    upload_versions: [u16; 2],
 }
 
 pub async fn nonce(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
@@ -45,6 +46,7 @@ pub async fn nonce(State(state): State<Arc<AppState>>) -> ApiResult<Response> {
             nonce: URL_SAFE_NO_PAD.encode(nonce.as_bytes()),
             expires_in_seconds: ttl,
             rp_id: state.config.rp_id.clone(),
+            upload_versions: [looklab_upload::VERSION, looklab_upload::VERSION_V6],
             pow: {
                 let params = state.trust.pow_params(NEW_CREDENTIAL_STANDING);
                 crate::config::PowConfig {

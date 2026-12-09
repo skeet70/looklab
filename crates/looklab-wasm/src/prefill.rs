@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Contribution settings read from a file's makernotes.
 
-use looklab_meta::ParsedMetadata;
+use looklab_meta::{DrPriorityEvidence, ParsedMetadata};
 use looklab_prep::pair::{FileKind, LocalImageKey};
 use looklab_schema::{
-    ApplicableControls, Epoch, LookId, MakernoteValues, MonoFilter, RenderClass, SimKey,
-    applicable_controls, classify_render, mapped_controls, settings_from_makernote_for,
+    ApplicableControls, Epoch, LookId, MakernoteValues, MappingError, MonoFilter, RenderClass,
+    SimKey, applicable_controls, classify_render, mapped_controls, settings_from_makernote_for,
     settings_from_makernote_partial, sim_from_makernote, unmapped_controls,
     validate_control_schema,
 };
@@ -39,6 +39,7 @@ pub fn native_render_class(epoch: &Epoch, values: &MakernoteValues) -> NativeRen
 /// The batch fields the contribution form prefills.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SettingsPrefill {
+    pub dr_priority: Option<DrPriorityEvidence>,
     pub firmware: String,
     pub sim: Option<String>,
     pub render_class: Option<RenderClass>,
@@ -101,6 +102,13 @@ pub fn prefill_settings_parsed(
     let epoch = schema
         .epoch_for(&firmware)
         .ok_or_else(|| FacadeError::Input(format!("no epoch covers firmware {firmware}")))?;
+    let dr_priority = metadata
+        .fuji
+        .as_ref()
+        .and_then(|fuji| fuji.look.dr_priority);
+    let ordinary = |key: &str| {
+        dr_priority.is_none() || !matches!(key, "dynamic_range" | "highlight_tone" | "shadow_tone")
+    };
     let values = values_of(metadata);
     let classification = classify_render(epoch, &values).ok();
     let reach = match &classification {
@@ -144,6 +152,7 @@ pub fn prefill_settings_parsed(
         )
         .collect();
     Ok(SettingsPrefill {
+        dr_priority,
         firmware,
         sim: classification
             .as_ref()
@@ -159,12 +168,24 @@ pub fn prefill_settings_parsed(
         controls: settings
             .entries()
             .iter()
+            .filter(|setting| ordinary(setting.key.as_str()))
             .map(|setting| (setting.key.to_string(), setting.step))
             .collect(),
-        unavailable: problems.iter().map(ToString::to_string).collect(),
+        unavailable: problems
+            .iter()
+            .filter(|problem| match problem {
+                MappingError::MissingTag { control, .. }
+                | MappingError::UnmappedValue { control, .. }
+                | MappingError::ScaleNotNumeric { control, .. }
+                | MappingError::NotOnStep { control, .. } => ordinary(control),
+                _ => true,
+            })
+            .map(ToString::to_string)
+            .collect(),
         unmapped: required
             .into_iter()
             .filter(|key| settings.get(key).is_none())
+            .filter(|key| ordinary(key.as_str()))
             .map(ToString::to_string)
             .collect(),
         monochrome,

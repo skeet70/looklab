@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version of the postcard request and response contract behind `ll_call`.
-pub const MODULE_ABI_VERSION: u32 = 3;
+pub const MODULE_ABI_VERSION: u32 = 4;
 
 const BUILD_ID_TABLE: &[u8] = concat!(
     "looklab-prep-module/",
@@ -38,6 +38,7 @@ pub fn build_id() -> [u8; 32] {
         ("abi", MODULE_ABI_VERSION),
         ("prep", PREP_VERSION),
         ("envelope", u32::from(looklab_upload::VERSION)),
+        ("envelope_pending", u32::from(looklab_upload::VERSION_V6)),
         (
             "send_manifest",
             u32::from(looklab_upload::SEND_MANIFEST_VERSION),

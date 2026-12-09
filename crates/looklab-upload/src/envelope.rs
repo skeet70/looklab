@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 
 use crate::ids::{MAX_BODY_ID_LEN, MAX_FIRMWARE_LEN, MAX_SLUG_LEN};
 use crate::manifest::{
-    BatchManifest, BlobKind, IntentError, RenderClassError, canonical_manifest_bytes, manifest_hash,
+    BatchManifest, BlobKind, IntentError, PendingMode, RenderClassError,
+    canonical_manifest_bytes_for, manifest_hash, manifest_hash_bytes,
 };
 use crate::metadata::MetadataError;
 use crate::nonce::{Challenge, ManifestHash, Nonce, SendManifestHash};
@@ -28,6 +29,7 @@ use crate::webauthn::{
 
 pub const MAGIC: [u8; 6] = *b"LLUPLD";
 pub const VERSION: u16 = 5;
+pub const VERSION_V6: u16 = 6;
 
 /// The envelope version that carried one passkey assertion per send.
 pub const VERSION_V4: u16 = 4;
@@ -79,6 +81,8 @@ pub struct EnvelopeParts<'a> {
 }
 
 pub struct Envelope {
+    pub version: u16,
+    pub pending_mode: Option<PendingMode>,
     pub nonce: Nonce,
     pub send_manifest: SendManifest,
     pub send_manifest_bytes: Vec<u8>,
@@ -122,6 +126,8 @@ impl EnvelopeV4 {
 }
 
 struct Parsed {
+    version: u16,
+    pending_mode: Option<PendingMode>,
     nonce: Nonce,
     send_manifest: SendManifest,
     send_manifest_bytes: Vec<u8>,
@@ -141,7 +147,7 @@ enum ParsedSignature {
 
 impl Envelope {
     pub fn manifest_hash(&self) -> ManifestHash {
-        manifest_hash(&self.manifest)
+        manifest_hash_bytes(&self.manifest_bytes)
     }
 
     pub fn challenge(&self) -> Challenge {
@@ -194,6 +200,8 @@ pub enum EnvelopeError {
     ManifestTrailingBytes { len: usize },
     #[error("manifest is not in canonical encoding")]
     ManifestNotCanonical,
+    #[error("invalid version-6 pending mode extension")]
+    PendingModeInvalid,
     #[error("send manifest of {len} bytes exceeds the {max}-byte limit")]
     SendManifestTooLong { len: usize, max: usize },
     #[error("send manifest is not a valid postcard SendManifest")]
@@ -286,8 +294,24 @@ pub enum EnvelopeError {
 /// If a field length exceeds its envelope limit; [`parse_envelope_strict`]
 /// enforces the same limits on the wire.
 pub fn encode_envelope(parts: &EnvelopeParts<'_>) -> Vec<u8> {
+    encode_envelope_versioned(parts, None)
+}
+
+pub fn encode_envelope_versioned(
+    parts: &EnvelopeParts<'_>,
+    pending_mode: Option<&PendingMode>,
+) -> Vec<u8> {
+    assert!(
+        pending_mode.is_none_or(|mode| mode.valid_for(parts.manifest)),
+        "invalid pending mode"
+    );
+    let version = if pending_mode.is_some() {
+        VERSION_V6
+    } else {
+        VERSION
+    };
     let send_manifest_bytes = canonical_send_manifest_bytes(parts.send_manifest);
-    let manifest_bytes = canonical_manifest_bytes(parts.manifest);
+    let manifest_bytes = canonical_manifest_bytes_for(parts.manifest, pending_mode);
     assert!(
         parts
             .send_manifest
@@ -296,7 +320,9 @@ pub fn encode_envelope(parts: &EnvelopeParts<'_>) -> Vec<u8> {
         "send manifest is not canonical"
     );
     assert!(
-        parts.send_manifest.contains(&manifest_hash(parts.manifest)),
+        parts
+            .send_manifest
+            .contains(&manifest_hash_bytes(&manifest_bytes)),
         "the batch manifest is not listed in the send manifest"
     );
     assert!(
@@ -319,7 +345,7 @@ pub fn encode_envelope(parts: &EnvelopeParts<'_>) -> Vec<u8> {
             + parts.blobs.len() * 1024,
     );
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(parts.nonce.as_bytes());
     out.extend_from_slice(&(send_manifest_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&send_manifest_bytes);
@@ -365,13 +391,15 @@ pub fn peek_nonce(bytes: &[u8]) -> Result<Nonce, EnvelopeError> {
     })
 }
 
-/// Parses a version-5 envelope; any other version is rejected.
+/// Parses a current session-signed version-5 or version-6 envelope.
 pub fn parse_envelope_strict(bytes: &[u8], limits: &Limits) -> Result<Envelope, EnvelopeError> {
-    let parsed = parse_envelope(bytes, limits, VERSION)?;
+    let parsed = parse_envelope(bytes, limits, None)?;
     let ParsedSignature::Session(session_signature) = parsed.signature else {
         return Err(EnvelopeError::UnsupportedVersion(VERSION_V4));
     };
     Ok(Envelope {
+        version: parsed.version,
+        pending_mode: parsed.pending_mode,
         nonce: parsed.nonce,
         send_manifest: parsed.send_manifest,
         send_manifest_bytes: parsed.send_manifest_bytes,
@@ -387,7 +415,7 @@ pub fn parse_envelope_strict(bytes: &[u8], limits: &Limits) -> Result<Envelope, 
 
 /// Parses a version-4 envelope, which `verify-payload` still reads for historical HARs.
 pub fn parse_envelope_v4(bytes: &[u8], limits: &Limits) -> Result<EnvelopeV4, EnvelopeError> {
-    let parsed = parse_envelope(bytes, limits, VERSION_V4)?;
+    let parsed = parse_envelope(bytes, limits, Some(VERSION_V4))?;
     let ParsedSignature::Assertion(assertion) = parsed.signature else {
         return Err(EnvelopeError::UnsupportedVersion(VERSION));
     };
@@ -408,7 +436,7 @@ pub fn parse_envelope_v4(bytes: &[u8], limits: &Limits) -> Result<EnvelopeV4, En
 fn parse_envelope(
     bytes: &[u8],
     limits: &Limits,
-    expected_version: u16,
+    expected_version: Option<u16>,
 ) -> Result<Parsed, EnvelopeError> {
     if bytes.len() > limits.max_body_bytes {
         return Err(EnvelopeError::BodyTooLarge {
@@ -427,7 +455,9 @@ fn parse_envelope(
         });
     }
     let version = reader.u16()?;
-    if version != expected_version {
+    if expected_version.map_or(!matches!(version, VERSION | VERSION_V6), |expected| {
+        version != expected
+    }) {
         return Err(EnvelopeError::UnsupportedVersion(version));
     }
     let nonce = Nonce::from_slice(reader.take(32)?).expect("slice of the requested length");
@@ -487,30 +517,9 @@ fn parse_envelope(
         });
     }
     let manifest_bytes = reader.take(manifest_len)?;
-    if let Some(count) = scan_manifest_images(manifest_bytes)?
-        && (count == 0 || count > limits.max_images)
-    {
-        return Err(EnvelopeError::ImageCountOutOfRange {
-            count,
-            max: limits.max_images,
-        });
-    }
-    let (manifest, rest) = postcard::take_from_bytes::<BatchManifest>(manifest_bytes)
-        .map_err(EnvelopeError::ManifestCodec)?;
-    if !rest.is_empty() {
-        return Err(EnvelopeError::ManifestTrailingBytes { len: rest.len() });
-    }
-    if canonical_manifest_bytes(&manifest) != manifest_bytes {
-        return Err(EnvelopeError::ManifestNotCanonical);
-    }
-    if !send_manifest.contains(&manifest_hash(&manifest)) {
+    let (manifest, pending_mode) = parse_manifest_versioned(version, manifest_bytes, limits)?;
+    if !send_manifest.contains(&manifest_hash_bytes(manifest_bytes)) {
         return Err(EnvelopeError::BatchNotInSendManifest);
-    }
-    if manifest.images.is_empty() || manifest.images.len() > limits.max_images {
-        return Err(EnvelopeError::ImageCountOutOfRange {
-            count: manifest.images.len(),
-            max: limits.max_images,
-        });
     }
     for (index, image) in manifest.images.iter().enumerate() {
         image
@@ -525,7 +534,7 @@ fn parse_envelope(
         .validate_render_class()
         .map_err(|source| EnvelopeError::RenderClassInvalid { source })?;
 
-    let signature = match expected_version {
+    let signature = match version {
         VERSION_V4 => {
             let credential_len = usize::from(reader.u8()?);
             if credential_len == 0 {
@@ -619,6 +628,8 @@ fn parse_envelope(
     }
 
     Ok(Parsed {
+        version,
+        pending_mode,
         nonce,
         send_manifest_hash: send_manifest_hash(&send_manifest),
         send_manifest_bytes: send_manifest_bytes.to_vec(),
@@ -630,6 +641,69 @@ fn parse_envelope(
         serial,
         blobs,
     })
+}
+
+/// Decode the manifest using the explicit envelope version, with the same
+/// bounds and canonical encoding checks for both pre-parse and strict parse.
+pub fn parse_manifest_versioned(
+    version: u16,
+    bytes: &[u8],
+    limits: &Limits,
+) -> Result<(BatchManifest, Option<PendingMode>), EnvelopeError> {
+    if !matches!(version, VERSION_V4 | VERSION | VERSION_V6) {
+        return Err(EnvelopeError::UnsupportedVersion(version));
+    }
+    if bytes.len() > limits.max_manifest_bytes {
+        return Err(EnvelopeError::ManifestTooLong {
+            len: bytes.len(),
+            max: limits.max_manifest_bytes,
+        });
+    }
+    if let Some(count) = scan_manifest_images(bytes)?
+        && (count == 0 || count > limits.max_images)
+    {
+        return Err(EnvelopeError::ImageCountOutOfRange {
+            count,
+            max: limits.max_images,
+        });
+    }
+    let (manifest, rest) =
+        postcard::take_from_bytes::<BatchManifest>(bytes).map_err(EnvelopeError::ManifestCodec)?;
+    let count = manifest.images.len();
+    if count == 0 || count > limits.max_images {
+        return Err(EnvelopeError::ImageCountOutOfRange {
+            count,
+            max: limits.max_images,
+        });
+    }
+    let pending_mode = if version == VERSION_V6 {
+        // Check the extension marker, typed variant and vector count before
+        // decoding the vector, so its allocation is bounded by the base count.
+        let (marker, after_marker) = postcard::take_from_bytes::<u16>(rest)
+            .map_err(|_| EnvelopeError::PendingModeInvalid)?;
+        let (variant, after_variant) = postcard::take_from_bytes::<u32>(after_marker)
+            .map_err(|_| EnvelopeError::PendingModeInvalid)?;
+        let (evidence_count, _) = postcard::take_from_bytes::<usize>(after_variant)
+            .map_err(|_| EnvelopeError::PendingModeInvalid)?;
+        if marker != VERSION_V6 || variant != 0 || evidence_count != count {
+            return Err(EnvelopeError::PendingModeInvalid);
+        }
+        let ((_, mode), tail) = postcard::take_from_bytes::<(u16, PendingMode)>(rest)
+            .map_err(|_| EnvelopeError::PendingModeInvalid)?;
+        if !tail.is_empty() || !mode.valid_for(&manifest) {
+            return Err(EnvelopeError::PendingModeInvalid);
+        }
+        Some(mode)
+    } else {
+        if !rest.is_empty() {
+            return Err(EnvelopeError::ManifestTrailingBytes { len: rest.len() });
+        }
+        None
+    };
+    if canonical_manifest_bytes_for(&manifest, pending_mode.as_ref()) != bytes {
+        return Err(EnvelopeError::ManifestNotCanonical);
+    }
+    Ok((manifest, pending_mode))
 }
 
 /// Walks the fixed manifest prefix to the image-count varint without allocating.

@@ -85,6 +85,7 @@ fn manifest_request(nonce: Nonce, blob: Vec<u8>) -> BuildManifestRequest {
         settings: ControlSettings::new(Vec::new()).expect("empty settings are valid"),
         images: vec![ManifestImageInput {
             metadata: metadata(),
+            dr_priority: None,
             rerender_group: None,
             blob,
             kind: BlobKind::Samples,
@@ -122,10 +123,58 @@ fn version_reports_and_checks_the_current_module_identity() {
     assert!(!stale.matches_current());
 }
 
+fn priority_evidence() -> looklab_meta::DrPriorityEvidence {
+    looklab_meta::DrPriorityEvidence {
+        selector: Some(1),
+        auto_strength: Some(2),
+        fixed_strength: None,
+    }
+}
+
+#[test]
+fn pending_envelope_round_trips_through_build_encode_and_parse() {
+    round_trip(Some(priority_evidence()));
+}
+
+#[test]
+fn mixed_pending_batches_cannot_be_built() {
+    let mut request = manifest_request(Nonce::from_bytes([7; 32]), sample_blob());
+    request.images.push(request.images[0].clone());
+    request.images[0].dr_priority = Some(priority_evidence());
+    assert!(matches!(
+        call(Function::BuildManifest, &request, std::convert::identity),
+        Err(ModuleError::Manifest { .. })
+    ));
+    request.images[1].dr_priority = Some(looklab_meta::DrPriorityEvidence {
+        auto_strength: Some(1),
+        ..priority_evidence()
+    });
+    assert!(matches!(
+        call(Function::BuildManifest, &request, std::convert::identity),
+        Err(ModuleError::Manifest { .. })
+    ));
+    request.images[1].dr_priority = request.images[0].dr_priority;
+    request.settings = ControlSettings::new(vec![looklab_upload::ControlEntry::new(
+        looklab_upload::ControlKey::new("highlight_tone").unwrap(),
+        looklab_upload::StepIndex::new(0),
+        looklab_upload::SettingSource::Declared,
+    )])
+    .unwrap();
+    assert!(matches!(
+        call(Function::BuildManifest, &request, std::convert::identity),
+        Err(ModuleError::Manifest { .. })
+    ));
+}
+
 #[test]
 fn envelope_round_trips_through_build_encode_and_parse() {
+    round_trip(None);
+}
+
+fn round_trip(priority: Option<looklab_meta::DrPriorityEvidence>) {
     let nonce = Nonce::from_bytes([7; 32]);
-    let request = manifest_request(nonce, sample_blob());
+    let mut request = manifest_request(nonce, sample_blob());
+    request.images[0].dr_priority = priority;
     let built = call(
         Function::BuildManifest,
         &request,
@@ -135,9 +184,35 @@ fn envelope_round_trips_through_build_encode_and_parse() {
         },
     )
     .expect("manifest builds");
-    let manifest = postcard::from_bytes::<looklab_upload::BatchManifest>(&built.manifest_bytes)
-        .expect("manifest bytes decode");
-    assert_eq!(built.manifest_hash, manifest_hash(&manifest));
+    let version = if priority.is_some() {
+        looklab_upload::VERSION_V6
+    } else {
+        looklab_upload::VERSION
+    };
+    assert_eq!(built.version, version);
+    let (manifest, mode) = looklab_upload::parse_manifest_versioned(
+        version,
+        &built.manifest_bytes,
+        &Limits::default(),
+    )
+    .expect("manifest bytes decode");
+    assert_eq!(
+        mode,
+        priority.map(|value| looklab_upload::PendingMode::DynamicRangePriority(vec![value]))
+    );
+    assert_eq!(
+        built.manifest_hash,
+        looklab_upload::manifest_hash_bytes(&built.manifest_bytes)
+    );
+    if priority.is_none() {
+        assert_eq!(built.manifest_hash, manifest_hash(&manifest));
+        assert_eq!(
+            built.manifest_bytes,
+            looklab_upload::canonical_manifest_bytes(&manifest)
+        );
+    } else {
+        assert_ne!(built.manifest_hash, manifest_hash(&manifest));
+    }
     assert_eq!(
         built.challenge,
         Challenge::new(&nonce, &built.manifest_hash)
@@ -158,6 +233,7 @@ fn envelope_round_trips_through_build_encode_and_parse() {
     .expect("send manifest builds");
 
     let encode = EncodeEnvelopeRequest {
+        version: built.version,
         nonce,
         send_manifest_bytes: send.send_manifest_bytes.clone(),
         manifest_bytes: built.manifest_bytes.clone(),
@@ -170,6 +246,30 @@ fn envelope_round_trips_through_build_encode_and_parse() {
             .map(|image| image.blob.clone())
             .collect(),
     };
+    let mut wrong_version = encode.clone();
+    wrong_version.version = if version == looklab_upload::VERSION {
+        looklab_upload::VERSION_V6
+    } else {
+        looklab_upload::VERSION
+    };
+    assert!(matches!(
+        call(
+            Function::EncodeEnvelope,
+            &wrong_version,
+            std::convert::identity
+        ),
+        Err(ModuleError::Manifest { .. })
+    ));
+    let mut changed_blob = encode.clone();
+    changed_blob.blobs[0][0] ^= 1;
+    assert!(matches!(
+        call(
+            Function::EncodeEnvelope,
+            &changed_blob,
+            std::convert::identity
+        ),
+        Err(ModuleError::EncodeEnvelope { .. })
+    ));
     let encoded = call(
         Function::EncodeEnvelope,
         &encode,
@@ -193,6 +293,9 @@ fn envelope_round_trips_through_build_encode_and_parse() {
         },
     )
     .expect("envelope parses");
+    assert_eq!(parsed.version, version);
+    assert_eq!(parsed.pending_mode, mode);
+    assert_eq!(parsed.manifest_hash, built.manifest_hash);
     assert_eq!(parsed.nonce, nonce);
     assert_eq!(parsed.send_manifest_bytes, send.send_manifest_bytes);
     assert_eq!(parsed.send_manifest_hash, send.send_manifest_hash);

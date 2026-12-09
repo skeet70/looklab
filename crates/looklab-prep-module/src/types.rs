@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use looklab_color::linalg::Mat3;
+use looklab_meta::DrPriorityEvidence;
 use looklab_prep::PrepParams;
+use looklab_upload::PendingMode;
 use looklab_upload::{
     AttestationHash, BatchManifest, BlobKind, BodyId, Challenge, CommunitySnapshotVersion,
     ContributionKind, ControlSettings, FirmwareVersionString, Intent, Limits, ManifestHash,
@@ -42,6 +44,7 @@ pub struct AlignmentSummary {
 pub struct PreparedImageView {
     pub blob: Vec<u8>,
     pub metadata: ManifestMetadata,
+    pub dr_priority: Option<DrPriorityEvidence>,
     pub removed: Vec<String>,
     pub rerender_group: Option<[u8; 16]>,
     pub alignment: AlignmentSummary,
@@ -55,6 +58,7 @@ pub struct PrepareResponse {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ManifestImageInput {
     pub metadata: ManifestMetadata,
+    pub dr_priority: Option<DrPriorityEvidence>,
     pub rerender_group: Option<[u8; 16]>,
     pub blob: Vec<u8>,
     pub kind: BlobKind,
@@ -77,6 +81,7 @@ pub struct BuildManifestRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BuildManifestResponse {
+    pub version: u16,
     pub manifest_bytes: Vec<u8>,
     pub manifest_hash: ManifestHash,
     pub challenge: Challenge,
@@ -99,6 +104,7 @@ pub struct BuildSendManifestResponse {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncodeEnvelopeRequest {
+    pub version: u16,
     pub nonce: Nonce,
     pub send_manifest_bytes: Vec<u8>,
     pub manifest_bytes: Vec<u8>,
@@ -152,6 +158,8 @@ pub struct BlobSummary {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParseEnvelopeResponse {
+    pub version: u16,
+    pub pending_mode: Option<PendingMode>,
     pub body_bytes: u64,
     pub nonce: Nonce,
     pub send_manifest: SendManifest,

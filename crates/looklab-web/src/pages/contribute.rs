@@ -4,6 +4,7 @@
 use leptos::html::Canvas;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use looklab_meta::DrPriorityEvidence;
 use looklab_meta::ParsedMetadata;
 use looklab_prep::LocalImageKey;
 use looklab_upload::{
@@ -136,6 +137,7 @@ pub(crate) struct ContributionGroup {
     /// Explicit contributor choice to leave this unresolved batch out of preparation and send.
     #[serde(default)]
     pub(crate) excluded_unresolved: Option<String>,
+    pub(crate) dr_priority: Option<DrPriorityEvidence>,
 }
 
 /// The batches one drop uploads.
@@ -251,6 +253,10 @@ fn control_choices(control: &looklab_schema::Control) -> String {
 
 /// Parses every settings line strictly, so the gate and Send agree on what the
 /// technical editor carries.
+fn priority_disabled(key: &str) -> bool {
+    matches!(key, "dynamic_range" | "highlight_tone" | "shadow_tone")
+}
+
 fn validate_controls(
     controls: &str,
     unmapped: &[String],
@@ -327,6 +333,29 @@ fn validate_controls(
     validation
 }
 
+fn reject_priority_controls(
+    mut validation: ControlValidation,
+    priority: Option<DrPriorityEvidence>,
+) -> ControlValidation {
+    if priority.is_some() {
+        validation
+            .fields
+            .retain(|field| !priority_disabled(&field.key));
+    }
+    if priority.is_some()
+        && validation
+            .entries
+            .iter()
+            .any(|entry| priority_disabled(entry.key.as_str()))
+    {
+        validation.problems.push(
+            "DR-P overrides Dynamic Range, Highlight and Shadow Tone; remove those settings."
+                .to_owned(),
+        );
+    }
+    validation
+}
+
 /// The included batches whose required values are still missing or invalid, in
 /// batch order.
 ///
@@ -352,6 +381,7 @@ fn missing_required_values(
                 schema,
                 &group.fields.firmware,
             );
+            let validation = reject_priority_controls(validation, group.dr_priority);
             let mut problems = validation.problems;
             if schema_attempted
                 && group.camera_ready
@@ -473,6 +503,9 @@ fn setting_rows(group: &ContributionGroup) -> Vec<String> {
         {
             rows.push(key.clone());
         }
+    }
+    if group.dr_priority.is_some() {
+        rows.retain(|key| !priority_disabled(key));
     }
     rows
 }
@@ -684,7 +717,9 @@ impl BatchSet {
     }
 
     fn set_serial(&mut self, id: BatchId, opt_in: bool) {
-        self.update(id, |group| group.serial_opt_in = opt_in);
+        self.update(id, |group| {
+            group.serial_opt_in = opt_in && group.dr_priority.is_none()
+        });
     }
 
     fn set_body_draft(&mut self, id: BatchId, body: String) {
@@ -783,6 +818,7 @@ impl ContributionGroup {
                 .collect(),
             siblings: Vec::new(),
             excluded_unresolved: None,
+            dr_priority: reading.dr_priority,
         };
         group.absorb(reading);
         group
@@ -869,6 +905,7 @@ struct GroupKey {
     card: Option<RenderTag>,
     malformed: bool,
     unresolved_render: Option<RenderFile>,
+    dr_priority: Option<(Option<u16>, Option<u16>, Option<u16>)>,
 }
 
 /// One JPEG's rendering settings.
@@ -895,6 +932,7 @@ pub(crate) struct PairReading {
     pub(crate) note: Option<String>,
     /// Set when the JPEG is not a camera render and must not enter a batch.
     pub(crate) exclusion: Option<FailureRow>,
+    pub(crate) dr_priority: Option<DrPriorityEvidence>,
 }
 
 impl PairReading {
@@ -907,6 +945,9 @@ impl PairReading {
             controls: self.controls.clone(),
             card: self.card.clone(),
             malformed: self.malformed,
+            dr_priority: self
+                .dr_priority
+                .map(|e| (e.selector, e.auto_strength, e.fixed_strength)),
             unresolved_render: (self.epoch.is_none() || self.sim.is_none())
                 .then(|| self.render.clone()),
         }
@@ -980,6 +1021,10 @@ struct ContributionDraft {
     files: Vec<DraftFile>,
     #[serde(default)]
     batches: Vec<ContributionGroup>,
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    snapshot_version: Option<u64>,
 }
 
 /// Legacy drafts kept every sample blob as a JSON integer array.
@@ -990,7 +1035,7 @@ struct LegacyPreparedDraft {
     failures: Vec<FailureRow>,
 }
 
-const PREPARED_DRAFT_VERSION: u32 = 1;
+const PREPARED_DRAFT_VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PreparedHeader {
@@ -1016,6 +1061,52 @@ struct DraftPreparedGroup {
     memory: u64,
 }
 
+// Exact V1 postcard layout; only used to resume an already approved journal.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+struct LegacyBinaryImage {
+    blob: Vec<u8>,
+    metadata: looklab_upload::ManifestMetadata,
+    removed: Vec<String>,
+    rerender_group: Option<[u8; 16]>,
+    alignment: looklab_wasm::AlignmentSummary,
+}
+
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+struct LegacyBinaryGroup {
+    raw: String,
+    renders: Vec<RenderFile>,
+    images: Vec<LegacyBinaryImage>,
+    bytes_in: u64,
+    millis: f64,
+    memory: u64,
+}
+
+impl From<LegacyBinaryGroup> for DraftPreparedGroup {
+    fn from(old: LegacyBinaryGroup) -> Self {
+        Self {
+            raw: old.raw,
+            renders: old.renders,
+            images: old
+                .images
+                .into_iter()
+                .map(|image| PreparedImageView {
+                    blob: image.blob,
+                    metadata: image.metadata,
+                    removed: image.removed,
+                    rerender_group: image.rerender_group,
+                    alignment: image.alignment,
+                    dr_priority: None,
+                })
+                .collect(),
+            bytes_in: old.bytes_in,
+            millis: old.millis,
+            memory: old.memory,
+        }
+    }
+}
+
 fn restore_prepared_group(group: DraftPreparedGroup, routing: &BatchSet) -> Option<ProcessedGroup> {
     let batch = routing.batch_of(group.renders.first()?)?;
     let owner = routing.get(batch)?;
@@ -1026,6 +1117,10 @@ fn restore_prepared_group(group: DraftPreparedGroup, routing: &BatchSet) -> Opti
             .any(|render| routing.batch_of(render) != Some(batch))
         || !owner.is_sent()
         || !owner.raws.contains(&group.raw)
+        || group
+            .images
+            .iter()
+            .any(|image| image.dr_priority != owner.dr_priority)
     {
         return None;
     }
@@ -1115,6 +1210,7 @@ async fn save_prepared(
 async fn read_prepared(
     store: StoredValue<ContributionDraftStore, LocalStorage>,
     routing: &BatchSet,
+    approved: bool,
 ) -> Result<Option<RestoredPrepared>, String> {
     let pending = store.with_value(ContributionDraftStore::samples);
     let value = wasm_bindgen_futures::JsFuture::from(pending)
@@ -1127,11 +1223,14 @@ async fn read_prepared(
         .as_string()
         .ok_or("The saved preparation header is unreadable.")?;
     let Ok(header) = serde_json::from_str::<PreparedHeader>(&text) else {
+        if !approved {
+            return Ok(None);
+        }
         return restore_legacy_prepared(&text, routing)
             .map(Some)
             .ok_or_else(|| "The saved preparation does not match its batches.".to_owned());
     };
-    if header.version != PREPARED_DRAFT_VERSION {
+    if header.version != PREPARED_DRAFT_VERSION && !(approved && header.version == 1) {
         return Err("The saved preparation uses an unsupported format.".to_owned());
     }
     let mut groups = Vec::new();
@@ -1144,7 +1243,14 @@ async fn read_prepared(
             .dyn_into::<js_sys::Uint8Array>()
             .map_err(|_| "A saved preparation group is missing.".to_owned())?
             .to_vec();
-        let group = postcard::from_bytes(&bytes).map_err(|error| error.to_string())?;
+        let group = if header.version == 1 {
+            DraftPreparedGroup::from(
+                postcard::from_bytes::<LegacyBinaryGroup>(&bytes)
+                    .map_err(|error| error.to_string())?,
+            )
+        } else {
+            postcard::from_bytes(&bytes).map_err(|error| error.to_string())?
+        };
         groups.push(
             restore_prepared_group(group, routing)
                 .ok_or("The saved preparation does not match its batches.")?,
@@ -1547,6 +1653,7 @@ pub(crate) struct SentSummary {
     pub(crate) renders: usize,
     pub(crate) deferred: usize,
     pub(crate) cameras: usize,
+    pub(crate) priority: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1891,6 +1998,7 @@ pub fn ContributePage() -> impl IntoView {
     let enumerating = RwSignal::new(None::<usize>);
     let intake_progress = RwSignal::new(Some("Restoring local draft…".to_owned()));
     let intake_target = RwSignal::new(None::<StepIndex>);
+    let draft_reread = RwSignal::new(false);
     let scan_progress = move |done, total| {
         intake_progress.set(Some(format!(
             "Reading photo metadata… {done} of {total} files"
@@ -2097,7 +2205,10 @@ pub fn ContributePage() -> impl IntoView {
             return;
         }
         if !draft_loaded.get_untracked() {
-            if required_blocked.get_untracked() {
+            if draft_reread.get_untracked() {
+                target = StepIndex(1);
+                message.set(Some("Camera settings were read again from your saved originals because the settings snapshot or preparation format changed. Check the groups and prepare again; previous editable declarations were not carried over.".to_owned()));
+            } else if required_blocked.get_untracked() {
                 target = StepIndex(1);
                 message.set(Some(
                     "Your local draft is ready to resume. Enter the missing camera settings before processing."
@@ -2211,7 +2322,7 @@ pub fn ContributePage() -> impl IntoView {
                             .collect(),
                     );
                 }
-                let prepared = read_prepared(draft_store, &routing).await;
+                let prepared = read_prepared(draft_store, &routing, true).await;
                 if let Ok(Some(prepared)) = prepared {
                     let (map, display_points) = inspect_processed(&prepared.groups);
                     if map.is_some() && !prepared.groups.is_empty() {
@@ -2268,7 +2379,19 @@ pub fn ContributePage() -> impl IntoView {
             if let Ok(pairing) = pairing
                 && !pairing.groups.is_empty()
             {
-                let (mut set, render_exclusions) = if draft.batches.is_empty()
+                let current_snapshot = data::index()
+                    .await
+                    .ok()
+                    .map(|index| index.community_snapshot_version);
+                let needs_reread = draft.version != PREPARED_DRAFT_VERSION
+                    || current_snapshot.is_none()
+                    || draft.snapshot_version != current_snapshot;
+                draft_reread.set(needs_reread);
+                if let Some(version) = current_snapshot {
+                    snapshot_version.set(version);
+                }
+                let (mut set, render_exclusions) = if needs_reread
+                    || draft.batches.is_empty()
                     || draft.batches.iter().any(|group| group.renders.is_empty())
                 {
                     intake_progress.set(Some("Reading camera settings…".to_owned()));
@@ -2311,10 +2434,13 @@ pub fn ContributePage() -> impl IntoView {
                 plan.set(Some(pairing));
                 intake_progress.set(Some("Restoring saved settings and samples…".to_owned()));
                 let _ = wasm_bindgen_futures::JsFuture::from(crate::ui::yield_browser()).await;
-                let prepared = if drop_prepared {
+                let prepared = if drop_prepared || needs_reread {
                     None
                 } else {
-                    read_prepared(draft_store, &routing).await.ok().flatten()
+                    read_prepared(draft_store, &routing, false)
+                        .await
+                        .ok()
+                        .flatten()
                 };
                 let RestoredPrepared {
                     groups,
@@ -2370,6 +2496,8 @@ pub fn ContributePage() -> impl IntoView {
         let draft = ContributionDraft {
             files: draft_files.get(),
             batches: batches.with(|set| set.groups().to_vec()),
+            version: PREPARED_DRAFT_VERSION,
+            snapshot_version: Some(snapshot_version.get()),
         };
         let retain_prepared = prepared_saved.get();
         if let Ok(text) = serde_json::to_string(&draft) {
@@ -2602,6 +2730,8 @@ pub fn ContributePage() -> impl IntoView {
                         let draft = ContributionDraft {
                             files: draft_files.get_untracked(),
                             batches: batches.groups().to_vec(),
+                            version: PREPARED_DRAFT_VERSION,
+                            snapshot_version: Some(snapshot_version.get_untracked()),
                         };
                         let saved =
                             save_prepared(draft_store, processed, seeds, failures, &draft).await;
@@ -2626,7 +2756,7 @@ pub fn ContributePage() -> impl IntoView {
     let batch_serial = move |id: BatchId| {
         batches.with_untracked(|set| {
             let group = set.get(id)?;
-            if !group.serial_opt_in {
+            if !group.serial_opt_in || group.dr_priority.is_some() {
                 return None;
             }
             seeds.with_untracked(|rows| {
@@ -2691,6 +2821,8 @@ pub fn ContributePage() -> impl IntoView {
         let draft = ContributionDraft {
             files: draft_files.get_untracked(),
             batches: set.groups().to_vec(),
+            version: PREPARED_DRAFT_VERSION,
+            snapshot_version: Some(version),
         };
         busy.set(true);
         pause_requested.set(false);
@@ -2797,6 +2929,7 @@ pub fn ContributePage() -> impl IntoView {
                             renders: 0,
                             deferred: 0,
                             cameras: 0,
+                            priority: 0,
                         },
                         0,
                     ))
@@ -3236,6 +3369,9 @@ pub fn ContributePage() -> impl IntoView {
                         {(counts.monochrome > 0).then(|| view! {
                             <p class="muted">"Included B&W renders are for monochrome model development for up to 180 days, not colour fitting."</p>
                         })}
+                        {(counts.priority > 0).then(|| view! {
+                            <p class="muted">"DR-P recorded; not yet used in fitting or matching. These samples and evidence are retained for up to 180 days to investigate the mode."</p>
+                        })}
                     }
                 })
             })}
@@ -3303,7 +3439,7 @@ pub fn ContributePage() -> impl IntoView {
             </table>
             <p>"Serial: sent once, converted to a keyed hash on arrival, never stored. Choose it per batch; each batch starts with serial sending off."</p>
             <ul class="batch-serial">
-                {move || batches.get().groups().iter().filter(|group| group.is_sent()).map(|group| {
+                {move || batches.get().groups().iter().filter(|group| group.is_sent() && group.dr_priority.is_none()).map(|group| {
                     let id = group.id;
                     let title = format!("Batch {}", id.0);
                     let has_serial = plan.with(|plan| plan.as_ref().is_some_and(|plan| batch_has_serial(plan, group)));
@@ -3354,6 +3490,9 @@ pub fn ContributePage() -> impl IntoView {
         <section class="step" hidden=move || stage.get() != Stage::Send>
             <h2>"Send your samples"</h2>
             <p>"Sign in or create a profile, then send the approved samples. Large selections are sent in smaller requests automatically. You can pause, close this page and resume later."</p>
+            {move || batches.with(|set| set.groups().iter().any(|group| group.is_sent() && group.dr_priority.is_some())).then(|| view! {
+                <p>"By sending, you agree to retention of DR-P samples and recorded evidence for up to 180 days to investigate this camera mode. They will not be used in fitting or matching."</p>
+            })}
             {move || {
                 if frozen.get() { return ().into_any(); }
                 let active = batches.with(active_bodies);
@@ -3427,8 +3566,9 @@ pub fn ContributePage() -> impl IntoView {
             })}
             {move || reload_required.get().then(|| view! {
                 <p class="warn" role="alert">
-                    "This page is out of date. Reload to reconcile the existing send before continuing."
+                    "This page or camera settings snapshot is out of date. Reload to reconcile the existing send. If the remaining approved batches still require a newer snapshot, discard only the unsent remainder and prepare those original photos again; received photos stay in Your contributions."
                 </p>
+                <button on:click=move |_| { let _ = window().location().reload(); }>"Reload page"</button>
             })}
             <button on:click=download_seeds>"Export seed file (SENSITIVE)"</button>
             <p class="warn">
@@ -3461,6 +3601,12 @@ pub fn ContributePage() -> impl IntoView {
                 <p class="notice" role="status">{format!(
                     "{} B&W {} received, awaiting monochrome analysis. They never count as colour samples and are kept for up to 180 days for monochrome model development.",
                     sent.deferred, if sent.deferred == 1 { "render is" } else { "renders are" },
+                )}</p>
+            })}
+            {move || sent_summary.get().filter(|sent| sent.priority > 0).map(|sent| view! {
+                <p class="notice" role="status">{format!(
+                    "{} DR-P renders received; not yet used in fitting or matching. Samples and maker-note evidence retained for up to 180 days.",
+                    sent.priority,
                 )}</p>
             })}
             {move || confirmation_notice.get().map(|text| view! {
@@ -3719,6 +3865,11 @@ fn BatchEditor(
         <div class="batch-editor">
             <p class="muted">{raws}</p>
             <p class="muted">{renders}</p>
+            {move || batches.with(|set| set.get(id).and_then(|group| group.dr_priority)).map(|e| view! {
+                <p role="status">"DR-P recorded; not yet used in fitting or matching."</p>
+                <p>{format!("Maker-note evidence: selector 0x1443 = {:?}, auto-named strength 0x1444 = {:?}, fixed-named strength 0x1445 = {:?}. Strength interpretation unresolved.", e.selector, e.auto_strength, e.fixed_strength)}</p>
+                <p>"Samples and evidence may be retained for up to 180 days to investigate this mode. No camera serial will be linked."</p>
+            })}
             <label for=body_id.clone()>"Camera"</label>
             <input id=body_id type="text" prop:value=body
                 on:input=move |event| write_body(event_target_value(&event))
@@ -4232,11 +4383,18 @@ fn metadata_rows(image: &PrepSummary) -> Vec<(String, String)> {
     let Some(object) = value.as_object() else {
         return Vec::new();
     };
-    object
+    let mut rows: Vec<_> = object
         .iter()
         .filter(|(_, value)| !value.is_null())
         .map(|(key, value)| (key.clone(), value.to_string()))
-        .collect()
+        .collect();
+    if let Some(evidence) = image.dr_priority {
+        rows.push((
+            "dr_priority".to_owned(),
+            serde_json::to_string(&evidence).unwrap_or_default(),
+        ));
+    }
+    rows
 }
 
 struct SiteBody {
@@ -4354,6 +4512,11 @@ async fn reading_for_render(
         monochrome: Vec::new(),
         note: None,
         exclusion,
+        dr_priority: parsed
+            .iter()
+            .find(|(name, _)| name == render.as_str())
+            .and_then(|(_, metadata)| metadata.fuji.as_ref())
+            .and_then(|fuji| fuji.look.dr_priority),
     };
     if reading.exclusion.is_some() {
         return reading;
@@ -4440,6 +4603,7 @@ async fn reading_for_render(
             reading.controls = prefill.controls;
             reading.unavailable = prefill.unavailable;
             reading.unmapped = prefill.unmapped;
+            reading.dr_priority = prefill.dr_priority.or(reading.dr_priority);
             reading.family = prefill.family;
             reading.mono_filter = prefill.mono_filter;
             reading.monochrome = prefill.monochrome;
@@ -4522,6 +4686,10 @@ async fn reading_for_render(
             }
         }
         Err(error) => reading.note = Some(error.to_string()),
+    }
+    if reading.dr_priority.is_some() {
+        reading.controls.retain(|(key, _)| !priority_disabled(key));
+        reading.unmapped.retain(|key| !priority_disabled(key));
     }
     reading
 }
@@ -4640,6 +4808,18 @@ fn apply_site_prefill(
     group.family = prefill.family;
     group.mono_filter = prefill.mono_filter;
     group.monochrome = prefill.monochrome;
+    group.dr_priority = prefill.dr_priority;
+    if group.dr_priority.is_some() {
+        group.reproduced.retain(|(key, _)| !priority_disabled(key));
+        group.unmapped.retain(|key| !priority_disabled(key));
+        group.fields.controls = group
+            .reproduced
+            .iter()
+            .map(|(key, step)| format!("{key}={step}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        group.serial_opt_in = false;
+    }
     group.blocked = None;
     group.camera_ready = true;
     group.notes.clear();
@@ -4664,6 +4844,7 @@ struct DraftGroup<'a> {
     card_firmware_version: &'a str,
     monochrome: bool,
     monochrome_opt_in: bool,
+    dr_priority: Option<DrPriorityEvidence>,
 }
 
 fn group_settings(draft: DraftGroup<'_>) -> Result<GroupSettings, String> {
@@ -4696,6 +4877,7 @@ fn group_settings(draft: DraftGroup<'_>) -> Result<GroupSettings, String> {
             draft.firmware,
         )
     };
+    let validation = reject_priority_controls(validation, draft.dr_priority);
     if validation.blocked() {
         let mut parts = Vec::new();
         if !validation.fields.is_empty() {
@@ -4794,6 +4976,7 @@ fn prepared_images<'a>(
                     removed: summary.removed.clone(),
                     rerender_group: summary.rerender_group,
                     alignment: summary.alignment,
+                    dr_priority: summary.dr_priority,
                 });
             }
         }
@@ -4811,6 +4994,12 @@ fn group_settings_for(
     snapshot_version: u64,
     catalog: Option<&GroupCatalog>,
 ) -> Result<GroupSettings, String> {
+    if images
+        .iter()
+        .any(|image| image.dr_priority != group.dr_priority)
+    {
+        return Err("Prepared camera mode evidence differs from the checked group. Return to Check groups and prepare again.".to_owned());
+    }
     let card_tag = images
         .iter()
         .find_map(|image| image.metadata.render_tag.clone());
@@ -4848,6 +5037,7 @@ fn group_settings_for(
         card_firmware_version: &group.fields.card_firmware_version,
         monochrome,
         monochrome_opt_in: group.fields.monochrome_opt_in,
+        dr_priority: group.dr_priority,
     })
 }
 
@@ -5114,6 +5304,7 @@ async fn prepare_pair(
                         removed: image.removed,
                         rerender_group: image.rerender_group,
                         alignment: image.alignment,
+                        dr_priority: image.dr_priority,
                     });
                     group.blobs.push(image.blob);
                 }
@@ -5460,6 +5651,7 @@ fn confirmations_to_send<T>(
 struct PreparedRenderCounts {
     colour: usize,
     monochrome: usize,
+    priority: usize,
 }
 
 impl PreparedRenderCounts {
@@ -5474,13 +5666,26 @@ impl PreparedRenderCounts {
         } else {
             "renders"
         };
-        match (self.colour, self.monochrome) {
-            (0, 0) => "0 renders".to_owned(),
+        let ordinary = match (self.colour, self.monochrome) {
+            (0, 0) => "0 usable renders".to_owned(),
             (0, monochrome) => format!("{monochrome} B&W {monochrome_unit}"),
             (colour, 0) => format!("{colour} colour {colour_unit}"),
             (colour, monochrome) => {
                 format!("{colour} colour {colour_unit} and {monochrome} B&W {monochrome_unit}")
             }
+        };
+        if self.priority > 0 {
+            let unit = if self.priority == 1 {
+                "render"
+            } else {
+                "renders"
+            };
+            format!(
+                "{ordinary} and {} DR-P {unit} retained pending mode support",
+                self.priority
+            )
+        } else {
+            ordinary
         }
     }
 }
@@ -5504,7 +5709,9 @@ fn prepared_render_counts(
         let Some(batch) = batches.get(group.batch).filter(|batch| batch.is_sent()) else {
             continue;
         };
-        if !batch.is_monochrome() {
+        if batch.dr_priority.is_some() {
+            counts.priority += group.images.len();
+        } else if !batch.is_monochrome() {
             counts.colour += group.images.len();
         } else {
             counts.monochrome += group.images.len();
@@ -5550,6 +5757,7 @@ mod tests {
             card_firmware_version: "2.0.1",
             monochrome: false,
             monochrome_opt_in: false,
+            dr_priority: None,
         }
     }
 
@@ -5579,6 +5787,7 @@ mod tests {
                 residual_px: 0.0,
             },
             blob_len: 0,
+            dr_priority: None,
         }
     }
 
@@ -5590,6 +5799,7 @@ mod tests {
             removed: Vec::new(),
             rerender_group: None,
             alignment: summary.alignment,
+            dr_priority: None,
         }
     }
 
@@ -5615,6 +5825,24 @@ mod tests {
         let bytes = postcard::to_allocvec(&group).unwrap();
         let binary =
             restore_prepared_group(postcard::from_bytes(&bytes).unwrap(), &routing).unwrap();
+        let legacy = LegacyBinaryGroup {
+            raw: group.raw.clone(),
+            renders: group.renders.clone(),
+            images: vec![LegacyBinaryImage {
+                blob: image.blob.clone(),
+                metadata: image.metadata.clone(),
+                removed: image.removed.clone(),
+                rerender_group: image.rerender_group,
+                alignment: image.alignment,
+            }],
+            bytes_in: group.bytes_in,
+            millis: group.millis,
+            memory: group.memory,
+        };
+        let legacy_bytes = postcard::to_allocvec(&legacy).unwrap();
+        let decoded = postcard::from_bytes::<LegacyBinaryGroup>(&legacy_bytes).unwrap();
+        let restored_v1 = restore_prepared_group(decoded.into(), &routing).unwrap();
+        assert_eq!(restored_v1, binary);
         let seeds = vec![SeedRow {
             name: "a.raf".to_owned(),
             seed: [4; 32],
@@ -5624,12 +5852,12 @@ mod tests {
             message: "Not paired".to_owned(),
             kind: FailureKind::Other,
         }];
-        let text = serde_json::to_string(&LegacyPreparedDraft {
-            groups: vec![group],
-            seeds: seeds.clone(),
-            failures: failures.clone(),
+        let text = serde_json::json!({
+            "groups": [legacy],
+            "seeds": &seeds,
+            "failures": &failures,
         })
-        .unwrap();
+        .to_string();
         let restored = restore_legacy_prepared(&text, &routing).unwrap();
         assert_eq!(restored.groups, vec![binary.clone()]);
         assert_eq!(restored.seeds, seeds);
@@ -5652,6 +5880,35 @@ mod tests {
         });
         assert!(restore_legacy_prepared(&text, &excluded).is_none());
         assert!(restore_prepared_group(postcard::from_bytes(&bytes).unwrap(), &excluded).is_none());
+    }
+
+    #[test]
+    fn priority_prepared_draft_retains_per_render_evidence_and_rejects_changed_routing() {
+        let mut read = reading("a.raf", "fujifilm", "x100vi", "provia", 0);
+        let evidence = DrPriorityEvidence {
+            selector: Some(1),
+            auto_strength: Some(2),
+            fixed_strength: None,
+        };
+        read.dr_priority = Some(evidence);
+        let routing = BatchSet::from_readings(&[read.clone()]);
+        let mut image = prepared_image();
+        image.dr_priority = Some(evidence);
+        let group = DraftPreparedGroup {
+            raw: read.raw.clone(),
+            renders: vec![read.render.clone()],
+            images: vec![image.clone()],
+            bytes_in: 1,
+            millis: 1.0,
+            memory: 2,
+        };
+        let bytes = postcard::to_allocvec(&group).unwrap();
+        let restored =
+            restore_prepared_group(postcard::from_bytes(&bytes).unwrap(), &routing).unwrap();
+        assert_eq!(prepared_images(&[restored]), vec![image]);
+        read.dr_priority = None;
+        let ordinary = BatchSet::from_readings(&[read]);
+        assert!(restore_prepared_group(postcard::from_bytes(&bytes).unwrap(), &ordinary).is_none());
     }
 
     fn reading(raw: &str, make: &str, model: &str, sim: &str, control: i64) -> PairReading {
@@ -5699,6 +5956,7 @@ mod tests {
             monochrome: Vec::new(),
             note: None,
             exclusion: None,
+            dr_priority: None,
         }
     }
 
@@ -5993,6 +6251,7 @@ mod tests {
                 unavailable: Vec::new(),
                 unmapped: Vec::new(),
                 monochrome: Vec::new(),
+                dr_priority: None,
             },
         );
         assert_eq!(group.fields.body, "fujifilm/x-t5");
@@ -6052,6 +6311,71 @@ mod tests {
         group.fields.controls = controls.to_owned();
         group.unmapped = unmapped.iter().map(|key| (*key).to_owned()).collect();
         group
+    }
+
+    #[test]
+    fn priority_mode_keeps_exact_evidence_and_never_declares_disabled_controls() {
+        let ordinary = render_reading(
+            "same.raf",
+            "ordinary.jpg",
+            "fujifilm",
+            "x100vi",
+            "provia",
+            0,
+            "1.00",
+        );
+        let mut priority = render_reading(
+            "same.raf",
+            "priority.jpg",
+            "fujifilm",
+            "x100vi",
+            "provia",
+            0,
+            "1.00",
+        );
+        priority.dr_priority = Some(DrPriorityEvidence {
+            selector: Some(1),
+            auto_strength: Some(2),
+            fixed_strength: None,
+        });
+        priority.unmapped.push("dynamic_range".to_owned());
+        let mut other = priority.clone();
+        other.render = RenderFile::new("other.jpg").unwrap();
+        other.dr_priority.as_mut().unwrap().auto_strength = Some(1);
+        let mut set = BatchSet::from_readings(&[ordinary, priority, other]);
+        assert_eq!(set.groups().len(), 3);
+        let priority_id = set.groups()[1].id;
+        set.set_serial(priority_id, true);
+        assert!(!set.get(priority_id).unwrap().serial_opt_in);
+        let inputs = vec![
+            "dynamic_range".to_owned(),
+            "highlight_tone".to_owned(),
+            "shadow_tone".to_owned(),
+        ];
+        let priority = set.get(priority_id).unwrap().dr_priority;
+        assert!(
+            group_settings(DraftGroup {
+                dr_priority: priority,
+                unmapped: &inputs,
+                ..draft(false, false)
+            })
+            .is_ok()
+        );
+        assert!(
+            group_settings(DraftGroup {
+                unmapped: &inputs,
+                ..draft(false, false)
+            })
+            .is_err()
+        );
+        assert!(
+            group_settings(DraftGroup {
+                dr_priority: priority,
+                controls: "dynamic_range=0",
+                ..draft(false, false)
+            })
+            .is_err()
+        );
     }
 
     #[test]

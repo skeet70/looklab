@@ -24,7 +24,8 @@ pub use confirmation::{ManualConfirmationRequest, ManualWithdrawalRequest};
 pub use envelope::{
     DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IMAGES, DEFAULT_MAX_MANIFEST_BYTES,
     Envelope, EnvelopeError, EnvelopeParts, EnvelopeV4, Limits, MAGIC, ManifestField, VERSION,
-    VERSION_V4, encode_envelope, parse_envelope_strict, parse_envelope_v4, peek_nonce,
+    VERSION_V4, VERSION_V6, encode_envelope, encode_envelope_versioned, parse_envelope_strict,
+    parse_envelope_v4, parse_manifest_versioned, peek_nonce,
 };
 pub use ids::{
     BodyId, CardDeclaration, CommunitySnapshotVersion, ContributionKind, ControlEntry, ControlKey,
@@ -32,14 +33,15 @@ pub use ids::{
     SettingsError, SimKey, StepIndex,
 };
 pub use looklab_meta::{
-    FirmwareId, FirmwareVersion, RawSerial, RenderTag, RenderTagError, SerialHmac, SerialHmacKey,
-    parse_render_tag,
+    DrPriorityEvidence, FirmwareId, FirmwareVersion, RawSerial, RenderTag, RenderTagError,
+    SerialHmac, SerialHmacKey, parse_render_tag,
 };
 pub use looklab_samples::RerenderGroupId;
 pub use manifest::{
-    BatchManifest, BlobKind, IntentError, ManifestImage, MonochromeAuthorization, RenderClass,
-    RenderClassError, SettingReach, SettingsSourceError, SimSelection, canonical_manifest_bytes,
-    manifest_hash, validate_setting_sources,
+    BatchManifest, BlobKind, IntentError, ManifestImage, MonochromeAuthorization, PendingMode,
+    RenderClass, RenderClassError, SettingReach, SettingsSourceError, SimSelection,
+    canonical_manifest_bytes, canonical_manifest_bytes_for, manifest_hash, manifest_hash_bytes,
+    validate_setting_sources,
 };
 pub use metadata::{
     BadMonth, CaptureMonth, DynamicRange, DynamicRangeSetting, EffectStrength, FilmMode,

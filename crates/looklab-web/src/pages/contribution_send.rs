@@ -13,10 +13,10 @@ use looklab_upload::{
 };
 use looklab_wasm::prep::{ModuleFunction, default_pow};
 use looklab_wasm::{
-    GroupSettings, ManualConfirmationEnvelope, PowParamsSpec, PreparedImageView,
-    build_manifest_request, build_send_manifest_request, decode_build_manifest_reply,
-    decode_build_send_manifest_reply, decode_encode_reply, decode_pow_reply,
-    encode_envelope_request, module_fn_id, solve_pow_request,
+    EncodeEnvelopeRequest, GroupSettings, ManualConfirmationEnvelope, PowParamsSpec,
+    PreparedImageView, build_manifest_request, build_send_manifest_request,
+    decode_build_manifest_reply, decode_build_send_manifest_reply, decode_encode_reply,
+    decode_pow_reply, encode_envelope_request, module_fn_id, solve_pow_request,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::JsFuture;
@@ -29,6 +29,8 @@ use crate::worker::{PrepWorker, WorkerFailure};
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ApprovedBatch {
     pub(super) id: BatchId,
+    #[serde(default = "legacy_upload_version")]
+    version: u16,
     hash: ManifestHash,
     manifest: Vec<u8>,
     body: String,
@@ -37,6 +39,10 @@ pub(super) struct ApprovedBatch {
     with_serial: bool,
     captures: Vec<[u8; 16]>,
     receipt: Option<String>,
+}
+
+fn legacy_upload_version() -> u16 {
+    5
 }
 
 impl ApprovedBatch {
@@ -66,12 +72,13 @@ impl ApprovedBatch {
             .collect();
         Ok(Self {
             id,
+            version: built.version,
             hash: built.manifest_hash,
             manifest: built.manifest_bytes,
             body: settings.body.clone(),
             renders: images.len(),
             monochrome: settings.render_class == RenderClass::Monochrome,
-            with_serial,
+            with_serial: with_serial && built.version == 5,
             captures,
             receipt: None,
         })
@@ -104,7 +111,6 @@ struct Attempt {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SendJournal {
     credential_id: String,
-    module_build_id: [u8; 32],
     batches: Vec<ApprovedBatch>,
     confirmations: Vec<ApprovedConfirmation>,
     partitions: Vec<Vec<usize>>,
@@ -146,7 +152,6 @@ impl SendJournal {
                 .collect(),
             partitions,
             attempt: None,
-            module_build_id: looklab_wasm::prep::module_build_id(),
         })
     }
 
@@ -183,7 +188,12 @@ impl SendJournal {
             renders: received.clone().map(|batch| batch.renders).sum(),
             deferred: received
                 .clone()
-                .filter(|batch| batch.monochrome)
+                .filter(|batch| batch.monochrome && batch.version != 6)
+                .map(|batch| batch.renders)
+                .sum(),
+            priority: received
+                .clone()
+                .filter(|batch| batch.version == 6)
                 .map(|batch| batch.renders)
                 .sum(),
             cameras: received
@@ -221,6 +231,17 @@ impl SendJournal {
     fn complete(&self) -> bool {
         self.batches.iter().all(|batch| batch.receipt.is_some())
             && self.confirmations.iter().all(|item| item.receipt.is_some())
+    }
+
+    fn check_upload_versions(&self, versions: &[u16]) -> Result<(), String> {
+        if self
+            .batches
+            .iter()
+            .any(|batch| batch.receipt.is_none() && !versions.contains(&batch.version))
+        {
+            return Err("The server doesn't yet accept every selected upload format. Your approved samples are kept locally; resume when the server supports DR-P.".to_owned());
+        }
+        Ok(())
     }
 
     fn reconcile(&mut self, status: &SendStatus) -> Result<(), String> {
@@ -360,6 +381,7 @@ impl SendControl {
 async fn new_attempt(worker: &mut PrepWorker, journal: &SendJournal) -> Result<Attempt, String> {
     let (batches, confirmations) = journal.next_members();
     let nonce = webauthn::fetch_nonce().await?;
+    journal.check_upload_versions(&nonce.upload_versions)?;
     let hashes = batches
         .iter()
         .map(|&index| journal.batches[index].hash)
@@ -466,8 +488,9 @@ pub(super) async fn drive(
         if control.paused() {
             return Ok(false);
         }
-        if journal.module_build_id != looklab_wasm::prep::module_build_id() {
-            return Err("These samples were approved with a different preparation module. Previously received photos are kept; discard the unsent remainder rather than sending changed contents.".to_owned());
+        if !fresh {
+            let nonce = webauthn::fetch_nonce().await?;
+            journal.check_upload_versions(&nonce.upload_versions)?;
         }
         if remote.expires_in_seconds == 0 {
             let _ = JsFuture::from(send_wait(1100)).await;
@@ -514,16 +537,16 @@ pub(super) async fn drive(
                 return Ok(false);
             }
             let (blobs, serial) = payload(batch.id, batch.with_serial)?;
-            let request = encode_envelope_request(
-                *attempt.nonce.as_bytes(),
-                attempt.manifest.clone(),
-                batch.manifest.clone(),
-                signature,
+            let request = encode_envelope_request(EncodeEnvelopeRequest {
+                version: batch.version,
+                nonce: attempt.nonce,
+                send_manifest_bytes: attempt.manifest.clone(),
+                manifest_bytes: batch.manifest.clone(),
+                session_signature: signature,
                 pow,
                 serial,
                 blobs,
-            )
-            .map_err(|error| error.to_string())?;
+            });
             let reply = worker
                 .call(module_fn_id(ModuleFunction::EncodeEnvelope), request)
                 .await
@@ -615,6 +638,7 @@ mod tests {
         hash[..8].copy_from_slice(&(index as u64).to_le_bytes());
         ApprovedBatch {
             id: BatchId(index as u64),
+            version: 5,
             hash: ManifestHash::from_bytes(hash),
             manifest: vec![],
             body: "fujifilm/x100vi".to_owned(),
@@ -624,6 +648,18 @@ mod tests {
             captures,
             receipt: None,
         }
+    }
+
+    #[test]
+    fn capability_checks_all_outstanding_batches_not_only_the_first_partition() {
+        let ordinary = batch(0, vec![]);
+        let mut priority = batch(1, vec![]);
+        priority.version = 6;
+        let mut journal = SendJournal::new(vec![ordinary, priority], vec![]).unwrap();
+        assert!(journal.check_upload_versions(&[5]).is_err());
+        assert!(journal.check_upload_versions(&[5, 6]).is_ok());
+        journal.batches[1].receipt = Some("already received".to_owned());
+        assert!(journal.check_upload_versions(&[5]).is_ok());
     }
 
     #[test]

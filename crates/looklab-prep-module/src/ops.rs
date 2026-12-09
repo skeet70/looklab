@@ -7,10 +7,11 @@ use looklab_prep::{
 use looklab_raw::{DecodedRaw, RawDecoder, RawlerDecoder};
 use looklab_samples::{PriorTransformVersion, encode};
 use looklab_upload::{
-    Challenge, DEFAULT_MAX_BATCHES, Envelope, EnvelopeParts, ManifestImage, PowParams,
-    PowSolutions, RerenderGroupId, SendManifest, canonical_manifest_bytes,
-    canonical_send_manifest_bytes, encode_envelope as encode_upload_envelope, manifest_hash,
-    parse_envelope_strict, send_manifest_hash, solve,
+    Challenge, DEFAULT_MAX_BATCHES, Envelope, EnvelopeParts, Limits, ManifestImage, PendingMode,
+    PowParams, PowSolutions, RerenderGroupId, SendManifest, VERSION, VERSION_V6,
+    canonical_manifest_bytes_for, canonical_send_manifest_bytes, encode_envelope_versioned,
+    manifest_hash_bytes, parse_envelope_strict, parse_manifest_versioned, send_manifest_hash,
+    solve,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -64,6 +65,11 @@ pub(crate) fn prepare(request: PrepareInput<'_>) -> Result<PrepareResponse, Modu
         images.push(PreparedImageView {
             blob: encode(&image.samples).map_err(ModuleError::prep)?,
             metadata: (&image.sanitized).into(),
+            dr_priority: image
+                .sanitized
+                .look
+                .as_ref()
+                .and_then(|look| look.dr_priority),
             removed: image
                 .removed
                 .iter()
@@ -140,7 +146,11 @@ pub(crate) fn build_manifest(
     request: BuildManifestRequest,
 ) -> Result<BuildManifestResponse, ModuleError> {
     let mut images = Vec::with_capacity(request.images.len());
+    let mut evidence = Vec::new();
     for (index, image) in request.images.into_iter().enumerate() {
+        if let Some(priority) = image.dr_priority {
+            evidence.push(priority);
+        }
         image
             .metadata
             .validate()
@@ -172,9 +182,25 @@ pub(crate) fn build_manifest(
         .map_err(|error| ModuleError::Manifest {
             message: error.to_string(),
         })?;
-    let manifest_bytes = canonical_manifest_bytes(&manifest);
-    let hash = manifest_hash(&manifest);
+    let pending_mode = if evidence.is_empty() {
+        None
+    } else {
+        Some(PendingMode::DynamicRangePriority(evidence))
+    };
+    let version = if pending_mode.is_some() {
+        VERSION_V6
+    } else {
+        VERSION
+    };
+    let manifest_bytes = canonical_manifest_bytes_for(&manifest, pending_mode.as_ref());
+    parse_manifest_versioned(version, &manifest_bytes, &Limits::default()).map_err(|error| {
+        ModuleError::Manifest {
+            message: error.to_string(),
+        }
+    })?;
+    let hash = manifest_hash_bytes(&manifest_bytes);
     Ok(BuildManifestResponse {
+        version,
         manifest_bytes,
         manifest_hash: hash,
         challenge: Challenge::new(&request.nonce, &hash),
@@ -209,6 +235,11 @@ pub(crate) fn build_send_manifest(
 pub(crate) fn encode_envelope(
     request: EncodeEnvelopeRequest,
 ) -> Result<EncodeEnvelopeResponse, ModuleError> {
+    if !matches!(request.version, VERSION | VERSION_V6) {
+        return Err(ModuleError::Manifest {
+            message: format!("unsupported envelope version {}", request.version),
+        });
+    }
     let send_manifest: SendManifest =
         postcard::from_bytes(&request.send_manifest_bytes).map_err(|error| {
             ModuleError::SendManifest {
@@ -228,16 +259,14 @@ pub(crate) fn encode_envelope(
         .map_err(|error| ModuleError::SendManifest {
             message: error.to_string(),
         })?;
-    let manifest: looklab_upload::BatchManifest = postcard::from_bytes(&request.manifest_bytes)
-        .map_err(|error| ModuleError::Manifest {
-            message: error.to_string(),
-        })?;
-    if canonical_manifest_bytes(&manifest) != request.manifest_bytes {
-        return Err(ModuleError::Manifest {
-            message: "bytes are not the canonical encoding of the manifest".to_owned(),
-        });
-    }
-    let hash = manifest_hash(&manifest);
+    let limits = Limits::default();
+    let (manifest, pending_mode) =
+        parse_manifest_versioned(request.version, &request.manifest_bytes, &limits).map_err(
+            |error| ModuleError::Manifest {
+                message: error.to_string(),
+            },
+        )?;
+    let hash = manifest_hash_bytes(&request.manifest_bytes);
     if !send_manifest.contains(&hash) {
         return Err(ModuleError::SendManifest {
             message: "the batch manifest is not listed in the send manifest".to_owned(),
@@ -260,7 +289,7 @@ pub(crate) fn encode_envelope(
             message: "a batch needs at least one image".to_owned(),
         });
     }
-    for (index, image) in manifest.images.iter().enumerate() {
+    for (index, (image, blob)) in manifest.images.iter().zip(&request.blobs).enumerate() {
         image
             .meta
             .validate()
@@ -268,11 +297,11 @@ pub(crate) fn encode_envelope(
                 index,
                 message: error.to_string(),
             })?;
-    }
-    if request.blobs.len() > usize::from(u16::MAX) {
-        return Err(ModuleError::EncodeEnvelope {
-            message: format!("{} blobs exceed the envelope limit", request.blobs.len()),
-        });
+        if blob.len() > limits.max_blob_bytes || sha256(blob) != image.blob_sha256 {
+            return Err(ModuleError::EncodeEnvelope {
+                message: format!("prepared blob {index} does not match the approved manifest"),
+            });
+        }
     }
     let serial = request
         .serial
@@ -292,7 +321,7 @@ pub(crate) fn encode_envelope(
     };
     let send_hash = send_manifest_hash(&send_manifest);
     Ok(EncodeEnvelopeResponse {
-        envelope: encode_upload_envelope(&parts),
+        envelope: encode_envelope_versioned(&parts, pending_mode.as_ref()),
         manifest_hash: hash,
         send_manifest_hash: send_hash,
         challenge: Challenge::for_send(&request.nonce, &send_hash),
@@ -318,6 +347,8 @@ pub(crate) fn parse_envelope(
     let envelope = parse_envelope_strict(&request.bytes, &request.limits)
         .map_err(ModuleError::parse_envelope)?;
     let Envelope {
+        version,
+        pending_mode,
         nonce,
         send_manifest,
         send_manifest_bytes,
@@ -329,7 +360,7 @@ pub(crate) fn parse_envelope(
         serial,
         blobs,
     } = envelope;
-    let hash = manifest_hash(&manifest);
+    let hash = manifest_hash_bytes(&manifest_bytes);
     let mut summaries = Vec::with_capacity(blobs.len());
     for (index, blob) in blobs.iter().enumerate() {
         summaries.push(BlobSummary {
@@ -342,6 +373,8 @@ pub(crate) fn parse_envelope(
         });
     }
     Ok(ParseEnvelopeResponse {
+        version,
+        pending_mode,
         body_bytes: request.bytes.len() as u64,
         nonce,
         send_manifest,

@@ -10,6 +10,7 @@ pub fn PrivacyPage() -> impl IntoView {
             <p class="lede">"Browsing, comparing and matching looks is anonymous. Your photos are processed on your device, not uploaded."</p>
             <h2>"When you contribute"</h2>
             <p>"looklab extracts shuffled color samples and a short list of camera settings. No pixels, location, names or capture dates are sent. You can inspect what's being shared before you send it."</p>
+            <p>"If the camera used Dynamic Range Priority, the contribution can include the recorded priority setting tags. Those samples are kept for up to 180 days without being used for fitting or matching; you can withdraw them at any time."</p>
             <p>"A profile uses a passkey, with an optional public display name. There's no email address or password. Your browser stores a private sign-in link locally. Keep that link private: anyone with it can read your contribution status."</p>
             <h2>"What others can see"</h2>
             <p>"Individual color samples stay private. Published looks, camera models and aggregate measurements are shared under the data license. Donating an original file as a camera-data test fixture is a separate choice, made for each file."</p>
