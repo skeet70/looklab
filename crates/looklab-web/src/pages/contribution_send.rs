@@ -23,7 +23,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::contribute::{BatchId, SentSummary};
 use crate::files::ContributionDraftStore;
-use crate::webauthn::{self, SendSession};
+use crate::webauthn::{self, BatchRejection, SendSession};
 use crate::worker::{PrepWorker, WorkerFailure};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -39,6 +39,8 @@ pub(super) struct ApprovedBatch {
     with_serial: bool,
     captures: Vec<[u8; 16]>,
     receipt: Option<String>,
+    #[serde(default)]
+    rejection: Option<BatchRejection>,
 }
 
 fn legacy_upload_version() -> u16 {
@@ -81,7 +83,14 @@ impl ApprovedBatch {
             with_serial: with_serial && built.version == 5,
             captures,
             receipt: None,
+            rejection: None,
         })
+    }
+}
+
+impl ApprovedBatch {
+    fn pending(&self) -> bool {
+        self.receipt.is_none() && self.rejection.is_none()
     }
 }
 
@@ -115,6 +124,10 @@ pub(super) struct SendJournal {
     confirmations: Vec<ApprovedConfirmation>,
     partitions: Vec<Vec<usize>>,
     attempt: Option<Attempt>,
+    // Sends left open after a definitive rejection; reconcile their receipts
+    // before retrying or completing the draft.
+    #[serde(default)]
+    previous_attempts: Vec<Attempt>,
 }
 
 impl SendJournal {
@@ -152,6 +165,7 @@ impl SendJournal {
                 .collect(),
             partitions,
             attempt: None,
+            previous_attempts: Vec::new(),
         })
     }
 
@@ -164,6 +178,42 @@ impl SendJournal {
                 .sum(),
             self.batches.iter().map(|batch| batch.renders).sum(),
         )
+    }
+
+    pub(super) fn rejected_photos(&self) -> usize {
+        self.batches.iter().filter(|batch| batch.receipt.is_none() && batch.rejection.is_some()).map(|batch| batch.renders).sum()
+    }
+
+    pub(super) fn rejections(&self) -> Vec<(BatchId, usize, BatchRejection)> {
+        self.batches.iter().filter_map(|batch| {
+            if batch.receipt.is_some() { return None; }
+            Some((batch.id, batch.renders, batch.rejection?))
+        }).collect()
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.batches.iter().any(ApprovedBatch::pending)
+            || self.confirmations.iter().any(|item| item.receipt.is_none())
+    }
+
+    fn retry_rejected(&mut self) {
+        for batch in &mut self.batches {
+            batch.rejection = None;
+        }
+    }
+
+    // Called only after an authoritative status check for this attempt.
+    fn record_rejection(&mut self, index: usize, error: &webauthn::UploadError) -> bool {
+        let batch = &mut self.batches[index];
+        if batch.receipt.is_some() {
+            return false;
+        }
+        if let Some(reason) = error.batch_rejection() {
+            batch.rejection = Some(reason);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn confirmation_counts(&self) -> (usize, usize) {
@@ -208,7 +258,7 @@ impl SendJournal {
             let pending = partition
                 .iter()
                 .copied()
-                .filter(|&index| self.batches[index].receipt.is_none())
+                .filter(|&index| self.batches[index].pending())
                 .collect::<Vec<_>>();
             if !pending.is_empty() {
                 return (pending, Vec::new());
@@ -237,7 +287,7 @@ impl SendJournal {
         if self
             .batches
             .iter()
-            .any(|batch| batch.receipt.is_none() && !versions.contains(&batch.version))
+            .any(|batch| batch.pending() && !versions.contains(&batch.version))
         {
             return Err("The server doesn't yet accept every selected upload format. Your approved samples are kept locally; resume when the server supports DR-P.".to_owned());
         }
@@ -245,16 +295,18 @@ impl SendJournal {
     }
 
     fn reconcile(&mut self, status: &SendStatus) -> Result<(), String> {
-        if status.credential_id != self.credential_id {
-            return Err(
-                "Sign in with the profile that approved these samples. Nothing else was sent."
-                    .to_owned(),
-            );
-        }
         let attempt = self
             .attempt
             .as_ref()
-            .ok_or_else(|| "No active send to reconcile.".to_owned())?;
+            .ok_or_else(|| "No active send to reconcile.".to_owned())?
+            .clone();
+        self.reconcile_attempt(&attempt, status)
+    }
+
+    fn reconcile_attempt(&mut self, attempt: &Attempt, status: &SendStatus) -> Result<(), String> {
+        if status.credential_id != self.credential_id {
+            return Err("Sign in with the profile that approved these samples. Nothing else was sent.".to_owned());
+        }
         let unestablished = status.batches.is_empty() && status.attestations.is_empty();
         if !unestablished
             && (status.batches.len() != attempt.batches.len()
@@ -275,6 +327,9 @@ impl SendJournal {
                 .and_then(|item| item.receipt.as_ref())
                 .map(|receipt| receipt.contribution_id.clone());
             merge_receipt(&mut batch.receipt, received)?;
+            if batch.receipt.is_some() {
+                batch.rejection = None;
+            }
         }
         for &index in &attempt.confirmations {
             let item = &mut self.confirmations[index];
@@ -291,6 +346,24 @@ impl SendJournal {
             merge_receipt(&mut item.receipt, received)?;
         }
         Ok(())
+    }
+
+    fn finish_attempt(&mut self) {
+        if let Some(attempt) = self.attempt.take()
+            && attempt.batches.iter().any(|&index| self.batches[index].rejection.is_some())
+        {
+            self.previous_attempts.push(attempt);
+        }
+    }
+
+    fn reuse_open_attempt(&mut self) {
+        if self.attempt.is_none()
+            && let Some(index) = self.previous_attempts.iter().position(|attempt| {
+                attempt.batches.iter().any(|&index| self.batches[index].pending())
+            })
+        {
+            self.attempt = Some(self.previous_attempts.remove(index));
+        }
     }
 }
 
@@ -425,7 +498,8 @@ extern "C" {
 }
 
 /// `Ok(true)` means every selected item has a durable receipt; `Ok(false)` is
-/// an explicit pause. On any ambiguous failure the active attempt remains.
+/// an explicit pause or a draft with only rejected items remaining. On any
+/// ambiguous failure the active attempt remains.
 /// The payload accessor never resamples; it returns the prepared bytes and the
 /// original consented serial, if any, from the local draft.
 pub(super) async fn drive(
@@ -435,15 +509,47 @@ pub(super) async fn drive(
     mut journal: SendJournal,
     mut draft: Option<String>,
     payload: impl AsyncFn(BatchId, bool) -> Result<(Vec<Vec<u8>>, Option<Vec<u8>>), String>,
+    retry_rejected: bool,
 ) -> Result<bool, String> {
+    // Before allowing rejected batches to be retried, reconcile every
+    // still-open original send, even if we have advanced to another partition.
+    for attempt in journal.previous_attempts.clone() {
+        control.say("Checking previous send receipts…");
+        let remote = status(session, &attempt).await?;
+        journal.reconcile_attempt(&attempt, &remote)?;
+        if remote.state == SendState::Withdrawn {
+            control.save(store, &journal, None).await?;
+            return Err("A previous send was withdrawn. Its remaining items will not be resent.".to_owned());
+        }
+        if remote.state != SendState::Open {
+            journal.previous_attempts.retain(|old| old.hash != attempt.hash);
+        }
+        control.save(store, &journal, None).await?;
+    }
+    if retry_rejected {
+        if let Some(attempt) = journal.attempt.clone() {
+            let remote = status(session, &attempt).await?;
+            journal.reconcile(&remote)?;
+            if remote.state == SendState::Withdrawn {
+                control.save(store, &journal, None).await?;
+                return Err("This send was withdrawn. Its remaining items will not be resent.".to_owned());
+            }
+        }
+        journal.retry_rejected();
+        control.save(store, &journal, None).await?;
+    }
+    if journal.attempt.is_none() && !journal.has_pending() {
+        return Ok(journal.complete());
+    }
     let mut worker = PrepWorker::spawn()?;
-    'sends: while !journal.complete() {
+    'sends: while !journal.complete() && (journal.attempt.is_some() || journal.has_pending()) {
         if control.paused() {
             return Ok(false);
         }
         if worker.should_recycle() {
             worker = PrepWorker::spawn()?;
         }
+        journal.reuse_open_attempt();
         let fresh = journal.attempt.is_none();
         if fresh {
             journal.attempt = Some(new_attempt(&mut worker, &journal).await?);
@@ -488,6 +594,13 @@ pub(super) async fn drive(
         if control.paused() {
             return Ok(false);
         }
+        if !attempt.batches.iter().any(|&index| journal.batches[index].pending())
+            && !attempt.confirmations.iter().any(|&index| journal.confirmations[index].receipt.is_none())
+        {
+            journal.finish_attempt();
+            control.save(store, &journal, None).await?;
+            continue;
+        }
         if !fresh {
             let nonce = webauthn::fetch_nonce().await?;
             journal.check_upload_versions(&nonce.upload_versions)?;
@@ -501,7 +614,7 @@ pub(super) async fn drive(
             .sign_challenge(Challenge::for_send(&attempt.nonce, &attempt.hash).as_bytes())
             .await?;
         for &index in &attempt.batches {
-            if journal.batches[index].receipt.is_some() {
+            if !journal.batches[index].pending() {
                 continue;
             }
             if control.paused() {
@@ -510,7 +623,7 @@ pub(super) async fn drive(
             if worker.should_recycle() {
                 worker = PrepWorker::spawn()?;
             }
-            control.say("Preparing and sending your samples (this keeps spam out)…");
+            control.say(&format!("Preparing and sending batch {} (this keeps spam out)…", journal.batches[index].id.0));
             let batch = &journal.batches[index];
             let remaining = deadline - js_sys::Date::now();
             if remaining <= 0.0 {
@@ -561,6 +674,7 @@ pub(super) async fn drive(
             match session.upload_envelope(encoded.envelope).await {
                 Ok(reply) => {
                     journal.batches[index].receipt = Some(reply.contribution_id);
+                    journal.batches[index].rejection = None;
                     control.save(store, &journal, None).await?;
                 }
                 Err(error) => {
@@ -573,6 +687,13 @@ pub(super) async fn drive(
                     }
                     if journal.batches[index].receipt.is_some() {
                         continue 'sends;
+                    }
+                    if journal.record_rejection(index, &error) {
+                        control.save(store, &journal, None).await?;
+                        if remote.state == SendState::Terminal {
+                            continue 'sends;
+                        }
+                        continue;
                     }
                     if error.requires_reload() {
                         control.reload.try_set(true);
@@ -615,7 +736,7 @@ pub(super) async fn drive(
             }
             if journal.confirmations[index].receipt.is_none() {
                 return Err(format!(
-                    "Your photos were received. The optional camera confirmation for {} could not be recorded: {}. You can discard the unsent remainder and confirm settings separately from the camera page.",
+                    "The optional camera confirmation for {} could not be recorded: {}. You can discard the unsent remainder and confirm settings separately from the camera page.",
                     journal.confirmations[index].label,
                     result
                         .err()
@@ -623,10 +744,10 @@ pub(super) async fn drive(
                 ));
             }
         }
-        journal.attempt = None;
+        journal.finish_attempt();
         control.save(store, &journal, None).await?;
     }
-    Ok(true)
+    Ok(journal.complete())
 }
 
 #[cfg(test)]
@@ -647,6 +768,7 @@ mod tests {
             with_serial: false,
             captures,
             receipt: None,
+            rejection: None,
         }
     }
 
@@ -769,5 +891,86 @@ mod tests {
         assert!(merge_receipt(&mut local, Some("different".to_owned())).is_err());
         assert_eq!(local.as_deref(), Some("accepted"));
         merge_receipt(&mut local, Some("accepted".to_owned())).unwrap();
+    }
+
+    #[test]
+    fn a_definitive_rejection_does_not_block_siblings_or_other_partitions() {
+        use looklab_upload::{SendBatchReceipt, SendBatchStatus};
+        let mut journal = SendJournal::new(
+            (0..65).map(|index| batch(index, vec![])).collect(), vec![],
+        ).unwrap();
+        journal.credential_id = "owner".to_owned();
+        journal.attempt = Some(Attempt {
+            nonce: Nonce::from_bytes([1; 32]),
+            hash: SendManifestHash::from_bytes([2; 32]),
+            manifest: vec![3],
+            batches: (0..64).collect(),
+            confirmations: vec![],
+            pow: default_pow(),
+        });
+        let mut status = SendStatus {
+            credential_id: "owner".to_owned(),
+            state: SendState::Open,
+            expires_in_seconds: 60,
+            batches: journal.batches[..64].iter().map(|batch| SendBatchStatus {
+                hash: batch.hash,
+                receipt: None,
+            }).collect(),
+            attestations: vec![],
+        };
+        journal.reconcile(&status).unwrap();
+        let error = webauthn::UploadError::BatchRejected(BatchRejection::SpatialNotTolerated);
+        assert!(journal.record_rejection(0, &error));
+        assert!(!journal.batches[0].pending());
+        assert!(journal.batches[1].pending());
+        assert!(!journal.record_rejection(1, &webauthn::UploadError::Rejected("network failure".to_owned())));
+        assert!(journal.batches[1].pending());
+        for (index, batch) in status.batches.iter_mut().enumerate().skip(1) {
+            batch.receipt = Some(SendBatchReceipt {
+                contribution_id: format!("receipt-{index}"),
+                received_at: 42,
+            });
+        }
+        journal.reconcile(&status).unwrap();
+        journal.finish_attempt();
+        let mut restored: SendJournal = serde_json::from_str(&serde_json::to_string(&journal).unwrap()).unwrap();
+        assert_eq!(restored.photo_counts(), (126, 130));
+        assert_eq!(restored.rejected_photos(), 2);
+        assert_eq!(restored.next_members().0, vec![64]);
+        restored.batches[64].receipt = Some("last".to_owned());
+        assert!(!restored.has_pending());
+        assert!(!restored.complete());
+        let mut retry = restored.clone();
+        retry.retry_rejected();
+        retry.reuse_open_attempt();
+        assert_eq!(retry.attempt.as_ref().unwrap().manifest, vec![3]);
+        assert_eq!(retry.next_members().0, vec![0]);
+        assert_eq!(retry.photo_counts(), (128, 130));
+        status.batches[0].receipt = Some(SendBatchReceipt {
+            contribution_id: "late".to_owned(),
+            received_at: 43,
+        });
+        let old = restored.previous_attempts[0].clone();
+        restored.reconcile_attempt(&old, &status).unwrap();
+        assert!(restored.complete());
+        assert_eq!(restored.rejected_photos(), 0);
+        assert!(!restored.record_rejection(0, &error));
+    }
+
+    #[test]
+    fn journals_saved_before_rejection_tracking_keep_all_approvals() {
+        let journal = SendJournal::new(vec![batch(0, vec![]), batch(1, vec![])], vec![]).unwrap();
+        let mut old = serde_json::to_value(&journal).unwrap();
+        old.as_object_mut().unwrap().remove("previous_attempts");
+        for batch in old["batches"].as_array_mut().unwrap() {
+            batch.as_object_mut().unwrap().remove("rejection");
+        }
+        old["batches"][0]["receipt"] = serde_json::json!("received");
+        let restored: SendJournal = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.photo_counts(), (2, 4));
+        assert_eq!(restored.next_members().0, vec![1]);
+        assert_eq!(restored.rejected_photos(), 0);
+        assert_eq!(restored.batches[1].hash, journal.batches[1].hash);
+        assert_eq!(restored.batches[1].manifest, journal.batches[1].manifest);
     }
 }

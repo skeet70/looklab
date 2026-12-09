@@ -2841,7 +2841,7 @@ pub fn ContributePage() -> impl IntoView {
         current.set(StepIndex(5));
         busy.set(false);
     };
-    let upload = move |_| {
+    let upload = move |retry_rejected: bool| {
         if busy.get_untracked() || draft_complete.get_untracked() {
             return;
         }
@@ -2932,6 +2932,7 @@ pub fn ContributePage() -> impl IntoView {
                         }
                         Ok((bytes, serial))
                     },
+                    retry_rejected,
                 ).await
             }.await;
             if busy.try_get_untracked().is_none() {
@@ -2954,7 +2955,11 @@ pub fn ContributePage() -> impl IntoView {
                     message.set(Some("Your photos were received, but the local draft could not be cleared. Resume to finish clearing it; nothing will be sent again.".to_owned()));
                 }
                 Ok(false) => message.set(Some(
-                    "Sending paused. You can close this page and resume later.".to_owned(),
+                    if pause_requested.get_untracked() {
+                        "Sending paused. You can close this page and resume later."
+                    } else {
+                        "All other approved batches have been processed. Rejected batches are still saved here; retry them after the issue is resolved, or discard the unsent remainder."
+                    }.to_owned(),
                 )),
                 Err(error) => message.set(Some(error)),
             }
@@ -3613,7 +3618,10 @@ pub fn ContributePage() -> impl IntoView {
                 <p class="muted">{format!("Documented camera settings could not be loaded: {error}")}</p>
             })}
             {(!available).then(crate::ui::preview_notice)}
-            <button class="button-primary" on:click=upload disabled=move || busy.get() || !available || reload_required.get()>{move || if frozen.get() { "Resume sending" } else { "Send contribution" }}</button>
+            <button class="button-primary" on:click=move |_| upload(false) disabled=move || busy.get() || !available || reload_required.get()>{move || if !frozen.get() { "Send contribution" } else if journal.with(|saved| saved.as_ref().is_some_and(|saved| saved.has_pending())) { "Resume sending" } else { "Check receipts" }}</button>
+            {move || journal.with(|saved| saved.as_ref().is_some_and(|saved| saved.rejected_photos() > 0 && !saved.has_pending())).then(|| view! {
+                <button class="button-primary" on:click=move |_| upload(true) disabled=move || busy.get() || !available || reload_required.get()>"Retry rejected batches"</button>
+            })}
             {move || busy.get().then(|| view! {
                 <button on:click=move |_| pause_requested.set(true) disabled=move || pause_requested.get()>{move || if pause_requested.get() { "Pausing…" } else { "Pause after current batch" }}</button>
             })}
@@ -3634,12 +3642,29 @@ pub fn ContributePage() -> impl IntoView {
             {move || message.get().map(|text| view! { <p class="notice" role="status">{text}</p> })}
             {move || journal.with(|journal| journal.as_ref().map(|approved| {
                 let (done, total) = approved.photo_counts();
+                let rejected = approved.rejected_photos();
                 let (recorded, confirmations) = approved.confirmation_counts();
                 view! {
                     <div class="send-progress" role="status">
-                        <p>{format!("{done} of {total} photos received; {} remaining", total - done)}</p>
+                        <p>{format!("{done} of {total} photos received; {rejected} rejected; {} pending", total - done - rejected)}</p>
                         <progress aria-label="Photos received" value=done.to_string() max=total.to_string()></progress>
                         {(confirmations > 0).then(|| view! { <p>{format!("{recorded} of {confirmations} optional camera confirmations received")}</p> })}
+                        {approved.rejections().into_iter().map(|(id, count, reason)| {
+                            let group = batches.with(|set| set.get(id).cloned());
+                            let names = processed.with(|groups| groups.iter().filter(|group| group.batch == id).flat_map(|group| group.renders.iter().map(|render| render.as_str().to_owned())).collect::<Vec<_>>());
+                            view! {
+                                <details class="warn">
+                                    <summary>{format!("Batch {} — {count} rejected photos: {}", id.0, reason.message())}</summary>
+                                    {group.map(|group| view! {
+                                        <p>{format!("{} · firmware {} · {}", group.fields.body, group.fields.firmware, group.fields.sim)}</p>
+                                        <pre>{group.fields.controls}</pre>
+                                    })}
+                                    {(!names.is_empty()).then(|| view! {
+                                        <ul>{names.into_iter().map(|name| view! { <li>{name}</li> }).collect_view()}</ul>
+                                    })}
+                                </details>
+                            }
+                        }).collect_view()}
                     </div>
                 }
             }))}

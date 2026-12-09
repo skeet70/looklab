@@ -799,7 +799,46 @@ pub enum UploadError {
     ReloadRequired,
     RateLimited,
     NonceExpired,
+    BatchRejected(BatchRejection),
     Rejected(String),
+}
+
+/// A server validation failure specific to an immutable photo batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BatchRejection {
+    SchemaInvalid,
+    SpatialNotTolerated,
+    NoFirmwareEpoch,
+    UnknownSimulation,
+    UnknownControl,
+    SettingOutOfRange,
+    MissingSetting,
+    SettingWithoutMapping,
+    ChangedPhysicalValue,
+    PriorityOverride,
+    RenderMappingInvalid,
+    BodyUnknown,
+    RenderClassMismatch,
+}
+
+impl BatchRejection {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SchemaInvalid => "SCHEMA_INVALID: the server did not accept this batch's camera settings or metadata.",
+            Self::SpatialNotTolerated => "SCHEMA_INVALID (SPATIAL_NOT_TOLERATED): a spatial camera setting such as Clarity is outside the values accepted for pointwise colour modelling.",
+            Self::NoFirmwareEpoch => "SCHEMA_INVALID (NO_FIRMWARE_EPOCH): the camera firmware version has no matching schema.",
+            Self::UnknownSimulation => "SCHEMA_INVALID (UNKNOWN_SIMULATION): the film simulation is not recognized for this firmware.",
+            Self::UnknownControl => "SCHEMA_INVALID (UNKNOWN_CONTROL): this batch contains an unrecognized camera control.",
+            Self::SettingOutOfRange => "SCHEMA_INVALID (SETTING_OUT_OF_RANGE): a camera setting is outside the accepted range.",
+            Self::MissingSetting => "SCHEMA_INVALID (MISSING_SETTING): a required camera setting is absent.",
+            Self::SettingWithoutMapping => "SCHEMA_INVALID (SETTING_WITHOUT_MAPPING): camera settings were supplied without an available mapping.",
+            Self::ChangedPhysicalValue => "SCHEMA_INVALID (CHANGED_PHYSICAL_VALUE): a setting's declared value does not match the schema.",
+            Self::PriorityOverride => "SCHEMA_INVALID (PRIORITY_OVERRIDE): a setting conflicts with dynamic range priority.",
+            Self::RenderMappingInvalid => "SCHEMA_INVALID (RENDER_MAPPING_INVALID): the render settings do not match the camera mapping.",
+            Self::BodyUnknown => "BODY_UNKNOWN: the server did not recognize this batch's camera.",
+            Self::RenderClassMismatch => "RENDER_CLASS_MISMATCH: the server did not accept this batch's render class.",
+        }
+    }
 }
 
 impl UploadError {
@@ -811,6 +850,7 @@ impl UploadError {
             }
             Self::RateLimited => "The server is busy. Wait before sending again.".to_owned(),
             Self::NonceExpired => "This send's nonce expired.".to_owned(),
+            Self::BatchRejected(reason) => reason.message().to_owned(),
             Self::Rejected(message) => message.clone(),
         }
     }
@@ -825,6 +865,13 @@ impl UploadError {
 
     pub fn is_nonce_expired(&self) -> bool {
         matches!(self, Self::NonceExpired)
+    }
+
+    pub fn batch_rejection(&self) -> Option<BatchRejection> {
+        match self {
+            Self::BatchRejected(reason) => Some(*reason),
+            _ => None,
+        }
     }
 }
 
@@ -859,6 +906,29 @@ fn upload_error(status: u16, body: &str) -> UploadError {
             "This profile cannot send new contributions. Existing uploads can still be withdrawn from the status link."
                 .to_owned(),
         );
+    }
+    if status == 400 {
+        let reason = match code {
+            Some("SCHEMA_INVALID") => Some(match response.as_ref().and_then(|value| value.get("reason")?.as_str()) {
+                Some("SPATIAL_NOT_TOLERATED") => BatchRejection::SpatialNotTolerated,
+                Some("NO_FIRMWARE_EPOCH") => BatchRejection::NoFirmwareEpoch,
+                Some("UNKNOWN_SIMULATION") => BatchRejection::UnknownSimulation,
+                Some("UNKNOWN_CONTROL") => BatchRejection::UnknownControl,
+                Some("SETTING_OUT_OF_RANGE") => BatchRejection::SettingOutOfRange,
+                Some("MISSING_SETTING") => BatchRejection::MissingSetting,
+                Some("SETTING_WITHOUT_MAPPING") => BatchRejection::SettingWithoutMapping,
+                Some("CHANGED_PHYSICAL_VALUE") => BatchRejection::ChangedPhysicalValue,
+                Some("PRIORITY_OVERRIDE") => BatchRejection::PriorityOverride,
+                Some("RENDER_MAPPING_INVALID") => BatchRejection::RenderMappingInvalid,
+                _ => BatchRejection::SchemaInvalid,
+            }),
+            Some("BODY_UNKNOWN") => Some(BatchRejection::BodyUnknown),
+            Some("RENDER_CLASS_MISMATCH") => Some(BatchRejection::RenderClassMismatch),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            return UploadError::BatchRejected(reason);
+        }
     }
     UploadError::Rejected(format!("upload: HTTP {status}"))
 }
@@ -1152,5 +1222,24 @@ mod tests {
     fn another_rejection_keeps_the_status() {
         let error = upload_error(400, r#"{"error":"MALFORMED_ENVELOPE"}"#);
         assert_eq!(error, UploadError::Rejected("upload: HTTP 400".to_owned()));
+    }
+
+    #[test]
+    fn only_definitive_batch_validation_errors_can_be_skipped() {
+        assert_eq!(
+            upload_error(400, r#"{"error":"SCHEMA_INVALID"}"#).batch_rejection(),
+            Some(BatchRejection::SchemaInvalid)
+        );
+        assert_eq!(
+            upload_error(400, r#"{"error":"SCHEMA_INVALID","reason":"SPATIAL_NOT_TOLERATED"}"#).batch_rejection(),
+            Some(BatchRejection::SpatialNotTolerated)
+        );
+        for (status, code) in [
+            (500, "SCHEMA_INVALID"), (401, "SESSION_EXPIRED"), (400, "SNAPSHOT_UNKNOWN"),
+            (400, "NONCE_EXPIRED"), (400, "SEND_MANIFEST_INVALID"), (429, "RATE_LIMITED"),
+            (400, "POW_INVALID"), (400, "MALFORMED_ENVELOPE"),
+        ] {
+            assert!(upload_error(status, &format!(r#"{{"error":"{code}"}}"#)).batch_rejection().is_none());
+        }
     }
 }
