@@ -5,6 +5,7 @@ pub(crate) mod body;
 mod bounties;
 mod compare;
 pub(crate) mod contribute;
+mod contribution_send;
 mod developers;
 mod how_it_works;
 mod landing;

@@ -7,7 +7,7 @@ use looklab_samples::{
     InputSpace, OutputSpace, PrepParamsHash, PrepVersion, PriorTransformVersion, SampleFlags,
     SampleHeader, SampleSet,
 };
-use looklab_wasm::coverage::{CoverageMap, coverage_map, sample_points};
+use looklab_wasm::coverage::{CoverageMap, coverage_map, inspect_samples, sample_points};
 use looklab_wasm::{MetadataFile, inspect_metadata};
 use metadata_fixtures::{FujiValue, Value, build_jpeg, build_makernote, build_tiff};
 
@@ -74,6 +74,10 @@ fn render_jpeg() -> Vec<u8> {
 }
 
 fn sample_blob() -> Vec<u8> {
+    sample_blob_with_output(vec![[0.5, 0.6, 0.7], [0.7, 0.6, 0.5]])
+}
+
+fn sample_blob_with_output(output: Vec<[f32; 3]>) -> Vec<u8> {
     let header = SampleHeader {
         n: 2,
         input_space: InputSpace::CameraRgbWbLinear,
@@ -89,7 +93,7 @@ fn sample_blob() -> Vec<u8> {
     let set = SampleSet::new(
         header,
         vec![[0.2, 0.3, 0.4], [0.5, 0.4, 0.3]],
-        vec![[0.5, 0.6, 0.7], [0.7, 0.6, 0.5]],
+        output,
         vec![1.0, 2.0],
         vec![SampleFlags::NONE, SampleFlags::NONE],
     )
@@ -118,6 +122,7 @@ fn the_sample_inspector_carries_only_output_colour() {
     assert_no_private_data(&json, "coverage");
     assert_eq!(map.images, 1);
     assert_eq!(map.samples, 2);
+    assert_eq!(map.total_samples, 2);
 
     let points = sample_points(&[blob], usize::MAX).expect("sample points");
     assert_eq!(points.len(), 2);
@@ -126,4 +131,34 @@ fn the_sample_inspector_carries_only_output_colour() {
     let first = json[0].as_array().expect("a point is an array");
     assert_eq!(first.len(), 3);
     assert!(first.iter().all(serde_json::Value::is_number));
+}
+
+#[test]
+fn incremental_coverage_keeps_all_samples_while_the_display_stays_bounded() {
+    let first = sample_blob_with_output(vec![[0.1, 0.2, 0.3], [0.0, 0.0, 0.0]]);
+    let second = sample_blob_with_output(vec![[0.3, 0.4, 0.5], [0.4, 0.5, 0.6]]);
+    let third = sample_blob_with_output(vec![[0.5, 0.6, 0.7], [0.6, 0.7, 0.8]]);
+    let blobs = [first, second, third];
+    let mut incremental = CoverageMap::empty();
+    for blob in &blobs {
+        incremental.add_blob(blob).unwrap();
+    }
+    let (map, displayed) = inspect_samples(blobs.iter().map(Vec::as_slice), 3).unwrap();
+    assert_eq!(map, incremental);
+    assert_eq!(map.images, 3);
+    assert_eq!(map.total_samples, 6);
+    assert_eq!(map.samples, 5);
+    assert_eq!(map.counts.iter().sum::<u32>(), 5);
+    assert_eq!(
+        displayed,
+        vec![[0.1, 0.2, 0.3], [0.3, 0.4, 0.5], [0.5, 0.6, 0.7]]
+    );
+    assert_eq!(
+        inspect_samples(blobs.iter().map(Vec::as_slice), 1).unwrap(),
+        (map.clone(), vec![[0.1, 0.2, 0.3]])
+    );
+    assert_eq!(
+        inspect_samples(blobs.iter().map(Vec::as_slice), 0).unwrap(),
+        (map, Vec::new())
+    );
 }

@@ -7,18 +7,16 @@ use leptos::task::spawn_local;
 use looklab_meta::ParsedMetadata;
 use looklab_prep::LocalImageKey;
 use looklab_upload::{
-    AttestationHash, CardDeclaration, ContributionKind, DEFAULT_MAX_BATCHES, DEFAULT_MAX_IMAGES,
-    FirmwareId, FirmwareVersion, MonochromeAuthorization, RenderClass, RenderTag, SettingSource,
+    CardDeclaration, ContributionKind, DEFAULT_MAX_BATCHES, DEFAULT_MAX_IMAGES, FirmwareId,
+    FirmwareVersion, MonochromeAuthorization, RenderClass, RenderTag, SettingSource,
 };
-use looklab_wasm::coverage::{CoverageMap, coverage_map, sample_points};
-use looklab_wasm::prep::{ModuleFunction, default_pow};
+use looklab_wasm::coverage::{CoverageMap, inspect_samples};
+use looklab_wasm::prep::ModuleFunction;
 use looklab_wasm::{
     CardCheckError, ControlSetting, GroupSettings, IntentChoice, ManualConfirmationEnvelope,
-    PairingPlan, PowParamsSpec, PrepSummary, PreparedImageView, build_manifest_request,
-    build_send_manifest_request, check_card, decode_build_manifest_reply,
-    decode_build_send_manifest_reply, decode_encode_reply, decode_pow_reply, decode_prepare_reply,
-    encode_envelope_request, inspect_metadata, module_fn_id, prefill_settings_parsed,
-    prepare_request, serial_ascii_from_metadata, solve_pow_request,
+    PairingPlan, PrepSummary, PreparedImageView, check_card, decode_prepare_reply,
+    inspect_metadata, module_fn_id, prefill_settings_parsed, prepare_request,
+    serial_ascii_from_metadata,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -30,6 +28,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 
 use super::bounties::{Impact, WantedCards};
+use super::contribution_send::{self, ApprovedBatch, SendControl, SendJournal};
 use super::manual_confirm::ManualConfirmationPanel;
 use crate::data;
 use crate::files::{
@@ -60,7 +59,7 @@ const MONOCHROME_UNSELECTED: &str =
     serde::Serialize,
     serde::Deserialize,
 )]
-pub(crate) struct BatchId(u64);
+pub(crate) struct BatchId(pub(super) u64);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RenderFile(LocalImageKey);
@@ -134,6 +133,9 @@ pub(crate) struct ContributionGroup {
     /// Other chunks of the same camera/firmware/look/settings group.
     #[serde(default)]
     pub(crate) siblings: Vec<BatchId>,
+    /// Explicit contributor choice to leave this unresolved batch out of preparation and send.
+    #[serde(default)]
+    pub(crate) excluded_unresolved: Option<String>,
 }
 
 /// The batches one drop uploads.
@@ -168,6 +170,18 @@ struct MissingRequired {
     fields: Vec<MissingField>,
     /// Lines the settings parser or the schema rejects.
     problems: Vec<String>,
+}
+
+impl MissingRequired {
+    fn reason(&self) -> String {
+        let mut reasons = self
+            .fields
+            .iter()
+            .map(|field| format!("{} needs a valid value", control_label(&field.key)))
+            .collect::<Vec<_>>();
+        reasons.extend(self.problems.iter().cloned());
+        format!("Batch {} left out: {}", self.batch.0, reasons.join("; "))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -497,7 +511,7 @@ impl BatchSet {
     }
 
     /// Splits renders by body, firmware version, look, settings and card declaration,
-    /// keeping each batch within the upload image limit and each RAW's re-renders together.
+    /// keeping each batch within the image limit and a RAW's re-renders together when they fit.
     fn from_readings(readings: &[PairReading]) -> Self {
         let mut order: Vec<GroupKey> = Vec::new();
         let mut by_key: HashMap<GroupKey, Vec<&PairReading>> = HashMap::new();
@@ -523,11 +537,12 @@ impl BatchSet {
                 while end < list.len() && &list[end].raw == raw {
                     end += 1;
                 }
-                let group_len = end - index;
-                if !current.is_empty() && current.len() + group_len > DEFAULT_MAX_IMAGES {
-                    chunks.push(std::mem::take(&mut current));
+                for segment in list[index..end].chunks(DEFAULT_MAX_IMAGES) {
+                    if !current.is_empty() && current.len() + segment.len() > DEFAULT_MAX_IMAGES {
+                        chunks.push(std::mem::take(&mut current));
+                    }
+                    current.extend_from_slice(segment);
                 }
-                current.extend_from_slice(&list[index..end]);
                 index = end;
             }
             if !current.is_empty() {
@@ -593,6 +608,52 @@ impl BatchSet {
         self.groups.iter().filter(|group| group.is_sent()).count()
     }
 
+    fn unresolved_counts(&self) -> (usize, usize) {
+        self.groups
+            .iter()
+            .filter(|group| group.excluded_unresolved.is_some())
+            .fold((0, 0), |(batches, renders), group| {
+                (batches + 1, renders + group.renders.len())
+            })
+    }
+
+    fn leave_unresolved(&mut self, missing: &[MissingRequired]) {
+        for unresolved in missing {
+            if let Some(group) = self
+                .groups
+                .iter_mut()
+                .find(|group| group.id == unresolved.batch && group.is_sent())
+            {
+                group.excluded_unresolved = Some(unresolved.reason());
+            }
+        }
+    }
+
+    fn restore_unresolved(&mut self) {
+        for group in &mut self.groups {
+            group.excluded_unresolved = None;
+        }
+    }
+
+    fn unresolved_rows(&self) -> Vec<FailureRow> {
+        self.groups
+            .iter()
+            .filter_map(|group| {
+                group
+                    .excluded_unresolved
+                    .as_ref()
+                    .map(|reason| (group, reason))
+            })
+            .flat_map(|(group, reason)| {
+                group.renders.iter().map(move |render| FailureRow {
+                    name: render.as_str().to_owned(),
+                    message: reason.clone(),
+                    kind: FailureKind::Other,
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn get(&self, id: BatchId) -> Option<&ContributionGroup> {
         self.groups.iter().find(|group| group.id == id)
     }
@@ -650,7 +711,7 @@ impl BatchSet {
     fn monochrome_tally(&self) -> MonochromeTally {
         self.groups
             .iter()
-            .filter(|group| group.is_monochrome())
+            .filter(|group| group.is_monochrome() && group.excluded_unresolved.is_none())
             .fold(MonochromeTally::default(), |tally, group| {
                 let renders = group.monochrome_renders();
                 MonochromeTally {
@@ -721,6 +782,7 @@ impl ContributionGroup {
                 .cloned()
                 .collect(),
             siblings: Vec::new(),
+            excluded_unresolved: None,
         };
         group.absorb(reading);
         group
@@ -782,9 +844,12 @@ impl ContributionGroup {
         self.monochrome_renders() > 0
     }
 
-    /// A batch the upload will send: it has renders and is not unselected B&W.
+    /// A batch the upload will send: it has renders, is not explicitly left out,
+    /// and has consent if it contains B&W renders.
     fn is_sent(&self) -> bool {
-        !self.renders.is_empty() && !(self.is_monochrome() && !self.fields.monochrome_opt_in)
+        self.excluded_unresolved.is_none()
+            && !self.renders.is_empty()
+            && !(self.is_monochrome() && !self.fields.monochrome_opt_in)
     }
 }
 
@@ -917,9 +982,26 @@ struct ContributionDraft {
     batches: Vec<ContributionGroup>,
 }
 
+/// Legacy drafts kept every sample blob as a JSON integer array.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct PreparedDraft {
+struct LegacyPreparedDraft {
     groups: Vec<DraftPreparedGroup>,
+    seeds: Vec<SeedRow>,
+    failures: Vec<FailureRow>,
+}
+
+const PREPARED_DRAFT_VERSION: u32 = 1;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PreparedHeader {
+    version: u32,
+    group_count: u32,
+    seeds: Vec<SeedRow>,
+    failures: Vec<FailureRow>,
+}
+
+struct RestoredPrepared {
+    groups: Vec<ProcessedGroup>,
     seeds: Vec<SeedRow>,
     failures: Vec<FailureRow>,
 }
@@ -932,6 +1014,147 @@ struct DraftPreparedGroup {
     bytes_in: u64,
     millis: f64,
     memory: u64,
+}
+
+fn restore_prepared_group(group: DraftPreparedGroup, routing: &BatchSet) -> Option<ProcessedGroup> {
+    let batch = routing.batch_of(group.renders.first()?)?;
+    let owner = routing.get(batch)?;
+    if group.renders.len() != group.images.len()
+        || group
+            .renders
+            .iter()
+            .any(|render| routing.batch_of(render) != Some(batch))
+        || !owner.is_sent()
+        || !owner.raws.contains(&group.raw)
+    {
+        return None;
+    }
+    Some(ProcessedGroup {
+        batch,
+        raw: group.raw,
+        renders: group.renders,
+        images: looklab_wasm::prep::summarize(&group.images),
+        blobs: group.images.into_iter().map(|image| image.blob).collect(),
+        bytes_in: group.bytes_in,
+        millis: group.millis,
+        memory: group.memory,
+    })
+}
+
+fn restore_legacy_prepared(text: &str, routing: &BatchSet) -> Option<RestoredPrepared> {
+    let legacy: LegacyPreparedDraft = serde_json::from_str(text).ok()?;
+    let groups = legacy
+        .groups
+        .into_iter()
+        .map(|group| restore_prepared_group(group, routing))
+        .collect::<Option<Vec<_>>>()?;
+    Some(RestoredPrepared {
+        groups,
+        seeds: legacy.seeds,
+        failures: legacy.failures,
+    })
+}
+
+/// Store one bounded binary group at a time. Only the last transaction marks
+/// the complete snapshot available, together with its exact batch settings.
+async fn save_prepared(
+    store: StoredValue<ContributionDraftStore, LocalStorage>,
+    processed: RwSignal<Vec<ProcessedGroup>>,
+    seeds: RwSignal<Vec<SeedRow>>,
+    failures: RwSignal<Vec<FailureRow>>,
+    draft: &ContributionDraft,
+) -> Result<(), String> {
+    let group_count =
+        u32::try_from(processed.with_untracked(Vec::len)).map_err(|error| error.to_string())?;
+    if group_count == 0 {
+        return Err("There are no prepared photos to save.".to_owned());
+    }
+    let pending = store.with_value(ContributionDraftStore::begin_prepared);
+    wasm_bindgen_futures::JsFuture::from(pending)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    for index in 0..group_count {
+        let bytes = processed
+            .with_untracked(|groups| {
+                let group = &groups[index as usize];
+                postcard::to_allocvec(&DraftPreparedGroup {
+                    raw: group.raw.clone(),
+                    renders: group.renders.clone(),
+                    images: prepared_images(std::slice::from_ref(group)),
+                    bytes_in: group.bytes_in,
+                    millis: group.millis,
+                    memory: group.memory,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        let pending = store.with_value(|store| {
+            store.put_prepared_group(index, &js_sys::Uint8Array::from(bytes.as_slice()))
+        });
+        drop(bytes);
+        wasm_bindgen_futures::JsFuture::from(pending)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    let header = serde_json::to_string(&PreparedHeader {
+        version: PREPARED_DRAFT_VERSION,
+        group_count,
+        seeds: seeds.get_untracked(),
+        failures: failures.get_untracked(),
+    })
+    .map_err(|error| error.to_string())?;
+    let settings = serde_json::to_string(draft).map_err(|error| error.to_string())?;
+    let pending = store.with_value(|store| store.finish_prepared(group_count, &header, &settings));
+    wasm_bindgen_futures::JsFuture::from(pending)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
+/// Stream finished binary groups without constructing a second whole-drop
+/// buffer. The old JSON form is accepted for drafts saved by earlier builds.
+async fn read_prepared(
+    store: StoredValue<ContributionDraftStore, LocalStorage>,
+    routing: &BatchSet,
+) -> Result<Option<RestoredPrepared>, String> {
+    let pending = store.with_value(ContributionDraftStore::samples);
+    let value = wasm_bindgen_futures::JsFuture::from(pending)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    let text = value
+        .as_string()
+        .ok_or("The saved preparation header is unreadable.")?;
+    let Ok(header) = serde_json::from_str::<PreparedHeader>(&text) else {
+        return restore_legacy_prepared(&text, routing)
+            .map(Some)
+            .ok_or_else(|| "The saved preparation does not match its batches.".to_owned());
+    };
+    if header.version != PREPARED_DRAFT_VERSION {
+        return Err("The saved preparation uses an unsupported format.".to_owned());
+    }
+    let mut groups = Vec::new();
+    for index in 0..header.group_count {
+        let pending = store.with_value(|store| store.prepared_group(index));
+        let value = wasm_bindgen_futures::JsFuture::from(pending)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let bytes = value
+            .dyn_into::<js_sys::Uint8Array>()
+            .map_err(|_| "A saved preparation group is missing.".to_owned())?
+            .to_vec();
+        let group = postcard::from_bytes(&bytes).map_err(|error| error.to_string())?;
+        groups.push(
+            restore_prepared_group(group, routing)
+                .ok_or("The saved preparation does not match its batches.")?,
+        );
+    }
+    Ok(Some(RestoredPrepared {
+        groups,
+        seeds: header.seeds,
+        failures: header.failures,
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1650,16 +1873,29 @@ pub fn ContributePage() -> impl IntoView {
     let prefill_ledger = StoredValue::new_local(PrefillLedger::default());
     let worker_count = RwSignal::new(default_worker_count());
     let processed = RwSignal::new(Vec::<ProcessedGroup>::new());
+    let prepared_saved = RwSignal::new(false);
     let preparation_ready =
         move || furthest.get().0 >= 3 && processed.with(|groups| !groups.is_empty());
-    let completed = RwSignal::new(Vec::<BatchId>::new());
+    let journal = RwSignal::new(None::<SendJournal>);
+    let frozen = Signal::derive(move || journal.with(Option::is_some));
+    let pause_requested = RwSignal::new(false);
+    let discarded = RwSignal::new(false);
     let seeds = RwSignal::new(Vec::<SeedRow>::new());
     let coverage = RwSignal::new(None::<CoverageMap>);
     let points = RwSignal::new(Vec::<[f32; 3]>::new());
+    let preparation_progress = RwSignal::new((0_usize, 0_usize));
     let failures = RwSignal::new(Vec::<FailureRow>::new());
-    let send_parts = RwSignal::new(None::<(usize, usize)>);
+    let journal_error = RwSignal::new(false);
     let sent_summary = RwSignal::new(None::<SentSummary>);
     let busy = RwSignal::new(false);
+    let enumerating = RwSignal::new(None::<usize>);
+    let intake_progress = RwSignal::new(Some("Restoring local draft…".to_owned()));
+    let intake_target = RwSignal::new(None::<StepIndex>);
+    let scan_progress = move |done, total| {
+        intake_progress.set(Some(format!(
+            "Reading photo metadata… {done} of {total} files"
+        )));
+    };
     let reload_required = RwSignal::new(false);
     let message = RwSignal::new(None::<String>);
     let camera_check_generation = RwSignal::new(0_u64);
@@ -1667,6 +1903,7 @@ pub fn ContributePage() -> impl IntoView {
         let generation = camera_check_generation.get_untracked() + 1;
         camera_check_generation.set(generation);
         let requested = body.clone();
+        prepared_saved.set(false);
         processed.set(Vec::new());
         seeds.set(Vec::new());
         failures
@@ -1797,20 +2034,30 @@ pub fn ContributePage() -> impl IntoView {
         });
     });
     let invalidate_preparation = Callback::new(move |()| {
+        let had_preparation = processed.with_untracked(|groups| !groups.is_empty());
+        prepared_saved.set(false);
         processed.set(Vec::new());
         seeds.set(Vec::new());
-        failures
-            .set(plan.with(|plan| plan.as_ref().map(render_exclusion_rows).unwrap_or_default()));
+        failures.update(|rows| {
+            rows.retain(|row| row.kind.is_render_exclusion());
+            merge_failure_rows(
+                rows,
+                plan.with(|plan| plan.as_ref().map(render_exclusion_rows).unwrap_or_default()),
+            );
+        });
         coverage.set(None);
         points.set(Vec::new());
         furthest.set(StepIndex(1));
         current.set(StepIndex(1));
-        message.set(Some(
-            "Your B&W selection changed. Process these photos again before sending.".to_owned(),
-        ));
+        message.set(had_preparation.then(|| {
+            "Your selection changed. Prepare the selected photos again before sending.".to_owned()
+        }));
     });
     let on_help_choose = Callback::new(move |event: leptos::ev::MouseEvent| {
         help_open.set(false);
+        if busy.get_untracked() || enumerating.get_untracked().is_some() {
+            return;
+        }
         current.set(StepIndex(0));
         if let (Some(button), Some(input)) = (event.current_target(), file_picker.get())
             && choose_photos(button.as_ref(), input.as_ref()).is_err()
@@ -1839,9 +2086,38 @@ pub fn ContributePage() -> impl IntoView {
         selected_batch.set(first);
         batch_epoch.update(|epoch| *epoch += 1);
     };
-    on_cleanup(move || draft_store.with_value(ContributionDraftStore::flush));
+    on_cleanup(move || {
+        let _ = draft_store.with_value(ContributionDraftStore::release);
+    });
     Effect::new(move |_| {
-        if draft_complete.get() || busy.get() || !required_blocked.get() {
+        let Some(mut target) = intake_target.get() else {
+            return;
+        };
+        if !catalog_attempted.get() {
+            return;
+        }
+        if !draft_loaded.get_untracked() {
+            if required_blocked.get_untracked() {
+                target = StepIndex(1);
+                message.set(Some(
+                    "Your local draft is ready to resume. Enter the missing camera settings before processing."
+                        .to_owned(),
+                ));
+            } else {
+                message.set(Some(
+                    "Your local draft is ready to resume. Nothing has been sent.".to_owned(),
+                ));
+            }
+        }
+        intake_target.set(None);
+        furthest.set(target);
+        current.set(target);
+        intake_progress.set(None);
+        draft_loaded.set(true);
+        busy.set(false);
+    });
+    Effect::new(move |_| {
+        if draft_complete.get() || frozen.get() || busy.get() || !required_blocked.get() {
             return;
         }
         if current.get().0 > 1 {
@@ -1854,6 +2130,44 @@ pub fn ContributePage() -> impl IntoView {
         }
     });
     spawn_local(async move {
+        let claim = wasm_bindgen_futures::JsFuture::from(
+            draft_store.with_value(ContributionDraftStore::claim),
+        )
+        .await;
+        if claim.as_ref().ok().and_then(wasm_bindgen::JsValue::as_bool) != Some(true) {
+            intake_progress.set(None);
+            message.set(Some(match claim {
+                Ok(_) => "A contribution is open in another tab. Close that tab and reload here.".to_owned(),
+                Err(_) => "This browser cannot safely save contribution progress. Allow local storage and reload.".to_owned(),
+            }));
+            return;
+        }
+        let saved_journal = wasm_bindgen_futures::JsFuture::from(
+            draft_store.with_value(ContributionDraftStore::journal),
+        )
+        .await;
+        let saved_journal = match saved_journal {
+            Ok(value) if value.is_undefined() => None,
+            Ok(value) => match value
+                .as_string()
+                .and_then(|text| serde_json::from_str::<SendJournal>(&text).ok())
+            {
+                Some(journal) => Some(journal),
+                None => {
+                    intake_progress.set(None);
+                    message.set(Some("The saved send could not be read. Nothing was resent. You can discard the unsent draft or reload to try again.".to_owned()));
+                    journal_error.set(true);
+                    return;
+                }
+            },
+            Err(_) => {
+                intake_progress.set(None);
+                message.set(Some(
+                    "Could not check for an unfinished send. Reload to try again.".to_owned(),
+                ));
+                return;
+            }
+        };
         let status = draft_store.with_value(ContributionDraftStore::guard_status);
         let guard = ConsentGuard::of(&status);
         let deny_monochrome = matches!(guard, ConsentGuard::Pending | ConsentGuard::Unavailable);
@@ -1866,26 +2180,86 @@ pub fn ContributePage() -> impl IntoView {
             && let Some(text) = value.as_string()
             && let Ok(draft) = serde_json::from_str::<ContributionDraft>(&text)
         {
+            if let Some(approved) = saved_journal.as_ref() {
+                intake_progress.set(Some(
+                    "Restoring approved samples and send progress…".to_owned(),
+                ));
+                journal.set(Some(approved.clone()));
+                let routing = BatchSet::from_groups(draft.batches);
+                let serial_raws = routing
+                    .groups()
+                    .iter()
+                    .filter(|group| approved.needs_serial(group.id))
+                    .flat_map(|group| group.raws.iter().cloned())
+                    .collect::<BTreeSet<_>>();
+                let mut originals = Vec::new();
+                for file in draft
+                    .files
+                    .iter()
+                    .filter(|file| serial_raws.contains(&file.name))
+                {
+                    let pending = draft_store.with_value(|store| store.stored_file(file));
+                    if let Ok(file) = read_draft_file(pending, file).await {
+                        originals.push(file);
+                    }
+                }
+                if let Ok(scanned) = scan_metadata(&originals, scan_progress).await {
+                    parsed_metadata.set_value(
+                        scanned
+                            .into_iter()
+                            .filter_map(|file| file.into_parsed())
+                            .collect(),
+                    );
+                }
+                let prepared = read_prepared(draft_store, &routing).await;
+                if let Ok(Some(prepared)) = prepared {
+                    let (map, display_points) = inspect_processed(&prepared.groups);
+                    if map.is_some() && !prepared.groups.is_empty() {
+                        prepared_saved.set(true);
+                        coverage.set(map);
+                        points.set(display_points);
+                        processed.set(prepared.groups);
+                        seeds.set(prepared.seeds);
+                    }
+                    failures.set(prepared.failures);
+                }
+                batches.set(routing);
+                draft_files.set(draft.files);
+                furthest.set(StepIndex(4));
+                current.set(StepIndex(4));
+                intake_progress.set(None);
+                draft_loaded.set(true);
+                message.set(Some(if prepared_saved.get_untracked() {
+                    "Your approved contribution is ready to resume. We'll check what was received before sending anything else.".to_owned()
+                } else {
+                    "Some approved samples could not be restored. We can still check what was received, but missing samples cannot be resent. Reload to try again.".to_owned()
+                }));
+                return;
+            }
             let mut files = Vec::with_capacity(draft.files.len());
             for file in &draft.files {
                 let pending = draft_store.with_value(|store| store.stored_file(file));
                 match read_draft_file(pending, file).await {
                     Ok(file) => files.push(file),
                     Err(error) => {
+                        intake_progress.set(None);
                         message.set(Some(error));
                         draft_loaded.set(true);
                         return;
                     }
                 }
             }
-            let scanned = match scan_metadata(&files).await {
+            let scanned = match scan_metadata(&files, scan_progress).await {
                 Ok(scanned) => scanned,
                 Err(error) => {
+                    intake_progress.set(None);
                     message.set(Some(error));
                     draft_loaded.set(true);
                     return;
                 }
             };
+            intake_progress.set(Some("Grouping photos…".to_owned()));
+            let _ = wasm_bindgen_futures::JsFuture::from(crate::ui::yield_browser()).await;
             let pairing = inspect_metadata(&scanned);
             let parsed = scanned
                 .into_iter()
@@ -1897,7 +2271,10 @@ pub fn ContributePage() -> impl IntoView {
                 let (mut set, render_exclusions) = if draft.batches.is_empty()
                     || draft.batches.iter().any(|group| group.renders.is_empty())
                 {
+                    intake_progress.set(Some("Reading camera settings…".to_owned()));
+                    let _ = wasm_bindgen_futures::JsFuture::from(crate::ui::yield_browser()).await;
                     let Some(epoch) = prefill_ledger.try_update_value(PrefillLedger::reset) else {
+                        intake_progress.set(None);
                         draft_loaded.set(true);
                         return;
                     };
@@ -1929,23 +2306,21 @@ pub fn ContributePage() -> impl IntoView {
                 parsed_metadata.set_value(parsed);
                 draft_files.set(draft.files);
                 let plan_exclusions = render_exclusion_rows(&pairing);
+                catalog_generation.update(|generation| *generation += 1);
+                catalog_attempted.set(false);
                 plan.set(Some(pairing));
+                intake_progress.set(Some("Restoring saved settings and samples…".to_owned()));
+                let _ = wasm_bindgen_futures::JsFuture::from(crate::ui::yield_browser()).await;
                 let prepared = if drop_prepared {
                     None
                 } else {
-                    wasm_bindgen_futures::JsFuture::from(
-                        draft_store.with_value(ContributionDraftStore::samples),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|value| value.as_string())
-                    .and_then(|text| serde_json::from_str::<PreparedDraft>(&text).ok())
+                    read_prepared(draft_store, &routing).await.ok().flatten()
                 };
-                let PreparedDraft {
+                let RestoredPrepared {
                     groups,
                     seeds: restored_seeds,
                     failures: restored_failures,
-                } = prepared.unwrap_or(PreparedDraft {
+                } = prepared.unwrap_or(RestoredPrepared {
                     groups: Vec::new(),
                     seeds: Vec::new(),
                     failures: Vec::new(),
@@ -1953,77 +2328,40 @@ pub fn ContributePage() -> impl IntoView {
                 let mut restored_failures = restored_failures;
                 merge_failure_rows(&mut restored_failures, render_exclusions);
                 merge_failure_rows(&mut restored_failures, plan_exclusions);
-                let groups = groups
-                    .into_iter()
-                    .filter_map(|group| {
-                        let batch = routing.batch_of(group.renders.first()?)?;
-                        if group.renders.len() != group.images.len()
-                            || group
-                                .renders
-                                .iter()
-                                .any(|render| routing.batch_of(render) != Some(batch))
-                        {
-                            return None;
-                        }
-                        let batch_group = routing.get(batch)?;
-                        if batch_group.is_monochrome() && !batch_group.fields.monochrome_opt_in {
-                            return None;
-                        }
-                        Some(ProcessedGroup {
-                            batch,
-                            raw: group.raw,
-                            renders: group.renders,
-                            images: looklab_wasm::prep::summarize(&group.images),
-                            blobs: group.images.into_iter().map(|image| image.blob).collect(),
-                            bytes_in: group.bytes_in,
-                            millis: group.millis,
-                            memory: group.memory,
-                        })
-                    })
-                    .collect::<Vec<_>>();
                 if !groups.is_empty() {
-                    let blobs = groups
-                        .iter()
-                        .flat_map(|group| group.blobs.iter().cloned())
-                        .collect::<Vec<_>>();
-                    coverage.set(coverage_map(&blobs).ok());
-                    points.set(sample_points(&blobs, usize::MAX).unwrap_or_default());
-                    processed.set(groups);
-                    seeds.set(restored_seeds);
-                    current.set(StepIndex(3));
+                    let (map, display_points) = inspect_processed(&groups);
+                    if map.is_some() {
+                        prepared_saved.set(true);
+                        coverage.set(map);
+                        points.set(display_points);
+                        processed.set(groups);
+                        seeds.set(restored_seeds);
+                    }
                 }
                 failures.set(restored_failures);
-                if processed.with(Vec::is_empty) {
-                    current.set(StepIndex(1));
-                }
-                if batches.with_untracked(|set| {
-                    !missing_required_values(
-                        set,
-                        catalog.get_untracked().as_ref(),
-                        catalog_attempted.get_untracked(),
-                    )
-                    .is_empty()
-                }) {
-                    current.set(StepIndex(1));
-                    furthest.set(StepIndex(1));
-                    message.set(Some(
-                        "Your local draft is ready to resume. Enter the missing camera settings before processing."
-                            .to_owned(),
-                    ));
+                intake_progress.set(Some("Reading camera settings…".to_owned()));
+                intake_target.set(Some(if processed.with(Vec::is_empty) {
+                    StepIndex(1)
                 } else {
-                    message.set(Some(
-                        "Your local draft is ready to resume. Nothing has been sent.".to_owned(),
-                    ));
-                }
+                    StepIndex(3)
+                }));
+                return;
             }
         }
+        if saved_journal.is_some() {
+            journal_error.set(true);
+            message.set(Some("The approved draft could not be restored. Nothing else was sent. Discard the unsent draft or reload to try again.".to_owned()));
+            intake_progress.set(None);
+            return;
+        }
+        intake_progress.set(None);
         draft_loaded.set(true);
     });
     Effect::new(move |_| {
         if !draft_loaded.get() {
             return;
         }
-        if draft_complete.get() {
+        if draft_complete.get() || frozen.get() {
             return;
         }
         if busy.get() {
@@ -2033,7 +2371,7 @@ pub fn ContributePage() -> impl IntoView {
             files: draft_files.get(),
             batches: batches.with(|set| set.groups().to_vec()),
         };
-        let retain_prepared = processed.with(|groups| !groups.is_empty());
+        let retain_prepared = prepared_saved.get();
         if let Ok(text) = serde_json::to_string(&draft) {
             draft_store.with_value(|store| store.schedule(&text, retain_prepared));
         }
@@ -2089,17 +2427,28 @@ pub fn ContributePage() -> impl IntoView {
     });
 
     let on_files = Callback::new(move |selected: Vec<web_sys::File>| {
+        if selected.is_empty() || busy.get_untracked() || !draft_loaded.get_untracked() {
+            return;
+        }
+        message.set(None);
+        intake_progress.set(Some(format!(
+            "Reading photo metadata… 0 of {} files",
+            selected.len()
+        )));
         busy.set(true);
         spawn_local(async move {
             let files = selected_files(selected);
-            let scanned = match scan_metadata(&files).await {
+            let scanned = match scan_metadata(&files, scan_progress).await {
                 Ok(scanned) => scanned,
                 Err(error) => {
                     message.set(Some(error));
+                    intake_progress.set(None);
                     busy.set(false);
                     return;
                 }
             };
+            intake_progress.set(Some("Grouping photos…".to_owned()));
+            let _ = wasm_bindgen_futures::JsFuture::from(crate::ui::yield_browser()).await;
             let pairing = inspect_metadata(&scanned);
             let parsed = scanned
                 .into_iter()
@@ -2107,27 +2456,37 @@ pub fn ContributePage() -> impl IntoView {
                 .collect::<Vec<(String, ParsedMetadata)>>();
             match pairing {
                 Ok(pairing) => {
+                    prepared_saved.set(false);
                     processed.set(Vec::new());
                     seeds.set(Vec::new());
                     failures.set(Vec::new());
                     coverage.set(None);
                     points.set(Vec::new());
-                    furthest.set(StepIndex(1));
                     draft_complete.set(false);
+                    intake_progress.set(Some("Saving files on this device…".to_owned()));
+                    let _ = wasm_bindgen_futures::JsFuture::from(crate::ui::yield_browser()).await;
                     match draft_file_entries(&files) {
                         Ok((references, entries)) => {
                             let pending = draft_store
                                 .with_value(|store| store.replace_files(entries.as_ref()));
-                            if wasm_bindgen_futures::JsFuture::from(pending).await.is_err() {
+                            if wasm_bindgen_futures::JsFuture::from(pending).await.is_ok() {
+                                draft_unavailable.set(false);
+                                draft_files.set(references);
+                            } else {
                                 draft_unavailable.set(true);
+                                draft_files.set(Vec::new());
                             }
-                            draft_files.set(references);
                         }
-                        Err(error) => message.set(Some(error)),
+                        Err(error) => {
+                            draft_unavailable.set(true);
+                            draft_files.set(Vec::new());
+                            message.set(Some(error));
+                        }
                     }
-                    current.set(StepIndex(1));
-                    plan.set(Some(pairing.clone()));
+                    intake_progress.set(Some("Reading camera settings…".to_owned()));
+                    let _ = wasm_bindgen_futures::JsFuture::from(crate::ui::yield_browser()).await;
                     let Some(epoch) = prefill_ledger.try_update_value(PrefillLedger::reset) else {
+                        intake_progress.set(None);
                         busy.set(false);
                         return;
                     };
@@ -2137,10 +2496,16 @@ pub fn ContributePage() -> impl IntoView {
                     parsed_metadata.set_value(parsed);
                     if prefill_ledger.with_value(|ledger| ledger.is_current(epoch)) {
                         replace_batches(readings);
+                        catalog_generation.update(|generation| *generation += 1);
+                        catalog_attempted.set(false);
+                        plan.set(Some(pairing));
+                        intake_target.set(Some(StepIndex(1)));
+                        return;
                     }
                 }
                 Err(error) => message.set(Some(error.to_string())),
             }
+            intake_progress.set(None);
             busy.set(false);
         });
     });
@@ -2149,14 +2514,19 @@ pub fn ContributePage() -> impl IntoView {
         let Some(pairing) = plan.get() else {
             return;
         };
-        let excluded_rows = failures
+        let mut excluded_rows = failures
             .get_untracked()
             .into_iter()
             .filter(|row| row.kind.is_render_exclusion())
             .collect::<Vec<_>>();
+        let batches = batches.get_untracked();
+        if batches.sendable_count() == 0 {
+            message.set(Some("No batches are selected for photo preparation. Restore or select eligible batches first.".to_owned()));
+            return;
+        }
+        merge_failure_rows(&mut excluded_rows, batches.unresolved_rows());
         let pairing = without_excluded_renders(&pairing, &excluded_rows);
         let files = all_files.get();
-        let batches = batches.get_untracked();
         let count = worker_count.get().max(1);
         if !missing_required_values(
             &batches,
@@ -2178,61 +2548,46 @@ pub fn ContributePage() -> impl IntoView {
             return;
         }
         busy.set(true);
+        prepared_saved.set(false);
         processed.set(Vec::new());
+        coverage.set(Some(CoverageMap::empty()));
+        points.set(Vec::new());
+        preparation_progress.set((0, pairing.groups.len()));
         furthest.set(StepIndex(2));
         current.set(StepIndex(2));
         message.set(Some(
             "Processing locally. Nothing leaves this page yet.".to_owned(),
         ));
         spawn_local(async move {
-            let result = run_files_progress(
-                &pairing,
-                &batches,
-                &files,
-                count,
-                Some(Callback::new(move |group: ProcessedGroup| {
-                    processed.update(|groups| groups.push(group));
-                    processed.with(|groups| {
-                        let blobs = groups
-                            .iter()
-                            .flat_map(|group| group.blobs.iter().cloned())
-                            .collect::<Vec<_>>();
-                        coverage.set(coverage_map(&blobs).ok());
+            // Remove an earlier finished header before generating replacement samples.
+            let pending = draft_store.with_value(ContributionDraftStore::begin_prepared);
+            if wasm_bindgen_futures::JsFuture::from(pending).await.is_err() {
+                draft_unavailable.set(true);
+            }
+            let progress = move |groups: &[ProcessedGroup]| {
+                if !groups.is_empty() {
+                    coverage.update(|map| {
+                        if let Some(current) = map
+                            && groups
+                                .iter()
+                                .flat_map(|group| &group.blobs)
+                                .any(|blob| current.add_blob(blob).is_err())
+                        {
+                            *map = None;
+                        }
                     });
-                })),
-            )
-            .await;
+                }
+                preparation_progress.update(|(done, _)| *done += 1);
+            };
+            let result =
+                run_files_progress(&pairing, &batches, &files, count, Some(&progress)).await;
             match result {
                 Ok((groups, seed_rows, failure_rows)) => {
                     let mut all_failures = excluded_rows.clone();
                     all_failures.extend(failure_rows);
-                    let blobs: Vec<Vec<u8>> = groups
-                        .iter()
-                        .flat_map(|group| group.blobs.iter().cloned())
-                        .collect();
-                    coverage.set(coverage_map(&blobs).ok());
-                    points.set(sample_points(&blobs, usize::MAX).unwrap_or_default());
-                    let prepared = PreparedDraft {
-                        groups: groups
-                            .iter()
-                            .map(|group| DraftPreparedGroup {
-                                raw: group.raw.clone(),
-                                renders: group.renders.clone(),
-                                images: prepared_images(std::slice::from_ref(group)),
-                                bytes_in: group.bytes_in,
-                                millis: group.millis,
-                                memory: group.memory,
-                            })
-                            .collect(),
-                        seeds: seed_rows.clone(),
-                        failures: all_failures.clone(),
-                    };
-                    if let Ok(text) = serde_json::to_string(&prepared) {
-                        let pending = draft_store.with_value(|store| store.prepared(&text));
-                        if wasm_bindgen_futures::JsFuture::from(pending).await.is_err() {
-                            draft_unavailable.set(true);
-                        }
-                    }
+                    let (map, display_points) = inspect_processed(&groups);
+                    coverage.set(map);
+                    points.set(display_points);
                     processed.set(groups);
                     seeds.set(seed_rows);
                     failures.set(all_failures);
@@ -2241,7 +2596,22 @@ pub fn ContributePage() -> impl IntoView {
                         message.set(Some("No photos could be processed. Check the excluded files below and try an original RAW+JPEG pair.".to_owned()));
                     } else {
                         current.set(StepIndex(3));
-                        message.set(None);
+                        message.set(Some(
+                            "Saving the prepared samples on this device…".to_owned(),
+                        ));
+                        let draft = ContributionDraft {
+                            files: draft_files.get_untracked(),
+                            batches: batches.groups().to_vec(),
+                        };
+                        let saved =
+                            save_prepared(draft_store, processed, seeds, failures, &draft).await;
+                        prepared_saved.set(saved.is_ok());
+                        if saved.is_err() {
+                            draft_unavailable.set(true);
+                            message.set(Some("These samples could not be saved on this device. They are still available for review. Try saving them again before sending.".to_owned()));
+                        } else {
+                            message.set(None);
+                        }
                     }
                 }
                 Err(error) => {
@@ -2253,194 +2623,196 @@ pub fn ContributePage() -> impl IntoView {
         });
     };
 
+    let batch_serial = move |id: BatchId| {
+        batches.with_untracked(|set| {
+            let group = set.get(id)?;
+            if !group.serial_opt_in {
+                return None;
+            }
+            seeds.with_untracked(|rows| {
+                let seed = rows.iter().find(|row| group.raws.contains(&row.name))?;
+                parsed_metadata.with_value(|files| {
+                    files
+                        .iter()
+                        .find(|(name, _)| name == &seed.name)
+                        .and_then(|(_, metadata)| serial_ascii_from_metadata(metadata))
+                })
+            })
+        })
+    };
+    let finish_local = move |summary: SentSummary, was_discarded: bool, recorded: usize| {
+        confirmation_notice.set((recorded > 0).then(|| {
+            format!(
+                "Camera confirmation recorded for {recorded} {}.",
+                if recorded == 1 { "camera" } else { "cameras" },
+            )
+        }));
+        sent_summary.set(Some(summary));
+        discarded.set(was_discarded);
+        message.set(None);
+        draft_complete.set(true);
+        batches.update(BatchSet::finish);
+        journal.set(None);
+        processed.set(Vec::new());
+        seeds.set(Vec::new());
+        all_files.set(Vec::new());
+        parsed_metadata.set_value(Vec::new());
+        points.set(Vec::new());
+        current.set(StepIndex(5));
+        busy.set(false);
+    };
     let upload = move |_| {
-        let processed_groups = processed.get();
-        let set = batches.get_untracked();
-        if processed_groups.is_empty()
-            || set.groups().is_empty()
-            || busy.get()
-            || draft_complete.get()
-        {
+        if busy.get_untracked() || draft_complete.get_untracked() {
             return;
         }
-        let mut pending = Vec::new();
+        let existing = journal.get_untracked();
+        let set = batches.get_untracked();
         let version = snapshot_version.get_untracked();
         let catalog = catalog.get_untracked();
-        if !missing_required_values(&set, catalog.as_ref(), catalog_attempted.get_untracked())
-            .is_empty()
-        {
-            message.set(Some(
-                "A camera setting needs a valid value before sending.".to_owned(),
-            ));
-            current.set(StepIndex(1));
-            return;
+        if existing.is_none() {
+            if processed.with_untracked(Vec::is_empty) {
+                return;
+            }
+            if !missing_required_values(&set, catalog.as_ref(), catalog_attempted.get_untracked())
+                .is_empty()
+            {
+                message.set(Some(
+                    "A camera setting needs a valid value before sending.".to_owned(),
+                ));
+                current.set(StepIndex(1));
+                return;
+            }
+            if let Err(error) = validate_batch_sims(&set, catalog.as_ref()) {
+                message.set(Some(error));
+                return;
+            }
         }
-        for group in set.groups() {
-            if completed.with(|done| done.contains(&group.id)) {
-                continue;
+        let selected_confirmations = manual_envelopes.get_untracked();
+        let draft = ContributionDraft {
+            files: draft_files.get_untracked(),
+            batches: set.groups().to_vec(),
+        };
+        busy.set(true);
+        pause_requested.set(false);
+        message.set(Some("Preparing your approved samples…".to_owned()));
+        spawn_local(async move {
+            let result = async {
+                let profile = session_context.require_profile().await
+                    .ok_or_else(|| "Sign in was cancelled. Your prepared samples are still here.".to_owned())?;
+                let session = webauthn::SendSession::capture(&profile).await?;
+                let (approved, start_draft) = match existing {
+                    Some(journal) => (journal, None),
+                    None => {
+                        if !prepared_saved.get_untracked() {
+                            message.set(Some("Saving prepared samples on this device…".to_owned()));
+                            save_prepared(draft_store, processed, seeds, failures, &draft).await?;
+                            prepared_saved.set(true);
+                        }
+                        let mut worker = PrepWorker::spawn()?;
+                        let mut approved = Vec::new();
+                        let mut active = BTreeSet::new();
+                        for group in set.groups().iter().filter(|group| group.is_sent()) {
+                            if pause_requested.try_get_untracked().unwrap_or(true) { return Ok(false); }
+                            let images = processed.with_untracked(|groups| prepared_images_of(groups, group.id));
+                            if images.is_empty() { continue; }
+                            let settings = group_settings_for(group, &images, version, catalog.as_ref())
+                                .map_err(|error| format!("Batch {}: {error}", group.id.0))?;
+                            active.insert(settings.body.clone());
+                            message.set(Some(format!("Preparing batch {} for sending…", approved.len() + 1)));
+                            let with_serial = batch_serial(group.id).is_some();
+                            if with_serial && draft.files.is_empty() {
+                                return Err("The original files could not be saved on this device. Turn off the optional camera serial sharing in Check groups, or save the original files and process again.".to_owned());
+                            }
+                            approved.push(ApprovedBatch::build(&mut worker, group.id, &settings, &images, with_serial).await?);
+                        }
+                        let confirmations = confirmations_to_send(selected_confirmations, &active)
+                            .into_iter().map(|(id, envelope)| {
+                                let label = manuals.with_untracked(|manuals| manuals.get(&id).map(|manual| format!("{} {}", manual.make, manual.model))).unwrap_or(id);
+                                (label, envelope)
+                            }).collect();
+                        (SendJournal::new(approved, confirmations)?, Some(serde_json::to_string(&draft).map_err(|err| err.to_string())?))
+                    }
+                };
+                let store = draft_store.with_value(|store| store.clone());
+                contribution_send::drive(
+                    &session, &store, &SendControl { journal, message, pause: pause_requested, reload: reload_required },
+                    approved, start_draft,
+                    move |id, with_serial| {
+                        let serial = if with_serial {
+                            Some(batch_serial(id).ok_or_else(|| "An original camera serial authorized in this draft is no longer available. No changed batch was sent.".to_owned())?)
+                        } else { None };
+                        let blobs = processed.with_untracked(|groups| groups.iter().filter(|group| group.batch == id).flat_map(|group| group.blobs.iter().cloned()).collect::<Vec<_>>());
+                        if blobs.is_empty() { return Err("The approved prepared samples are no longer available. Nothing else was sent.".to_owned()); }
+                        Ok((blobs, serial))
+                    },
+                ).await
+            }.await;
+            if busy.try_get_untracked().is_none() {
+                return;
             }
-            if !group.is_sent() {
-                continue;
-            }
-            let images = prepared_images_of(&processed_groups, group.id);
-            if images.is_empty() {
-                continue;
-            }
-            let settings = match group_settings_for(group, &images, version, catalog.as_ref()) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    message.set(Some(format!("Batch {}: {error}", group.id.0)));
-                    return;
+            match result {
+                Ok(true) => {
+                    let approved = journal.get_untracked().expect("completed send journal");
+                    let clear = draft_store.with_value(ContributionDraftStore::clear);
+                    if wasm_bindgen_futures::JsFuture::from(clear).await.is_ok() {
+                        if busy.try_get_untracked().is_some() {
+                            finish_local(
+                                approved.summary(),
+                                false,
+                                approved.confirmation_counts().0,
+                            );
+                        }
+                        return;
+                    }
+                    message.set(Some("Your photos were received, but the local draft could not be cleared. Resume to finish clearing it; nothing will be sent again.".to_owned()));
                 }
-            };
-            let seed_rows = seeds
-                .get()
-                .into_iter()
-                .filter(|row| group.raws.iter().any(|raw| raw == &row.name))
-                .collect::<Vec<_>>();
-            let serial = if group.serial_opt_in {
-                seed_rows.first().and_then(|seed| {
-                    parsed_metadata.with_value(|files| {
-                        files
-                            .iter()
-                            .find(|(name, _)| name == &seed.name)
-                            .and_then(|(_, metadata)| serial_ascii_from_metadata(metadata))
-                    })
-                })
-            } else {
-                None
-            };
-            pending.push(PendingBatch {
-                id: group.id,
-                settings,
-                images,
-                serial,
-            });
-        }
-        if let Err(error) = validate_batch_sims(&set, catalog.as_ref()) {
-            message.set(Some(error));
-            return;
-        }
-        if pending.is_empty() {
-            message.set(Some("Nothing is left to send.".to_owned()));
-            return;
-        }
-        let photos = pending.iter().map(|batch| batch.images.len()).sum();
-        let sent = sent_summary_of(&pending);
-        let sending_bodies = pending
-            .iter()
-            .map(|batch| batch.settings.body.clone())
-            .collect::<BTreeSet<_>>();
-        let completed_bodies = set
-            .groups()
-            .iter()
-            .filter(|group| completed.with(|done| done.contains(&group.id)))
-            .map(|group| group.fields.body.clone())
-            .collect::<BTreeSet<_>>();
-        let mut confirmations = confirmations_to_send(
-            manual_envelopes.get_untracked(),
-            &sending_bodies,
-            &completed_bodies,
-        )
-        .into_iter()
-        .map(|(id, envelope)| {
-            let label = manuals
-                .with(|manuals| {
-                    manuals
-                        .get(&id)
-                        .map(|manual| format!("{} {}", manual.make, manual.model))
-                })
-                .unwrap_or(id);
-            (label, envelope)
-        })
-        .collect::<Vec<_>>();
-        let skipped_confirmations = confirmations
-            .len()
-            .saturating_sub(looklab_upload::DEFAULT_MAX_ATTESTATIONS);
-        confirmations.truncate(looklab_upload::DEFAULT_MAX_ATTESTATIONS);
+                Ok(false) => message.set(Some(
+                    "Sending paused. You can close this page and resume later.".to_owned(),
+                )),
+                Err(error) => message.set(Some(error)),
+            }
+            busy.set(false);
+        });
+    };
+    let discard = move |_| {
+        if busy.get_untracked() || !window().confirm_with_message(
+            "Discard the unsent local draft? Anything already received (including an in-flight request) stays in Your contributions."
+        ).unwrap_or(false) { return; }
         busy.set(true);
         spawn_local(async move {
-            send_parts.set(Some((0, photos)));
-            message.set(Some(
-                "Preparing your photos (this keeps spam out).".to_owned(),
-            ));
-            let outcome = upload_send(session_context, pending, confirmations, send_parts).await;
-            if outcome.reload_required {
-                reload_required.set(true);
-            }
-            for (id, _reply) in outcome.accepted {
-                completed.update(|done| done.push(id));
-            }
-            if let Some((_, error)) = outcome.error {
-                message.set(Some(format!("Your photos could not all be sent: {error}")));
+            let pending = draft_store.with_value(ContributionDraftStore::clear);
+            if wasm_bindgen_futures::JsFuture::from(pending).await.is_err() {
+                message.set(Some(
+                    "Could not discard the local draft. Try again.".to_owned(),
+                ));
                 busy.set(false);
                 return;
             }
-            let failed = outcome
-                .confirmations
-                .iter()
-                .filter_map(|(label, result)| {
-                    result
-                        .as_ref()
-                        .err()
-                        .map(|error| format!("{label}: {error}"))
-                })
-                .collect::<Vec<_>>();
-            let recorded = outcome
-                .confirmations
-                .iter()
-                .filter(|(_, result)| result.is_ok())
-                .count();
-            let mut notes = Vec::new();
-            if skipped_confirmations > 0 {
-                notes.push(format!(
-                    "{skipped_confirmations} camera confirmation(s) were not included because one send holds at most {}.",
-                    looklab_upload::DEFAULT_MAX_ATTESTATIONS
-                ));
-            }
-            if failed.is_empty() {
-                if recorded > 0 {
-                    notes.push(format!(
-                        "Camera confirmation recorded for {recorded} {}.",
-                        if recorded == 1 { "camera" } else { "cameras" }
-                    ));
-                }
-            } else {
-                notes.push(format!(
-                    "Your photos were sent. The camera confirmation could not be recorded: {}. You can try again from the camera page.",
-                    failed.join("; ")
-                ));
-            }
-            confirmation_notice.set(if notes.is_empty() {
-                None
-            } else {
-                Some(notes.join(" "))
+            let (summary, recorded) = journal.with_untracked(|journal| {
+                journal
+                    .as_ref()
+                    .map(|journal| (journal.summary(), journal.confirmation_counts().0))
+                    .unwrap_or((
+                        SentSummary {
+                            renders: 0,
+                            deferred: 0,
+                            cameras: 0,
+                        },
+                        0,
+                    ))
             });
-            sent_summary.set(Some(sent));
-            message.set(None);
-            draft_complete.set(true);
-            let pending = draft_store.with_value(ContributionDraftStore::clear);
-            let _ = wasm_bindgen_futures::JsFuture::from(pending).await;
-            batches.update(BatchSet::finish);
-            completed.set(Vec::new());
-            processed.set(Vec::new());
-            seeds.set(Vec::new());
-            all_files.set(Vec::new());
-            parsed_metadata.set_value(Vec::new());
-            points.set(Vec::new());
-            current.set(StepIndex(5));
-            busy.set(false);
+            journal_error.set(false);
+            finish_local(summary, true, recorded);
         });
     };
 
     let download_payload = move |_| {
-        let groups = processed.get();
         let set = batches.get_untracked();
-        let payload = serde_json::json!({
+        let payload = processed.with(|groups| serde_json::json!({
             "format": "looklab-payload-view/1",
             "authoritative": false,
             "note": "A convenience view, not a trust anchor. Verify the request body actually sent against the HAR.",
-            "batches": set.groups().iter().map(|group| serde_json::json!({
+            "batches": set.groups().iter().filter(|group| group.is_sent()).map(|group| serde_json::json!({
                 "body": group.fields.body,
                 "firmware": group.fields.firmware,
                 "sim": group.fields.sim,
@@ -2458,7 +2830,7 @@ pub fn ContributePage() -> impl IntoView {
                     "rerender_group": image.rerender_group,
                 }))
                 .collect::<Vec<_>>(),
-        });
+        }));
         let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
         if let Err(error) = download("looklab-payload.json", text.as_bytes(), "application/json") {
             message.set(Some(error));
@@ -2506,7 +2878,7 @@ pub fn ContributePage() -> impl IntoView {
                             class="help-card help-card-button"
                             aria-label=guide.title
                             aria-haspopup="dialog"
-                            disabled=move || busy.get() || !draft_loaded.get()
+                            disabled=move || busy.get() || !draft_loaded.get() || enumerating.get().is_some()
                             on:click=move |_| {
                                 selected_help.set(way);
                                 help_open.set(true);
@@ -2536,7 +2908,7 @@ pub fn ContributePage() -> impl IntoView {
                 .collect()
             summaries=Signal::derive(move || {
                 let pairs = plan.with(|plan| plan.as_ref().map(|plan| plan.groups.len()).unwrap_or(0));
-                let samples = points.with(Vec::len);
+                let samples = coverage.with(|map| map.as_ref().map_or(0, |map| map.total_samples));
                 vec![
                     Some(format!("{pairs} {}", if pairs == 1 { "pair" } else { "pairs" })),
                     Some(format!("{pairs} {}", if pairs == 1 { "group" } else { "groups" })),
@@ -2546,7 +2918,7 @@ pub fn ContributePage() -> impl IntoView {
                     None,
                 ]
             })
-            locked=Signal::derive(move || busy.get() || draft_complete.get())
+            locked=Signal::derive(move || busy.get() || frozen.get() || !draft_loaded.get() || enumerating.get().is_some() || draft_complete.get())
             finished=Signal::derive(move || draft_complete.get())
             can_advance=Signal::derive(move || {
                 !required_blocked.get()
@@ -2554,11 +2926,11 @@ pub fn ContributePage() -> impl IntoView {
                     && (matches!(stage.get(), Stage::Inspector)
                         || (stage.get() == Stage::Processing && preparation_ready()))
             })
-            blocked_beyond=Signal::derive(move || required_blocked.get().then_some(1_usize))
+            blocked_beyond=Signal::derive(move || (!frozen.get() && required_blocked.get()).then_some(1_usize))
         />
         {move || (stage.get() != Stage::Send).then(|| message.get()).flatten().map(|text| view! { <p class="notice" role="status">{text}</p> })}
         {move || draft_unavailable.get().then(|| view! {
-            <p class="notice">"This browser couldn't keep a local draft, so these photos won't be restored after a reload. Processing and sending still work."</p>
+            <p class="notice">"This browser couldn't keep all of your local draft. Keep the originals. To send, the prepared samples and send progress must be saved."</p>
         })}
         {move || consent_guard_warning.get().map(|text| view! { <p class="notice" role="status">{text}</p> })}
 
@@ -2567,10 +2939,13 @@ pub fn ContributePage() -> impl IntoView {
             <DropZone
                 on_files
                 file_picker
+                enumerating
                 accept=crate::files::camera_originals_accept_attribute()
                 disabled=Signal::derive(move || busy.get() || !draft_loaded.get())
                 prompt="Drop RAW+JPEG files or a folder here. Photos stay on this device, even when you send color samples.".to_owned()
             />
+            {move || intake_progress.get().map(|text| view! { <p class="notice" role="status">{text}</p> })}
+            {move || journal_error.get().then(|| view! { <button on:click=discard disabled=move || busy.get()>"Discard unreadable local draft"</button> })}
             <p>"Re-rendered a RAW? Drop the RAW, its original camera JPEG and its re-rendered JPEGs together in one upload so we can link them as one capture. Separate uploads of the same RAW count as separate captures."</p>
             <p>"Sharing recipe renders? If you have one, include a built-in look JPEG with default settings from the same RAW in the same upload. At the next calibration release this lets us pin the photo's exposure and measure the recipe's effect separately."</p>
             <p class="muted">"Your files, settings and prepared samples stay in a local draft in this browser. Keep your originals in case browser storage is cleared."</p>
@@ -2594,7 +2969,7 @@ pub fn ContributePage() -> impl IntoView {
             {move || plan.get().map(|pairing| view! {
                 <Pairing plan=pairing batches=batches catalog=catalog/>
             })}
-            <p>"Photos with matching camera model, firmware, built-in look and readable rendering settings form a batch. All batches are sent together as one contribution. Select a batch to check its settings. If it uses a recipe to match another look, choose that option and name the target."</p>
+            <p>"Photos with matching camera model, firmware, built-in look and readable rendering settings form a batch. Select a batch to check its settings, or leave out batches with unresolved settings. Large selections can be sent together after one review."</p>
             <Show when=move || batches.with(|set| set.monochrome_tally().total > 0)>
                     <div class="monochrome-consent">
                         <p class="warn" role="status">{move || {
@@ -2633,8 +3008,103 @@ pub fn ContributePage() -> impl IntoView {
                         </p>
                     </div>
             </Show>
+            {move || {
+                let missing = required_missing.get();
+                let renders = batches.with(|set| missing.iter().filter_map(|missing| set.get(missing.batch)).map(|group| group.renders.len()).sum::<usize>());
+                let count = missing.len();
+                (!missing.is_empty()).then(|| view! {
+                    <div class="required-fields" id="required-fields" role="alert">
+                        <p>"These batches cannot be processed until every required camera setting has a value the camera allows. Check:"</p>
+                        <ul>
+                            {missing.into_iter().map(|missing| {
+                                let MissingRequired { batch, fields, problems } = missing;
+                                view! {
+                                    <li>
+                                        <span>{format!("Batch {}: ", batch.0)}</span>
+                                        {fields.into_iter().map(|field| {
+                                            let key = field.key;
+                                            let label = if field.choices.is_empty() {
+                                                control_label(&key)
+                                            } else {
+                                                format!("{} ({})", control_label(&key), field.choices)
+                                            };
+                                            let field_id = unmapped_field_id(batch, &key);
+                                            view! {
+                                                <button type="button" class="required-field"
+                                                    data-key=key.clone()
+                                                    aria-controls=field_id
+                                                    on:click=move |_| {
+                                                        selected_batch.set(Some(batch));
+                                                        focus_field.set(Some((batch, key.clone())));
+                                                    }>{label}</button>
+                                                " "
+                                            }
+                                        }).collect_view()}
+                                        {(!problems.is_empty()).then(|| view! {
+                                            <ul class="muted">
+                                                {problems.into_iter().map(|problem| view! { <li>{problem}</li> }).collect_view()}
+                                            </ul>
+                                        })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ul>
+                        <p>"If you don't know these settings, you can leave those batches out and prepare the remaining photos instead."</p>
+                        <button type="button" disabled=move || busy.get() on:click=move |_| {
+                            let missing = required_missing.get_untracked();
+                            batches.update(|set| set.leave_unresolved(&missing));
+                            invalidate_preparation.run(());
+                        }>{format!("Leave out {count} {} ({renders} {})", if count == 1 { "unresolved batch" } else { "unresolved batches" }, if renders == 1 { "render" } else { "renders" })}</button>
+                    </div>
+                })
+            }}
+            {move || {
+                let (count, renders) = batches.with(BatchSet::unresolved_counts);
+                (count > 0).then(|| view! {
+                    <div class="notice" role="status">
+                        <p>{format!("{count} {} ({renders} {}) left out because required settings were unresolved. These renders will not be prepared or sent.", if count == 1 { "batch" } else { "batches" }, if renders == 1 { "render" } else { "renders" })}</p>
+                        <button type="button" disabled=move || busy.get() on:click=move |_| {
+                            batches.update(BatchSet::restore_unresolved);
+                            invalidate_preparation.run(());
+                        }>"Restore all left-out batches"</button>
+                    </div>
+                })
+            }}
+            {move || (batches.with(BatchSet::sendable_count) == 0 && !busy.get()).then(|| view! {
+                <p class="notice">"No batches are selected for photo preparation."</p>
+            })}
+            {move || {
+                let groups = batches.with(BatchSet::sendable_count);
+                (groups > DEFAULT_MAX_BATCHES).then(|| view! {
+                    <p class="notice" role="status">{format!(
+                        "This selection contains {groups} batches. They will be sent automatically in smaller requests after one review."
+                    )}</p>
+                })
+            }}
+            {move || {
+                let rows = failures.get();
+                (!rows.is_empty()).then(|| view! {
+                    <section class="excluded" aria-label="Excluded files">
+                        <h3>"Files left out"</h3>
+                        {excluded_files(rows)}
+                    </section>
+                })
+            }}
+            <Disclosure summary="Processing options".to_owned()>
+            <label for="workers">"Parallel processing tasks"</label>
+            <select id="workers" on:change=move |event| {
+                worker_count.set(event_target_value(&event).parse().unwrap_or(1))
+            }>
+                {(1..=max_worker_count()).map(|count| view! {
+                    <option value=count.to_string() selected=count == worker_count.get_untracked()>{count}</option>
+                }).collect_view()}
+            </select>
+            </Disclosure>
+            <button class="button-primary" on:click=process
+                disabled=move || busy.get() || required_blocked.get() || batches.with(BatchSet::sendable_count) == 0
+                aria-describedby=move || required_blocked.get().then_some("required-fields")>"Process locally"</button>
             <h3>"Batches"</h3>
-            <ul class="batch-list">
+            <ul class="batch-list" aria-label="Batches">
                 {move || {
                     let _ = batch_epoch.get();
                     let set = batches.get_untracked();
@@ -2644,7 +3114,8 @@ pub fn ContributePage() -> impl IntoView {
                             batches.with(|set| {
                                 set.get(id).map_or_else(String::new, |group| {
                                     let photos = group.raws.len();
-                                    format!("Batch {}: {photos} {}, {}", id.0, if photos == 1 { "photo" } else { "photos" }, if group.fields.sim.is_empty() { "no look set".to_owned() } else { title_case_words(&group.fields.sim) })
+                                    let status = if group.excluded_unresolved.is_some() { " — left out (settings unresolved)" } else { "" };
+                                    format!("Batch {}: {photos} {}, {}{status}", id.0, if photos == 1 { "photo" } else { "photos" }, if group.fields.sim.is_empty() { "no look set".to_owned() } else { title_case_words(&group.fields.sim) })
                                 })
                             })
                         };
@@ -2724,86 +3195,14 @@ pub fn ContributePage() -> impl IntoView {
                     </div>
                 }.into_any()
             }}
-            {move || {
-                let rows = failures.get();
-                (!rows.is_empty()).then(|| view! {
-                    <section class="excluded" aria-label="Excluded files">
-                        <h3>"Files left out"</h3>
-                        {excluded_files(rows)}
-                    </section>
-                })
-            }}
-            <Disclosure summary="Processing options".to_owned()>
-            <label for="workers">"Parallel processing tasks"</label>
-            <select id="workers" on:change=move |event| {
-                worker_count.set(event_target_value(&event).parse().unwrap_or(1))
-            }>
-                {(1..=max_worker_count()).map(|count| view! {
-                    <option value=count.to_string() selected=count == worker_count.get_untracked()>{count}</option>
-                }).collect_view()}
-            </select>
-            </Disclosure>
-            {move || {
-                let missing = required_missing.get();
-                (!missing.is_empty()).then(|| view! {
-                    <div class="required-fields" id="required-fields" role="alert">
-                        <p>"These batches cannot be processed until every required camera setting has a value the camera allows. Check:"</p>
-                        <ul>
-                            {missing.into_iter().map(|missing| {
-                                let MissingRequired { batch, fields, problems } = missing;
-                                view! {
-                                    <li>
-                                        <span>{format!("Batch {}: ", batch.0)}</span>
-                                        {fields.into_iter().map(|field| {
-                                            let key = field.key;
-                                            let label = if field.choices.is_empty() {
-                                                control_label(&key)
-                                            } else {
-                                                format!("{} ({})", control_label(&key), field.choices)
-                                            };
-                                            let field_id = unmapped_field_id(batch, &key);
-                                            view! {
-                                                <button type="button" class="required-field"
-                                                    data-key=key.clone()
-                                                    aria-controls=field_id
-                                                    on:click=move |_| {
-                                                        selected_batch.set(Some(batch));
-                                                        focus_field.set(Some((batch, key.clone())));
-                                                    }>{label}</button>
-                                                " "
-                                            }
-                                        }).collect_view()}
-                                        {(!problems.is_empty()).then(|| view! {
-                                            <ul class="muted">
-                                                {problems.into_iter().map(|problem| view! { <li>{problem}</li> }).collect_view()}
-                                            </ul>
-                                        })}
-                                    </li>
-                                }
-                            }).collect_view()}
-                        </ul>
-                    </div>
-                })
-            }}
-            {move || {
-                let groups = batches.with(BatchSet::sendable_count);
-                (groups > DEFAULT_MAX_BATCHES).then(|| view! {
-                    <p class="notice" role="status">{format!(
-                        "This selection needs {groups} batches, and one send allows {DEFAULT_MAX_BATCHES}. Send fewer photos now and add the rest in a following send."
-                    )}</p>
-                })
-            }}
-            <button class="button-primary" on:click=process
-                disabled=move || busy.get() || required_blocked.get() || (batches.with(BatchSet::sendable_count) > DEFAULT_MAX_BATCHES)
-                aria-describedby=move || required_blocked.get().then_some("required-fields")>"Process locally"</button>
         </section>
 
         <section class="step" hidden=move || stage.get() != Stage::Processing>
             <h2>"Local preparation"</h2>
             {move || {
                 if busy.get() {
-                    let done = processed.with(Vec::len);
-                    let total = plan.with(|plan| plan.as_ref().map(|plan| plan.groups.len()).unwrap_or(0)).max(1);
+                    let (done, total) = preparation_progress.get();
+                    let total = total.max(1);
                     view! {
                         <p role="status">{format!("Processing photo {} of {total}", (done + 1).min(total))}</p>
                         <progress aria-label="Processing photos" value=done.to_string() max=total.to_string()></progress>
@@ -2823,15 +3222,14 @@ pub fn ContributePage() -> impl IntoView {
         </section>
         <section class="step" hidden=move || stage.get() != Stage::Inspector>
             <h2>"Review what's sent"</h2>
-            {move || {
-                let groups = processed.get();
+            {move || processed.with(|groups| {
                 (!groups.is_empty()).then(|| {
-                    let counts = prepared_render_counts(&groups, &batches.get());
+                    let counts = batches.with(|set| prepared_render_counts(groups, set));
                     let bytes: usize = groups.iter().flat_map(|group| &group.images).map(|image| image.blob_len).sum();
                     view! {
                         <p class="payload-summary">{format!(
                             "{} samples from {}, {:.0} KB. No pixels, no location.",
-                            points.with(Vec::len),
+                            coverage.with(|map| map.as_ref().map_or(0, |map| map.total_samples)),
                             counts.describe(),
                             bytes as f64 / 1024.0,
                         )}</p>
@@ -2840,13 +3238,18 @@ pub fn ContributePage() -> impl IntoView {
                         })}
                     }
                 })
-            }}
+            })}
             {move || coverage.get().map(|map| view! { <CoverageMapView map/> })}
             {move || {
-                let rows = failures.get();
+                let mut rows = failures.get();
+                let (count, renders) = batches.with(BatchSet::unresolved_counts);
+                merge_failure_rows(&mut rows, batches.with(BatchSet::unresolved_rows));
                 (!rows.is_empty()).then(|| view! {
                     <section class="excluded" aria-label="Excluded files">
                         <h3>"Files left out"</h3>
+                        {(count > 0).then(|| view! {
+                            <p>{format!("{count} {} ({renders} {}) left out because required settings were unresolved.", if count == 1 { "batch" } else { "batches" }, if renders == 1 { "render" } else { "renders" })}</p>
+                        })}
                         {excluded_files(rows)}
                     </section>
                 })
@@ -2861,8 +3264,7 @@ pub fn ContributePage() -> impl IntoView {
                 <ColourCloud points=points/>
                 <SamplesImage points=points/>
             </div>
-            {move || {
-                let groups = processed.get();
+            {move || processed.with(|groups| {
                 let total: usize = groups.iter().flat_map(|group| group.images.iter()).map(|image| image.blob_len).sum();
                 let source: u64 = groups.iter().map(|group| group.bytes_in).sum();
                 view! {
@@ -2870,15 +3272,20 @@ pub fn ContributePage() -> impl IntoView {
                         {format!("{} bytes on disk → {} bytes of samples in {} image(s).", source, total, groups.iter().map(|group| group.images.len()).sum::<usize>())}
                     </p>
                 }
-            }}
+            })}
             <h3>"Metadata sent"</h3>
             <table class="data-table">
                 <thead><tr><th scope="col">Field</th><th scope="col">Value</th></tr></thead>
                 <tbody>
-                    {move || processed.get().iter().flat_map(|group| group.images.iter().enumerate().map(|(index, image)| {
+                    {move || {
+                        let source_sizes = all_files.with(|files| files.iter().map(|file| (file.name().to_owned(), file.size())).collect::<HashMap<_, _>>());
+                        processed.with(|groups| {
+                            let source_sizes = &source_sizes;
+                            groups.iter().flat_map(|group| group.images.iter().enumerate().map(move |(index, image)| {
                         let rows = metadata_rows(image);
                         let jpeg_name = group.renders.get(index).map(RenderFile::as_str);
-                        let source_size = all_files.with(|files| files.iter().filter(|file| file.name() == group.raw.as_str() || jpeg_name == Some(file.name())).map(LocalFile::size).sum::<u64>());
+                        let source_size = source_sizes.get(group.raw.as_str()).copied().unwrap_or(0)
+                            + jpeg_name.and_then(|name| source_sizes.get(name)).copied().unwrap_or(0);
                         view! {
                             <tr class="group-row"><th scope="row" colspan="2">{jpeg_name.unwrap_or(&group.raw).to_owned()}</th></tr>
                             <tr><th scope="row">"Size before → after"</th><td>{format!("{source_size} bytes → {} bytes", image.blob_len)}</td></tr>
@@ -2889,12 +3296,14 @@ pub fn ContributePage() -> impl IntoView {
                                 <tr><th scope="row">{field.clone()}</th><td class="muted">"redacted (not sent)"</td></tr>
                             }).collect_view()}
                         }
-                    })).collect_view()}
+                            })).collect_view()
+                        })
+                    }}
                 </tbody>
             </table>
             <p>"Serial: sent once, converted to a keyed hash on arrival, never stored. Choose it per batch; each batch starts with serial sending off."</p>
             <ul class="batch-serial">
-                {move || batches.get().groups().iter().map(|group| {
+                {move || batches.get().groups().iter().filter(|group| group.is_sent()).map(|group| {
                     let id = group.id;
                     let title = format!("Batch {}", id.0);
                     let has_serial = plan.with(|plan| plan.as_ref().is_some_and(|plan| batch_has_serial(plan, group)));
@@ -2928,24 +3337,25 @@ pub fn ContributePage() -> impl IntoView {
             <table class="data-table">
                 <thead><tr><th scope="col">"RAW / batch"</th><th scope="col">"Size before → after"</th><th scope="col">Time</th><th scope="col">Worker memory</th></tr></thead>
                 <tbody>
-                    {move || processed.get().into_iter().map(|group| view! {
+                    {move || processed.with(|groups| groups.iter().map(|group| view! {
                         <tr>
                             <th scope="row">{format!("{} / batch {}", group.raw, group.batch.0)}</th>
                             <td>{format!("{} bytes → {} bytes", group.bytes_in, group.images.iter().map(|image| image.blob_len).sum::<usize>())}</td>
                             <td>{if group.millis > 0.0 { format!("{:.0} ms", group.millis) } else { "Shared preparation".to_owned() }}</td>
                             <td>{format!("{:.0} MiB", group.memory as f64 / (1024.0 * 1024.0))}</td>
                         </tr>
-                    }).collect_view()}
+                    }).collect_view())}
                 </tbody>
             </table>
             </Disclosure>
             <button class="button-primary" on:click=move |_| current.set(StepIndex(4))
-                disabled=move || busy.get() || required_blocked.get()>"Continue to send"</button>
+                disabled=move || busy.get() || (!frozen.get() && required_blocked.get())>"Continue to send"</button>
         </section>
         <section class="step" hidden=move || stage.get() != Stage::Send>
             <h2>"Send your samples"</h2>
-            <p>"Sign in or create a profile, then confirm once on your device. One confirmation covers every batch in this send. You can follow its progress in Your contributions."</p>
+            <p>"Sign in or create a profile, then send the approved samples. Large selections are sent in smaller requests automatically. You can pause, close this page and resume later."</p>
             {move || {
+                if frozen.get() { return ().into_any(); }
                 let active = batches.with(active_bodies);
                 let loaded = manuals.with(|manuals| {
                     manuals
@@ -2958,9 +3368,10 @@ pub fn ContributePage() -> impl IntoView {
                     return ().into_any();
                 }
                 view! {
+                    <fieldset disabled=move || busy.get() class="send-confirmations">
                     <Disclosure summary="Confirm your camera settings (optional)".to_owned()>
                         <p class="muted">
-                            "Documented settings are not confirmed by camera owners yet. Check only the options you can see on your camera. Unchecked options are not counted. This uses the same passkey approval as your photos."
+                            "Documented settings are not confirmed by camera owners yet. Check only the options you can see on your camera. Unchecked options are not counted. Your selected confirmations are sent separately after your photos."
                         </p>
                         {loaded.into_iter().map(|(id, manual)| {
                             let firmware_body = id.clone();
@@ -2979,6 +3390,7 @@ pub fn ContributePage() -> impl IntoView {
                             let key = id;
                             let on_change = Callback::new(
                                 move |value: Option<ManualConfirmationEnvelope>| {
+                                    if busy.get_untracked() || frozen.get_untracked() { return; }
                                     manual_envelopes.update(|envelopes| match value {
                                         Some(value) => {
                                             envelopes.insert(key.clone(), value);
@@ -2998,16 +3410,24 @@ pub fn ContributePage() -> impl IntoView {
                             }
                         }).collect_view()}
                     </Disclosure>
+                    </fieldset>
                 }.into_any()
             }}
             {move || manual_error.get().map(|error| view! {
                 <p class="muted">{format!("Documented camera settings could not be loaded: {error}")}</p>
             })}
             {(!available).then(crate::ui::preview_notice)}
-            <button class="button-primary" on:click=upload disabled=move || busy.get() || !available || reload_required.get()>"Send contribution"</button>
+            <button class="button-primary" on:click=upload disabled=move || busy.get() || !available || reload_required.get()>{move || if frozen.get() { "Resume sending" } else { "Send contribution" }}</button>
+            {move || busy.get().then(|| view! {
+                <button on:click=move |_| pause_requested.set(true) disabled=move || pause_requested.get()>{move || if pause_requested.get() { "Pausing…" } else { "Pause after current batch" }}</button>
+            })}
+            {move || (frozen.get() && !busy.get()).then(|| view! {
+                <button on:click=move |_| current.set(StepIndex(3)) disabled=move || processed.with(Vec::is_empty)>"Review approved samples"</button>
+                <button on:click=discard>"Discard unsent remainder"</button>
+            })}
             {move || reload_required.get().then(|| view! {
                 <p class="warn" role="alert">
-                    "This page is out of date. Reload it, then prepare and send your photos again."
+                    "This page is out of date. Reload to reconcile the existing send before continuing."
                 </p>
             })}
             <button on:click=download_seeds>"Export seed file (SENSITIVE)"</button>
@@ -3015,15 +3435,21 @@ pub fn ContributePage() -> impl IntoView {
                 "The seed file reveals sampling order. It is never uploaded; keep it local."
             </p>
             {move || message.get().map(|text| view! { <p class="notice" role="status">{text}</p> })}
-            {move || send_parts.get().map(|(done, total)| view! {
-                <div class="send-progress">
-                    <p>{format!("Sending {} of {total} photos", done.min(total))}</p>
-                    <progress aria-label="Photos sent" value=done.to_string() max=total.to_string()></progress>
-                </div>
-            })}
+            {move || journal.with(|journal| journal.as_ref().map(|approved| {
+                let (done, total) = approved.photo_counts();
+                let (recorded, confirmations) = approved.confirmation_counts();
+                view! {
+                    <div class="send-progress" role="status">
+                        <p>{format!("{done} of {total} photos received; {} remaining", total - done)}</p>
+                        <progress aria-label="Photos received" value=done.to_string() max=total.to_string()></progress>
+                        {(confirmations > 0).then(|| view! { <p>{format!("{recorded} of {confirmations} optional camera confirmations received")}</p> })}
+                    </div>
+                }
+            }))}
         </section>
         <section class="step contribution-done" hidden=move || stage.get() != Stage::Done>
-            <h2>"Thanks, your samples are in"</h2>
+            <h2>{move || if discarded.get() { "Unsent draft discarded" } else { "Thanks, your samples are in" }}</h2>
+            {move || discarded.get().then(|| view! { <p>"Anything already received stays in Your contributions."</p> })}
             {move || sent_summary.get().map(|sent| view! {
                 <p class="done-summary">{format!(
                     "{} {} from {} {}.",
@@ -3586,10 +4012,14 @@ fn Pairing(
         facts,
     } = plan;
     let pair_count = groups.len();
+    let render_count = groups.iter().map(|group| group.jpegs.len()).sum::<usize>();
+    let show_pairs = pair_count <= 3 && render_count <= 8;
     let unpaired_count = unpaired.len();
     view! {
         <div class="pairing">
             <h3>{format!("{pair_count} {} found", if pair_count == 1 { "pair" } else { "pairs" })}</h3>
+            <details class="paired-files" open=show_pairs>
+                <summary>{format!("{pair_count} paired {} · {render_count} {}", if pair_count == 1 { "RAW" } else { "RAWs" }, if render_count == 1 { "JPEG" } else { "JPEGs" })}</summary>
             <div class="pairing-cards">
                 {groups.into_iter().map(|group| {
                     let fact = facts.iter().find(|fact| fact.name == group.raw).cloned();
@@ -3603,14 +4033,19 @@ fn Pairing(
                             let names = batches.with(|set| {
                                 set.groups().iter()
                                     .filter(|batch| batch.raws.contains(&raw))
+                                    .filter(|batch| !batch.fields.sim.is_empty())
                                     .map(|batch| {
                                         looklab_schema::SimKey::new(&batch.fields.sim)
                                             .map(|key| catalog.with(|catalog| sim_menu_label(&key, look_fact.as_ref(), catalog.as_ref())))
                                             .unwrap_or_else(|_| title_case_words(&batch.fields.sim))
                                     })
-                                    .collect::<Vec<_>>()
+                                    .collect::<BTreeSet<_>>()
                             });
-                            format!("Built-in looks: {}", names.join(", "))
+                            if names.is_empty() {
+                                "No built-in look identified".to_owned()
+                            } else {
+                                format!("Built-in looks: {}", names.into_iter().collect::<Vec<_>>().join(", "))
+                            }
                         }}</p>
                         <p><strong>{group.raw}</strong></p>
                         <p>{format!("{} paired {}", group.jpegs.len(), if group.jpegs.len() == 1 { "JPEG" } else { "JPEGs" })}</p>
@@ -3618,6 +4053,7 @@ fn Pairing(
                     </article>
                 }}).collect_view()}
             </div>
+            </details>
             {(!unpaired.is_empty()).then(|| view! {
                 <details>
                     <summary>{format!("{unpaired_count} unpaired file(s)")}</summary>
@@ -3688,7 +4124,7 @@ fn ColourCloud(points: RwSignal<Vec<[f32; 3]>>) -> impl IntoView {
     view! {
         <figure class="plot">
             <canvas node_ref=canvas role="img" aria-label="3D colour cloud of the samples that leave"></canvas>
-            <figcaption>"Exactly the samples that leave (canvas projection)"</figcaption>
+            <figcaption>"Output samples (downsampled for large selections)"</figcaption>
         </figure>
     }
 }
@@ -3702,8 +4138,23 @@ fn SamplesImage(points: RwSignal<Vec<[f32; 3]>>) -> impl IntoView {
     view! {
         <figure class="plot">
             <canvas node_ref=canvas role="img" aria-label="Samples laid out as an image in upload order"></canvas>
-            <figcaption>"Can you see the photo? Samples in upload order look like noise."</figcaption>
+            <figcaption>"Can you see the photo? Displayed samples in upload order look like noise."</figcaption>
         </figure>
+    }
+}
+
+/// Keep the exact sample count and histogram, without retaining an unbounded
+/// array of display points or decoding all sample blobs at once.
+fn inspect_processed(groups: &[ProcessedGroup]) -> (Option<CoverageMap>, Vec<[f32; 3]>) {
+    const DISPLAY_POINT_LIMIT: usize = 32_768;
+    match inspect_samples(
+        groups
+            .iter()
+            .flat_map(|group| group.blobs.iter().map(Vec::as_slice)),
+        DISPLAY_POINT_LIMIT,
+    ) {
+        Ok((map, points)) => (Some(map), points),
+        Err(_) => (None, Vec::new()),
     }
 }
 
@@ -3830,8 +4281,13 @@ async fn read_pairs(
 ) -> Vec<PairReading> {
     let mut bodies: HashMap<(String, String), Result<SiteBody, SiteBodyError>> = HashMap::new();
     let mut readings = Vec::new();
+    let mut visited = 0;
     for pair in &pairing.groups {
         for name in &pair.jpegs {
+            if visited % 8 == 0 {
+                let _ = wasm_bindgen_futures::JsFuture::from(crate::ui::yield_browser()).await;
+            }
+            visited += 1;
             let Some(render) = RenderFile::new(name) else {
                 continue;
             };
@@ -4572,7 +5028,6 @@ async fn prepare_pair(
     jpegs: &[RenderFile],
     files: &[LocalFile],
     batches: &BatchSet,
-    progress: &Option<Callback<ProcessedGroup>>,
 ) -> PairOutcome {
     let failed = |name: String, message: &str| {
         PairOutcome::Failed(FailureRow {
@@ -4662,11 +5117,6 @@ async fn prepare_pair(
                     });
                     group.blobs.push(image.blob);
                 }
-                if let Some(progress) = progress {
-                    for group in &groups {
-                        progress.run(group.clone());
-                    }
-                }
                 PairOutcome::Prepared {
                     groups,
                     seed: SeedRow {
@@ -4694,13 +5144,10 @@ fn lane_indices(count: usize, lanes: usize) -> Vec<Vec<usize>> {
 
 fn validate_batch_sims(batches: &BatchSet, catalog: Option<&GroupCatalog>) -> Result<(), String> {
     for group in batches.groups() {
-        if group.renders.is_empty() {
+        if !group.is_sent() {
             continue;
         }
         let monochrome = group.is_monochrome();
-        if monochrome && !group.fields.monochrome_opt_in {
-            continue;
-        }
         let schema = catalog
             .and_then(|catalog| catalog.schema_for(group))
             .ok_or_else(|| {
@@ -4745,12 +5192,14 @@ fn validate_batch_sims(batches: &BatchSet, catalog: Option<&GroupCatalog>) -> Re
     Ok(())
 }
 
+type OnPrepared<'a> = &'a dyn Fn(&[ProcessedGroup]);
+
 async fn run_files_progress(
     pairing: &PairingPlan,
     batches: &BatchSet,
     files: &[LocalFile],
     count: u32,
-    progress: Option<Callback<ProcessedGroup>>,
+    progress: Option<OnPrepared<'_>>,
 ) -> Result<(Vec<ProcessedGroup>, Vec<SeedRow>, Vec<FailureRow>), String> {
     if pairing.groups.is_empty() {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
@@ -4789,8 +5238,14 @@ async fn run_files_progress(
                 let outcome = if usable.is_empty() {
                     PairOutcome::Skipped
                 } else {
-                    prepare_pair(&mut worker, pair, &usable, files, batches, &progress).await
+                    prepare_pair(&mut worker, pair, &usable, files, batches).await
                 };
+                if let Some(progress) = progress {
+                    match &outcome {
+                        PairOutcome::Prepared { groups, .. } => progress(groups),
+                        PairOutcome::Failed(_) | PairOutcome::Skipped => progress(&[]),
+                    }
+                }
                 outcomes.push((index, outcome, refusals));
             }
             worker.terminate();
@@ -4990,18 +5445,14 @@ fn excluded_files(rows: Vec<FailureRow>) -> impl IntoView {
     }
 }
 
-/// Pending cameras come first; the caller truncates to the attestation limit.
 fn confirmations_to_send<T>(
     envelopes: BTreeMap<String, T>,
     sending: &BTreeSet<String>,
-    completed: &BTreeSet<String>,
 ) -> Vec<(String, T)> {
-    let mut entries = envelopes
+    envelopes
         .into_iter()
-        .filter(|(id, _)| sending.contains(id) || completed.contains(id))
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|(id, _)| (!sending.contains(id), id.clone()));
-    entries
+        .filter(|(id, _)| sending.contains(id))
+        .collect()
 }
 
 /// Prepared renders by batch class, counting B&W only with its per-batch consent.
@@ -5050,258 +5501,16 @@ fn prepared_render_counts(
 ) -> PreparedRenderCounts {
     let mut counts = PreparedRenderCounts::default();
     for group in processed {
-        let Some(batch) = batches.get(group.batch) else {
+        let Some(batch) = batches.get(group.batch).filter(|batch| batch.is_sent()) else {
             continue;
         };
         if !batch.is_monochrome() {
             counts.colour += group.images.len();
-        } else if batch.fields.monochrome_opt_in {
+        } else {
             counts.monochrome += group.images.len();
         }
     }
     counts
-}
-
-fn sent_summary_of(pending: &[PendingBatch]) -> SentSummary {
-    let mut cameras = pending
-        .iter()
-        .map(|batch| batch.settings.body.as_str())
-        .collect::<Vec<_>>();
-    cameras.sort_unstable();
-    cameras.dedup();
-    SentSummary {
-        renders: pending.iter().map(|batch| batch.images.len()).sum(),
-        deferred: pending
-            .iter()
-            .filter(|batch| batch.settings.render_class == RenderClass::Monochrome)
-            .map(|batch| batch.images.len())
-            .sum(),
-        cameras: cameras.len(),
-    }
-}
-
-struct PendingBatch {
-    id: BatchId,
-    settings: GroupSettings,
-    images: Vec<PreparedImageView>,
-    serial: Option<Vec<u8>>,
-}
-
-struct SendOutcome {
-    accepted: Vec<(BatchId, webauthn::UploadReply)>,
-    error: Option<(usize, String)>,
-    confirmations: Vec<(String, Result<(), String>)>,
-    reload_required: bool,
-}
-
-const POW_EXPIRED: &str = "preparing them took longer than this send allows. Send again to finish; batches already sent are kept, and smaller sends finish sooner.";
-const POW_TRAPPED: &str =
-    "preparing them stopped with an error in this browser. Reload the page and send again.";
-
-async fn upload_send(
-    session: crate::session::SessionContext,
-    pending: Vec<PendingBatch>,
-    confirmations: Vec<(String, ManualConfirmationEnvelope)>,
-    send_parts: RwSignal<Option<(usize, usize)>>,
-) -> SendOutcome {
-    let total = pending.len();
-    let total_photos = pending
-        .iter()
-        .map(|batch| batch.images.len())
-        .sum::<usize>();
-    let mut photos_sent = 0;
-    let mut accepted = Vec::new();
-    let error = |position: usize, message: String| SendOutcome {
-        accepted: Vec::new(),
-        error: Some((position, message)),
-        confirmations: Vec::new(),
-        reload_required: false,
-    };
-    // Once a batch is uploaded, a later failure must keep it; a retry skips accepted batches.
-    macro_rules! fail {
-        ($position:expr, $message:expr) => {
-            return SendOutcome {
-                accepted,
-                error: Some(($position, $message)),
-                confirmations: Vec::new(),
-                reload_required: false,
-            }
-        };
-    }
-    if pending.iter().any(|batch| batch.images.is_empty()) {
-        return error(0, "nothing to upload".to_owned());
-    }
-    if session.require_profile().await.is_none() {
-        return error(
-            0,
-            "Sign in was cancelled. Your prepared samples are still here.".to_owned(),
-        );
-    }
-    let nonce = match webauthn::fetch_nonce().await {
-        Ok(nonce) => nonce,
-        Err(message) => return error(0, message),
-    };
-    let nonce_expires_at_ms =
-        js_sys::Date::now() + nonce.expires_in_seconds.saturating_mul(1000) as f64;
-    let mut worker = match PrepWorker::spawn() {
-        Ok(worker) => worker,
-        Err(message) => return error(0, message),
-    };
-
-    let mut manifests = Vec::with_capacity(total);
-    for batch in &pending {
-        let request = match build_manifest_request(&batch.settings, &batch.images, nonce.nonce) {
-            Ok(request) => request,
-            Err(failure) => return error(0, failure.to_string()),
-        };
-        let reply = match worker
-            .call(module_fn_id(ModuleFunction::BuildManifest), request)
-            .await
-        {
-            Ok(reply) => reply,
-            Err(failure) => return error(0, failure.message()),
-        };
-        match decode_build_manifest_reply(&reply.bytes) {
-            Ok(manifest) => manifests.push(manifest),
-            Err(failure) => return error(0, failure.to_string()),
-        }
-    }
-    let hashes = manifests
-        .iter()
-        .map(|manifest| manifest.manifest_hash)
-        .collect::<Vec<_>>();
-    let attestations = confirmations
-        .iter()
-        .map(|(_, envelope)| AttestationHash::from_bytes(envelope.digest()))
-        .collect::<Vec<_>>();
-    let send_request = match build_send_manifest_request(nonce.nonce, hashes, attestations) {
-        Ok(request) => request,
-        Err(failure) => return error(0, failure.to_string()),
-    };
-    let send_reply = match worker
-        .call(
-            module_fn_id(ModuleFunction::BuildSendManifest),
-            send_request,
-        )
-        .await
-    {
-        Ok(reply) => reply,
-        Err(failure) => return error(0, failure.message()),
-    };
-    let send = match decode_build_send_manifest_reply(&send_reply.bytes) {
-        Ok(send) => send,
-        Err(failure) => return error(0, failure.to_string()),
-    };
-    let signature = match webauthn::sign_challenge(send.challenge.as_bytes()).await {
-        Ok(signature) => signature,
-        Err(message) => return error(0, message),
-    };
-    let defaults = default_pow();
-    let pow = nonce.pow.unwrap_or(webauthn::PowParameters {
-        memory_kib: defaults.memory_kib,
-        iterations: defaults.iterations,
-        difficulty_bits_per_image: defaults.difficulty_bits_per_image,
-    });
-
-    for (position, (batch, manifest)) in pending.iter().zip(&manifests).enumerate() {
-        let n_images = match u32::try_from(batch.images.len()) {
-            Ok(count) => count,
-            Err(_) => fail!(position, "too many images".to_owned()),
-        };
-        let pow_request = match solve_pow_request(
-            *manifest.challenge.as_bytes(),
-            n_images,
-            PowParamsSpec {
-                memory_kib: pow.memory_kib,
-                iterations: pow.iterations,
-                difficulty_bits_per_image: pow.difficulty_bits_per_image,
-            },
-            0,
-        ) {
-            Ok(request) => request,
-            Err(failure) => fail!(position, failure.to_string()),
-        };
-        let remaining_ms = (nonce_expires_at_ms - js_sys::Date::now()).floor();
-        if remaining_ms <= 0.0 {
-            fail!(position, POW_EXPIRED.to_owned());
-        }
-        let deadline_ms = remaining_ms.min(f64::from(i32::MAX)) as i32;
-        let pow_reply = match worker.solve_pow(pow_request, deadline_ms).await {
-            Ok(reply) => reply,
-            Err(crate::worker::WorkerFailure::Timeout) => fail!(position, POW_EXPIRED.to_owned()),
-            Err(crate::worker::WorkerFailure::Trap) => fail!(position, POW_TRAPPED.to_owned()),
-            Err(failure) => fail!(position, failure.message()),
-        };
-        let pow = match decode_pow_reply(&pow_reply.bytes) {
-            Ok(reply) => reply.solutions,
-            Err(failure) => fail!(position, failure.to_string()),
-        };
-        let blobs = batch
-            .images
-            .iter()
-            .map(|image| image.blob.clone())
-            .collect();
-        let encode_request = match encode_envelope_request(
-            nonce.nonce,
-            send.send_manifest_bytes.clone(),
-            manifest.manifest_bytes.clone(),
-            signature,
-            pow,
-            batch.serial.clone(),
-            blobs,
-        ) {
-            Ok(request) => request,
-            Err(failure) => fail!(position, failure.to_string()),
-        };
-        let encode_reply = match worker
-            .call(module_fn_id(ModuleFunction::EncodeEnvelope), encode_request)
-            .await
-        {
-            Ok(reply) => reply,
-            Err(failure) => fail!(position, failure.message()),
-        };
-        let envelope = match decode_encode_reply(&encode_reply.bytes) {
-            Ok(reply) => reply.envelope,
-            Err(failure) => fail!(position, failure.to_string()),
-        };
-        match webauthn::upload_envelope(envelope).await {
-            Ok(reply) => {
-                accepted.push((batch.id, reply));
-                photos_sent += batch.images.len();
-                send_parts.set(Some((photos_sent, total_photos)));
-            }
-            Err(error) => {
-                worker.terminate();
-                let reload_required = error.requires_reload();
-                return SendOutcome {
-                    accepted,
-                    error: Some((position, error.message())),
-                    confirmations: Vec::new(),
-                    reload_required,
-                };
-            }
-        }
-    }
-    worker.terminate();
-    let mut results = Vec::new();
-    if !accepted.is_empty() {
-        for (label, envelope) in &confirmations {
-            let result =
-                match envelope.request_body(&nonce.nonce, signature, &send.send_manifest_bytes) {
-                    Ok(body) => crate::data::submit_manual_confirmation(&body)
-                        .await
-                        .map(|_| ()),
-                    Err(error) => Err(error.to_string()),
-                };
-            results.push((label.clone(), result));
-        }
-    }
-    SendOutcome {
-        accepted,
-        error: None,
-        confirmations: results,
-        reload_required: false,
-    }
 }
 
 fn find_file<'a>(files: &'a [LocalFile], name: &str) -> Option<&'a LocalFile> {
@@ -5382,6 +5591,67 @@ mod tests {
             rerender_group: None,
             alignment: summary.alignment,
         }
+    }
+
+    #[test]
+    fn prepared_chunk_and_legacy_draft_restore_the_same_exact_group() {
+        let routing = BatchSet::from_readings(&[reading("a.raf", "fujifilm", "x-t5", "provia", 0)]);
+        let render = routing.groups()[0].renders[0].clone();
+        let mut image = prepared_image();
+        image.blob = vec![0, 1, 254, 255];
+        image.metadata.focal_length_mm = Some(f64::from_bits(0x4042_4000_0000_0001));
+        image.metadata.lens_model = Some("lens".to_owned());
+        image.removed = vec!["location".to_owned()];
+        image.rerender_group = Some([7; 16]);
+        image.alignment.correlation = f64::from_bits(0x3fee_0000_0000_0001);
+        let group = DraftPreparedGroup {
+            raw: "a.raf".to_owned(),
+            renders: vec![render],
+            images: vec![image.clone()],
+            bytes_in: 1024,
+            millis: 17.125,
+            memory: 2048,
+        };
+        let bytes = postcard::to_allocvec(&group).unwrap();
+        let binary =
+            restore_prepared_group(postcard::from_bytes(&bytes).unwrap(), &routing).unwrap();
+        let seeds = vec![SeedRow {
+            name: "a.raf".to_owned(),
+            seed: [4; 32],
+        }];
+        let failures = vec![FailureRow {
+            name: "b.jpg".to_owned(),
+            message: "Not paired".to_owned(),
+            kind: FailureKind::Other,
+        }];
+        let text = serde_json::to_string(&LegacyPreparedDraft {
+            groups: vec![group],
+            seeds: seeds.clone(),
+            failures: failures.clone(),
+        })
+        .unwrap();
+        let restored = restore_legacy_prepared(&text, &routing).unwrap();
+        assert_eq!(restored.groups, vec![binary.clone()]);
+        assert_eq!(restored.seeds, seeds);
+        assert_eq!(restored.failures, failures);
+        let images = prepared_images(&[binary]);
+        assert_eq!(images, vec![image.clone()]);
+        assert_eq!(
+            images[0].metadata.focal_length_mm.unwrap().to_bits(),
+            image.metadata.focal_length_mm.unwrap().to_bits()
+        );
+        assert_eq!(
+            images[0].alignment.correlation.to_bits(),
+            image.alignment.correlation.to_bits()
+        );
+
+        let mut excluded = routing;
+        let batch = excluded.groups()[0].id;
+        excluded.update(batch, |group| {
+            group.excluded_unresolved = Some("missing settings".to_owned())
+        });
+        assert!(restore_legacy_prepared(&text, &excluded).is_none());
+        assert!(restore_prepared_group(postcard::from_bytes(&bytes).unwrap(), &excluded).is_none());
     }
 
     fn reading(raw: &str, make: &str, model: &str, sim: &str, control: i64) -> PairReading {
@@ -5735,15 +6005,14 @@ mod tests {
     }
 
     #[test]
-    fn a_confirmation_for_an_accepted_camera_survives_a_partial_retry() {
+    fn confirmations_are_only_approved_for_cameras_with_prepared_photos() {
         let envelopes = BTreeMap::from([
             ("fujifilm/x-t5".to_owned(), ()),
             ("fujifilm/x-s10".to_owned(), ()),
             ("sony/a7".to_owned(), ()),
         ]);
-        let sending = BTreeSet::from(["fujifilm/x-s10".to_owned()]);
-        let completed = BTreeSet::from(["fujifilm/x-t5".to_owned()]);
-        let selected = confirmations_to_send(envelopes, &sending, &completed);
+        let sending = BTreeSet::from(["fujifilm/x-s10".to_owned(), "fujifilm/x-t5".to_owned()]);
+        let selected = confirmations_to_send(envelopes, &sending);
         assert_eq!(
             selected
                 .iter()
@@ -5803,6 +6072,108 @@ mod tests {
                 problems: Vec::new(),
             }]
         );
+    }
+
+    #[test]
+    fn unresolved_exclusions_keep_other_rerenders_and_survive_a_draft() {
+        let mut blocked = required_group(BatchId(1), &["dynamic_range"], "color=0");
+        blocked.renders = vec![
+            RenderFile::new("a-unknown.jpg").unwrap(),
+            RenderFile::new("b-unknown.jpg").unwrap(),
+        ];
+        let mut good = required_group(BatchId(2), &[], "color=0");
+        good.renders = vec![RenderFile::new("a-provia.jpg").unwrap()];
+        let mut set = BatchSet::from_groups(vec![blocked, good]);
+        let missing = missing_required_values(&set, None, false);
+        set.leave_unresolved(&missing);
+        assert_eq!(set.unresolved_counts(), (1, 2));
+        assert_eq!(set.sendable_count(), 1);
+        assert!(missing_required_values(&set, None, false).is_empty());
+
+        let restored: Vec<ContributionGroup> =
+            serde_json::from_str(&serde_json::to_string(set.groups()).unwrap()).unwrap();
+        let mut set = BatchSet::from_groups(restored);
+        assert_eq!(set.unresolved_counts(), (1, 2));
+        let mut rows = set.unresolved_rows();
+        assert_eq!(rows[0].name, "a-unknown.jpg");
+        assert_eq!(rows[1].name, "b-unknown.jpg");
+        assert!(rows.iter().all(|row| row.message.contains("Dynamic range")));
+        assert!(rows.iter().all(|row| row.message != MONOCHROME_UNSELECTED));
+        rows.push(FailureRow {
+            name: "a-edited.jpg".to_owned(),
+            message: "Edited export".to_owned(),
+            kind: FailureKind::EditorExport,
+        });
+        let pairing = PairingPlan {
+            groups: vec![
+                looklab_wasm::PairGroup {
+                    raw: "a.raf".to_owned(),
+                    jpegs: vec![
+                        "a-unknown.jpg".to_owned(),
+                        "a-provia.jpg".to_owned(),
+                        "a-edited.jpg".to_owned(),
+                    ],
+                },
+                looklab_wasm::PairGroup {
+                    raw: "b.raf".to_owned(),
+                    jpegs: vec!["b-unknown.jpg".to_owned()],
+                },
+            ],
+            unpaired: Vec::new(),
+            facts: Vec::new(),
+        };
+        let filtered = without_excluded_renders(&pairing, &rows);
+        assert_eq!(filtered.groups.len(), 1);
+        assert_eq!(filtered.groups[0].jpegs, vec!["a-provia.jpg"]);
+        set.restore_unresolved();
+        assert_eq!(set.sendable_count(), 2);
+        assert_eq!(missing_required_values(&set, None, false), missing);
+        assert!(set.unresolved_rows().is_empty());
+        rows.retain(|row| row.kind.is_render_exclusion());
+        let restored_pairing = without_excluded_renders(&pairing, &rows);
+        assert_eq!(restored_pairing.groups.len(), 2);
+        assert_eq!(
+            restored_pairing.groups[0].jpegs,
+            vec!["a-unknown.jpg", "a-provia.jpg"]
+        );
+    }
+
+    #[test]
+    fn leaving_every_unresolved_batch_out_selects_no_photos() {
+        let mut set =
+            BatchSet::from_groups(vec![required_group(BatchId(1), &["dynamic_range"], "")]);
+        let missing = missing_required_values(&set, None, false);
+        set.leave_unresolved(&missing);
+        assert_eq!(set.sendable_count(), 0);
+        assert!(missing_required_values(&set, None, false).is_empty());
+        assert!(validate_batch_sims(&set, None).is_ok());
+        set.restore_unresolved();
+        assert_eq!(missing_required_values(&set, None, false), missing);
+    }
+
+    #[test]
+    fn unresolved_monochrome_exclusion_does_not_count_as_withheld_consent() {
+        let mut group = required_group(BatchId(1), &["dynamic_range"], "");
+        group.monochrome = vec![looklab_wasm::MonochromeRender {
+            file: group.renders[0].as_str().to_owned(),
+            sim: "acros".to_owned(),
+        }];
+        group.fields.monochrome_opt_in = true;
+        let mut set = BatchSet::from_groups(vec![group]);
+        let missing = missing_required_values(&set, None, false);
+        set.leave_unresolved(&missing);
+        assert_eq!(set.unresolved_counts(), (1, 1));
+        assert_eq!(set.monochrome_tally(), MonochromeTally::default());
+        set.restore_unresolved();
+        assert_eq!(set.monochrome_tally().consent(), MonochromeConsent::All);
+        assert_eq!(missing_required_values(&set, None, false), missing);
+    }
+
+    #[test]
+    fn older_drafts_without_an_exclusion_still_include_their_batch() {
+        let group: ContributionGroup =
+            serde_json::from_str(r#"{"id":1,"renders":["a.jpg"]}"#).unwrap();
+        assert!(group.is_sent());
     }
 
     #[test]
@@ -6245,7 +6616,33 @@ epochs:
     }
 
     #[test]
-    fn unselected_bw_batches_do_not_count_toward_the_send_gate() {
+    fn re_renders_of_one_raw_that_exceed_the_image_limit_still_form_bounded_batches() {
+        let readings = (0..125)
+            .map(|index| {
+                render_reading(
+                    "one.raf",
+                    &format!("render-{index}.jpg"),
+                    "fujifilm",
+                    "x-t5",
+                    "provia",
+                    0,
+                    "1.00",
+                )
+            })
+            .collect::<Vec<_>>();
+        let set = BatchSet::from_readings(&readings);
+        assert_eq!(
+            set.groups()
+                .iter()
+                .map(|group| group.renders.len())
+                .collect::<Vec<_>>(),
+            vec![100, 25]
+        );
+        assert!(set.groups().iter().all(|group| group.raws == ["one.raf"]));
+    }
+
+    #[test]
+    fn unselected_bw_batches_do_not_count_as_sendable() {
         let mut readings = (0..64)
             .map(|index| {
                 reading(
@@ -6494,20 +6891,9 @@ epochs:
             .expect("B&W batch")
             .id;
         set.update(acros_id, |group| group.fields.monochrome_opt_in = true);
-        let pending = set
-            .groups()
-            .iter()
-            .map(|group| PendingBatch {
-                id: group.id,
-                settings: group_settings_for(group, &[], 0, None).expect("batch settings"),
-                images: vec![prepared_image()],
-                serial: None,
-            })
-            .collect::<Vec<_>>();
-        let sent = sent_summary_of(&pending);
-        assert_eq!(sent.renders, 2);
-        assert_eq!(sent.deferred, 1);
-        assert_eq!(sent.cameras, 1);
+        let settings = group_settings_for(set.get(acros_id).unwrap(), &[], 0, None).unwrap();
+        assert_eq!(settings.render_class, RenderClass::Monochrome);
+        assert!(settings.monochrome_authorization.is_some());
     }
 
     #[test]

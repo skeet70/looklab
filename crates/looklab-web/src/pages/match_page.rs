@@ -1572,7 +1572,7 @@ fn InlineVerification(inputs: MatchInputs) -> impl IntoView {
             let result = async {
                 let local = crate::files::selected_files(files);
                 if !local.iter().any(crate::files::LocalFile::is_jpeg) { return Err("Choose JPEGs shot at these settings, together with their original RAW files.".to_owned()); }
-                let scanned = crate::files::scan_metadata(&local).await?;
+                let scanned = crate::files::scan_metadata(&local, |_, _| {}).await?;
                 let pairing = looklab_wasm::inspect_metadata(&scanned).map_err(|error| error.to_string())?;
                 if pairing.groups.is_empty() { return Err("Add the original RAW files alongside these JPEGs so their colors can be measured.".into()); }
                 let (groups, _, failures) = crate::pages::contribute::run_files(&pairing, &local, crate::worker::default_worker_count()).await?;

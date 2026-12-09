@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use looklab_upload::RequestDomain;
+use looklab_upload::{Nonce, RequestDomain, SendManifestHash};
 use serde::Serialize;
 
 use crate::api::auth::{self, SessionAuth};
@@ -98,6 +98,34 @@ pub async fn own_status(
         activities,
     })
     .into_response())
+}
+
+/// The presenting credential's authoritative receipts for one send.
+pub async fn send_status(
+    State(state): State<Arc<AppState>>,
+    session: SessionAuth,
+    uri: Uri,
+    Path((nonce, manifest_hash)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let actor = authorize_bodyless(&session, "GET", uri.path(), RequestDomain::SendStatus).await?;
+    let nonce = Nonce::from_bytes(decode_status_hex(&nonce)?);
+    let manifest_hash = SendManifestHash::from_bytes(decode_status_hex(&manifest_hash)?);
+    let status = store::send_status(&state.db, &nonce, &manifest_hash, actor.credential())
+        .await?
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+    Ok(Json(status).into_response())
+}
+
+fn decode_status_hex(value: &str) -> ApiResult<[u8; 32]> {
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::new(ErrorCode::MalformedEnvelope));
+    }
+    let mut bytes = [0; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| ApiError::new(ErrorCode::MalformedEnvelope))?;
+    }
+    Ok(bytes)
 }
 
 /// Revokes the presenting session only.

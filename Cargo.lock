@@ -3474,6 +3474,7 @@ dependencies = [
  "looklab-upload",
  "looklab-wasm",
  "p256",
+ "postcard",
  "qrcodegen",
  "serde",
  "serde_json",

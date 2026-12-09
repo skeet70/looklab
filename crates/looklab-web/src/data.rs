@@ -2044,8 +2044,15 @@ pub async fn moderator_message(id: &ProposalRef, body: &str) -> Result<(), Strin
 pub async fn submit_manual_confirmation(
     body: &[u8],
 ) -> Result<looklab_schema::ManualConfirmationSubmission, String> {
-    let path = api_url("/api/manual-confirmations");
     let token = webauthn::stored_token().await?;
+    submit_manual_confirmation_with_token(body, &token).await
+}
+
+pub(crate) async fn submit_manual_confirmation_with_token(
+    body: &[u8],
+    token: &webauthn::StatusToken,
+) -> Result<looklab_schema::ManualConfirmationSubmission, String> {
+    let path = api_url("/api/manual-confirmations");
     let request = Request::post(&path)
         .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/json")

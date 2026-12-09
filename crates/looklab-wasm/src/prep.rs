@@ -91,6 +91,10 @@ pub fn default_pow() -> PowParamsSpec {
     }
 }
 
+pub fn module_build_id() -> [u8; 32] {
+    looklab_prep_module::build_id()
+}
+
 pub fn module_fn_id(function: ModuleFunction) -> u32 {
     function.function().id()
 }

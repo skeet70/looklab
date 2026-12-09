@@ -8,7 +8,9 @@ use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use looklab_upload::{Challenge, Nonce, RequestDomain, SessionSignature, request_digest};
+use looklab_upload::{
+    Challenge, Nonce, RequestDomain, SendManifestHash, SendStatus, SessionSignature, request_digest,
+};
 
 use crate::base::{api_path, api_url};
 
@@ -339,6 +341,86 @@ async fn signed_bodyless_with_pair(
 /// Reports a missing session or an unavailable session key.
 pub async fn signed_get(path: &str, domain: RequestDomain) -> Result<Request, String> {
     signed_bodyless("GET", path, domain).await
+}
+
+/// A single in-memory token/key binding, captured before sending. A concurrent
+/// sign-in in another tab cannot replace the credential mid-send.
+pub struct SendSession {
+    token: StatusToken,
+    pair: JsValue,
+}
+
+impl SendSession {
+    /// # Errors
+    /// Reports a missing session or a session that changed since sign-in.
+    pub async fn capture(expected: &Session) -> Result<Self, String> {
+        let (text, pair) = crate::idb::session_bundle().await?;
+        let text = text.ok_or_else(|| "Sign in to continue.".to_owned())?;
+        let pair = pair.ok_or_else(|| "Sign in again to continue.".to_owned())?;
+        let session: Session =
+            serde_json::from_str(&text).map_err(|_| "Sign in again to continue.".to_owned())?;
+        if session.status_token != expected.status_token {
+            return Err("The signed-in profile changed. Please sign in again.".to_owned());
+        }
+        Ok(Self {
+            token: session.status_token,
+            pair,
+        })
+    }
+
+    /// # Errors
+    /// Reports authentication, network or reconciliation failures.
+    pub async fn status(
+        &self,
+        nonce: &Nonce,
+        manifest_hash: &SendManifestHash,
+    ) -> Result<SendStatus, String> {
+        let path = format!("/api/send-status/{nonce:?}/{manifest_hash:?}");
+        let response = signed_bodyless_with_pair(
+            "GET",
+            &path,
+            RequestDomain::SendStatus,
+            &self.token,
+            &self.pair,
+        )
+        .await?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+        if !response.ok() {
+            if matches!(response.status(), 401 | 403) {
+                return Err(
+                    "Sign in again with the profile that approved this contribution.".to_owned(),
+                );
+            }
+            return Err(format!(
+                "Could not reconcile send status (HTTP {}).",
+                response.status()
+            ));
+        }
+        response.json().await.map_err(|error| error.to_string())
+    }
+
+    /// # Errors
+    /// Reports an unavailable session key.
+    pub async fn sign_challenge(&self, challenge: &[u8; 32]) -> Result<SessionSignature, String> {
+        crate::session_key::sign_with_pair(&self.pair, challenge).await
+    }
+
+    /// # Errors
+    /// Reports a server rejection of the envelope.
+    pub async fn upload_envelope(&self, envelope: Vec<u8>) -> Result<UploadReply, UploadError> {
+        upload_envelope_with_token(envelope, &self.token).await
+    }
+
+    /// # Errors
+    /// Reports a server rejection or malformed request.
+    pub async fn submit_manual_confirmation(
+        &self,
+        body: &[u8],
+    ) -> Result<looklab_schema::ManualConfirmationSubmission, String> {
+        crate::data::submit_manual_confirmation_with_token(body, &self.token).await
+    }
 }
 
 /// The token of the stored session.
@@ -707,6 +789,8 @@ pub async fn sign_out_everywhere(text: &str, pair: &JsValue) -> Result<(), SignI
 pub enum UploadError {
     /// The server no longer accepts this page's envelope layout.
     ReloadRequired,
+    RateLimited,
+    NonceExpired,
     Rejected(String),
 }
 
@@ -717,12 +801,22 @@ impl UploadError {
                 "This page is out of date. Reload it, then prepare and send your photos again."
                     .to_owned()
             }
+            Self::RateLimited => "The server is busy. Wait before sending again.".to_owned(),
+            Self::NonceExpired => "This send's nonce expired.".to_owned(),
             Self::Rejected(message) => message.clone(),
         }
     }
 
     pub fn requires_reload(&self) -> bool {
         matches!(self, Self::ReloadRequired)
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::RateLimited)
+    }
+
+    pub fn is_nonce_expired(&self) -> bool {
+        matches!(self, Self::NonceExpired)
     }
 }
 
@@ -732,6 +826,12 @@ fn upload_error(status: u16, body: &str) -> UploadError {
         .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
     if status == 426 || code.as_deref() == Some("ENVELOPE_VERSION_UNSUPPORTED") {
         return UploadError::ReloadRequired;
+    }
+    if status == 429 || code.as_deref() == Some("RATE_LIMITED") {
+        return UploadError::RateLimited;
+    }
+    if matches!(code.as_deref(), Some("NONCE_EXPIRED" | "SEND_EXPIRED")) {
+        return UploadError::NonceExpired;
     }
     if code.as_deref() == Some("SESSION_EXPIRED") || code.as_deref() == Some("TOKEN_UNKNOWN") {
         return UploadError::Rejected("Sign in again to send your photos.".to_owned());
@@ -745,10 +845,10 @@ fn upload_error(status: u16, body: &str) -> UploadError {
     UploadError::Rejected(format!("upload: HTTP {status}"))
 }
 
-/// # Errors
-/// Reports a server rejection of the envelope.
-pub async fn upload_envelope(envelope: Vec<u8>) -> Result<UploadReply, UploadError> {
-    let token = stored_token().await.map_err(UploadError::Rejected)?;
+async fn upload_envelope_with_token(
+    envelope: Vec<u8>,
+    token: &StatusToken,
+) -> Result<UploadReply, UploadError> {
     let response = Request::post(&api_url("/api/upload"))
         .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/octet-stream")

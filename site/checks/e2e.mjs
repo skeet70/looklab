@@ -5,6 +5,7 @@ import { copyFile, cp, link, mkdir, readFile, writeFile } from 'node:fs/promises
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { zstdDecompressSync } from 'node:zlib';
 
 const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -17,7 +18,7 @@ const USAGE = `usage: node site/checks/e2e.mjs [options]
                                __EGL_VENDOR_LIBRARY_FILENAMES for Mesa's
                                libEGL_mesa, EGL_PLATFORM=surfaceless and
                                MESA_LOADER_DRIVER_OVERRIDE=swrast
-  --flow all|match|contribute|required-fields|all-bw|pages|flatness|propose|developers|compare|account|lazy
+  --flow all|match|contribute|required-fields|all-bw|durable-resume|large-intake|pages|flatness|propose|developers|compare|account|lazy
   --origin URL                 stub server origin (default http://localhost:8099)
   --out DIR                    artifact directory (default /tmp/looklab-e2e)
   --state DIR                  stub server state, must match --state (default /tmp/looklab-stub-state)
@@ -28,6 +29,8 @@ const USAGE = `usage: node site/checks/e2e.mjs [options]
   --bw-all 1                   drop only the eight monochrome X-S10 renders
   --fail-draft-blobs 1         make IndexedDB Blob writes throw, to check the
                                draft-unavailable note and that the flow continues
+  --expire-send 1              expire the paused send in the owned stub DB
+                               before the durable-resume flow continues
   --workers N                  worker count for the contribute run
   --verifier FILE              native looklab binary for contribution HAR checks
   --verify-module FILE         served prep module for HAR checks
@@ -71,6 +74,7 @@ const options = {
   permalink: '',
   wanted: '',
   'fail-draft-blobs': false,
+  'expire-send': false,
   'bw-all': false,
 };
 
@@ -88,7 +92,7 @@ for (let index = 2; index < process.argv.length; index += 1) {
   const value = process.argv[index];
   options[key] = ['workers', 'count'].includes(key)
     ? Number(value)
-    : ['fail-draft-blobs', 'bw-all'].includes(key)
+    : ['fail-draft-blobs', 'expire-send', 'bw-all'].includes(key)
       ? value === '1' || value === 'true'
       : key === 'extra'
         ? [...options.extra, value]
@@ -131,10 +135,15 @@ const BW_MAKERNOTE_VARIANTS = [
   ['monochrome-g', 0x0303],
 ];
 
-/// A copy of the fixture JPEG whose Fujifilm makernote sets `tag` to `value`.
+/// Copies of the fixture JPEG with changed Fujifilm makernote settings.
 async function renderWithTag(name, tag, value) {
+  return renderWithTags(name, [[tag, value]]);
+}
+
+async function renderWithTags(name, tags) {
   const path = `${options.out}/${name}.jpg`;
   const bytes = await readFile(options.jpeg);
+  const remaining = new Map(tags);
   let index = 2;
   let tiffStart = -1;
   while (index + 4 <= bytes.length) {
@@ -173,13 +182,18 @@ async function renderWithTag(name, tag, value) {
     const entries = patched.readUInt16LE(note + startOf);
     for (let field = 0; field < entries; field += 1) {
       const fieldAt = note + startOf + 2 + field * 12;
-      if (patched.readUInt16LE(fieldAt) !== tag) continue;
+      const tag = patched.readUInt16LE(fieldAt);
+      if (!remaining.has(tag)) continue;
+      const value = remaining.get(tag);
       if (little) patched.writeUInt16LE(value, fieldAt + 8);
       else patched.writeUInt16BE(value, fieldAt + 8);
-      await writeFile(path, patched);
-      return path;
+      remaining.delete(tag);
     }
-    throw new Error(`the Fujifilm makernote has no tag ${tag.toString(16)}`);
+    if (remaining.size) {
+      throw new Error(`the Fujifilm makernote has no tags ${[...remaining.keys()].map(tag => tag.toString(16)).join(', ')}`);
+    }
+    await writeFile(path, patched);
+    return path;
   }
   throw new Error('the EXIF has no MakerNote');
 }
@@ -242,6 +256,35 @@ async function renderWithSoftware(name, software) {
   throw new Error('the fixture JPEG has no Software tag');
 }
 
+// Hold the second metadata read; observe real pending intake without racing
+// a fast machine's completed scan.
+async function checkPendingIntake(page, count, label, select, capturePath) {
+  await page.evaluate(() => {
+    const original = Blob.prototype.arrayBuffer;
+    let reads = 0;
+    let unblock;
+    const gate = new Promise(resolve => { unblock = resolve; });
+    window.releaseIntakeRead = () => {
+      Blob.prototype.arrayBuffer = original;
+      unblock();
+      delete window.releaseIntakeRead;
+    };
+    Blob.prototype.arrayBuffer = async function (...args) {
+      if (this instanceof File && ++reads === 2) await gate;
+      return original.apply(this, args);
+    };
+  });
+  try {
+    await select();
+    await page.getByRole('status').filter({ hasText: `Reading photo metadata… 1 of ${count} files` }).waitFor({ timeout: 30_000 });
+    check(await page.locator('.stepper .step-item').first().getAttribute('aria-current') === 'step', `${label}: Add photos remains current during metadata reading`);
+    check(await page.getByRole('button', { name: 'Choose files', exact: true }).isDisabled(), `${label}: another selection is blocked during intake`);
+    if (capturePath) await page.screenshot({ path: capturePath, fullPage: true });
+  } finally {
+    await page.evaluate(() => window.releaseIntakeRead());
+  }
+}
+
 async function addVirtualAuthenticator(page) {
   if (options.browser !== 'chromium') {
     await page.context().credentials.install();
@@ -278,7 +321,7 @@ async function open(viewport, harPath) {
           recordHar: {
             path: harPath,
             content: 'embed',
-            urlFilter: /\/api\/(nonce|passkey\/[^/?]+|session(?:\/[^/?]+)?|upload|manual-confirmations|withdraw|mod\/[^/?]+)/,
+            urlFilter: /\/api\/(nonce|passkey\/[^/?]+|session(?:\/[^/?]+)?|send-status\/[^/?]+\/[^/?]+|upload|manual-confirmations|withdraw|mod\/[^/?]+)/,
           },
         }
       : {}),
@@ -491,7 +534,7 @@ async function contribute(size) {
     await session.authenticator.cdp.send('Network.enable');
     await session.authenticator.cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
   }
-  const summary = {};
+  const summary = { monochrome_authorized: true };
   const capture = async (name, fullPage = true) => {
     for (const colorScheme of ['light', 'dark']) {
       await page.emulateMedia({ colorScheme });
@@ -629,7 +672,7 @@ async function contribute(size) {
           acrosYellow,
           sepia,
         ];
-    await chooser.setFiles(dropped);
+    await checkPendingIntake(page, dropped.length, size, () => chooser.setFiles(dropped));
     await page.getByRole('heading', { name: /^\d+ pairs? found$/ }).waitFor({ timeout: 120_000 });
     await capture('contribute-1-drop');
     const dropSummary = (await page.locator('.drop-summary').textContent()).trim();
@@ -649,9 +692,9 @@ async function contribute(size) {
     check(Boolean(describedBy) && await page.locator(`#${describedBy}`).count() === 1, `${size}: a completed step is described by its summary`);
     check(await stepItems.nth(2).locator('.step-summary').count() === 0, `${size}: an upcoming step has no summary`);
     if (options['fail-draft-blobs']) {
-      await page.getByText("This browser couldn't keep a local draft").waitFor({ timeout: 30_000 });
+      await page.getByText("This browser couldn't keep all of your local draft").waitFor({ timeout: 30_000 });
     }
-    const draftUnavailable = await page.getByText("This browser couldn't keep a local draft").count() > 0;
+    const draftUnavailable = await page.getByText("This browser couldn't keep all of your local draft").count() > 0;
     if (options['fail-draft-blobs']) {
       check(draftUnavailable, `${size}: a failed draft save is reported without blocking`);
     }
@@ -1099,6 +1142,250 @@ async function contribute(size) {
   }
 }
 
+// A real send with one lost successful response and one request that never
+// reaches the server. Reconciliation must settle both without resampling or
+// duplicating the first accepted batch, including across a page reload.
+async function durableResume() {
+  const harPath = `${options.out}/session-resume.har`;
+  const session = await open(VIEWPORTS.desktop, harPath);
+  const seeds = `${options.out}/seeds-resume.json`;
+  const { page } = session;
+  const pageErrors = [];
+  page.on('pageerror', error => pageErrors.push(String(error)));
+  let attempts = 0;
+  const accepted = [];
+  let resumeAllowed = false;
+  let firstCommitted = false;
+  let recoveryChecked = false;
+  let originalStatusUrl;
+  let terminalChecked = false;
+  let releaseRecovery;
+  let contender;
+  const recoveryGate = new Promise(resolve => { releaseRecovery = resolve; });
+  let markRecovery;
+  const recoveryArrived = new Promise(resolve => { markRecovery = resolve; });
+  try {
+    await page.goto(`${options.origin}/contribute`);
+    await page.getByRole('heading', { name: 'Help build looks', exact: true }).waitFor();
+    const variant = await renderWithTag('resume-provia-highlight', 0x1041, 0x0010);
+    await page.locator('.drop-zone button:not(:disabled)').filter({ hasText: 'Choose files' }).waitFor();
+    await page.setInputFiles('.drop-zone input[type=file]:not([webkitdirectory])', [options.raw, options.jpeg, variant]);
+    await page.getByRole('heading', { name: /^\d+ pairs? found$/ }).waitFor({ timeout: 120_000 });
+    check(await page.locator('.batch-choice').count() === 2, 'durable-resume: two render settings form two batches of the same RAW');
+    if (options['fail-draft-blobs']) {
+      await page.getByText("This browser couldn't keep all of your local draft").waitFor();
+    }
+    const process = page.getByRole('button', { name: 'Process locally', exact: true });
+    check(await process.isEnabled(), 'durable-resume: both batches are ready for preparation');
+    await process.click();
+    await page.getByRole('heading', { name: /Review what/ }).waitFor({ timeout: 900_000 });
+    const approvedSummary = await page.locator('.payload-summary').textContent();
+    check(approvedSummary.includes('2 colour renders'), 'durable-resume: both renders are approved together');
+    await page.getByRole('button', { name: 'Continue to send', exact: true }).click();
+    const [seedDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: /Export seed file/ }).click(),
+    ]);
+    await seedDownload.saveAs(seeds);
+    const optional = page.locator('details').filter({ has: page.locator('summary', { hasText: 'Confirm your camera settings (optional)' }) });
+    await optional.locator('summary').waitFor({ timeout: 60_000 });
+    await optional.locator('summary').click();
+    const optionalControls = optional.locator('input:enabled:visible, select:enabled:visible, textarea:enabled:visible');
+    check(await optionalControls.count() > 0, 'durable-resume: optional camera settings are editable before approval');
+    await page.getByRole('button', { name: 'Sign in', exact: true }).first().click();
+    await page.getByRole('button', { name: 'Create a profile', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Sign in to looklab' }).waitFor({ state: 'hidden', timeout: 60_000 });
+    await page.locator('.account-menu summary').waitFor({ timeout: 60_000 });
+
+    await page.route('**/api/send-status/**', async route => {
+      if (firstCommitted && !recoveryChecked) {
+        recoveryChecked = true;
+        originalStatusUrl = route.request().url();
+        markRecovery();
+        await recoveryGate;
+      }
+      if (resumeAllowed && options['expire-send'] && route.request().url() === originalStatusUrl && !terminalChecked) {
+        const response = await route.fetch();
+        check(response.ok(), 'durable-resume: the real server can read the expired send');
+        const status = await response.json();
+        const receipts = status.batches.filter(batch => batch.receipt).map(batch => batch.receipt.contribution_id);
+        check(status.state === 'terminal' && receipts.length === 1 && receipts[0] === accepted[0].contribution_id,
+          'durable-resume: authoritative terminal status settles exactly the first receipt');
+        terminalChecked = true;
+        await route.fulfill({ response });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route('**/api/upload', async route => {
+      attempts += 1;
+      if (attempts === 1 || resumeAllowed) {
+        const response = await route.fetch();
+        check(response.status() === 201, 'durable-resume: the local server committed a batch');
+        accepted.push(await response.json());
+        if (attempts === 1) {
+          firstCommitted = true;
+          await route.abort();
+        } else {
+          await route.fulfill({ response });
+        }
+      } else {
+        await route.abort();
+      }
+    });
+    await page.getByRole('button', { name: 'Send contribution', exact: true }).click();
+    // Wait for the lost response's reconciliation, not the initial receipt read.
+    let deadline;
+    try {
+      await Promise.race([
+        recoveryArrived,
+        new Promise((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('durable-resume: lost response did not trigger a receipt check')), 120_000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(deadline);
+    }
+    await page.getByText('Checking what was received…', { exact: true }).waitFor();
+    check(await page.getByRole('button', { name: 'Pause after current batch', exact: true }).isVisible(), 'durable-resume: reconciliation shows a pause action');
+    check(await optionalControls.count() === 0, 'durable-resume: approved optional camera settings cannot change during send');
+
+    contender = await session.context.newPage();
+    await contender.route('**/dev-build-stamp.txt', route => route.fulfill({ status: 200, contentType: 'text/plain', body: '' }));
+    await contender.goto(`${options.origin}/contribute`);
+    await contender.getByRole('status').filter({ hasText: 'A contribution is open in another tab. Close that tab and reload here.' }).waitFor({ timeout: 30_000 });
+    check(await contender.getByRole('button', { name: 'Choose files', exact: true }).isDisabled(), 'durable-resume: a second same-origin tab cannot replace the active draft');
+    await contender.close();
+    contender = null;
+    await page.bringToFront();
+    releaseRecovery();
+    const resume = page.getByRole('button', { name: 'Resume sending', exact: true });
+    await resume.waitFor({ timeout: 120_000 });
+    // The label is also visible while actively driving, but is disabled then.
+    await page.getByRole('button', { name: 'Discard unsent remainder', exact: true }).waitFor({ timeout: 120_000 });
+    check(attempts === 2 && accepted.length === 1, 'durable-resume: only the first of two attempted batches reached the server');
+    await page.getByText('1 of 2 photos received; 1 remaining', { exact: true }).waitFor();
+    check(await optionalControls.count() === 0, 'durable-resume: optional settings remain frozen while paused');
+    await page.getByRole('button', { name: 'Review approved samples', exact: true }).click();
+    check(await page.locator('.payload-summary').textContent() === approvedSummary, 'durable-resume: paused review has the same approved samples');
+    await page.getByRole('button', { name: 'Continue to send', exact: true }).click();
+    await page.reload();
+    await resume.waitFor({ timeout: 120_000 });
+    await page.getByText('1 of 2 photos received; 1 remaining', { exact: true }).waitFor({ timeout: 120_000 });
+    check(attempts === 2, 'durable-resume: reloading preserves the receipt and does not send until instructed');
+    if (options['expire-send']) {
+      // Only this test profile's original send is touched. The server and
+      // client must make the actual terminal/replacement decisions.
+      execFileSync('python3', ['-c', `
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1], timeout=10) as db:
+    nonce, = db.execute("SELECT send_nonce FROM contributions WHERE id = ?", (sys.argv[2],)).fetchone()
+    assert db.execute("UPDATE send_manifests SET expires_at = 0 WHERE nonce = ?", (nonce,)).rowcount == 1
+    assert db.execute("UPDATE nonces SET expires_at = 0 WHERE nonce = ?", (nonce,)).rowcount == 1
+`, `${options.state}/looklab.sqlite3`, accepted[0].contribution_id]);
+    }
+    resumeAllowed = true;
+    await resume.click();
+    await page.getByRole('heading', { name: 'Thanks, your samples are in', exact: true }).waitFor({ timeout: 300_000 });
+    check(attempts === 3 && accepted.length === 2, 'durable-resume: only the outstanding batch is uploaded after resume');
+    const ids = accepted.map(receipt => receipt.contribution_id);
+    const rows = JSON.parse(execFileSync('python3', ['-c', `
+import json, sqlite3, sys
+db = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
+db.row_factory = sqlite3.Row
+rows = db.execute("""
+  SELECT c.id, c.send_nonce, hex(b.batch_manifest_hash) AS digest,
+         i.rerender_group, hex(i.samples_hash) AS samples_hash, i.n_samples
+  FROM contributions c
+  LEFT JOIN send_manifest_batches b ON b.contribution_id = c.id
+  LEFT JOIN contribution_images i ON i.contribution_id = c.id
+  WHERE c.credential_id = (SELECT credential_id FROM contributions WHERE id = ?)
+""", (sys.argv[2],)).fetchall()
+print(json.dumps([dict(row) for row in rows]))
+`, `${options.state}/looklab.sqlite3`, ids[0]], { encoding: 'utf8' }));
+    check(rows.length === 2 && new Set(rows.map(row => row.id)).size === 2 && ids.every(id => rows.some(row => row.id === id)), 'durable-resume: the database contains exactly the two server receipt IDs');
+    check(rows.every(row => row.digest) && new Set(rows.map(row => row.digest)).size === 2, 'durable-resume: the two distinct batch digests are committed once each');
+    if (options['expire-send']) {
+      check(terminalChecked, 'durable-resume: the client checked terminal status before sending under a new nonce');
+      check(rows.every(row => row.send_nonce) && new Set(rows.map(row => row.send_nonce)).size === 2, 'durable-resume: the unsent batch uses a fresh nonce only after terminal status');
+    } else {
+      check(rows.every(row => row.send_nonce) && new Set(rows.map(row => row.send_nonce)).size === 1, 'durable-resume: an unexpired send resumes under its original nonce');
+    }
+    check(rows[0].rerender_group && rows.every(row => row.rerender_group === rows[0].rerender_group), 'durable-resume: both batches retain the shared re-render group');
+    const inputColumns = await Promise.all(rows.map(async row => {
+      const blob = await readFile(`${options.state}/blobs/${row.samples_hash.toLowerCase()}`);
+      check(blob.toString('ascii', 0, 6) === 'LLSAMP' && blob.readUInt16LE(6) === 1, 'durable-resume: receipt references a v1 sample blob');
+      const raw = zstdDecompressSync(blob.subarray(12 + blob.readUInt32LE(8)));
+      check(raw.length === row.n_samples * 29, 'durable-resume: stored sample columns agree with the receipt sample count');
+      return raw.subarray(0, row.n_samples * 12);
+    }));
+    check(inputColumns[0].equals(inputColumns[1]), 'durable-resume: exact shared input RGB samples and order survive receipt resume');
+    check(pageErrors.length === 0, `durable-resume: no uncaught browser error (${pageErrors.join('; ')})`);
+    return { contributions: ids, attempts, expired: options['expire-send'], rows, files: [options.raw, options.jpeg, variant], seeds, monochrome_authorized: false };
+  } finally {
+    releaseRecovery();
+    await contender?.close();
+    await close(session);
+    await patchHar(harPath, session.bodies);
+  }
+}
+
+// More than one server send's batch limit without expensive local preparation:
+// the small real JPEG fixture supplies 65 distinct valid menu-setting tuples and
+// one additional unresolved render, all paired to the same original RAW.
+async function largeIntake() {
+  const session = await open(VIEWPORTS.desktop);
+  const { page } = session;
+  try {
+    const variants = [];
+    for (const highlight of [0, 8, 16, 24, 32]) {
+      for (const shadow of [0, 8, 16, 24, 32]) {
+        for (const color of [0, 0x80, 0x100]) {
+          if (variants.length === 65) break;
+          variants.push(await renderWithTags(`large-intake-${variants.length}`, [
+            [0x1041, highlight], [0x1040, shadow], [0x1003, color],
+          ]));
+        }
+      }
+    }
+    const unresolved = await renderWithTags('large-intake-unresolved', [[0x1003, 0x180], [0x1403, 0x9999]]);
+    await page.goto(`${options.origin}/contribute`);
+    await page.getByRole('heading', { name: 'Help build looks', exact: true }).waitFor();
+    await page.locator('.drop-zone button:not(:disabled)').filter({ hasText: 'Choose files' }).waitFor();
+    const dropped = [options.raw, ...variants, unresolved];
+    await checkPendingIntake(page, dropped.length, 'large-intake', () =>
+      page.setInputFiles('.drop-zone input[type=file]:not([webkitdirectory])', dropped), `${options.out}/metadata-progress.png`);
+    await page.getByRole('heading', { name: /^\d+ pairs? found$/ }).waitFor({ timeout: 120_000 });
+    check(await page.locator('.batch-choice').count() === 66, 'large-intake: distinct settings make 65 complete batches and one unresolved batch');
+    const paired = page.locator('.paired-files');
+    const pairedSummary = paired.locator('summary');
+    check(!(await paired.evaluate(details => details.open)), 'large-intake: large paired-file inventory starts collapsed');
+    check(await pairedSummary.isVisible() && (await pairedSummary.textContent()).trim() === '1 paired RAW · 66 JPEGs',
+      'large-intake: collapsed inventory still shows RAW and JPEG counts');
+    await pairedSummary.click();
+    check((await paired.locator('.pairing-card .help-meta').textContent()).trim() === 'Built-in looks: Provia',
+      'large-intake: expanded inventory lists the distinct Provia look once');
+    await pairedSummary.click();
+    const process = page.getByRole('button', { name: 'Process locally', exact: true });
+    const processBox = await process.boundingBox();
+    const listBox = await page.locator('.batch-list').boundingBox();
+    check(processBox.y + processBox.height <= listBox.y, 'large-intake: Process is rendered above the batch list');
+    check(await process.isDisabled(), 'large-intake: unresolved settings initially block preparation');
+    await page.getByRole('button', { name: 'Leave out 1 unresolved batch (1 render)', exact: true }).click();
+    await page.getByText('This selection contains 65 batches. They will be sent automatically in smaller requests after one review.', { exact: true }).waitFor();
+    check(await process.isEnabled(), 'large-intake: more than 64 complete batches are not a preparation gate');
+    await process.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${options.out}/leave-out-ready.png` });
+    await page.getByRole('button', { name: 'Restore all left-out batches', exact: true }).click();
+    check(await process.isDisabled(), 'large-intake: restoring the unresolved batch restores its setting gate');
+    await page.getByRole('button', { name: 'Leave out 1 unresolved batch (1 render)', exact: true }).click();
+    check(await process.isEnabled(), 'large-intake: leaving the unresolved render out again enables preparation');
+    return { batches: 66, ready: 65 };
+  } finally {
+    await close(session);
+  }
+}
+
 async function requiredFields() {
   const session = await open(VIEWPORTS.desktop);
   const { page, problems } = session;
@@ -1341,7 +1628,7 @@ async function verifyContributionPayload(size, summary) {
     '--data', snapshot,
     '--kind', 'library',
     '--intent', 'native',
-    '--monochrome-authorization', 'model-development-180-days',
+    ...(summary.monochrome_authorized ? ['--monochrome-authorization', 'model-development-180-days'] : []),
     ...(summary.declarations ?? []).flatMap((key) => ['--declare-setting', `${key}=0`]),
     '--pow-memory-kib', '8',
     '--pow-iterations', '1',
@@ -2629,6 +2916,15 @@ if (options.flow === 'all' || options.flow === 'contribute') {
   await verifyContributionPayload('desktop', result.contribute);
   result.contribute_mobile = await contribute('mobile');
   await verifyContributionPayload('mobile', result.contribute_mobile);
+}
+if (options.flow === 'durable-resume') {
+  result.durable_resume = await durableResume();
+  if (process.argv.includes('--verifier')) {
+    await verifyContributionPayload('resume', result.durable_resume);
+  }
+}
+if (options.flow === 'large-intake') {
+  result.large_intake = await largeIntake();
 }
 if (options.flow === 'required-fields') {
   result.required_fields = await requiredFields();

@@ -52,8 +52,11 @@
 .excluded-files li { margin-block: .3rem; }
 .send-progress { margin-block-start: 1rem; max-width: 36rem; }
 .send-progress progress { display: block; width: 100%; }
+.send-confirmations { border: 0; padding: 0; margin: 0; min-width: 0; }
+.contribute-page .step > button + button { margin-inline-start: .5rem; }
 .status-links { overflow-wrap: anywhere; }
 .batch-list, .batch-serial { list-style: none; padding: 0; display: grid; gap: .5rem; }
+.batch-list { max-height: min(24rem, 45vh); overflow-y: auto; overscroll-behavior: contain; padding-inline-end: .25rem; }
 .batch-choice { display: flex; flex-direction: column; gap: .2rem; width: 100%; text-align: left; padding: .75rem 1rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--panel); color: inherit; cursor: pointer; }
 .batch-choice.selected { border-color: var(--accent); }
 .batch-choice-title { font-weight: 650; }

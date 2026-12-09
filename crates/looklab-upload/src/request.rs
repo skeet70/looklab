@@ -19,6 +19,7 @@ pub enum RequestDomain {
     SessionRevokeOne,
     SessionRevoke,
     ContributionFeed,
+    SendStatus,
     Withdraw,
     RenewSettingsRetention,
     Grant,
@@ -44,12 +45,13 @@ pub enum RequestDomain {
 }
 
 impl RequestDomain {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Session,
         Self::SessionRead,
         Self::SessionRevokeOne,
         Self::SessionRevoke,
         Self::ContributionFeed,
+        Self::SendStatus,
         Self::Withdraw,
         Self::RenewSettingsRetention,
         Self::Grant,
@@ -81,6 +83,7 @@ impl RequestDomain {
             Self::SessionRevokeOne => "session-revoke-one",
             Self::SessionRevoke => "session-revoke",
             Self::ContributionFeed => "contribution-feed",
+            Self::SendStatus => "send-status",
             Self::Withdraw => "withdraw",
             Self::RenewSettingsRetention => "renew-settings-retention",
             Self::Grant => "grant",

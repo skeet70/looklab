@@ -1206,6 +1206,14 @@ impl HarBuilder {
         self
     }
 
+    fn response(mut self, status: i32, body: Value) -> Self {
+        self.entries.last_mut().expect("request")["response"] = json!({
+            "status": status,
+            "content": { "text": body.to_string() },
+        });
+        self
+    }
+
     fn confirmation(mut self, body: &[u8]) -> Self {
         let mut value = entry(
             "POST",
@@ -1301,6 +1309,7 @@ fn header_domain(method: &str, path: &str) -> RequestDomain {
     match (method, path) {
         ("GET", "/api/session") => RequestDomain::SessionRead,
         ("GET", "/api/session/status") => RequestDomain::ContributionFeed,
+        ("GET", path) if path.starts_with("/api/send-status/") => RequestDomain::SendStatus,
         ("DELETE", "/api/session") => RequestDomain::SessionRevokeOne,
         ("POST", "/api/session/revoke") => RequestDomain::SessionRevoke,
         ("GET", "/api/mod/queue") => RequestDomain::ModQueue,
@@ -2166,6 +2175,188 @@ fn fails_when_a_batch_is_uploaded_twice() {
     assert!(output.contains("more than once"), "{output}");
 }
 
+fn receipt_snapshot(
+    send: &SendManifest,
+    state: looklab_upload::SendState,
+    received: Option<looklab_upload::ManifestHash>,
+) -> looklab_upload::SendStatus {
+    looklab_upload::SendStatus {
+        credential_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+        state,
+        expires_in_seconds: if state == looklab_upload::SendState::Open {
+            120
+        } else {
+            0
+        },
+        batches: send
+            .batches
+            .iter()
+            .map(|hash| looklab_upload::SendBatchStatus {
+                hash: *hash,
+                receipt: (*hash
+                    == received.unwrap_or(looklab_upload::ManifestHash::from_bytes([0; 32])))
+                .then(|| looklab_upload::SendBatchReceipt {
+                    contribution_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+                    received_at: 1_700_000_000,
+                }),
+            })
+            .collect(),
+        attestations: Vec::new(),
+    }
+}
+
+fn status_url(nonce: &Nonce, manifest: &SendManifest) -> String {
+    format!(
+        "https://looklab.test/api/send-status/{nonce:?}/{:?}",
+        send_manifest_hash(manifest)
+    )
+}
+
+#[test]
+fn send_status_read_is_signed_and_canonical() {
+    let fixture = fixture();
+    let site = Site::from_fixture(fixture);
+    let send = SendManifest::canonical(vec![manifest_hash(&site.manifest)]).unwrap();
+    let url = status_url(&site.nonce, &send);
+    let mut initial = receipt_snapshot(&send, looklab_upload::SendState::Open, None);
+    initial.batches.clear();
+    let control = HarBuilder::new()
+        .sign_in(&site)
+        .get_signed(&url)
+        .response(200, json!(initial))
+        .upload(site.body());
+    let har = har_path("status-signed", &control.json());
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("status-signed"));
+    assert!(success, "{output}");
+    for (name, builder) in [
+        (
+            "status-query",
+            HarBuilder::new()
+                .sign_in(&site)
+                .get_signed(&format!("{url}?q=1"))
+                .upload(site.body()),
+        ),
+        (
+            "status-malformed",
+            HarBuilder::new()
+                .sign_in(&site)
+                .get_signed(&format!("{url}/extra"))
+                .upload(site.body()),
+        ),
+        (
+            "status-missing-signature",
+            HarBuilder::new()
+                .sign_in(&site)
+                .get_signed(&url)
+                .without_header("x-looklab-signature")
+                .upload(site.body()),
+        ),
+    ] {
+        let har = har_path(name, &builder.json());
+        let (success, output) = run(fixture, &[har.as_path()], &state_path(name));
+        assert!(!success, "{name}: {output}");
+    }
+}
+
+#[test]
+fn send_status_explains_ambiguous_retry_and_partial_resume() {
+    use looklab_upload::SendState;
+    let fixture = simulation_fixture();
+    let (provia, chrome) = simulation_batches(fixture);
+    let send = SendManifest::canonical(vec![
+        manifest_hash(&provia.manifest),
+        manifest_hash(&chrome.manifest),
+    ])
+    .unwrap();
+    let nonce = provia.nonce;
+    let signature = provia.sign(&Challenge::for_send(&nonce, &send_manifest_hash(&send)));
+    let first = provia.body_with(&nonce, &send, &signature);
+    let second = chrome.body_with(&nonce, &send, &signature);
+    let url = status_url(&nonce, &send);
+    let receipt = json!({"contribution_id": "00000000-0000-4000-8000-000000000003"});
+    let retry = HarBuilder::new()
+        .sign_in(&provia)
+        .upload(first.clone())
+        .response(-1, Value::Null)
+        .get_signed(&url)
+        .response(
+            200,
+            json!(receipt_snapshot(
+                &send,
+                SendState::Open,
+                Some(manifest_hash(&provia.manifest))
+            )),
+        )
+        .upload(first.clone())
+        .response(409, json!({"error":"SEND_REPLAYED"}))
+        .upload(second.clone())
+        .response(201, receipt.clone());
+    let har = har_path("status-retry", &retry.json());
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("status-retry"));
+    assert!(success, "{output}");
+
+    let next_nonce = Nonce::from_bytes([0x99; 32]);
+    let next_send = SendManifest::canonical(vec![manifest_hash(&chrome.manifest)]).unwrap();
+    let next_sig = chrome.sign(&Challenge::for_send(
+        &next_nonce,
+        &send_manifest_hash(&next_send),
+    ));
+    let remainder = chrome.body_with(&next_nonce, &next_send, &next_sig);
+    for (name, response_status, state, expected) in [
+        ("status-terminal-resume", 200, SendState::Terminal, true),
+        ("status-open-resume", 200, SendState::Open, false),
+        ("status-withdrawn-resume", 200, SendState::Withdrawn, false),
+        ("status-aborted-resume", -1, SendState::Terminal, false),
+    ] {
+        let har = HarBuilder::new()
+            .sign_in(&provia)
+            .upload(first.clone())
+            .upload(second.clone())
+            .response(400, json!({"error":"SEND_EXPIRED"}))
+            .get_signed(&url)
+            .response(
+                response_status,
+                json!(receipt_snapshot(
+                    &send,
+                    state,
+                    Some(manifest_hash(&provia.manifest))
+                )),
+            )
+            .upload(remainder.clone())
+            .response(201, receipt.clone());
+        let har = har_path(name, &har.json());
+        let (success, output) = run(fixture, &[har.as_path()], &state_path(name));
+        assert_eq!(success, expected, "{name}: {output}");
+    }
+}
+
+#[test]
+fn a_resumed_send_can_be_resigned_by_the_same_credential() {
+    let fixture = simulation_fixture();
+    let (provia, chrome) = simulation_batches(fixture);
+    let nonce = provia.nonce;
+    let send = SendManifest::canonical(vec![
+        manifest_hash(&provia.manifest),
+        manifest_hash(&chrome.manifest),
+    ])
+    .unwrap();
+    let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));
+    let mut resumed = chrome
+        .clone()
+        .with_session_seed(OTHER_SESSION_SEED)
+        .with_certified_seed(OTHER_SESSION_SEED);
+    resumed.token = [23; 32];
+    resumed.sign_in_nonce = Nonce::from_bytes([24; 32]);
+    let har = HarBuilder::new()
+        .sign_in(&provia)
+        .upload(provia.body_with(&nonce, &send, &provia.sign(&challenge)))
+        .sign_in(&resumed)
+        .upload(resumed.body_with(&nonce, &send, &resumed.sign(&challenge)));
+    let har = har_path("resigned-send", &har.json());
+    let (success, output) = run(fixture, &[har.as_path()], &state_path("resigned-send"));
+    assert!(success, "{output}");
+}
+
 #[test]
 fn fails_when_a_batch_is_not_in_the_send_manifest() {
     let fixture = simulation_fixture();
@@ -2261,7 +2452,7 @@ fn fails_when_a_sends_batches_carry_different_session_signatures() {
     );
     assert!(!success, "{output}");
     assert!(
-        output.contains("carry different session signatures"),
+        output.contains("not by the certified session key"),
         "{output}"
     );
 }
@@ -2295,7 +2486,7 @@ fn fails_when_a_confirmation_carries_a_different_session_signature() {
     );
     assert!(!success, "{output}");
     assert!(
-        output.contains("uploads and confirmations carry different session signatures"),
+        output.contains("not by the certified session key"),
         "{output}"
     );
 }

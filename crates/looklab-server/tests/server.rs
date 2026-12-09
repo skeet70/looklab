@@ -2329,6 +2329,125 @@ async fn replayed_nonce_is_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn send_status_reconciles_absent_partial_and_lost_final_receipts() {
+    use looklab_upload::{SendManifestHash, SendState, SendStatus};
+    let server = TestServer::start().await;
+    let (first, first_blobs) = manifest(valid_settings());
+    let (mut second, second_blobs) = manifest(valid_settings());
+    second.sim_key = SimKey::new("provia").expect("sim key");
+    let nonce = server.nonce().await;
+    let manifest = SendManifest::canonical(vec![manifest_hash(&first), manifest_hash(&second)])
+        .expect("send manifest");
+    let hash = send_manifest_hash(&manifest);
+    let path = format!("/api/send-status/{nonce:?}/{hash:?}");
+    let (status, body) = server.signed_get(&path, RequestDomain::SendStatus).await;
+    assert_eq!(status, StatusCode::OK);
+    let initial: SendStatus = serde_json::from_value(body).expect("receipt");
+    assert_eq!(initial.credential_id, server.credential_uuid().await);
+    assert_eq!(initial.state, SendState::Open);
+    assert!(initial.batches.is_empty());
+    let (status, _) = server
+        .signed_get(&path, RequestDomain::ContributionFeed)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let request = Request::builder()
+        .uri(path.as_str())
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, _) = send(&server.app, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let signature = server.session_signature(&Challenge::for_send(&nonce, &hash));
+    let (status, body) = server
+        .upload_bytes(send_envelope(
+            nonce,
+            &manifest,
+            &first,
+            &first_blobs,
+            &signature,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let first_id = body["contribution_id"].as_str().unwrap();
+    let (status, body) = server.signed_get(&path, RequestDomain::SendStatus).await;
+    assert_eq!(status, StatusCode::OK);
+    let partial: SendStatus = serde_json::from_value(body).expect("receipt");
+    assert_eq!(partial.state, SendState::Open);
+    assert_eq!(partial.batches.len(), 2);
+    assert_eq!(
+        partial
+            .batches
+            .iter()
+            .find(|item| item.hash == manifest_hash(&first))
+            .unwrap()
+            .receipt
+            .as_ref()
+            .unwrap()
+            .contribution_id,
+        first_id
+    );
+    assert!(
+        partial
+            .batches
+            .iter()
+            .find(|item| item.hash == manifest_hash(&second))
+            .unwrap()
+            .receipt
+            .is_none()
+    );
+    let wrong = SendManifestHash::from_bytes([42; 32]);
+    let wrong_path = format!("/api/send-status/{nonce:?}/{wrong:?}");
+    let (status, _) = server
+        .signed_get(&wrong_path, RequestDomain::SendStatus)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = server
+        .upload_bytes(send_envelope(
+            nonce,
+            &manifest,
+            &second,
+            &second_blobs,
+            &signature,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    sqlx::query("DELETE FROM nonces WHERE nonce = ?")
+        .bind(hex(nonce.as_bytes()))
+        .execute(&server.db)
+        .await
+        .expect("prune nonce");
+    let (status, body) = server.signed_get(&path, RequestDomain::SendStatus).await;
+    assert_eq!(status, StatusCode::OK);
+    let finished: SendStatus = serde_json::from_value(body).expect("receipt");
+    assert_eq!(finished.state, SendState::Terminal);
+    assert_eq!(finished.batches.len(), 2);
+    assert!(finished.batches.iter().all(|item| item.receipt.is_some()));
+
+    let absent = server.nonce().await;
+    sqlx::query("UPDATE nonces SET expires_at = 0 WHERE nonce = ?")
+        .bind(hex(absent.as_bytes()))
+        .execute(&server.db)
+        .await
+        .expect("expire unused nonce");
+    let absent_path = format!("/api/send-status/{absent:?}/{hash:?}");
+    for _ in 0..2 {
+        let (status, body) = server
+            .signed_get(&absent_path, RequestDomain::SendStatus)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let absent_status: SendStatus = serde_json::from_value(body).expect("receipt");
+        assert_eq!(absent_status.state, SendState::Terminal);
+        assert!(absent_status.batches.is_empty());
+        sqlx::query("DELETE FROM nonces WHERE nonce = ?")
+            .bind(hex(absent.as_bytes()))
+            .execute(&server.db)
+            .await
+            .expect("prune absent nonce");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_parallel_batch_replay_creates_one_contribution() {
     let server = TestServer::start().await;
     let (first, first_blobs) = manifest(valid_settings());
@@ -2460,6 +2579,29 @@ async fn an_expired_send_rejects_a_continuation() {
     let (status, body) = server.upload_bytes(second_body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "SEND_EXPIRED");
+    let path = format!("/api/send-status/{nonce:?}/{:?}", send_manifest_hash(&send));
+    let (status, body) = server.signed_get(&path, RequestDomain::SendStatus).await;
+    assert_eq!(status, StatusCode::OK);
+    let receipt: looklab_upload::SendStatus = serde_json::from_value(body).expect("receipt");
+    assert_eq!(receipt.state, looklab_upload::SendState::Terminal);
+    assert!(
+        receipt
+            .batches
+            .iter()
+            .find(|item| item.hash == manifest_hash(&first))
+            .unwrap()
+            .receipt
+            .is_some()
+    );
+    assert!(
+        receipt
+            .batches
+            .iter()
+            .find(|item| item.hash == manifest_hash(&second))
+            .unwrap()
+            .receipt
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2549,6 +2691,66 @@ async fn a_second_credentials_session_cannot_continue_a_bound_send() {
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "SEND_CREDENTIAL_MISMATCH");
+    let path = format!("/api/send-status/{nonce:?}/{:?}", send_manifest_hash(&send));
+    let time = now_seconds().to_string();
+    let digest = request_digest(
+        RequestDomain::SendStatus,
+        &bind(&[b"GET", path.as_bytes(), time.as_bytes()]),
+    );
+    let signature: Signature = other_key.sign(digest.as_bytes());
+    let request = Request::builder()
+        .uri(path.as_str())
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", other_token.as_str()),
+        )
+        .header("x-looklab-time", time)
+        .header(
+            "x-looklab-signature",
+            SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
+        )
+        .body(Body::empty())
+        .expect("request");
+    let (status, _, body) = crate::send(&server.app, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+
+    let owner = server.credential_uuid().await;
+    let new_token = looklab_server::StatusToken::generate().expect("token");
+    server
+        .insert_session(&owner, &new_token, &other_key, i64::MAX, None)
+        .await;
+    let time = now_seconds().to_string();
+    let digest = request_digest(
+        RequestDomain::SendStatus,
+        &bind(&[b"GET", path.as_bytes(), time.as_bytes()]),
+    );
+    let signature: Signature = other_key.sign(digest.as_bytes());
+    let request = Request::builder()
+        .uri(path.as_str())
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", new_token.as_str()),
+        )
+        .header("x-looklab-time", time)
+        .header(
+            "x-looklab-signature",
+            SessionSignature::from_bytes(signature.to_bytes().into()).to_base64url(),
+        )
+        .body(Body::empty())
+        .expect("request");
+    let (status, _, body) = crate::send(&server.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let receipt: looklab_upload::SendStatus = serde_json::from_slice(&body).expect("receipt");
+    assert_eq!(receipt.credential_id, owner);
+    assert_eq!(receipt.state, looklab_upload::SendState::Open);
+    assert_eq!(
+        receipt
+            .batches
+            .iter()
+            .filter(|item| item.receipt.is_some())
+            .count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7410,6 +7612,31 @@ async fn a_confirmation_joins_its_send_from_the_same_session() {
             .await
             .expect("withdrawn");
     assert!(withdrawn.is_some());
+    let path = format!("/api/send-status/{nonce:?}/{:?}", send_manifest_hash(&send));
+    let (status, body) = server.signed_get(&path, RequestDomain::SendStatus).await;
+    assert_eq!(status, StatusCode::OK);
+    let received: looklab_upload::SendStatus = serde_json::from_value(body).expect("receipt");
+    assert_eq!(received.state, looklab_upload::SendState::Withdrawn);
+    assert_eq!(
+        received.batches[0]
+            .receipt
+            .as_ref()
+            .unwrap()
+            .contribution_id,
+        contribution
+    );
+    let confirmation_id: i64 = sqlx::query_scalar("SELECT id FROM manual_confirmations LIMIT 1")
+        .fetch_one(&server.db)
+        .await
+        .expect("confirmation");
+    assert_eq!(
+        received.attestations[0]
+            .receipt
+            .as_ref()
+            .unwrap()
+            .confirmation_id,
+        confirmation_id
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -7502,6 +7729,13 @@ async fn withdrawn_send_rejects_a_late_confirmation() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let path = format!("/api/send-status/{nonce:?}/{:?}", send_manifest_hash(&send));
+    let (status, body) = server.signed_get(&path, RequestDomain::SendStatus).await;
+    assert_eq!(status, StatusCode::OK);
+    let receipt: looklab_upload::SendStatus = serde_json::from_value(body).expect("receipt");
+    assert_eq!(receipt.state, looklab_upload::SendState::Withdrawn);
+    assert!(receipt.batches[0].receipt.is_some());
+    assert!(receipt.attestations[0].receipt.is_none());
 }
 
 #[tokio::test]
@@ -8719,6 +8953,12 @@ async fn owner_withdraws_standalone_confirmation() {
         summary_control(&summary, "native_simulations")["agreeing_groups"],
         0
     );
+    let path = format!("/api/send-status/{nonce:?}/{:?}", send_manifest_hash(&send));
+    let (status, body) = server.signed_get(&path, RequestDomain::SendStatus).await;
+    assert_eq!(status, StatusCode::OK);
+    let receipt: looklab_upload::SendStatus = serde_json::from_value(body).expect("receipt");
+    assert_eq!(receipt.state, looklab_upload::SendState::Terminal);
+    assert!(receipt.attestations[0].receipt.is_some());
 
     let nonce = server.nonce().await;
     let challenge = Challenge::for_send(&nonce, &send_manifest_hash(&send));

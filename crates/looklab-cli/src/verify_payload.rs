@@ -34,11 +34,12 @@ use looklab_upload::{
     DEFAULT_MAX_BATCHES, Envelope, EnvelopeParts, EnvelopeV4, ExpectedAssertion, FirmwareId,
     FirmwareVersion, FirmwareVersionString, Intent, Limits, LookSlug, ManifestHash, ManifestImage,
     ManifestMetadata, ManualModeration, ManualWithdrawalRequest, MonochromeAuthorization, Nonce,
-    PowParams, RawSerial as UploadSerial, RenderClass, RequestDomain, SendManifest,
-    SessionPublicKey, SessionSignature, SignatureAlgorithm, StepIndex, StructuralVerdict,
-    TopOriginReview, VERSION, VERSION_V4, WebAuthnAssertion, canonical_manifest_bytes,
-    canonical_send_manifest_bytes, check_structure, encode_envelope, parse_envelope_strict,
-    parse_envelope_v4, request_digest, send_manifest_hash, verify as verify_pow,
+    PowParams, RawSerial as UploadSerial, RenderClass, RequestDomain, SendManifest, SendState,
+    SendStatus, SessionPublicKey, SessionSignature, SignatureAlgorithm, StepIndex,
+    StructuralVerdict, TopOriginReview, VERSION, VERSION_V4, WebAuthnAssertion,
+    canonical_manifest_bytes, canonical_send_manifest_bytes, check_structure, encode_envelope,
+    parse_envelope_strict, parse_envelope_v4, request_digest, send_manifest_hash,
+    verify as verify_pow,
 };
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
@@ -286,12 +287,8 @@ struct RunSession {
 impl RunSession {
     fn observe_sign_in(&mut self, sign_in: &SignIn, findings: &mut Findings) {
         self.observe_credential(&sign_in.credential_id, findings);
-        if self.public_key.is_none() {
-            self.public_key = Some(sign_in.public_key);
-        }
-        if self.token.is_none() {
-            self.token = sign_in.token.clone();
-        }
+        self.public_key = Some(sign_in.public_key);
+        self.token = sign_in.token.clone();
     }
 
     fn observe_v4_credential(&mut self, credential_id: &[u8], findings: &mut Findings) {
@@ -426,18 +423,6 @@ fn parse_sign_in(request: &HarRequest) -> Option<SignIn> {
     decode_sign_in(&body).ok().map(sign_in_from_fields)
 }
 
-fn har_sign_in(har: &Har, origin: &Origin) -> Option<SignIn> {
-    for entry in &har.log.entries {
-        if classify(&entry.request, origin) != RequestClass::Session {
-            continue;
-        }
-        let mut sign_in = parse_sign_in(&entry.request)?;
-        sign_in.token = session_response_token(entry);
-        return Some(sign_in);
-    }
-    None
-}
-
 #[derive(Deserialize)]
 struct SessionResponse {
     status_token: String,
@@ -457,14 +442,6 @@ fn session_response_token(entry: &HarEntry) -> Option<String> {
     serde_json::from_slice::<SessionResponse>(&body)
         .ok()
         .map(|response| response.status_token)
-}
-
-fn recorded_session_token(har: &Har, origin: &Origin) -> Option<String> {
-    har.log
-        .entries
-        .iter()
-        .filter(|entry| classify(&entry.request, origin) == RequestClass::Session)
-        .find_map(session_response_token)
 }
 
 fn audit_session_response(entry: &HarEntry, findings: &mut Findings) {
@@ -629,6 +606,9 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
     let mut covered = vec![0usize; reproduced.len()];
     let mut parsed: Vec<ParsedUpload> = Vec::new();
     let mut parsed_confirmations: Vec<ParsedConfirmation> = Vec::new();
+    let mut receipts = Vec::new();
+    let mut certified_sessions = BTreeMap::new();
+    let mut order = 0;
     for (path, har) in &hars {
         findings.note("");
         findings.note(format!(
@@ -636,31 +616,20 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
             path.display(),
             har.log.entries.len()
         ));
-        let sign_in = har_sign_in(har, &origin);
-        if let Some(sign_in) = &sign_in {
-            run_session.observe_sign_in(sign_in, &mut findings);
-        }
-        let expected_token = recorded_session_token(har, &origin);
-        let key = sign_in
-            .as_ref()
-            .map(|sign_in| sign_in.public_key)
+        let mut key = run_session
+            .public_key
             .or_else(|| pinned.as_ref().and_then(CredentialRecord::session_key));
-        if sign_in.is_none() && key.is_some() {
-            findings.note(format!(
-                "  no recorded sign-in: using the session public key pinned in {}",
-                state_path.display()
-            ));
-        }
         let mut auth = AuthExpectation::new(
-            expected_token,
+            run_session.token.clone(),
             pinned
                 .as_ref()
                 .and_then(|record| record.session_token_sha256.clone()),
         );
-        let mut uploads = Vec::new();
-        let mut confirmations = Vec::new();
+        let mut uploads = 0usize;
+        let mut confirmations = 0usize;
         let mut withdrawals = 0usize;
         for entry in &har.log.entries {
+            order += 1;
             let class = classify(&entry.request, &origin);
             let marker = match class {
                 RequestClass::Unexpected => "[UNEXPECTED]",
@@ -670,6 +639,37 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
                 "  {marker} {} {}",
                 entry.request.method, entry.request.url
             ));
+            if class == RequestClass::Session
+                && let Some(mut sign_in) = parse_sign_in(&entry.request)
+            {
+                sign_in.token = session_response_token(entry);
+                if let Some(token) = &sign_in.token
+                    && let Some(previous) =
+                        certified_sessions.insert(token.clone(), sign_in.public_key)
+                    && previous != sign_in.public_key
+                {
+                    findings.fail("one recorded session token certifies different public keys");
+                }
+                run_session.observe_sign_in(&sign_in, &mut findings);
+                key = Some(sign_in.public_key);
+                auth = AuthExpectation::new(sign_in.token, None);
+            }
+            let token = entry
+                .request
+                .headers
+                .iter()
+                .find(|header| header.name.eq_ignore_ascii_case("authorization"))
+                .and_then(|header| header.value.strip_prefix("Bearer "));
+            let known_session = token
+                .and_then(|token| certified_sessions.get(token))
+                .copied();
+            let request_key = known_session.or(key);
+            let mut known_auth = AuthExpectation::new(token.map(str::to_owned), None);
+            let request_auth = if known_session.is_some() {
+                &mut known_auth
+            } else {
+                &mut auth
+            };
             match class {
                 RequestClass::Unexpected => findings.fail(format!(
                     "unexpected request in {}: {} {}",
@@ -677,8 +677,24 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
                     entry.request.method,
                     entry.request.url
                 )),
-                RequestClass::Upload => uploads.push(entry),
-                RequestClass::ManualConfirmation => confirmations.push(entry),
+                RequestClass::Upload => {
+                    uploads += 1;
+                    findings.note(format!("upload {} of {}", uploads, file_name(path)));
+                    if let Some(upload) = parse_upload(entry, request_key, order, &mut findings) {
+                        if let Some(credential_id) = &upload.credential_id {
+                            run_session.observe_v4_credential(credential_id, &mut findings);
+                        }
+                        parsed.push(upload);
+                    }
+                }
+                RequestClass::ManualConfirmation => {
+                    confirmations += 1;
+                    if let Some(confirmation) =
+                        parse_confirmation(entry, request_key, order, &mut findings)
+                    {
+                        parsed_confirmations.push(confirmation);
+                    }
+                }
                 RequestClass::ManualWithdrawal => withdrawals += 1,
                 _ => {}
             }
@@ -688,35 +704,25 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
                     entry.started_date_time.as_deref(),
                     class,
                     &service,
-                    &mut auth,
-                    key,
+                    request_auth,
+                    request_key,
                     &mut findings,
                 );
                 if class == RequestClass::Session {
                     audit_session_response(entry, &mut findings);
                 }
+                if class == RequestClass::SendStatus
+                    && let Some(receipt) = parse_send_status(entry, order, &mut findings)
+                {
+                    receipts.push(receipt);
+                }
             }
         }
-        if uploads.is_empty() && confirmations.is_empty() && withdrawals == 0 {
+        if uploads == 0 && confirmations == 0 && withdrawals == 0 {
             findings.fail(format!(
                 "{} has no POST {UPLOAD_PATH}, {MANUAL_CONFIRMATION_PATH} or {MANUAL_WITHDRAWAL_PATH} request",
                 path.display()
             ));
-        }
-        for (index, entry) in uploads.iter().enumerate() {
-            findings.note("");
-            findings.note(format!("upload {} of {}", index + 1, file_name(path)));
-            if let Some(upload) = parse_upload(&entry.request, key, &mut findings) {
-                if let Some(credential_id) = &upload.credential_id {
-                    run_session.observe_v4_credential(credential_id, &mut findings);
-                }
-                parsed.push(upload);
-            }
-        }
-        for entry in confirmations {
-            if let Some(confirmation) = parse_confirmation(&entry.request, key, &mut findings) {
-                parsed_confirmations.push(confirmation);
-            }
         }
     }
 
@@ -727,6 +733,7 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
             .or_default()
             .push(index);
     }
+    let resolved = reconcile_receipts(&parsed, &parsed_confirmations, &receipts, &mut findings);
     for (nonce, indices) in &sends {
         let label = format!("send {}", hex(&nonce[..4]));
         findings.note("");
@@ -734,13 +741,20 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
         verify_send(
             &parsed,
             indices,
+            resolved.get(nonce),
             &service,
             &label,
             &mut findings,
             &mut covered,
         );
     }
-    verify_confirmations(&parsed, &sends, &parsed_confirmations, &mut findings);
+    verify_confirmations(
+        &parsed,
+        &sends,
+        &parsed_confirmations,
+        &resolved,
+        &mut findings,
+    );
 
     if service.monochrome_authorization.is_some()
         && !parsed
@@ -1622,13 +1636,18 @@ struct ParsedUpload {
     session: Option<SessionPublicKey>,
     /// The passkey credential id a version-4 assertion names.
     credential_id: Option<Vec<u8>>,
+    order: usize,
+    response: Option<i32>,
+    contribution_id: Option<String>,
 }
 
 fn parse_upload(
-    request: &HarRequest,
+    entry: &HarEntry,
     session: Option<SessionPublicKey>,
+    order: usize,
     findings: &mut Findings,
 ) -> Option<ParsedUpload> {
+    let request = &entry.request;
     if let Some(mime_type) = request
         .post_data
         .as_ref()
@@ -1682,12 +1701,386 @@ fn parse_upload(
         body,
         session,
         credential_id,
+        order,
+        response: entry.response.as_ref().and_then(|response| response.status),
+        contribution_id: entry
+            .response
+            .as_ref()
+            .and_then(response_body)
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+            .and_then(|body| body.get("contribution_id")?.as_str().map(str::to_owned)),
     })
+}
+
+struct CapturedSendStatus {
+    nonce: [u8; 32],
+    manifest: [u8; 32],
+    order: usize,
+    status: SendStatus,
+}
+
+fn parse_send_status(
+    entry: &HarEntry,
+    order: usize,
+    findings: &mut Findings,
+) -> Option<CapturedSendStatus> {
+    let path = UrlParts::parse(&entry.request.url)?;
+    let (nonce, manifest) = send_status_path(path.path())?;
+    let response = entry.response.as_ref()?;
+    if response.status != Some(200) {
+        return None;
+    }
+    let body = response_body(response)?;
+    let Ok(status) = serde_json::from_slice::<SendStatus>(&body) else {
+        findings.fail("the send-status response does not carry a typed receipt snapshot");
+        return None;
+    };
+    if !looklab_server::CredentialId::try_from(status.credential_id.as_str())
+        .is_ok_and(|credential| credential.as_str() == status.credential_id)
+        || (status.state != SendState::Open && status.expires_in_seconds != 0)
+    {
+        findings.fail("the send-status response has an invalid owner or lifetime");
+        return None;
+    }
+    Some(CapturedSendStatus {
+        nonce,
+        manifest,
+        order,
+        status,
+    })
+}
+
+/// The request indices that count towards image coverage. Every request still
+/// undergoes the normal canonical payload, work and signature checks.
+struct SendResolution {
+    batches: BTreeSet<usize>,
+}
+
+struct ReceiptAttempt {
+    hash: [u8; 32],
+    order: usize,
+    batch: Option<usize>,
+    response: Option<i32>,
+    contribution_id: Option<String>,
+}
+
+/// Re-signing or solving fresh work does not change the batch's serial field.
+fn same_batch_serial(left: &ParsedUpload, right: &ParsedUpload) -> bool {
+    let (UploadEnvelope::V5(left), UploadEnvelope::V5(right)) = (&left.envelope, &right.envelope)
+    else {
+        return false;
+    };
+    match (&left.serial, &right.serial) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            let mut left_field = Vec::new();
+            let mut right_field = Vec::new();
+            left.write_envelope_field(&mut left_field);
+            right.write_envelope_field(&mut right_field);
+            left_field == right_field
+        }
+        _ => false,
+    }
+}
+
+/// Reconcile explicit receipts and response outcomes across the captured
+/// attempts. A partial instance can be replaced only after its missing members
+/// are proven unreceived by a terminal status, with a later received attempt.
+fn reconcile_receipts(
+    uploads: &[ParsedUpload],
+    confirmations: &[ParsedConfirmation],
+    statuses: &[CapturedSendStatus],
+    findings: &mut Findings,
+) -> BTreeMap<[u8; 32], SendResolution> {
+    let mut manifests = BTreeMap::<[u8; 32], (&SendManifest, Vec<ReceiptAttempt>)>::new();
+    for (index, upload) in uploads.iter().enumerate() {
+        let envelope = &upload.envelope;
+        if envelope.version() == VERSION_V4 {
+            continue;
+        }
+        manifests
+            .entry(*envelope.nonce().as_bytes())
+            .or_insert_with(|| (envelope.send_manifest(), Vec::new()))
+            .1
+            .push(ReceiptAttempt {
+                hash: *envelope.manifest_hash().as_bytes(),
+                order: upload.order,
+                batch: Some(index),
+                response: upload.response,
+                contribution_id: upload.contribution_id.clone(),
+            });
+    }
+    for confirmation in confirmations {
+        manifests
+            .entry(*confirmation.nonce.as_bytes())
+            .or_insert_with(|| (&confirmation.send_manifest, Vec::new()))
+            .1
+            .push(ReceiptAttempt {
+                hash: *confirmation.digest.as_bytes(),
+                order: confirmation.order,
+                batch: None,
+                response: confirmation.response,
+                contribution_id: None,
+            });
+    }
+    let mut resolutions = BTreeMap::new();
+    let mut accepted = BTreeMap::<[u8; 32], Vec<(usize, bool)>>::new();
+    let mut batch_payloads = BTreeMap::new();
+    for upload in uploads
+        .iter()
+        .filter(|upload| upload.envelope.version() == VERSION)
+    {
+        let hash = upload.envelope.manifest_hash();
+        if let Some(previous) = batch_payloads.insert(hash, upload)
+            && !same_batch_serial(previous, upload)
+        {
+            findings.fail("requests for one batch hash carry different serial fields");
+        }
+    }
+    let mut outstanding = Vec::<([u8; 32], usize)>::new();
+    let mut owner = None;
+    for snapshot in statuses {
+        if owner.is_some_and(|id| id != &snapshot.status.credential_id) {
+            findings.fail("send-status responses name different credential owners");
+        }
+        owner = Some(&snapshot.status.credential_id);
+        if !manifests.contains_key(&snapshot.nonce)
+            && (!snapshot.status.batches.is_empty() || !snapshot.status.attestations.is_empty())
+        {
+            findings.fail("a send-status response names received or declared items without a captured send manifest");
+        }
+    }
+    for (nonce, (manifest, attempts)) in manifests {
+        let label = format!("send {}", hex(&nonce[..4]));
+        if uploads.iter().any(|upload| {
+            upload.envelope.nonce().as_bytes() == &nonce && upload.envelope.version() == VERSION_V4
+        }) {
+            // Historical sends cannot use v5 reconciliation evidence.
+            continue;
+        }
+        let declared: BTreeSet<[u8; 32]> = manifest
+            .batches
+            .iter()
+            .map(|hash| *hash.as_bytes())
+            .chain(manifest.attestations.iter().map(|hash| *hash.as_bytes()))
+            .collect();
+        let found: BTreeSet<[u8; 32]> = attempts.iter().map(|attempt| attempt.hash).collect();
+        if !found.is_subset(&declared) {
+            findings.fail(format!(
+                "{label}: a request names an item outside the send manifest"
+            ));
+            continue;
+        }
+        let first = attempts.iter().map(|attempt| attempt.order).min().unwrap();
+        let last = attempts.iter().map(|attempt| attempt.order).max().unwrap();
+        let hash = send_manifest_hash(manifest);
+        let mut snapshots: Vec<_> = statuses
+            .iter()
+            .filter(|snapshot| snapshot.nonce == nonce)
+            .collect();
+        snapshots.sort_by_key(|snapshot| snapshot.order);
+        let mut received = BTreeMap::<[u8; 32], (usize, (String, i64))>::new();
+        let mut terminal = None;
+        let mut established = false;
+        for snapshot in &snapshots {
+            let status = &snapshot.status;
+            if &snapshot.manifest != hash.as_bytes() {
+                findings.fail(format!("{label}: the send-status manifest binding differs"));
+                continue;
+            }
+            let empty = status.batches.is_empty() && status.attestations.is_empty();
+            if !empty {
+                if status
+                    .batches
+                    .iter()
+                    .map(|item| item.hash)
+                    .ne(manifest.batches.iter().copied())
+                    || status
+                        .attestations
+                        .iter()
+                        .map(|item| item.hash)
+                        .ne(manifest.attestations.iter().copied())
+                {
+                    findings.fail(format!(
+                        "{label}: the send-status inventory differs from the declared manifest"
+                    ));
+                    continue;
+                }
+                established = true;
+            } else if established || status.state == SendState::Withdrawn {
+                findings.fail(format!(
+                    "{label}: an established send-status binding disappeared"
+                ));
+                continue;
+            }
+            let was_terminal = terminal.is_some();
+            if terminal.is_some_and(|(_, state)| {
+                status.state == SendState::Open
+                    || (state == SendState::Withdrawn && status.state != SendState::Withdrawn)
+            }) {
+                findings.fail(format!(
+                    "{label}: a terminal send-status subsequently reopened"
+                ));
+            }
+            if status.state != SendState::Open {
+                terminal = Some((snapshot.order, status.state));
+            }
+            let mut at_snapshot = BTreeMap::new();
+            for item in &status.batches {
+                if let Some(receipt) = &item.receipt {
+                    if looklab_server::ContributionId::try_from(receipt.contribution_id.as_str())
+                        .is_err()
+                        || receipt.received_at < 0
+                    {
+                        findings.fail(format!("{label}: an invalid batch receipt"));
+                    }
+                    at_snapshot.insert(
+                        *item.hash.as_bytes(),
+                        (receipt.contribution_id.clone(), receipt.received_at),
+                    );
+                }
+            }
+            for item in &status.attestations {
+                if let Some(receipt) = &item.receipt {
+                    if receipt.confirmation_id <= 0 || receipt.received_at < 0 {
+                        findings.fail(format!("{label}: an invalid attestation receipt"));
+                    }
+                    at_snapshot.insert(
+                        *item.hash.as_bytes(),
+                        (receipt.confirmation_id.to_string(), receipt.received_at),
+                    );
+                }
+            }
+            for (item, (_, id)) in &received {
+                if at_snapshot.get(item) != Some(id) {
+                    findings.fail(format!(
+                        "{label}: a previously observed receipt changed or disappeared"
+                    ));
+                }
+            }
+            for (item, id) in at_snapshot {
+                if was_terminal && !received.contains_key(&item) {
+                    findings.fail(format!(
+                        "{label}: a receipt appeared after terminal send status"
+                    ));
+                }
+                if !attempts
+                    .iter()
+                    .any(|attempt| attempt.hash == item && attempt.order < snapshot.order)
+                {
+                    findings.fail(format!(
+                        "{label}: a received item has no preceding captured request"
+                    ));
+                }
+                received.entry(item).or_insert((snapshot.order, id));
+            }
+        }
+        let needs_proof = attempts.len() != declared.len()
+            || found != declared
+            || attempts.iter().any(|attempt| {
+                attempt
+                    .response
+                    .is_some_and(|code| code != if attempt.batch.is_some() { 201 } else { 200 })
+            })
+            || snapshots.iter().any(|snapshot| snapshot.order > first);
+        if !needs_proof {
+            for attempt in attempts {
+                accepted.entry(attempt.hash).or_default().push((
+                    attempt.order,
+                    attempt.response == Some(if attempt.batch.is_some() { 201 } else { 200 })
+                        && (attempt.batch.is_none() || attempt.contribution_id.is_some()),
+                ));
+            }
+            continue;
+        }
+        let mut resolution = SendResolution {
+            batches: BTreeSet::new(),
+        };
+        let mut complete = true;
+        for item in declared {
+            let mut item_attempts = attempts.iter().filter(|attempt| attempt.hash == item);
+            let successful: Vec<_> = item_attempts
+                .clone()
+                .filter(|attempt| {
+                    attempt.response == Some(if attempt.batch.is_some() { 201 } else { 200 })
+                })
+                .collect();
+            if successful.len() > 1 {
+                findings.fail(format!("{label}: an item received more than once"));
+                complete = false;
+            }
+            if let Some(success) = successful.first() {
+                if success.batch.is_some()
+                    && (success.contribution_id.is_none()
+                        || received.get(&item).is_some_and(|(_, (id, _))| {
+                            Some(id) != success.contribution_id.as_ref()
+                        }))
+                {
+                    findings.fail(format!("{label}: the HTTP receipt differs from the send-status receipt or has no contribution id"));
+                    complete = false;
+                }
+                if snapshots.iter().any(|snapshot| {
+                    snapshot.order > success.order
+                        && !snapshot.status.batches.iter().any(|item_status| {
+                            item_status.hash.as_bytes() == &item && item_status.receipt.is_some()
+                        })
+                        && !snapshot.status.attestations.iter().any(|item_status| {
+                            item_status.hash.as_bytes() == &item && item_status.receipt.is_some()
+                        })
+                }) {
+                    findings.fail(format!("{label}: a successful request is missing from a later authoritative receipt"));
+                    complete = false;
+                }
+            }
+            let receipt = received.get(&item);
+            if let Some(attempt) = successful.first().copied().or_else(|| {
+                receipt.and_then(|(order, _)| {
+                    item_attempts.find(|attempt| {
+                        attempt.order < *order
+                            && attempt.response.is_none_or(|code| code <= 0 || code >= 500)
+                    })
+                })
+            }) {
+                accepted
+                    .entry(item)
+                    .or_default()
+                    .push((attempt.order, true));
+                if let Some(index) = attempt.batch {
+                    resolution.batches.insert(index);
+                }
+            } else if receipt.is_some() {
+                findings.fail(format!(
+                    "{label}: a receipt has no captured request capable of committing"
+                ));
+                complete = false;
+            } else if let Some((order, SendState::Terminal)) =
+                terminal.filter(|(order, _)| *order > last)
+            {
+                outstanding.push((item, order));
+            } else {
+                findings.fail(format!("{label}: item {} is missing from the HAR's authoritative receipts; the send is not fully verified (a batch may appear more than once)", hex(&item)));
+                complete = false;
+            }
+        }
+        if complete {
+            resolutions.insert(nonce, resolution);
+        }
+    }
+    for (item, terminal_order) in outstanding {
+        if !accepted
+            .get(&item)
+            .is_some_and(|orders| orders.len() == 1 && orders[0].0 > terminal_order && orders[0].1)
+        {
+            findings.fail(format!("batch or attestation {} is missing from the HAR after terminal send status; no unique later receipt", hex(&item)));
+        }
+    }
+    resolutions
 }
 
 fn verify_send(
     parsed: &[ParsedUpload],
     indices: &[usize],
+    resolved: Option<&SendResolution>,
     service: &Service<'_>,
     label: &str,
     findings: &mut Findings,
@@ -1708,7 +2101,7 @@ fn verify_send(
         .map(|&index| parsed[index].envelope.manifest_hash())
         .collect();
     present.sort_unstable();
-    if present != first.send_manifest().batches {
+    if resolved.is_none() && present != first.send_manifest().batches {
         let listed: BTreeSet<ManifestHash> =
             first.send_manifest().batches.iter().copied().collect();
         let found: BTreeSet<ManifestHash> = present.iter().copied().collect();
@@ -1789,48 +2182,30 @@ fn verify_send(
     }
 
     if !v5.is_empty() {
-        let mut signatures = std::collections::BTreeSet::new();
         for &index in &v5 {
-            if let Some(signature) = parsed[index].envelope.session_signature() {
-                signatures.insert(*signature.as_bytes());
-            }
-        }
-        if signatures.len() > 1 {
-            findings.fail(format!(
-                "{label}: the send's batches carry different session signatures; the browser signed more than once"
-            ));
-        }
-        let send_key = v5.iter().find_map(|&index| parsed[index].session);
-        if let Some(key) = send_key {
-            for &index in &v5 {
-                if let Some(session) = parsed[index].session
-                    && session != key
-                {
-                    findings.fail(format!(
-                        "{label}: the send's batches carry different session keys"
-                    ));
-                }
-                let signature = parsed[index]
-                    .envelope
-                    .session_signature()
-                    .expect("a version-5 envelope carries a session signature");
+            let upload = &parsed[index];
+            if let Some(key) = upload.session {
                 verify_session_signature(
-                    parsed[index].envelope.challenge(),
+                    upload.envelope.challenge(),
                     key,
-                    signature,
+                    upload
+                        .envelope
+                        .session_signature()
+                        .expect("a version-5 envelope carries a session signature"),
                     label,
                     findings,
                 );
+            } else {
+                findings.review(format!(
+                    "{label}: the session signatures cannot be verified; the HAR has no recorded sign-in and the state pins no session public key"
+                ));
             }
-        } else {
-            findings.review(format!(
-                "{label}: the session signatures cannot be verified; the HAR has no recorded sign-in and the state pins no session public key"
-            ));
         }
     }
 
     for &index in indices {
-        verify_upload(&parsed[index], service, findings, covered);
+        let counts = resolved.is_none_or(|resolution| resolution.batches.contains(&index));
+        verify_upload(&parsed[index], service, findings, covered, counts);
     }
 }
 
@@ -1842,6 +2217,8 @@ struct ParsedConfirmation {
     digest: Sha256Hex,
     /// The session key the recorded sign-in certified, when the HAR has one.
     session: Option<SessionPublicKey>,
+    order: usize,
+    response: Option<i32>,
 }
 
 fn decode_confirmation_field(value: &str, max: usize) -> Option<Vec<u8>> {
@@ -1924,10 +2301,12 @@ fn print_manual_confirmation(
 }
 
 fn parse_confirmation(
-    request: &HarRequest,
+    entry: &HarEntry,
     session: Option<SessionPublicKey>,
+    order: usize,
     findings: &mut Findings,
 ) -> Option<ParsedConfirmation> {
+    let request = &entry.request;
     if let Some(mime_type) = request
         .post_data
         .as_ref()
@@ -2020,6 +2399,8 @@ fn parse_confirmation(
         session_signature: body.session_signature,
         digest,
         session,
+        order,
+        response: entry.response.as_ref().and_then(|response| response.status),
     })
 }
 
@@ -2267,6 +2648,7 @@ fn verify_confirmations(
     parsed: &[ParsedUpload],
     sends: &BTreeMap<[u8; 32], Vec<usize>>,
     confirmations: &[ParsedConfirmation],
+    resolved: &BTreeMap<[u8; 32], SendResolution>,
     findings: &mut Findings,
 ) {
     let mut by_send: BTreeMap<[u8; 32], Vec<&ParsedConfirmation>> = BTreeMap::new();
@@ -2308,7 +2690,9 @@ fn verify_confirmations(
                 let Some(first) = list.first() else {
                     continue;
                 };
-                if !first.send_manifest.batches.is_empty() {
+                if !resolved.contains_key(nonce.as_bytes())
+                    && !first.send_manifest.batches.is_empty()
+                {
                     findings.fail(format!(
                         "{label}: the send manifest declares {} batch(es) but the HAR has no upload for them",
                         first.send_manifest.batches.len()
@@ -2324,15 +2708,9 @@ fn verify_confirmations(
                 &first.send_manifest
             }
         };
-        let send_key = sends
-            .get(nonce.as_bytes())
-            .and_then(|indices| indices.iter().find_map(|&index| parsed[index].session))
-            .or_else(|| list.iter().find_map(|confirmation| confirmation.session));
-        if let Some(key) = send_key {
-            let challenge = Challenge::for_send(&nonce, &send_manifest_hash(manifest));
-            let mut signatures = std::collections::BTreeSet::new();
-            for confirmation in list {
-                signatures.insert(*confirmation.session_signature.as_bytes());
+        let challenge = Challenge::for_send(&nonce, &send_manifest_hash(manifest));
+        for confirmation in list {
+            if let Some(key) = confirmation.session {
                 verify_session_signature(
                     challenge,
                     key,
@@ -2340,21 +2718,11 @@ fn verify_confirmations(
                     &label,
                     findings,
                 );
-            }
-            for &index in sends.get(nonce.as_bytes()).into_iter().flatten() {
-                if let Some(signature) = parsed[index].envelope.session_signature() {
-                    signatures.insert(*signature.as_bytes());
-                }
-            }
-            if signatures.len() > 1 {
-                findings.fail(format!(
-                    "{label}: the send's uploads and confirmations carry different session signatures; the browser signed more than once"
+            } else {
+                findings.review(format!(
+                    "{label}: the manual confirmations' session signatures cannot be verified; the HAR has no recorded sign-in and the state pins no session public key"
                 ));
             }
-        } else if !list.is_empty() {
-            findings.review(format!(
-                "{label}: the manual confirmations' session signatures cannot be verified; the HAR has no recorded sign-in and the state pins no session public key"
-            ));
         }
         let declared: BTreeSet<[u8; 32]> = manifest
             .attestations
@@ -2365,7 +2733,10 @@ fn verify_confirmations(
             .iter()
             .map(|confirmation| *confirmation.digest.as_bytes())
             .collect();
-        for digest in declared.difference(&submitted) {
+        for digest in declared
+            .difference(&submitted)
+            .filter(|_| !resolved.contains_key(nonce.as_bytes()))
+        {
             findings.fail(format!(
                 "{label}: the send manifest lists attestation {} but the HAR has no manual confirmation for it",
                 hex(digest)
@@ -2377,7 +2748,7 @@ fn verify_confirmations(
                 hex(digest)
             ));
         }
-        if submitted.len() != list.len() {
+        if !resolved.contains_key(nonce.as_bytes()) && submitted.len() != list.len() {
             findings.fail(format!(
                 "{label}: a manual confirmation appears more than once in the HAR"
             ));
@@ -2390,6 +2761,7 @@ fn verify_upload(
     service: &Service<'_>,
     findings: &mut Findings,
     covered: &mut [usize],
+    counts: bool,
 ) {
     let envelope = &upload.envelope;
     let selected = select_images(envelope.manifest(), service.reproduced, findings);
@@ -2399,7 +2771,7 @@ fn verify_upload(
             .map(|&index| &service.reproduced[index])
             .collect::<Vec<_>>()
     });
-    if let Some(indices) = &selected {
+    if counts && let Some(indices) = &selected {
         for &index in indices {
             covered[index] += 1;
             if covered[index] > 1 {
@@ -3524,6 +3896,8 @@ struct HarEntry {
 
 #[derive(Debug, Deserialize)]
 struct HarResponse {
+    // Playwright records aborted fetches with status -1 rather than an HTTP code.
+    status: Option<i32>,
     content: HarResponseContent,
 }
 
@@ -3658,6 +4032,7 @@ fn audit_request(
         | RequestClass::BodyDraft
         | RequestClass::SessionRead
         | RequestClass::SessionStatus
+        | RequestClass::SendStatus
         | RequestClass::SessionRevoke
         | RequestClass::ModQueue
         | RequestClass::ModCredentialReview
@@ -4639,6 +5014,7 @@ enum RequestClass {
     Session,
     SessionRead,
     SessionStatus,
+    SendStatus,
     SessionRevoke,
     Withdraw,
     RenewSettingsRetention,
@@ -4666,6 +5042,7 @@ impl RequestClass {
                 | Self::ManualModeration
                 | Self::SessionRead
                 | Self::SessionStatus
+                | Self::SendStatus
                 | Self::SessionRevoke
                 | Self::Withdraw
                 | Self::RenewSettingsRetention
@@ -4685,6 +5062,7 @@ impl RequestClass {
         match self {
             Self::SessionRead => Some(RequestDomain::SessionRead),
             Self::SessionStatus => Some(RequestDomain::ContributionFeed),
+            Self::SendStatus => Some(RequestDomain::SendStatus),
             Self::SessionRevoke if path.ends_with("/revoke") => Some(RequestDomain::SessionRevoke),
             Self::SessionRevoke => Some(RequestDomain::SessionRevokeOne),
             Self::ModQueue => Some(RequestDomain::ModQueue),
@@ -4712,6 +5090,7 @@ impl RequestClass {
             self,
             Self::SessionRead
                 | Self::SessionStatus
+                | Self::SendStatus
                 | Self::SessionRevoke
                 | Self::ModQueue
                 | Self::ModCredentialReview
@@ -4738,6 +5117,7 @@ fn classify(request: &HarRequest, origin: &Origin) -> RequestClass {
         ("POST", SESSION_PATH) => RequestClass::Session,
         ("GET", SESSION_PATH) => RequestClass::SessionRead,
         ("GET", SESSION_STATUS_PATH) => RequestClass::SessionStatus,
+        ("GET", path) if send_status_path(path).is_some() => RequestClass::SendStatus,
         ("POST", SESSION_REVOKE_PATH) => RequestClass::SessionRevoke,
         ("DELETE", SESSION_PATH) => RequestClass::SessionRevoke,
         ("POST", WITHDRAW_PATH) => RequestClass::Withdraw,
@@ -4763,6 +5143,25 @@ fn classify(request: &HarRequest, origin: &Origin) -> RequestClass {
         ("POST", path) if manual_moderation_path(path).is_some() => RequestClass::ManualModeration,
         _ => RequestClass::Unexpected,
     }
+}
+
+fn send_status_path(path: &str) -> Option<([u8; 32], [u8; 32])> {
+    fn digest(text: &str) -> Option<[u8; 32]> {
+        if text.len() != 64
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        let mut result = [0; 32];
+        for (index, byte) in result.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+        }
+        Some(result)
+    }
+    let (nonce, manifest) = path.strip_prefix("/api/send-status/")?.split_once('/')?;
+    Some((digest(nonce)?, digest(manifest)?))
 }
 
 fn manual_summary_camera(path: &str) -> Option<&str> {

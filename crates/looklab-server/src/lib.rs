@@ -118,6 +118,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(api::session::revoke_all_sessions),
         )
         .route("/api/session/status", get(api::session::own_status))
+        .route(
+            "/api/send-status/{nonce}/{manifest_hash}",
+            get(api::session::send_status).layer(middleware::map_response(
+                |mut response: axum::response::Response| async move {
+                    response.headers_mut().insert(
+                        axum::http::header::CACHE_CONTROL,
+                        axum::http::HeaderValue::from_static("no-store"),
+                    );
+                    response
+                },
+            )),
+        )
         .route("/api/withdraw", post(api::withdraw::withdraw))
         .route(
             "/api/contributions/renew",

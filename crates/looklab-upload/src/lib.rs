@@ -54,8 +54,9 @@ pub use request::{
     RequestDomain, SESSION_SIGNATURE_LEN, SessionPublicKey, SessionSignature, bind, request_digest,
 };
 pub use send::{
-    DEFAULT_MAX_ATTESTATIONS, DEFAULT_MAX_BATCHES, SEND_MANIFEST_VERSION, SendManifest,
-    SendManifestError, canonical_send_manifest_bytes, send_manifest_hash,
+    DEFAULT_MAX_ATTESTATIONS, DEFAULT_MAX_BATCHES, SEND_MANIFEST_VERSION, SendAttestationReceipt,
+    SendAttestationStatus, SendBatchReceipt, SendBatchStatus, SendManifest, SendManifestError,
+    SendState, SendStatus, canonical_send_manifest_bytes, send_manifest_hash,
 };
 pub use webauthn::{
     ClientDataExtra, ExpectedAssertion, ExtensionEntry, Extensions, ReviewValue,

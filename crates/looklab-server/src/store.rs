@@ -2,7 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use looklab_upload::{
-    BodyId, LookSlug, ManifestMetadata, MonochromeAuthorization, Nonce, RenderClass, SimKey,
+    AttestationHash, BodyId, LookSlug, ManifestHash, ManifestMetadata, MonochromeAuthorization,
+    Nonce, RenderClass, SendAttestationReceipt, SendAttestationStatus, SendBatchReceipt,
+    SendBatchStatus, SendManifestHash, SendState, SendStatus, SimKey,
 };
 use serde::Serialize;
 use sqlx::{Row, SqliteConnection, SqlitePool};
@@ -304,6 +306,113 @@ pub async fn find_send(db: &SqlitePool, nonce: &Nonce) -> Result<Option<StoredSe
     .transpose()
 }
 
+/// Only the matching credential and manifest may read a bound send. Serialize
+/// the snapshot with writers, including an establishment/receipt at expiry:
+/// a read of an old WAL snapshot cannot prove that a send is terminal.
+pub async fn send_status(
+    db: &SqlitePool,
+    nonce: &Nonce,
+    manifest_hash: &SendManifestHash,
+    credential: &CredentialId,
+) -> Result<Option<SendStatus>, sqlx::Error> {
+    let key = hex(nonce.as_bytes());
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    let now = now_unix();
+    type SendRow = (Vec<u8>, Vec<u8>, i64, Option<i64>, Option<i64>);
+    let row: Option<SendRow> = sqlx::query_as(
+        "SELECT manifest_hash, credential_id, expires_at, completed_at, withdrawn_at
+         FROM send_manifests WHERE nonce = ?",
+    )
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let mut status = SendStatus {
+        credential_id: credential.as_str().to_owned(),
+        state: SendState::Terminal,
+        expires_in_seconds: 0,
+        batches: Vec::new(),
+        attestations: Vec::new(),
+    };
+    if let Some((hash, owner, expires, completed, withdrawn)) = row {
+        if hash != manifest_hash.as_bytes() || owner != credential.as_str().as_bytes() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        status.state = if withdrawn.is_some() {
+            SendState::Withdrawn
+        } else if completed.is_some() || now > expires {
+            SendState::Terminal
+        } else {
+            SendState::Open
+        };
+        if status.state == SendState::Open {
+            status.expires_in_seconds = expires.saturating_sub(now) as u64;
+        }
+        let batches: Vec<(Vec<u8>, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT batch_manifest_hash, received_at, contribution_id
+             FROM send_manifest_batches WHERE send_nonce = ? ORDER BY batch_manifest_hash",
+        )
+        .bind(&key)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (hash, received_at, contribution_id) in batches {
+            let hash = ManifestHash::from_slice(&hash)
+                .ok_or_else(|| sqlx::Error::Protocol("invalid stored batch hash".to_owned()))?;
+            let receipt = match (received_at, contribution_id) {
+                (Some(received_at), Some(contribution_id)) => Some(SendBatchReceipt {
+                    contribution_id,
+                    received_at,
+                }),
+                (None, None) => None,
+                _ => return Err(sqlx::Error::Protocol("incomplete batch receipt".to_owned())),
+            };
+            status.batches.push(SendBatchStatus { hash, receipt });
+        }
+        let attestations: Vec<(Vec<u8>, Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT attestation_hash, received_at, confirmation_id
+             FROM send_manifest_attestations WHERE send_nonce = ? ORDER BY attestation_hash",
+        )
+        .bind(&key)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (hash, received_at, confirmation_id) in attestations {
+            let hash = AttestationHash::from_slice(&hash).ok_or_else(|| {
+                sqlx::Error::Protocol("invalid stored attestation hash".to_owned())
+            })?;
+            let receipt = match (received_at, confirmation_id) {
+                (Some(received_at), Some(confirmation_id)) => Some(SendAttestationReceipt {
+                    confirmation_id,
+                    received_at,
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(sqlx::Error::Protocol(
+                        "incomplete attestation receipt".to_owned(),
+                    ));
+                }
+            };
+            status
+                .attestations
+                .push(SendAttestationStatus { hash, receipt });
+        }
+    } else {
+        let expires: Option<i64> = sqlx::query_scalar(
+            "SELECT expires_at FROM nonces
+             WHERE nonce = ? AND used_at IS NULL AND expires_at > ?",
+        )
+        .bind(&key)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(expires) = expires {
+            status.state = SendState::Open;
+            status.expires_in_seconds = expires.saturating_sub(now) as u64;
+        }
+    }
+    tx.commit().await?;
+    Ok(Some(status))
+}
+
 /// `None` when the send instance does not list the batch, otherwise whether it
 /// already arrived.
 pub async fn find_send_batch(
@@ -407,8 +516,8 @@ pub async fn establish_send(
     send: &NewSend<'_>,
 ) -> Result<EstablishSend, sqlx::Error> {
     let key = hex(send.nonce.as_bytes());
+    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     let now = now_unix();
-    let mut tx = db.begin().await?;
     let affected = sqlx::query(
         "UPDATE nonces SET used_at = ? WHERE nonce = ? AND used_at IS NULL AND expires_at > ?",
     )

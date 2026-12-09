@@ -76,21 +76,33 @@ export function controlsFocusTab(root, index) {
 export function controlsCameraActive(id) {
     document.getElementById(id)?.scrollIntoView({block: 'nearest'});
 }
-export function controlsDroppedFiles(event) {
+export function controlsDroppedFiles(event, progress) {
     const transfer = event.dataTransfer;
     const entries = Array.from(transfer.items || [], item => item.webkitGetAsEntry?.()).filter(Boolean);
     if (!entries.length) return Promise.resolve(Array.from(transfer.files));
-    async function visit(entry) {
-        if (entry.isFile) return [await new Promise((resolve, reject) => entry.file(resolve, reject))];
+    let found = 0;
+    async function visit(entry, files) {
+        if (entry.isFile) {
+            files.push(await new Promise((resolve, reject) => entry.file(resolve, reject)));
+            progress?.(++found);
+            return;
+        }
         const reader = entry.createReader();
-        const files = [];
         for (;;) {
             const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-            if (!batch.length) return files;
-            for (const child of batch) files.push(...await visit(child));
+            if (!batch.length) return;
+            for (const child of batch) await visit(child, files);
         }
     }
-    return Promise.all(entries.map(visit)).then(groups => groups.flat());
+    return Promise.allSettled(entries.map(async entry => {
+        const files = [];
+        await visit(entry, files);
+        return files;
+    })).then(results => {
+        const failed = results.find(result => result.status === "rejected");
+        if (failed) throw failed.reason;
+        return results.flatMap(result => result.value);
+    });
 }
 "#)]
 extern "C" {
@@ -99,7 +111,7 @@ extern "C" {
     #[wasm_bindgen(js_name = controlsFocusTab)]
     fn focus_tab(root: &JsValue, index: usize);
     #[wasm_bindgen(js_name = controlsDroppedFiles)]
-    fn dropped_files(event: &JsValue) -> js_sys::Promise;
+    fn dropped_files(event: &JsValue, progress: Option<&js_sys::Function>) -> js_sys::Promise;
     #[wasm_bindgen(js_name = controlsCameraActive)]
     fn scroll_camera_option(id: &str);
 }
@@ -436,7 +448,7 @@ pub fn CameraPicker(
                         on:dragover=move |event| event.prevent_default()
                         on:drop=move |event| {
                             event.prevent_default();
-                            let pending = dropped_files(event.as_ref());
+                            let pending = dropped_files(event.as_ref(), None);
                             spawn_local(async move {
                                 match JsFuture::from(pending).await {
                                     Ok(files) => {
@@ -756,41 +768,58 @@ pub fn DropZone(
     prompt: String,
     #[prop(into, default = Signal::derive(|| false))] disabled: Signal<bool>,
     #[prop(optional)] file_picker: Option<NodeRef<leptos::html::Input>>,
+    #[prop(optional)] enumerating: Option<RwSignal<Option<usize>>>,
 ) -> impl IntoView {
     let files = file_picker.unwrap_or_default();
     let directory = NodeRef::<leptos::html::Input>::new();
     let dragging = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    let enumerating = enumerating.unwrap_or_else(|| RwSignal::new(None));
+    let blocked = move || disabled.get() || enumerating.get().is_some();
+    let receive = move |selected: Vec<File>| {
+        if !selected.is_empty() {
+            error.set(None);
+            on_files.run(selected);
+        }
+    };
     view! {
         <section class="drop-zone" class:dragging=move || dragging.get() aria-label="Add files from this device"
-            on:dragover=move |event| { event.prevent_default(); if !disabled.get() { dragging.set(true); } }
+            on:dragover=move |event| { event.prevent_default(); if !blocked() { dragging.set(true); } }
             on:dragleave=move |_| dragging.set(false)
             on:drop=move |event| {
                 event.prevent_default();
                 dragging.set(false);
-                if disabled.get() { return; }
-                let pending = dropped_files(event.as_ref());
+                if blocked() { return; }
+                error.set(None);
+                enumerating.set(Some(0));
+                let progress = wasm_bindgen::closure::Closure::<dyn FnMut(u32)>::new(move |count| {
+                    let _ = enumerating.try_set(Some(count as usize));
+                });
+                let pending = dropped_files(event.as_ref(), Some(progress.as_ref().unchecked_ref()));
                 spawn_local(async move {
-                    match JsFuture::from(pending).await {
-                        Ok(value) => {
-                            error.set(None);
-                            on_files.run(js_sys::Array::from(&value).iter().filter_map(|file| file.dyn_into::<File>().ok()).collect());
-                        }
+                    let result = JsFuture::from(pending).await;
+                    drop(progress);
+                    if enumerating.try_set(None).is_some() {
+                        return;
+                    }
+                    match result {
+                        Ok(value) => receive(js_sys::Array::from(&value).iter().filter_map(|file| file.dyn_into::<File>().ok()).collect()),
                         Err(cause) => error.set(Some(format!("Could not read these files. Try Choose files instead: {cause:?}"))),
                     }
                 });
             }>
             <p>{prompt}</p>
-            <input node_ref=files type="file" multiple accept=accept hidden disabled=move || disabled.get()
-                on:change=move |event| { if !disabled.get() { on_files.run(files_from_input(&event)); } }/>
+            <input node_ref=files type="file" multiple accept=accept hidden disabled=blocked
+                on:change=move |event| { if !blocked() { receive(files_from_input(&event)); } }/>
             <div class="field-row">
-                <button type="button" disabled=move || disabled.get() on:click=move |_| { if let Some(input) = files.get() { input.click(); } }>"Choose files"</button>
+                <button type="button" disabled=blocked on:click=move |_| { if let Some(input) = files.get() { input.click(); } }>"Choose files"</button>
                 {folders.then(|| view! {
-                    <input node_ref=directory type="file" multiple prop:webkitdirectory=true hidden disabled=move || disabled.get()
-                        on:change=move |event| { if !disabled.get() { on_files.run(files_from_input(&event)); } }/>
-                    <button type="button" disabled=move || disabled.get() on:click=move |_| { if let Some(input) = directory.get() { input.click(); } }>"Choose folder"</button>
+                    <input node_ref=directory type="file" multiple prop:webkitdirectory=true hidden disabled=blocked
+                        on:change=move |event| { if !blocked() { receive(files_from_input(&event)); } }/>
+                    <button type="button" disabled=blocked on:click=move |_| { if let Some(input) = directory.get() { input.click(); } }>"Choose folder"</button>
                 })}
             </div>
+            {move || enumerating.get().map(|count| view! { <p role="status">{format!("Finding files in your drop… {count} found")}</p> })}
             {move || error.get().map(|error| view! { <p role="alert">{error}</p> })}
         </section>
     }

@@ -14,7 +14,7 @@ use crate::error::FacadeError;
 use looklab_upload::SessionSignature;
 
 /// A confirmation together with the canonical bytes its attestation digest covers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ManualConfirmationEnvelope {
     confirmation: ManualConfirmation,
 }

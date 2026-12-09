@@ -22,6 +22,50 @@ pub struct SendManifest {
     pub attestations: Vec<AttestationHash>,
 }
 
+/// A snapshot of the authoritative receipts for one nonce and send manifest.
+/// Empty item lists indicate that no send binding has been established.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendStatus {
+    pub credential_id: String,
+    pub state: SendState,
+    /// Remaining server-clock lifetime; zero on terminal or withdrawn sends.
+    pub expires_in_seconds: u64,
+    pub batches: Vec<SendBatchStatus>,
+    pub attestations: Vec<SendAttestationStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendState {
+    Open,
+    Terminal,
+    Withdrawn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendBatchStatus {
+    pub hash: ManifestHash,
+    pub receipt: Option<SendBatchReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendBatchReceipt {
+    pub contribution_id: String,
+    pub received_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendAttestationStatus {
+    pub hash: AttestationHash,
+    pub receipt: Option<SendAttestationReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendAttestationReceipt {
+    pub confirmation_id: i64,
+    pub received_at: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SendManifestError {
     #[error("send manifest version {found}, expected {expected}")]

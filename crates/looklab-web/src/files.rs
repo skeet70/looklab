@@ -77,11 +77,21 @@ pub(crate) fn camera_originals_accept_attribute() -> String {
 }
 
 /// One file's bytes are live at a time.
-pub(crate) async fn scan_metadata(files: &[LocalFile]) -> Result<Vec<MetadataFile>, String> {
+pub(crate) async fn scan_metadata(
+    files: &[LocalFile],
+    mut progress: impl FnMut(usize, usize),
+) -> Result<Vec<MetadataFile>, String> {
     let mut scanned = Vec::with_capacity(files.len());
-    for file in files {
+    progress(0, files.len());
+    let _ = JsFuture::from(crate::ui::yield_browser()).await;
+    for (index, file) in files.iter().enumerate() {
         let bytes = file.bytes().await?;
         scanned.push(MetadataFile::new(file.name.clone(), &bytes));
+        progress(index + 1, files.len());
+        // Cached small files may otherwise keep the browser in microtasks.
+        if (index + 1) % 8 == 0 {
+            let _ = JsFuture::from(crate::ui::yield_browser()).await;
+        }
     }
     Ok(scanned)
 }
@@ -113,9 +123,69 @@ export class ContributionDraftStore {
         this.revision = 0;
         this.pending = null;
         this.timer = null;
+        this.held = false;
+        this.closed = false;
+        this.claimPromise = null;
+        this.lockRequest = null;
+        this.unlock = null;
+        this.releasePromise = null;
+        this.journalPresent = false;
+        this.preparedNext = null;
         this.guardKeys = new Set();
         this.guardBroken = false;
         this.guardMalformed = false;
+        this.database = new Promise((resolve, reject) => {
+            const request = indexedDB.open("looklab-contribution-drafts", 1);
+            request.onupgradeneeded = () => request.result.createObjectStore("entries");
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+        this.database.catch(() => {});
+    }
+    claim() {
+        if (this.closed) return Promise.reject(new Error("Local contribution draft is closed"));
+        if (this.claimPromise) return this.claimPromise;
+        if (!globalThis.navigator?.locks?.request) {
+            return Promise.reject(new Error("This browser cannot lock the local contribution draft"));
+        }
+        this.claimPromise = new Promise((resolve, reject) => {
+            try {
+                this.lockRequest = navigator.locks.request(
+                    "looklab-contribution-draft",
+                    { mode: "exclusive", ifAvailable: true },
+                    lock => {
+                        if (!lock || this.closed) {
+                            resolve(false);
+                            return;
+                        }
+                        const hold = new Promise(release => { this.unlock = release; });
+                        this.held = true;
+                        this.loadGuard();
+                        resolve(true);
+                        return hold;
+                    }
+                );
+                this.lockRequest.catch(error => reject(error));
+            } catch (error) {
+                reject(error);
+            }
+        });
+        return this.claimPromise;
+    }
+    release() {
+        if (this.releasePromise) return this.releasePromise;
+        this.flush();
+        this.closed = true;
+        this.releasePromise = this.queue.then(async () => {
+            this.held = false;
+            if (this.unlock) this.unlock();
+            if (this.lockRequest) await this.lockRequest.catch(() => {});
+            // Do not leave a stale database connection around after navigation.
+            this.database.then(database => database.close()).catch(() => {});
+        });
+        return this.releasePromise;
+    }
+    loadGuard() {
         try {
             for (let index = 0; index < localStorage.length; index += 1) {
                 const key = localStorage.key(index);
@@ -136,19 +206,14 @@ export class ContributionDraftStore {
         } catch {
             this.guardBroken = true;
         }
-        this.database = new Promise((resolve, reject) => {
-            const request = indexedDB.open("looklab-contribution-drafts", 1);
-            request.onupgradeneeded = () => request.result.createObjectStore("entries");
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error);
-        });
-        this.database.catch(() => {});
     }
     guardStatus() {
+        if (!this.held || this.closed) return "unavailable";
         if (this.guardBroken || this.guardMalformed) return "unavailable";
         return this.guardKeys.size > 0 ? "pending" : "clear";
     }
     guardConsent() {
+        if (!this.held || this.closed || this.journalPresent) return false;
         try {
             const key = GUARD_PREFIX + guardToken();
             localStorage.setItem(key, "1");
@@ -181,6 +246,9 @@ export class ContributionDraftStore {
         }
     }
     enqueue(operation) {
+        if (!this.held || this.closed) {
+            return Promise.reject(new Error("Local contribution draft is not locked by this tab"));
+        }
         const result = this.queue.then(operation);
         this.queue = result.catch(() => {});
         return result;
@@ -189,31 +257,59 @@ export class ContributionDraftStore {
         const database = await this.database;
         return new Promise((resolve, reject) => {
             const transaction = database.transaction("entries", mode);
-            const request = operation(transaction.objectStore("entries"));
-            let value;
-            if (request) request.onsuccess = () => { value = request.result; };
-            transaction.oncomplete = () => resolve(value);
-            transaction.onerror = () => {
+            let failure;
+            const abort = error => {
+                failure = error;
                 try { transaction.abort(); } catch {}
             };
-            transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
+            let value;
+            transaction.oncomplete = () => resolve(value);
+            transaction.onerror = () => abort(transaction.error);
+            transaction.onabort = () => reject(failure ?? transaction.error ?? new Error("IndexedDB transaction aborted"));
+            try {
+                const request = operation(transaction.objectStore("entries"), abort);
+                if (request) request.onsuccess = () => { value = request.result; };
+            } catch (error) {
+                abort(error);
+            }
+        });
+    }
+    guardedWrite(requireJournal, operation) {
+        return this.transaction("readwrite", (store, abort) => {
+            const request = store.get("send");
+            request.onsuccess = () => {
+                try {
+                    const exists = request.result !== undefined;
+                    if (exists !== requireJournal) {
+                        throw new Error(exists ? "A send journal is already active" : "No active send journal");
+                    }
+                    operation(store, abort);
+                } catch (error) {
+                    abort(error);
+                }
+            };
         });
     }
     cancelPending() {
+        this.preparedNext = null;
         this.revision += 1;
         clearTimeout(this.timer);
         this.pending = null;
     }
     replaceFiles(files) {
         this.cancelPending();
-        return this.enqueue(async () => {
-            await this.transaction("readwrite", store => store.clear());
-            return this.transaction("readwrite", store => {
-                for (const [key, file] of files) store.put(file, ["file", key]);
-            });
-        });
+        return this.enqueue(() => this.guardedWrite(false, store => {
+            // A failed write (including quota failure) preserves the old draft.
+            store.clear();
+            for (const [key, file] of files) store.put(file, ["file", key]);
+        }));
+    }
+    clearPrepared(store) {
+        store.delete("prepared");
+        store.delete(IDBKeyRange.bound(["prepared-group", 0], ["prepared-group", 0xffffffff]));
     }
     schedule(text, retainPrepared) {
+        if (!this.held || this.closed || this.journalPresent) return;
         const revision = ++this.revision;
         this.pending = { text, revision, retainPrepared };
         clearTimeout(this.timer);
@@ -224,6 +320,7 @@ export class ContributionDraftStore {
         }
     }
     flush() {
+        if (!this.held || this.closed) return;
         clearTimeout(this.timer);
         const pending = this.pending;
         this.pending = null;
@@ -232,34 +329,89 @@ export class ContributionDraftStore {
         const settles = !pending.retainPrepared && keys.length > 0;
         this.enqueue(() => {
             if (pending.revision !== this.revision) return;
-            return this.transaction("readwrite", store => {
-                if (!pending.retainPrepared) store.delete("prepared");
+            return this.guardedWrite(false, store => {
+                if (!pending.retainPrepared) this.clearPrepared(store);
                 store.put(pending.text, "draft");
             }).then(() => {
+                if (!pending.retainPrepared) this.preparedNext = null;
                 if (settles) this.settleGuard(keys);
             });
         }).catch(() => {});
     }
-    prepared(text) {
+    beginPrepared() {
         this.flush();
-        return this.enqueue(() => this.transaction("readwrite", store => store.put(text, "prepared")));
+        return this.enqueue(() => this.guardedWrite(false, store => {
+            this.clearPrepared(store);
+        }).then(() => { this.preparedNext = 0; }));
+    }
+    putPreparedGroup(index, bytes) {
+        return this.enqueue(() => {
+            if (this.preparedNext !== index) throw new Error("Prepared group is out of sequence");
+            return this.guardedWrite(false, store => {
+                store.put(bytes, ["prepared-group", index]);
+            }).then(() => { this.preparedNext += 1; });
+        });
+    }
+    finishPrepared(count, text, draft) {
+        return this.enqueue(() => {
+            if (this.preparedNext !== count) throw new Error("Prepared groups did not finish");
+            return this.guardedWrite(false, store => {
+                store.put(text, "prepared");
+                store.put(draft, "draft");
+            }).then(() => { this.preparedNext = null; });
+        });
     }
     read(key) {
         return this.enqueue(() => this.transaction("readonly", store => store.get(key)));
     }
     settings() { return this.read("draft"); }
     samples() { return this.read("prepared"); }
+    preparedGroup(index) { return this.read(["prepared-group", index]); }
     file(key) { return this.read(["file", key]); }
+    journal() {
+        return this.read("send").then(value => {
+            this.journalPresent = value !== undefined;
+            return value;
+        });
+    }
+    startJournal(draft, journal) {
+        // Cancel the not-yet-queued debounce, but let earlier queued writes finish.
+        clearTimeout(this.timer);
+        this.pending = null;
+        return this.enqueue(() => this.guardedWrite(false, (store, abort) => {
+            const request = store.get("prepared");
+            request.onsuccess = () => {
+                try {
+                    if (request.result === undefined) {
+                        throw new Error("Prepared samples must be saved before sending");
+                    }
+                    store.put(draft, "draft");
+                    store.put(journal, "send");
+                } catch (error) {
+                    abort(error);
+                }
+            };
+        }).then(() => { this.journalPresent = true; }));
+    }
+    saveJournal(journal) {
+        return this.enqueue(() => this.guardedWrite(true, store => { store.put(journal, "send"); }));
+    }
     clear() {
         this.cancelPending();
-        return this.enqueue(() => this.transaction("readwrite", store => store.clear()));
+        return this.enqueue(() => this.transaction("readwrite", store => store.clear())
+            .then(() => { this.journalPresent = false; }));
     }
 }
 "#)]
 extern "C" {
+    #[derive(Clone)]
     pub(crate) type ContributionDraftStore;
     #[wasm_bindgen(constructor)]
     pub(crate) fn new() -> ContributionDraftStore;
+    #[wasm_bindgen(method)]
+    pub(crate) fn claim(this: &ContributionDraftStore) -> js_sys::Promise;
+    #[wasm_bindgen(method)]
+    pub(crate) fn release(this: &ContributionDraftStore) -> js_sys::Promise;
     #[wasm_bindgen(method, js_name = guardStatus)]
     pub(crate) fn guard_status(this: &ContributionDraftStore) -> String;
     #[wasm_bindgen(method, js_name = guardConsent)]
@@ -270,14 +422,39 @@ extern "C" {
     pub(crate) fn schedule(this: &ContributionDraftStore, text: &str, retain_prepared: bool);
     #[wasm_bindgen(method)]
     pub(crate) fn flush(this: &ContributionDraftStore);
-    #[wasm_bindgen(method)]
-    pub(crate) fn prepared(this: &ContributionDraftStore, text: &str) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = beginPrepared)]
+    pub(crate) fn begin_prepared(this: &ContributionDraftStore) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = putPreparedGroup)]
+    pub(crate) fn put_prepared_group(
+        this: &ContributionDraftStore,
+        index: u32,
+        bytes: &Uint8Array,
+    ) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = finishPrepared)]
+    pub(crate) fn finish_prepared(
+        this: &ContributionDraftStore,
+        count: u32,
+        text: &str,
+        draft: &str,
+    ) -> js_sys::Promise;
     #[wasm_bindgen(method)]
     pub(crate) fn settings(this: &ContributionDraftStore) -> js_sys::Promise;
     #[wasm_bindgen(method)]
     pub(crate) fn samples(this: &ContributionDraftStore) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = preparedGroup)]
+    pub(crate) fn prepared_group(this: &ContributionDraftStore, index: u32) -> js_sys::Promise;
     #[wasm_bindgen(method)]
     pub(crate) fn file(this: &ContributionDraftStore, key: u32) -> js_sys::Promise;
+    #[wasm_bindgen(method)]
+    pub(crate) fn journal(this: &ContributionDraftStore) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = startJournal)]
+    pub(crate) fn start_journal(
+        this: &ContributionDraftStore,
+        draft: &str,
+        journal: &str,
+    ) -> js_sys::Promise;
+    #[wasm_bindgen(method, js_name = saveJournal)]
+    pub(crate) fn save_journal(this: &ContributionDraftStore, journal: &str) -> js_sys::Promise;
     #[wasm_bindgen(method)]
     pub(crate) fn clear(this: &ContributionDraftStore) -> js_sys::Promise;
 }
