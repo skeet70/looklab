@@ -18,7 +18,7 @@ const USAGE = `usage: node site/checks/e2e.mjs [options]
                                __EGL_VENDOR_LIBRARY_FILENAMES for Mesa's
                                libEGL_mesa, EGL_PLATFORM=surfaceless and
                                MESA_LOADER_DRIVER_OVERRIDE=swrast
-  --flow all|match|contribute|required-fields|dr-priority|all-bw|durable-resume|batch-rejection|large-intake|stream-prep|pages|flatness|propose|developers|compare|account|lazy
+  --flow all|match|contribute|required-fields|dr-priority|all-bw|durable-resume|batch-rejection|backpressure|large-intake|stream-prep|pages|flatness|propose|developers|compare|account|lazy
   --origin URL                 stub server origin (default http://localhost:8099)
   --out DIR                    artifact directory (default /tmp/looklab-e2e)
   --state DIR                  stub server state, must match --state (default /tmp/looklab-stub-state)
@@ -1334,20 +1334,49 @@ print(json.dumps([dict(row) for row in rows]))
 // A definitive validation rejection must not strand independent, already
 // approved batches. Use actual preparation, session and receipts; inject one
 // rejected upload response before it reaches the test server.
-async function batchRejection() {
+async function batchRejection(withThrottle = false) {
   const session = await open(VIEWPORTS.desktop, `${options.out}/session-rejected.har`);
   const { page } = session;
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(String(error)));
   let rejectedPrefix;
+  let throttledBody;
+  let throttledAt;
+  let statusReads = 0;
   let attempts = 0;
+  const partialAttempts = withThrottle ? 4 : 3;
   const receipts = [];
   const prefix = body => {
     check(body.subarray(0, 6).toString('ascii') === 'LLUPLD', 'batch-rejection: canonical envelope');
     const lengthOffset = 44 + body.readUInt32LE(40);
     return body.subarray(0, lengthOffset + 4 + body.readUInt32LE(lengthOffset));
   };
+  const batchBytes = body => {
+    const lengthOffset = 44 + body.readUInt32LE(40);
+    return body.subarray(lengthOffset + 4, lengthOffset + 4 + body.readUInt32LE(lengthOffset));
+  };
   try {
+    if (withThrottle) {
+      await page.addInitScript(() => {
+        const NativeWorker = window.Worker;
+        window.__sendWork = [];
+        window.Worker = class extends NativeWorker {
+          constructor(url, options) {
+            super(url, options);
+            this.prepWorker = String(url).includes('/workers/prep-worker.js');
+          }
+          postMessage(message, transfer) {
+            if (this.prepWorker && message.type === 'call' && (message.fn === 4 || message.fn === 5)) {
+              window.__sendWork.push(message.fn);
+            }
+            return super.postMessage(message, transfer);
+          }
+        };
+      });
+      page.on('response', response => {
+        if (new URL(response.url()).pathname.startsWith('/api/send-status/')) ++statusReads;
+      });
+    }
     await page.goto(`${options.origin}/contribute`);
     await page.getByRole('heading', { name: 'Help build looks', exact: true }).waitFor();
     const variants = [
@@ -1369,40 +1398,85 @@ async function batchRejection() {
     await page.route('**/api/upload', async route => {
       attempts += 1;
       const body = route.request().postDataBuffer();
-      if (attempts === 2) {
-        rejectedPrefix = Buffer.from(prefix(body));
+      if (withThrottle && attempts === 1) {
+        throttledBody = Buffer.from(body);
+        throttledAt = Date.now();
         await route.fulfill({
-          status: 400,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: 'SCHEMA_INVALID', reason: 'SPATIAL_NOT_TOLERATED' }),
+          status: 429,
+          headers: { 'Retry-After': '1', 'Content-Type': 'application/json' },
+          body: JSON.stringify({ error: 'RATE_LIMITED', reason: 'UPLOAD_CREDENTIAL_LIMIT' }),
         });
         return;
       }
-      if (attempts === 4) {
-        check(prefix(body).equals(rejectedPrefix), 'batch-rejection: retry uses the originally approved batch, send manifest and nonce');
+      if (withThrottle && attempts === 2) {
+        check(body.equals(throttledBody), 'backpressure: transient retry reuses exact signed envelope and PoW bytes');
+        check(Date.now() - throttledAt >= 900, 'backpressure: honours Retry-After instead of immediately resending');
+        throttledBody = undefined;
+      }
+      if (attempts === (withThrottle ? 3 : 2)) {
+        rejectedPrefix = Buffer.from(prefix(body));
+        await route.fulfill({
+          status: withThrottle ? 409 : 400,
+          contentType: 'application/json',
+          body: JSON.stringify(withThrottle
+            ? { error: 'BATCH_ATTEMPTS_EXHAUSTED' }
+            : { error: 'SCHEMA_INVALID', reason: 'SPATIAL_NOT_TOLERATED' }),
+        });
+        return;
+      }
+      if (attempts === partialAttempts + 1) {
+        if (withThrottle) {
+          check(!prefix(body).equals(rejectedPrefix) && batchBytes(body).equals(batchBytes(rejectedPrefix)),
+            'backpressure: explicit retry after terminal status uses a new nonce and the same approved batch');
+        } else {
+          check(prefix(body).equals(rejectedPrefix), 'batch-rejection: retry uses the originally approved batch, send manifest and nonce');
+        }
       }
       const response = await route.fetch();
       check(response.status() === 201, 'batch-rejection: real server receipt');
       receipts.push((await response.json()).contribution_id);
       await route.fulfill({ response });
     });
+    if (withThrottle) await page.evaluate(() => { window.__sendWork.length = 0; });
     await page.getByRole('button', { name: 'Send contribution', exact: true }).click();
     const partial = page.getByText('2 of 3 photos received; 1 rejected; 0 pending', { exact: true });
     await partial.waitFor({ timeout: 300_000 });
     const retry = page.getByRole('button', { name: 'Retry rejected batches', exact: true });
     await retry.waitFor();
-    check(attempts === 3 && receipts.length === 2, 'batch-rejection: valid batch after rejection received without intervention');
-    await page.getByText(/SPATIAL_NOT_TOLERATED/).first().waitFor();
+    check(attempts === partialAttempts && receipts.length === 2, 'batch-rejection: valid batch after rejection received without intervention');
+    await page.getByText(withThrottle ? /BATCH_ATTEMPTS_EXHAUSTED/ : /SPATIAL_NOT_TOLERATED/).first().waitFor();
+    if (withThrottle) {
+      const work = await page.evaluate(() => window.__sendWork);
+      check(work.filter(fn => fn === 4).length === 3 && work.filter(fn => fn === 5).length === 3,
+        `backpressure: one proof and envelope build per distinct batch, not per HTTP attempt (observed ${work.join(',')})`);
+    }
     await page.screenshot({ path: `${options.out}/batch-rejection-partial.png`, fullPage: true });
     await page.reload();
     await partial.waitFor({ timeout: 120_000 });
     await retry.waitFor();
-    check(attempts === 3, 'batch-rejection: reload retains receipts and rejection without uploading');
+    check(attempts === partialAttempts, 'batch-rejection: reload retains receipts and rejection without uploading');
+    if (withThrottle) {
+      const before = statusReads;
+      await retry.click();
+      await page.getByText(/No new send will be started automatically for them/).first().waitFor();
+      await retry.waitFor();
+      check(attempts === partialAttempts && statusReads > before, 'backpressure: an open exhausted attempt is reconciled but not retried');
+      // The owned test server alone expires the original send. A manual retry
+      // must not overlap its still-open manifest for the exhausted item.
+      execFileSync('python3', ['-c', `
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1], timeout=10) as db:
+    nonce, = db.execute("SELECT send_nonce FROM contributions WHERE id = ?", (sys.argv[2],)).fetchone()
+    assert db.execute("UPDATE send_manifests SET expires_at = 0 WHERE nonce = ?", (nonce,)).rowcount == 1
+    assert db.execute("UPDATE nonces SET expires_at = 0 WHERE nonce = ?", (nonce,)).rowcount == 1
+`, `${options.state}/looklab.sqlite3`, receipts[0]]);
+      await retry.waitFor();
+    }
     await retry.click();
     await page.getByRole('heading', { name: 'Thanks, your samples are in', exact: true }).waitFor({ timeout: 300_000 });
-    check(attempts === 4 && receipts.length === 3 && new Set(receipts).size === 3, 'batch-rejection: only the rejected batch retried and all three distinct receipts received');
+    check(attempts === partialAttempts + 1 && receipts.length === 3 && new Set(receipts).size === 3, 'batch-rejection: only the rejected batch retried and all three distinct receipts received');
     check(pageErrors.length === 0, `batch-rejection: no uncaught browser error (${pageErrors.join('; ')})`);
-    return { attempts, received: receipts.length, rejected: 1, reload_preserved: true };
+    return { attempts, received: receipts.length, rejected: 1, reload_preserved: true, ...(withThrottle ? { throttle_reused: true, exhausted_waited: true } : {}) };
   } finally {
     await close(session);
   }
@@ -3283,6 +3357,9 @@ if (options.flow === 'durable-resume') {
 }
 if (options.flow === 'batch-rejection') {
   result.batch_rejection = await batchRejection();
+}
+if (options.flow === 'backpressure') {
+  result.backpressure = await batchRejection(true);
 }
 if (options.flow === 'large-intake') {
   result.large_intake = await largeIntake();

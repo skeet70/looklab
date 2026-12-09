@@ -417,7 +417,7 @@ impl SendSession {
 
     /// # Errors
     /// Reports a server rejection of the envelope.
-    pub async fn upload_envelope(&self, envelope: Vec<u8>) -> Result<UploadReply, UploadError> {
+    pub async fn upload_envelope(&self, envelope: &[u8]) -> Result<UploadReply, UploadError> {
         upload_envelope_with_token(envelope, &self.token).await
     }
 
@@ -797,10 +797,38 @@ pub async fn sign_out_everywhere(text: &str, pair: &JsValue) -> Result<(), SignI
 pub enum UploadError {
     /// The server no longer accepts this page's envelope layout.
     ReloadRequired,
-    RateLimited,
+    RateLimited(UploadThrottle),
     NonceExpired,
     BatchRejected(BatchRejection),
     Rejected(String),
+}
+
+/// The server's transient upload limit, distinct from a spent batch attempt budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadThrottleScope {
+    Global,
+    Credential,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadThrottle {
+    pub scope: UploadThrottleScope,
+    pub retry_after_seconds: u32,
+}
+
+impl UploadThrottle {
+    pub fn message(self) -> String {
+        let reason = match self.scope {
+            UploadThrottleScope::Global => "The contribution server is busy",
+            UploadThrottleScope::Credential => "Your profile's contribution rate limit was reached",
+            UploadThrottleScope::Unknown => "A temporary upload rate limit was reached",
+        };
+        format!(
+            "{reason}. Waiting {} seconds before retrying…",
+            self.retry_after_seconds
+        )
+    }
 }
 
 /// A server validation failure specific to an immutable photo batch.
@@ -819,6 +847,7 @@ pub enum BatchRejection {
     RenderMappingInvalid,
     BodyUnknown,
     RenderClassMismatch,
+    BatchAttemptsExhausted,
 }
 
 impl BatchRejection {
@@ -861,6 +890,9 @@ impl BatchRejection {
             Self::RenderClassMismatch => {
                 "RENDER_CLASS_MISMATCH: the server did not accept this batch's render class."
             }
+            Self::BatchAttemptsExhausted => {
+                "BATCH_ATTEMPTS_EXHAUSTED: this batch has reached the attempt limit for its current send. Retry rejected batches after the original send expires."
+            }
         }
     }
 }
@@ -872,7 +904,7 @@ impl UploadError {
                 "This page or camera settings snapshot is out of date. Reload to reconcile your send; prepare only any remaining photos again if required."
                     .to_owned()
             }
-            Self::RateLimited => "The server is busy. Wait before sending again.".to_owned(),
+            Self::RateLimited(throttle) => throttle.message(),
             Self::NonceExpired => "This send's nonce expired.".to_owned(),
             Self::BatchRejected(reason) => reason.message().to_owned(),
             Self::Rejected(message) => message.clone(),
@@ -883,8 +915,11 @@ impl UploadError {
         matches!(self, Self::ReloadRequired)
     }
 
-    pub fn is_rate_limited(&self) -> bool {
-        matches!(self, Self::RateLimited)
+    pub fn throttle(&self) -> Option<UploadThrottle> {
+        match self {
+            Self::RateLimited(throttle) => Some(*throttle),
+            _ => None,
+        }
     }
 
     pub fn is_nonce_expired(&self) -> bool {
@@ -899,7 +934,7 @@ impl UploadError {
     }
 }
 
-fn upload_error(status: u16, body: &str) -> UploadError {
+fn upload_error(status: u16, body: &str, retry_after: Option<&str>) -> UploadError {
     let response = serde_json::from_str::<serde_json::Value>(body).ok();
     let code = response
         .as_ref()
@@ -916,8 +951,30 @@ fn upload_error(status: u16, body: &str) -> UploadError {
     {
         return UploadError::ReloadRequired;
     }
-    if status == 429 || code == Some("RATE_LIMITED") {
-        return UploadError::RateLimited;
+    if status == 429 {
+        let scope = match (
+            code,
+            response
+                .as_ref()
+                .and_then(|value| value.get("reason")?.as_str()),
+        ) {
+            (Some("RATE_LIMITED"), Some("UPLOAD_GLOBAL_LIMIT")) => UploadThrottleScope::Global,
+            (Some("RATE_LIMITED"), Some("UPLOAD_CREDENTIAL_LIMIT")) => {
+                UploadThrottleScope::Credential
+            }
+            _ => UploadThrottleScope::Unknown,
+        };
+        let retry_after_seconds = retry_after
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|&seconds| seconds > 0)
+            .unwrap_or(5);
+        return UploadError::RateLimited(UploadThrottle {
+            scope,
+            retry_after_seconds,
+        });
+    }
+    if status == 409 && code == Some("BATCH_ATTEMPTS_EXHAUSTED") {
+        return UploadError::BatchRejected(BatchRejection::BatchAttemptsExhausted);
     }
     if matches!(code, Some("NONCE_EXPIRED" | "SEND_EXPIRED")) {
         return UploadError::NonceExpired;
@@ -963,21 +1020,22 @@ fn upload_error(status: u16, body: &str) -> UploadError {
 }
 
 async fn upload_envelope_with_token(
-    envelope: Vec<u8>,
+    envelope: &[u8],
     token: &StatusToken,
 ) -> Result<UploadReply, UploadError> {
     let response = Request::post(&api_url("/api/upload"))
         .header("Authorization", &format!("Bearer {}", token.as_str()))
         .header("Content-Type", "application/octet-stream")
-        .body(Some(JsValue::from(Uint8Array::from(envelope.as_slice()))))
+        .body(Some(JsValue::from(Uint8Array::from(envelope))))
         .map_err(|error| UploadError::Rejected(error.to_string()))?
         .send()
         .await
         .map_err(|error| UploadError::Rejected(error.to_string()))?;
     if !response.ok() {
         let status = response.status();
+        let retry_after = response.headers().get("Retry-After");
         let body = response.text().await.unwrap_or_default();
-        return Err(upload_error(status, &body));
+        return Err(upload_error(status, &body, retry_after.as_deref()));
     }
     #[derive(Deserialize)]
     struct Wire {
@@ -1228,6 +1286,7 @@ mod tests {
         let error = upload_error(
             426,
             r#"{"error":"ENVELOPE_VERSION_UNSUPPORTED","action":"reload_and_prepare"}"#,
+            None,
         );
         assert_eq!(error, UploadError::ReloadRequired);
         assert!(error.message().contains("Reload"));
@@ -1238,31 +1297,34 @@ mod tests {
         let error = upload_error(
             409,
             r#"{"error":"SNAPSHOT_TOO_OLD","action":"reload_and_prepare"}"#,
+            None,
         );
         assert!(error.requires_reload());
         let error = upload_error(
             400,
             r#"{"error":"SCHEMA_INVALID","action":"reload_and_prepare"}"#,
+            None,
         );
         assert!(error.requires_reload());
     }
 
     #[test]
     fn another_rejection_keeps_the_status() {
-        let error = upload_error(400, r#"{"error":"MALFORMED_ENVELOPE"}"#);
+        let error = upload_error(400, r#"{"error":"MALFORMED_ENVELOPE"}"#, None);
         assert_eq!(error, UploadError::Rejected("upload: HTTP 400".to_owned()));
     }
 
     #[test]
     fn only_definitive_batch_validation_errors_can_be_skipped() {
         assert_eq!(
-            upload_error(400, r#"{"error":"SCHEMA_INVALID"}"#).batch_rejection(),
+            upload_error(400, r#"{"error":"SCHEMA_INVALID"}"#, None).batch_rejection(),
             Some(BatchRejection::SchemaInvalid)
         );
         assert_eq!(
             upload_error(
                 400,
-                r#"{"error":"SCHEMA_INVALID","reason":"SPATIAL_NOT_TOLERATED"}"#
+                r#"{"error":"SCHEMA_INVALID","reason":"SPATIAL_NOT_TOLERATED"}"#,
+                None,
             )
             .batch_rejection(),
             Some(BatchRejection::SpatialNotTolerated)
@@ -1278,10 +1340,75 @@ mod tests {
             (400, "MALFORMED_ENVELOPE"),
         ] {
             assert!(
-                upload_error(status, &format!(r#"{{"error":"{code}"}}"#))
+                upload_error(status, &format!(r#"{{"error":"{code}"}}"#), None)
                     .batch_rejection()
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn rate_limit_scope_and_advisory_wait_are_typed() {
+        let global = upload_error(
+            429,
+            r#"{"error":"RATE_LIMITED","reason":"UPLOAD_GLOBAL_LIMIT"}"#,
+            Some("2"),
+        );
+        let credential = upload_error(
+            429,
+            r#"{"error":"RATE_LIMITED","reason":"UPLOAD_CREDENTIAL_LIMIT"}"#,
+            Some("7"),
+        );
+        assert_eq!(
+            global.throttle(),
+            Some(UploadThrottle {
+                scope: UploadThrottleScope::Global,
+                retry_after_seconds: 2
+            })
+        );
+        assert_eq!(
+            credential.throttle(),
+            Some(UploadThrottle {
+                scope: UploadThrottleScope::Credential,
+                retry_after_seconds: 7
+            })
+        );
+        assert!(credential.batch_rejection().is_none());
+        for header in [None, Some("0"), Some("invalid")] {
+            assert_eq!(
+                upload_error(429, "proxy rate limit", header).throttle(),
+                Some(UploadThrottle {
+                    scope: UploadThrottleScope::Unknown,
+                    retry_after_seconds: 5
+                })
+            );
+        }
+        assert_eq!(
+            upload_error(429, "", Some("9"))
+                .throttle()
+                .unwrap()
+                .retry_after_seconds,
+            9
+        );
+        assert!(
+            upload_error(503, r#"{"error":"RATE_LIMITED"}"#, None)
+                .throttle()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn exhausted_attempt_budget_is_not_a_timed_throttle() {
+        let error = upload_error(409, r#"{"error":"BATCH_ATTEMPTS_EXHAUSTED"}"#, Some("5"));
+        assert_eq!(
+            error.batch_rejection(),
+            Some(BatchRejection::BatchAttemptsExhausted)
+        );
+        assert!(error.throttle().is_none());
+        assert!(
+            upload_error(500, r#"{"error":"BATCH_ATTEMPTS_EXHAUSTED"}"#, None)
+                .batch_rejection()
+                .is_none()
+        );
     }
 }

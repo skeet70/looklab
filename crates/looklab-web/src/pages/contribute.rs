@@ -3294,6 +3294,8 @@ pub fn ContributePage() -> impl IntoView {
                 Ok(false) => message.set(Some(
                     if pause_requested.get_untracked() {
                         "Sending paused. You can close this page and resume later."
+                    } else if journal.with_untracked(|saved| saved.as_ref().is_some_and(SendJournal::has_exhausted_rejections)) {
+                        "All other approved batches have been processed. Batches that reached their attempt limit are still saved; retry them after the original send expires. No new send will be started automatically for them."
                     } else {
                         "All other approved batches have been processed. Rejected batches are still saved here; retry them after the issue is resolved, or discard the unsent remainder."
                     }.to_owned(),

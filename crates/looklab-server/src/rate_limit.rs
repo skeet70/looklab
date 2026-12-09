@@ -180,19 +180,42 @@ pub struct RateLimiter {
 struct Buckets {
     buckets: HashMap<String, Bucket>,
     order: VecDeque<String>,
+    #[cfg(test)]
+    test_now: Option<Instant>,
 }
 
 impl RateLimiter {
     pub fn check(&self, key: &RateKey) -> bool {
-        let quota = key.quota();
-        let now = Instant::now();
+        self.check_with_retry(key).is_ok()
+    }
+
+    /// Consume one token, or report the minimum whole-second wait at the
+    /// observed refill rate. A wait is advisory, not a token reservation.
+    /// A poisoned limiter fails closed without a known refill deadline.
+    pub(crate) fn check_with_retry(&self, key: &RateKey) -> Result<(), Option<u64>> {
         let Ok(mut state) = self.buckets.lock() else {
-            return false;
+            return Err(None);
         };
+        #[cfg(test)]
+        let now = state.test_now.unwrap_or_else(Instant::now);
+        #[cfg(not(test))]
+        let now = Instant::now();
+        state.check(key, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_time(&self, now: Instant) {
+        self.buckets.lock().expect("test limiter").test_now = Some(now);
+    }
+}
+
+impl Buckets {
+    fn check(&mut self, key: &RateKey, now: Instant) -> Result<(), Option<u64>> {
+        let quota = key.quota();
         let name = key.to_string();
-        if !state.buckets.contains_key(&name) {
-            state.evict_one();
-            state.buckets.insert(
+        if !self.buckets.contains_key(&name) {
+            self.evict_one();
+            self.buckets.insert(
                 name.clone(),
                 Bucket {
                     tokens: quota.capacity,
@@ -200,9 +223,9 @@ impl RateLimiter {
                     quota,
                 },
             );
-            state.order.push_back(name.clone());
+            self.order.push_back(name.clone());
         }
-        let bucket = state
+        let bucket = self
             .buckets
             .get_mut(&name)
             .expect("bucket inserted or present");
@@ -211,14 +234,13 @@ impl RateLimiter {
             (bucket.tokens + elapsed * bucket.quota.refill_per_second).min(bucket.quota.capacity);
         bucket.last = now;
         if bucket.tokens < 1.0 {
-            return false;
+            let seconds = ((1.0 - bucket.tokens) / bucket.quota.refill_per_second).ceil() as u64;
+            return Err(Some(seconds));
         }
         bucket.tokens -= 1.0;
-        true
+        Ok(())
     }
-}
 
-impl Buckets {
     fn evict_one(&mut self) {
         while self.buckets.len() >= MAX_BUCKETS {
             let Some(oldest) = self.order.pop_front() else {
@@ -227,5 +249,50 @@ impl Buckets {
             };
             self.buckets.remove(&oldest);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn upload_retry_reports_rounded_wait_without_spending_tokens() {
+        let now = Instant::now();
+        let mut buckets = Buckets::default();
+        let credential = RateKey::Action {
+            action: Action::Upload,
+            credential: CredentialId::new(),
+        };
+        for _ in 0..30 {
+            assert_eq!(buckets.check(&credential, now), Ok(()));
+        }
+        assert_eq!(buckets.check(&credential, now), Err(Some(5)));
+        assert_eq!(
+            buckets.check(&credential, now + Duration::from_secs(1)),
+            Err(Some(4))
+        );
+        assert_eq!(
+            buckets.check(&credential, now + Duration::from_millis(4500)),
+            Err(Some(1))
+        );
+        assert_eq!(
+            buckets.check(&credential, now + Duration::from_millis(5001)),
+            Ok(())
+        );
+
+        for _ in 0..60 {
+            assert_eq!(buckets.check(&RateKey::GlobalUpload, now), Ok(()));
+        }
+        assert_eq!(buckets.check(&RateKey::GlobalUpload, now), Err(Some(1)));
+        assert_eq!(
+            buckets.check(&RateKey::GlobalUpload, now + Duration::from_millis(499)),
+            Err(Some(1))
+        );
+        assert_eq!(
+            buckets.check(&RateKey::GlobalUpload, now + Duration::from_millis(500)),
+            Ok(())
+        );
     }
 }

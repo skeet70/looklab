@@ -5,6 +5,7 @@
 //! journal is committed. Only the server receipts can settle an ambiguous send.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 use leptos::prelude::*;
 use looklab_upload::{
@@ -23,7 +24,9 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::contribute::{BatchId, SentSummary};
 use crate::files::ContributionDraftStore;
-use crate::webauthn::{self, BatchRejection, SendSession};
+use crate::webauthn::{
+    self, BatchRejection, SendSession, UploadError, UploadReply, UploadThrottle,
+};
 use crate::worker::{PrepWorker, WorkerFailure};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -200,13 +203,29 @@ impl SendJournal {
             .collect()
     }
 
+    pub(super) fn has_exhausted_rejections(&self) -> bool {
+        self.batches.iter().any(|batch| {
+            batch.receipt.is_none()
+                && batch.rejection == Some(BatchRejection::BatchAttemptsExhausted)
+        })
+    }
+
     pub(super) fn has_pending(&self) -> bool {
         self.batches.iter().any(ApprovedBatch::pending)
             || self.confirmations.iter().any(|item| item.receipt.is_none())
     }
 
-    fn retry_rejected(&mut self) {
-        for batch in &mut self.batches {
+    fn retry_rejected(&mut self, active_terminal: bool) {
+        let open = self
+            .previous_attempts
+            .iter()
+            .chain(self.attempt.iter().filter(|_| !active_terminal));
+        for (index, batch) in self.batches.iter_mut().enumerate() {
+            if batch.rejection == Some(BatchRejection::BatchAttemptsExhausted)
+                && open.clone().any(|attempt| attempt.batches.contains(&index))
+            {
+                continue;
+            }
             batch.rejection = None;
         }
     }
@@ -310,6 +329,19 @@ impl SendJournal {
             .ok_or_else(|| "No active send to reconcile.".to_owned())?
             .clone();
         self.reconcile_attempt(&attempt, status)
+    }
+
+    fn reconcile_previous_attempt(
+        &mut self,
+        attempt: &Attempt,
+        status: &SendStatus,
+    ) -> Result<(), String> {
+        self.reconcile_attempt(attempt, status)?;
+        if status.state == SendState::Terminal {
+            self.previous_attempts
+                .retain(|old| old.hash != attempt.hash);
+        }
+        Ok(())
     }
 
     fn reconcile_attempt(&mut self, attempt: &Attempt, status: &SendStatus) -> Result<(), String> {
@@ -515,6 +547,100 @@ extern "C" {
     fn send_wait(ms: i32) -> js_sys::Promise;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadOutcome {
+    NextBatch,
+    ReconcileSend,
+    Paused,
+}
+
+/// Only an explicitly reconciled, transient throttle can return Continue.
+/// Keep the original encoded request borrowed for every such retry.
+async fn upload_encoded(
+    envelope: &[u8],
+    upload: impl AsyncFn(&[u8]) -> Result<UploadReply, UploadError>,
+    mut handle: impl AsyncFnMut(
+        Result<UploadReply, UploadError>,
+    ) -> Result<ControlFlow<UploadOutcome>, String>,
+) -> Result<UploadOutcome, String> {
+    loop {
+        if let ControlFlow::Break(outcome) = handle(upload(envelope).await).await? {
+            return Ok(outcome);
+        }
+    }
+}
+
+async fn wait_throttle(control: &SendControl, throttle: UploadThrottle) -> bool {
+    control.say(&throttle.message());
+    let until = js_sys::Date::now() + f64::from(throttle.retry_after_seconds) * 1000.0;
+    loop {
+        if control.paused() {
+            return false;
+        }
+        let remaining = until - js_sys::Date::now();
+        if remaining <= 0.0 {
+            return true;
+        }
+        let _ = JsFuture::from(send_wait(remaining.min(1000.0).ceil() as i32)).await;
+    }
+}
+
+fn throttle_outcome(
+    remote: &SendStatus,
+    received: bool,
+    paused: bool,
+) -> Option<ControlFlow<UploadOutcome>> {
+    if remote.state != SendState::Open {
+        Some(ControlFlow::Break(UploadOutcome::ReconcileSend))
+    } else if received {
+        Some(ControlFlow::Break(UploadOutcome::NextBatch))
+    } else if paused {
+        Some(ControlFlow::Break(UploadOutcome::Paused))
+    } else if remote.expires_in_seconds > 0 {
+        Some(ControlFlow::Continue(()))
+    } else {
+        // A send in its last, rounded-down second is not yet terminal.
+        None
+    }
+}
+
+/// The next POST after a throttle is permitted only with a receipt check of
+/// the original nonce/item. If its deadline passed, keep checking until the
+/// server settles that send; never regenerate proof for the same request.
+async fn after_throttle(
+    session: &SendSession,
+    store: &ContributionDraftStore,
+    control: &SendControl,
+    journal: &mut SendJournal,
+    attempt: &Attempt,
+    index: usize,
+    throttle: UploadThrottle,
+) -> Result<ControlFlow<UploadOutcome>, String> {
+    if !wait_throttle(control, throttle).await {
+        return Ok(ControlFlow::Break(UploadOutcome::Paused));
+    }
+    loop {
+        control.say("Checking what was received…");
+        let remote = status(session, attempt).await?;
+        journal.reconcile(&remote)?;
+        control.save(store, journal, None).await?;
+        if let Some(outcome) = throttle_outcome(
+            &remote,
+            journal.batches[index].receipt.is_some(),
+            control.paused(),
+        ) {
+            if outcome.is_continue() {
+                control.say(&format!(
+                    "Retrying batch {} with the same prepared upload…",
+                    journal.batches[index].id.0
+                ));
+            }
+            return Ok(outcome);
+        }
+        let _ = JsFuture::from(send_wait(1100)).await;
+    }
+}
+
 /// `Ok(true)` means every selected item has a durable receipt; `Ok(false)` is
 /// an explicit pause or a draft with only rejected items remaining. On any
 /// ambiguous failure the active attempt remains.
@@ -534,21 +660,17 @@ pub(super) async fn drive(
     for attempt in journal.previous_attempts.clone() {
         control.say("Checking previous send receipts…");
         let remote = status(session, &attempt).await?;
-        journal.reconcile_attempt(&attempt, &remote)?;
+        journal.reconcile_previous_attempt(&attempt, &remote)?;
         if remote.state == SendState::Withdrawn {
             control.save(store, &journal, None).await?;
             return Err(
                 "A previous send was withdrawn. Its remaining items will not be resent.".to_owned(),
             );
         }
-        if remote.state != SendState::Open {
-            journal
-                .previous_attempts
-                .retain(|old| old.hash != attempt.hash);
-        }
         control.save(store, &journal, None).await?;
     }
     if retry_rejected {
+        let mut active_terminal = false;
         if let Some(attempt) = journal.attempt.clone() {
             let remote = status(session, &attempt).await?;
             journal.reconcile(&remote)?;
@@ -558,8 +680,9 @@ pub(super) async fn drive(
                     "This send was withdrawn. Its remaining items will not be resent.".to_owned(),
                 );
             }
+            active_terminal = remote.state == SendState::Terminal;
         }
-        journal.retry_rejected();
+        journal.retry_rejected(active_terminal);
         control.save(store, &journal, None).await?;
     }
     if journal.attempt.is_none() && !journal.has_pending() {
@@ -698,49 +821,76 @@ pub(super) async fn drive(
                 .await
                 .map_err(|error| error.message())?;
             let encoded = decode_encode_reply(&reply.bytes).map_err(|error| error.to_string())?;
+            // Decoding owns a copy of the worker response's envelope; release
+            // that response before retaining the single request across waits.
+            drop(reply);
             if encoded.manifest_hash != batch.hash || encoded.send_manifest_hash != attempt.hash {
                 return Err("Prepared samples no longer match the approved draft. No changed batch was sent.".to_owned());
             }
             if control.paused() {
                 return Ok(false);
             }
-            match session.upload_envelope(encoded.envelope).await {
-                Ok(reply) => {
-                    journal.batches[index].receipt = Some(reply.contribution_id);
-                    journal.batches[index].rejection = None;
-                    control.save(store, &journal, None).await?;
-                }
-                Err(error) => {
-                    control.say("Checking what was received…");
-                    let remote = status(session, &attempt).await?;
-                    journal.reconcile(&remote)?;
-                    control.save(store, &journal, None).await?;
-                    if remote.state == SendState::Withdrawn {
-                        continue 'sends;
-                    }
-                    if journal.batches[index].receipt.is_some() {
-                        continue 'sends;
-                    }
-                    if journal.record_rejection(index, &error) {
+            let outcome = upload_encoded(
+                &encoded.envelope,
+                async |bytes| session.upload_envelope(bytes).await,
+                async |result| match result {
+                    Ok(reply) => {
+                        journal.batches[index].receipt = Some(reply.contribution_id);
+                        journal.batches[index].rejection = None;
                         control.save(store, &journal, None).await?;
-                        if remote.state == SendState::Terminal {
-                            continue 'sends;
+                        Ok(ControlFlow::Break(UploadOutcome::NextBatch))
+                    }
+                    Err(error) => {
+                        control.say("Checking what was received…");
+                        let remote = status(session, &attempt).await?;
+                        journal.reconcile(&remote)?;
+                        control.save(store, &journal, None).await?;
+                        if remote.state == SendState::Withdrawn {
+                            return Ok(ControlFlow::Break(UploadOutcome::ReconcileSend));
                         }
-                        continue;
+                        if let Some(throttle) = error.throttle() {
+                            if !journal.has_pending() {
+                                return Ok(ControlFlow::Break(UploadOutcome::ReconcileSend));
+                            }
+                            return after_throttle(
+                                session,
+                                store,
+                                control,
+                                &mut journal,
+                                &attempt,
+                                index,
+                                throttle,
+                            )
+                            .await;
+                        }
+                        if journal.batches[index].receipt.is_some() {
+                            return Ok(ControlFlow::Break(UploadOutcome::ReconcileSend));
+                        }
+                        if journal.record_rejection(index, &error) {
+                            control.save(store, &journal, None).await?;
+                            return Ok(ControlFlow::Break(
+                                if remote.state == SendState::Terminal {
+                                    UploadOutcome::ReconcileSend
+                                } else {
+                                    UploadOutcome::NextBatch
+                                },
+                            ));
+                        }
+                        if error.requires_reload() {
+                            control.reload.try_set(true);
+                        }
+                        if error.is_nonce_expired() && remote.state == SendState::Terminal {
+                            return Ok(ControlFlow::Break(UploadOutcome::ReconcileSend));
+                        }
+                        Err(error.message())
                     }
-                    if error.requires_reload() {
-                        control.reload.try_set(true);
-                    }
-                    if error.is_rate_limited() {
-                        control.say("Waiting for the server's contribution rate limit…");
-                        let _ = JsFuture::from(send_wait(5000)).await;
-                        continue 'sends;
-                    }
-                    if error.is_nonce_expired() && remote.state == SendState::Terminal {
-                        continue 'sends;
-                    }
-                    return Err(error.message());
-                }
+                },
+            )
+            .await?;
+            match outcome {
+                UploadOutcome::NextBatch => {}
+                UploadOutcome::ReconcileSend => continue 'sends,
+                UploadOutcome::Paused => return Ok(false),
             }
         }
         for &index in &attempt.confirmations {
@@ -980,7 +1130,7 @@ mod tests {
         assert!(!restored.has_pending());
         assert!(!restored.complete());
         let mut retry = restored.clone();
-        retry.retry_rejected();
+        retry.retry_rejected(false);
         retry.reuse_open_attempt();
         assert_eq!(retry.attempt.as_ref().unwrap().manifest, vec![3]);
         assert_eq!(retry.next_members().0, vec![0]);
@@ -1011,5 +1161,161 @@ mod tests {
         assert_eq!(restored.rejected_photos(), 0);
         assert_eq!(restored.batches[1].hash, journal.batches[1].hash);
         assert_eq!(restored.batches[1].manifest, journal.batches[1].manifest);
+    }
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+        let mut future = std::pin::pin!(future);
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("deterministic mock unexpectedly waited"),
+        }
+    }
+
+    #[test]
+    fn throttled_upload_borrows_identical_bytes_until_expiration() {
+        use std::cell::Cell;
+        let envelope = vec![17, 42, 91];
+        let posts = Cell::new(0);
+        let reconciliations = Cell::new(0);
+        let outcome = ready(upload_encoded(
+            &envelope,
+            async |bytes: &[u8]| {
+                assert_eq!(bytes.as_ptr(), envelope.as_ptr());
+                assert_eq!(bytes, envelope.as_slice());
+                assert_eq!(posts.get(), reconciliations.get());
+                posts.set(posts.get() + 1);
+                Err(UploadError::RateLimited(UploadThrottle {
+                    scope: webauthn::UploadThrottleScope::Credential,
+                    retry_after_seconds: 5,
+                }))
+            },
+            async |result: Result<UploadReply, UploadError>| {
+                assert_eq!(
+                    result.unwrap_err().throttle().unwrap().retry_after_seconds,
+                    5
+                );
+                reconciliations.set(reconciliations.get() + 1);
+                let remote = SendStatus {
+                    credential_id: "owner".to_owned(),
+                    state: if reconciliations.get() == 1 {
+                        SendState::Open
+                    } else {
+                        SendState::Terminal
+                    },
+                    expires_in_seconds: if reconciliations.get() == 1 { 5 } else { 0 },
+                    batches: vec![],
+                    attestations: vec![],
+                };
+                Ok(throttle_outcome(&remote, false, false).unwrap())
+            },
+        ))
+        .unwrap();
+        assert_eq!(posts.get(), 2);
+        assert_eq!(reconciliations.get(), 2);
+        assert_eq!(outcome, UploadOutcome::ReconcileSend);
+    }
+
+    #[test]
+    fn throttle_reconciliation_respects_receipt_pause_and_rounded_expiration() {
+        let mut remote = SendStatus {
+            credential_id: "owner".to_owned(),
+            state: SendState::Open,
+            expires_in_seconds: 1,
+            batches: vec![],
+            attestations: vec![],
+        };
+        assert_eq!(
+            throttle_outcome(&remote, true, false),
+            Some(ControlFlow::Break(UploadOutcome::NextBatch))
+        );
+        assert_eq!(
+            throttle_outcome(&remote, false, true),
+            Some(ControlFlow::Break(UploadOutcome::Paused))
+        );
+        remote.expires_in_seconds = 0;
+        assert_eq!(throttle_outcome(&remote, false, false), None);
+        remote.state = SendState::Terminal;
+        assert_eq!(
+            throttle_outcome(&remote, false, false),
+            Some(ControlFlow::Break(UploadOutcome::ReconcileSend))
+        );
+    }
+
+    #[test]
+    fn exhausted_batch_continues_siblings_but_retries_only_after_terminal_reconciliation() {
+        use looklab_upload::{SendBatchReceipt, SendBatchStatus};
+        let mut journal =
+            SendJournal::new(vec![batch(0, vec![]), batch(1, vec![])], vec![]).unwrap();
+        journal.credential_id = "owner".to_owned();
+        let original = Attempt {
+            nonce: Nonce::from_bytes([1; 32]),
+            hash: SendManifestHash::from_bytes([2; 32]),
+            manifest: vec![3],
+            batches: vec![0, 1],
+            confirmations: vec![],
+            pow: default_pow(),
+        };
+        journal.attempt = Some(original.clone());
+        let mut remote = SendStatus {
+            credential_id: "owner".to_owned(),
+            state: SendState::Open,
+            expires_in_seconds: 60,
+            batches: journal
+                .batches
+                .iter()
+                .map(|batch| SendBatchStatus {
+                    hash: batch.hash,
+                    receipt: None,
+                })
+                .collect(),
+            attestations: vec![],
+        };
+        journal.reconcile(&remote).unwrap();
+        assert!(journal.record_rejection(
+            0,
+            &UploadError::BatchRejected(BatchRejection::BatchAttemptsExhausted)
+        ));
+        assert_eq!(journal.next_members().0, vec![1]);
+        journal.retry_rejected(false);
+        assert_eq!(journal.next_members().0, vec![1]);
+        remote.batches[1].receipt = Some(SendBatchReceipt {
+            contribution_id: "sibling".to_owned(),
+            received_at: 42,
+        });
+        journal.reconcile(&remote).unwrap();
+        journal.finish_attempt();
+        let mut resumed: SendJournal =
+            serde_json::from_str(&serde_json::to_string(&journal).unwrap()).unwrap();
+        resumed
+            .reconcile_previous_attempt(&original, &remote)
+            .unwrap();
+        resumed.retry_rejected(false);
+        assert!(resumed.has_exhausted_rejections());
+        assert!(!resumed.has_pending());
+        assert_eq!(resumed.photo_counts(), (2, 4));
+        let mut late = resumed.clone();
+        remote.batches[0].receipt = Some(SendBatchReceipt {
+            contribution_id: "late".to_owned(),
+            received_at: 43,
+        });
+        late.reconcile_previous_attempt(&original, &remote).unwrap();
+        assert!(late.complete());
+        assert!(!late.has_exhausted_rejections());
+        remote.batches[0].receipt = None;
+        remote.state = SendState::Terminal;
+        remote.expires_in_seconds = 0;
+        resumed
+            .reconcile_previous_attempt(&original, &remote)
+            .unwrap();
+        assert!(!resumed.has_pending()); // Terminal alone never authorizes a retry.
+        resumed.retry_rejected(false);
+        assert_eq!(resumed.next_members().0, vec![0]);
+        assert!(resumed.previous_attempts.is_empty());
+        assert_eq!(resumed.batches[0].hash, journal.batches[0].hash);
+        assert_eq!(resumed.batches[0].manifest, journal.batches[0].manifest);
     }
 }

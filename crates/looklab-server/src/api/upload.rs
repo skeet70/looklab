@@ -135,9 +135,10 @@ pub async fn upload(
         _ => ApiError::new(ErrorCode::MalformedEnvelope),
     })?;
     let session = session?;
-    if !state.rate_limiter.check(&RateKey::GlobalUpload) {
-        return Err(ApiError::new(ErrorCode::RateLimited));
-    }
+    state
+        .rate_limiter
+        .check_with_retry(&RateKey::GlobalUpload)
+        .map_err(|wait| ApiError::upload_rate_limit("UPLOAD_GLOBAL_LIMIT", wait))?;
 
     let challenge = Challenge::for_send(&header.nonce, &header.send_manifest_hash);
     let actor = session
@@ -216,12 +217,13 @@ pub async fn upload(
             }
         }
     }
-    if !state.rate_limiter.check(&RateKey::Action {
-        action: Action::Upload,
-        credential: credential.clone(),
-    }) {
-        return Err(ApiError::new(ErrorCode::RateLimited));
-    }
+    state
+        .rate_limiter
+        .check_with_retry(&RateKey::Action {
+            action: Action::Upload,
+            credential: credential.clone(),
+        })
+        .map_err(|wait| ApiError::upload_rate_limit("UPLOAD_CREDENTIAL_LIMIT", wait))?;
     session.touch().await;
 
     let send_expires_at = send_expires_at.ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
@@ -234,7 +236,7 @@ pub async fn upload(
         )
         .map_err(|error| match error {
             BatchAdmissionError::InFlight => ApiError::new(ErrorCode::Busy),
-            BatchAdmissionError::Exhausted => ApiError::new(ErrorCode::RateLimited),
+            BatchAdmissionError::Exhausted => ApiError::new(ErrorCode::BatchAttemptsExhausted),
             BatchAdmissionError::Capacity => ApiError::new(ErrorCode::Busy),
         })?;
 
@@ -1283,7 +1285,11 @@ epochs:
             session_absolute: 365 * 86_400,
             cors_origins: Vec::new(),
             site: SiteConfig::default(),
-            pow: PowConfig::default(),
+            pow: PowConfig {
+                memory_kib: 8,
+                iterations: 1,
+                difficulty_bits_per_image: 5.0,
+            },
             limits: Limits {
                 max_body_bytes: 1 << 20,
                 max_manifest_bytes: 1 << 16,
@@ -1295,6 +1301,248 @@ epochs:
         };
         let state = AppState::new(config).await.expect("state");
         (dir, state)
+    }
+
+    #[tokio::test]
+    async fn upload_limits_do_not_spend_attempts_and_exhaustion_is_batch_scoped() {
+        use looklab_samples::{
+            InputSpace, OutputSpace, PatchId, PatchRow, PatchTable, PatchTableHeader, PrepVersion,
+        };
+        use looklab_upload::{
+            BatchManifest, BlobKind, ControlEntry, ControlKey, EnvelopeParts,
+            FirmwareVersionString, ManifestImage, ManifestMetadata, PowSolutions, SendManifest,
+            SessionSignature, SettingSource, SimKey, StepIndex, encode_envelope, manifest_hash,
+            send_manifest_hash, solve,
+        };
+        use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+        use sha2::{Digest as _, Sha256};
+        use std::time::Instant;
+        use tower::ServiceExt as _;
+
+        let (_dir, state) = state().await;
+        let state = Arc::new(state);
+        let app = crate::router(state.clone());
+        let credential = CredentialId::new();
+        sqlx::query(
+            "INSERT INTO credentials (id, credential_id, webauthn_credential, created_at)
+             VALUES (?, ?, '{}', 0)",
+        )
+        .bind(credential.as_str())
+        .bind(credential.as_str().as_bytes())
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let key = SigningKey::from_slice(&[2; 32]).unwrap();
+        let token = crate::ids::StatusToken::generate().unwrap();
+        let mut tx = state.db.begin().await.unwrap();
+        store::insert_session(
+            &mut tx,
+            &credential,
+            &token.hash(),
+            key.verifying_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .try_into()
+                .unwrap(),
+            now_unix() + 3600,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let nonce = Nonce::from_bytes([3; 32]);
+        store::issue_nonce(&state.db, &nonce, 300).await.unwrap();
+
+        let table = PatchTable::new(
+            PatchTableHeader {
+                n: 1,
+                input_space: InputSpace::CameraRgbWbLinear,
+                output_space: OutputSpace::Srgb,
+                prep_version: PrepVersion::new(1),
+            },
+            vec![PatchRow {
+                id: PatchId::new(2),
+                in_mean: [0.1, 0.2, 0.3],
+                in_std: [0.01, 0.02, 0.03],
+                out_mean: [0.4, 0.5, 0.6],
+                out_std: [0.02, 0.02, 0.02],
+            }],
+        )
+        .unwrap();
+        let blobs = vec![looklab_samples::encode_patch_table(&table).unwrap()];
+        let manifest = BatchManifest {
+            kind: looklab_upload::ContributionKind::Library,
+            intent: looklab_upload::Intent::Native,
+            render_class: RenderClass::Colour,
+            monochrome_authorization: None,
+            body: BodyId::new("fujifilm/x-t5").unwrap(),
+            firmware_version: FirmwareVersionString::new("2.10").unwrap(),
+            sim_key: SimKey::new("classic_chrome").unwrap(),
+            community_snapshot_version: CommunitySnapshotVersion::SHIPPED,
+            settings: ControlSettings::new(
+                [
+                    "color",
+                    "color_chrome_effect",
+                    "color_chrome_fx_blue",
+                    "dynamic_range",
+                    "highlight_tone",
+                    "shadow_tone",
+                    "wb_shift_b",
+                    "wb_shift_r",
+                ]
+                .into_iter()
+                .map(|key| {
+                    ControlEntry::new(
+                        ControlKey::new(key).unwrap(),
+                        StepIndex::new(0),
+                        SettingSource::Reproduced,
+                    )
+                })
+                .collect(),
+            )
+            .unwrap(),
+            images: vec![ManifestImage {
+                meta: ManifestMetadata {
+                    make: Some("Fujifilm".to_owned()),
+                    model: Some("X-T5".to_owned()),
+                    firmware: Some("2.10".to_owned()),
+                    lens_model: Some("XF 23mm F1.4".to_owned()),
+                    focal_length_mm: Some(23.0),
+                    iso: Some(400),
+                    shutter_seconds: Some(0.008),
+                    aperture_f_number: Some(1.4),
+                    exposure_compensation_ev: Some(-0.33),
+                    as_shot_wb: None,
+                    capture_month: None,
+                    software: Some("X-T5 Ver.2.10".to_owned()),
+                    render_tag: None,
+                    render_tag_malformed: false,
+                    look: Some(looklab_upload::LookSettings::default()),
+                },
+                rerender_group: None,
+                blob_sha256: Sha256::digest(&blobs[0]).into(),
+                blob_kind: BlobKind::PatchTable,
+            }],
+        };
+        let mut sibling = manifest.clone();
+        sibling.sim_key = SimKey::new("provia").unwrap();
+        let send = SendManifest::canonical(vec![manifest_hash(&manifest), manifest_hash(&sibling)])
+            .unwrap();
+        let signature: Signature =
+            key.sign(Challenge::for_send(&nonce, &send_manifest_hash(&send)).as_bytes());
+        let signature = SessionSignature::from_bytes(signature.to_bytes().into());
+        let standing = store::credential_standing(&state.db, &credential)
+            .await
+            .unwrap()
+            .unwrap();
+        let params = state.trust.pow_params(standing);
+        let challenge = Challenge::new(&nonce, &manifest_hash(&manifest));
+        let invalid_proof = (0..1024)
+            .map(|candidate| PowSolutions::new([candidate; 16]))
+            .find(|proof| looklab_upload::verify(&challenge, 1, &params, proof).is_err())
+            .expect("invalid proof");
+        let valid_proof = solve(
+            &Challenge::new(&nonce, &manifest_hash(&sibling)),
+            1,
+            &params,
+            0,
+        )
+        .unwrap();
+        let encode = |manifest: &BatchManifest, pow: &PowSolutions| {
+            encode_envelope(&EnvelopeParts {
+                nonce,
+                send_manifest: &send,
+                manifest,
+                session_signature: &signature,
+                pow,
+                serial: None,
+                blobs: &blobs,
+            })
+        };
+        let bad = encode(&manifest, &invalid_proof);
+        let good = encode(&sibling, &valid_proof);
+        let post = |body: Vec<u8>| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upload")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token.as_str()))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CONTENT_LENGTH, body.len())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+        let assert_error = |response: Response,
+                            status: StatusCode,
+                            retry: Option<&'static str>,
+                            json: serde_json::Value| async move {
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .map(|value| value.to_str().unwrap()),
+                retry
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                json
+            );
+        };
+        let now = Instant::now();
+        state.rate_limiter.set_test_time(now);
+        for _ in 0..60 {
+            assert!(state.rate_limiter.check(&RateKey::GlobalUpload));
+        }
+        for _ in 0..4 {
+            assert_error(
+                post(bad.clone()).await.unwrap(),
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("1"),
+                serde_json::json!({"error": "RATE_LIMITED", "reason": "UPLOAD_GLOBAL_LIMIT"}),
+            )
+            .await;
+        }
+        state
+            .rate_limiter
+            .set_test_time(now + Duration::from_secs(30));
+        let credential_key = RateKey::Action {
+            action: Action::Upload,
+            credential,
+        };
+        for _ in 0..30 {
+            assert!(state.rate_limiter.check(&credential_key));
+        }
+        for _ in 0..4 {
+            assert_error(
+                post(bad.clone()).await.unwrap(),
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("5"),
+                serde_json::json!({"error": "RATE_LIMITED", "reason": "UPLOAD_CREDENTIAL_LIMIT"}),
+            )
+            .await;
+        }
+        state
+            .rate_limiter
+            .set_test_time(now + Duration::from_secs(60));
+        for _ in 0..3 {
+            assert_error(
+                post(bad.clone()).await.unwrap(),
+                StatusCode::BAD_REQUEST,
+                None,
+                serde_json::json!({"error": "POW_INVALID"}),
+            )
+            .await;
+        }
+        assert_error(
+            post(bad).await.unwrap(),
+            StatusCode::CONFLICT,
+            None,
+            serde_json::json!({"error": "BATCH_ATTEMPTS_EXHAUSTED"}),
+        )
+        .await;
+        assert_eq!(post(good).await.unwrap().status(), StatusCode::CREATED);
     }
 
     fn contribution(credential: &CredentialId) -> NewContribution {

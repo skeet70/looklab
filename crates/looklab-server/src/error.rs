@@ -25,6 +25,7 @@ pub enum ErrorCode {
     SendManifestInvalid,
     SendReplayed,
     BatchReplayed,
+    BatchAttemptsExhausted,
     SendCredentialMismatch,
     SendExpired,
     BodyUnknown,
@@ -60,7 +61,9 @@ impl ErrorCode {
             Self::NonceUnknown | Self::NonceExpired => StatusCode::BAD_REQUEST,
             Self::NonceReplayed => StatusCode::CONFLICT,
             Self::SendManifestInvalid => StatusCode::BAD_REQUEST,
-            Self::SendReplayed | Self::BatchReplayed => StatusCode::CONFLICT,
+            Self::SendReplayed | Self::BatchReplayed | Self::BatchAttemptsExhausted => {
+                StatusCode::CONFLICT
+            }
             Self::SendCredentialMismatch => StatusCode::UNAUTHORIZED,
             Self::SendExpired => StatusCode::BAD_REQUEST,
             Self::SignatureInvalid | Self::ClockSkew => StatusCode::UNAUTHORIZED,
@@ -101,6 +104,7 @@ impl ErrorCode {
             Self::SendManifestInvalid => "SEND_MANIFEST_INVALID",
             Self::SendReplayed => "SEND_REPLAYED",
             Self::BatchReplayed => "BATCH_REPLAYED",
+            Self::BatchAttemptsExhausted => "BATCH_ATTEMPTS_EXHAUSTED",
             Self::SendCredentialMismatch => "SEND_CREDENTIAL_MISMATCH",
             Self::SendExpired => "SEND_EXPIRED",
             Self::SignatureInvalid => "SIGNATURE_INVALID",
@@ -133,6 +137,7 @@ pub struct ApiError {
     code: ErrorCode,
     action: Option<&'static str>,
     reason: Option<&'static str>,
+    retry_after_seconds: Option<u64>,
 }
 
 impl ApiError {
@@ -141,6 +146,7 @@ impl ApiError {
             code,
             action: None,
             reason: None,
+            retry_after_seconds: None,
         }
     }
 
@@ -149,6 +155,7 @@ impl ApiError {
             code,
             action: Some(action),
             reason: None,
+            retry_after_seconds: None,
         }
     }
 
@@ -157,6 +164,19 @@ impl ApiError {
             code,
             action: None,
             reason: Some(reason),
+            retry_after_seconds: None,
+        }
+    }
+
+    pub(crate) const fn upload_rate_limit(
+        reason: &'static str,
+        retry_after_seconds: Option<u64>,
+    ) -> Self {
+        Self {
+            code: ErrorCode::RateLimited,
+            action: None,
+            reason: Some(reason),
+            retry_after_seconds,
         }
     }
 }
@@ -190,7 +210,7 @@ impl IntoResponse for ApiError {
         } else {
             tracing::debug!(code = self.code.as_str(), "request rejected");
         }
-        (
+        let mut response = (
             self.code.status(),
             Json(ErrorBody {
                 error: self.code.as_str(),
@@ -198,7 +218,13 @@ impl IntoResponse for ApiError {
                 reason: self.reason,
             }),
         )
-            .into_response()
+            .into_response();
+        if let Some(seconds) = self.retry_after_seconds {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, seconds.into());
+        }
+        response
     }
 }
 
