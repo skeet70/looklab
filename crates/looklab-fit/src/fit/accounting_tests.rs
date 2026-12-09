@@ -1053,6 +1053,7 @@ fn gcv_lambdas(images: &[FitImage]) -> StageLambdas {
     assert!(!pass.infeasible, "the initial Look is feasible");
     let mut lambdas = StageLambdas::default();
     choose_lambdas(
+        0,
         &problem,
         &params,
         &pass,

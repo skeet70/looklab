@@ -933,6 +933,15 @@ impl ProbeSetVersion {
     }
 }
 
+/// Provenance of the configured photographic Look smoothing strengths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegularizationStatus {
+    Recorded,
+    Unrecorded,
+    NotApplicable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Regularization {
     #[serde(rename = "lambda_T")]
@@ -943,6 +952,10 @@ pub struct Regularization {
     pub lambda_grl: f64,
     #[serde(rename = "lambda_res")]
     pub lambda_res: f64,
+    /// Absent in historical files; an absent status is not evidence of zero
+    /// smoothing or proof that the old producer performed a fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<RegularizationStatus>,
 }
 
 impl Regularization {
@@ -952,6 +965,54 @@ impl Regularization {
             lambda_n: 0.0,
             lambda_grl: 0.0,
             lambda_res: 0.0,
+            status: None,
+        }
+    }
+
+    /// The four configured Look-stage strengths at the endpoint, including any
+    /// genuine zeros. A configured strength does not imply its layer was active.
+    pub fn recorded(tone: f64, tint: f64, grl: f64, residual: f64) -> Self {
+        Self {
+            lambda_t: tone,
+            lambda_n: tint,
+            lambda_grl: grl,
+            lambda_res: residual,
+            status: Some(RegularizationStatus::Recorded),
+        }
+    }
+
+    pub fn not_applicable() -> Self {
+        Self {
+            status: Some(RegularizationStatus::NotApplicable),
+            ..Self::zeros()
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let values = [
+            self.lambda_t,
+            self.lambda_n,
+            self.lambda_grl,
+            self.lambda_res,
+        ];
+        match self.status {
+            Some(RegularizationStatus::Recorded)
+                if values
+                    .iter()
+                    .any(|value| !value.is_finite() || *value < 0.0) =>
+            {
+                Err(ModelError::Invalid(
+                    "invalid recorded regularization".to_string(),
+                ))
+            }
+            Some(RegularizationStatus::Unrecorded | RegularizationStatus::NotApplicable)
+                if values.iter().any(|value| *value != 0.0) =>
+            {
+                Err(ModelError::Invalid(
+                    "regularization without recorded values".to_string(),
+                ))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -1316,7 +1377,7 @@ impl LookFile {
             probe_set: ProbeSetVersion::V1,
             layers: None,
             output_clip,
-            regularization: Regularization::zeros(),
+            regularization: Regularization::not_applicable(),
             uncertainty: UncertaintyRecord::default(),
             provenance: Provenance {
                 base: definition.base().cloned(),
@@ -1324,6 +1385,20 @@ impl LookFile {
             },
             definition: Some(definition),
         }
+    }
+
+    /// Explicit status when present. The historical first-party fitted native
+    /// writer contract did not record the strengths. Do not generalize that
+    /// contract to legacy artifacts from unidentified or other producers.
+    pub fn regularization_status(&self) -> Option<RegularizationStatus> {
+        self.regularization.status.or_else(|| {
+            (self.look.kind == LookKind::NativeFamily
+                && matches!(
+                    self.provenance.software.as_str(),
+                    "looklab-worker 0.1.0" | "looklab-cli 0.1.0"
+                ))
+            .then_some(RegularizationStatus::Unrecorded)
+        })
     }
 
     fn validate(&self) -> Result<()> {
@@ -1373,6 +1448,7 @@ impl LookFile {
         if !self.output_clip.validate() {
             return Err(ModelError::Invalid("clip k out of range".to_string()));
         }
+        self.regularization.validate()?;
         let reference = |value: &BinRef, name: &str| value.as_str() == name;
         for (value, name, field) in [
             (

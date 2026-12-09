@@ -7875,6 +7875,12 @@ fn look_document(
     let identity = identity(look.as_str(), &format!("{version}.0.0"))?;
     let mut document = LookDocument::from_look(identity, family.look.clone())?;
     document.file.provenance = provenance.clone();
+    document.file.regularization = looklab_model::file::Regularization::recorded(
+        family.lambdas.tone,
+        family.lambdas.tint,
+        family.lambdas.grl,
+        family.lambdas.residual,
+    );
     document.file.rendering = Some(CameraRendering {
         maker: maker.to_owned(),
         name: look.as_str().to_owned(),
@@ -10916,6 +10922,77 @@ mod tests {
                 .collect(),
             ids: ids.probes.iter().map(|probe| probe.id.clone()).collect(),
             supported_fraction: 1.0,
+        }
+    }
+    #[test]
+    fn endpoint_document_records_final_look_lambdas_with_or_without_covariance() {
+        use looklab_fit::hierarchical::{HeldOutEvidence, ProbeCovarianceAbsence};
+        use looklab_model::Tone;
+        use looklab_model::file::RegularizationStatus;
+
+        let mut look = Look::colorimetric_spline().expect("Look");
+        let Tone::Spline { c0, beta } = look.tone else {
+            unreachable!();
+        };
+        look.tone = Tone::spline(c0 + 0.125, beta).expect("nonidentity tone");
+        let mut family = FamilyParameters {
+            target: FamilyTargetId {
+                family: LookId::new("family-0").expect("family"),
+                version: TargetVersion::new(1).expect("version"),
+            },
+            probes: all_supported_probes(&look),
+            probe_covariance_absence: None,
+            density: looklab_fit::Density {
+                s_bins: 1,
+                hue_bins: 1,
+                c_bins: 1,
+                counts: vec![1.0],
+                total: 1.0,
+                floor: 0.0,
+            },
+            clip_k: look.clip.k,
+            output_space: looklab_model::output::REFERENCE_OUTPUT_PIN.space(),
+            look,
+            firmware: Vec::new(),
+            provenance: Vec::new(),
+            pool: Vec::new(),
+            groups: Vec::new(),
+            theta: Vec::new(),
+            lambdas: StageLambdas {
+                tone: 0.25,
+                tint: 0.0,
+                grl: 2.5,
+                residual: 7.125,
+                response_tone: 10.0,
+                response_tint: 11.0,
+                response_chroma: 12.0,
+                response_hue: 13.0,
+                response_lightness: 14.0,
+                response_wb: 15.0,
+            },
+            held_out: HeldOutEvidence::Unavailable,
+            holdout_measurements: Default::default(),
+        };
+        let slug = LookSlug::new("family-0").expect("slug");
+        for absence in [None, Some(ProbeCovarianceAbsence::UncertifiedEndpoint)] {
+            family.probe_covariance_absence = absence;
+            if absence.is_some() {
+                family.probes.probes.clear();
+                family.probes.ids.clear();
+                family.probes.supported_fraction = 0.0;
+            }
+            let (_, bytes) =
+                look_document(&slug, 1, &family, "synthetic", &Provenance::empty(), None)
+                    .expect("endpoint Look");
+            let decoded = LookDocument::decode(&bytes).expect("read endpoint Look");
+            let regularization = decoded.file.regularization;
+            assert_eq!(regularization.status, Some(RegularizationStatus::Recorded));
+            assert_eq!(regularization.lambda_t, 0.25);
+            assert_eq!(regularization.lambda_n, 0.0);
+            assert_eq!(regularization.lambda_grl, 2.5);
+            assert_eq!(regularization.lambda_res, 7.125);
+            assert_eq!(decoded.layers.as_ref(), Some(&family.look));
+            assert_eq!(decoded.uncertainty.probe_cov.is_none(), absence.is_some());
         }
     }
 

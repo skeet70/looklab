@@ -95,6 +95,10 @@ fn lut_defined_round_trip_is_exact() {
     assert_eq!(decoded.lut, Some(lut()));
     assert!(decoded.is_matchable());
     assert_eq!(decoded.file.provenance.base, None);
+    assert_eq!(
+        decoded.file.regularization_status(),
+        Some(looklab_model::file::RegularizationStatus::NotApplicable)
+    );
     assert_eq!(decoded.encode().expect("re-encode"), bytes);
 }
 

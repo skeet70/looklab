@@ -1398,6 +1398,7 @@ fn run_look_only_rows_impl(
             previous = Some((cost, params.clone()));
             if stage.gcv && !gcv_done && options.run_gcv {
                 choose_lambdas(
+                    stage_index,
                     &problem,
                     &params,
                     &pass,
@@ -3139,6 +3140,7 @@ fn run_inner_impl(
 
             if stage.gcv && !gcv_done && options.run_gcv {
                 choose_lambdas(
+                    stage_index,
                     &problem,
                     &params,
                     &pass,
@@ -7962,7 +7964,9 @@ fn prior_and_reg(
     (prior_cost(problem, params, options) + reg, reg)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn choose_lambdas(
+    stage_index: usize,
     problem: &Problem,
     params: &Params,
     pass: &PassOutput,
@@ -7982,7 +7986,7 @@ fn choose_lambdas(
             continue;
         }
         if fit_diag() {
-            eprintln!("fit gcv search block {:?}", block.kind);
+            eprintln!("fit gcv search stage {stage_index} block {:?}", block.kind);
         }
         let choice = if block.kind == BlockKind::Residual {
             let identity = identity_weight(BlockKind::Residual);
@@ -8062,7 +8066,8 @@ fn choose_lambdas(
                 options.seed,
             )
         };
-        let mut value = choice.lambda.max(1e-12);
+        let mut floor = 1e-12;
+        let mut value = choice.lambda.max(floor);
         if matches!(
             block.kind,
             BlockKind::ResponseTone
@@ -8072,13 +8077,25 @@ fn choose_lambdas(
                 | BlockKind::ResponseLightness
                 | BlockKind::ResponseWb
         ) {
-            value = value.max(RESPONSE_LAMBDA_FLOOR);
+            floor = RESPONSE_LAMBDA_FLOOR;
+            value = value.max(floor);
         }
         set_lam(lambdas, block.kind, value);
         if fit_diag() {
             eprintln!(
-                "fit gcv block {:?} choice {:.6e} used {value:.6e} admissible {} scale {:.6e}",
+                "fit gcv stage {stage_index} block {:?} choice {:.6e} used {value:.6e} floor {floor:.6e} admissible {} scale {:.6e}",
                 block.kind, choice.lambda, choice.admissible, choice.scale
+            );
+        } else {
+            tracing::info!(
+                stage = stage_index,
+                block = ?block.kind,
+                selected = choice.lambda,
+                effective = value,
+                floor,
+                admissible = choice.admissible,
+                scale = choice.scale,
+                "GCV smoothing selection"
             );
         }
     }

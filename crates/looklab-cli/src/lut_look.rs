@@ -12,7 +12,7 @@ use looklab_export::{
 use looklab_model::file::{
     BaseReference, BaseStatus, DeclaredEncoding, DynamicRange, Gamut, LicenseRecord, LogTransfer,
     LookFile, LookVersion, LutDefinition, LutEmulation, LutRecord, NEUTRAL_BASELINE_SLUG,
-    OutputEncoding, Renderer, Slug,
+    OutputEncoding, Regularization, Renderer, Slug,
 };
 use looklab_model::{Look, LookDocument, LookIdentity, LookKind, WbPolicy};
 use looklab_schema::{BodyId, SimKey, validate_control_schema};
@@ -290,6 +290,7 @@ fn explanation_document(document: &LookDocument, look: Look) -> Result<LookDocum
     file.format = layered.format;
     file.layers = layered.layers;
     file.output_clip = layered.output_clip;
+    file.regularization = Regularization::not_applicable();
     let explained = LookDocument {
         file,
         layers: Some(look),
@@ -583,7 +584,11 @@ mod tests {
             slug: Slug::new("base").expect("slug"),
             version: LookVersion::new("2.0.0").expect("version"),
         };
-        let document = display_document(base, BaseStatus::Pinned, Some(base_look("base", "2.0.0")));
+        let mut document =
+            display_document(base, BaseStatus::Pinned, Some(base_look("base", "2.0.0")));
+        // Old LUTs need not have an explicit status; only the generated explanation does.
+        document.file.regularization = Regularization::zeros();
+        let source = document.encode().expect("source encode");
         let look = Look::colorimetric_spline().expect("look");
         let explained = explanation_document(&document, look.clone()).expect("explanation");
         let decoded = LookDocument::decode(&explained.encode().expect("encode")).expect("decode");
@@ -592,5 +597,10 @@ mod tests {
         assert_eq!(decoded.file.look, document.file.look);
         assert_eq!(decoded.file.definition, document.file.definition);
         assert_eq!(decoded.lut, document.lut);
+        assert_eq!(
+            decoded.file.regularization,
+            Regularization::not_applicable()
+        );
+        assert_eq!(document.encode().expect("unchanged source encode"), source);
     }
 }

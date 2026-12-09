@@ -478,7 +478,7 @@ Manual confirmations use canonical JSON request bytes from `looklab-wasm` carryi
     "residual":  { "grid": [17,17,17], "domain": {}, "coef_ref": "bin:res" }
   },
   "output_clip": { "function": "tanh_soft_v1", "k": 0.03 },
-  "regularization": { "lambda_T": 0, "lambda_N": 0, "lambda_GRL": 0, "lambda_res": 0 },
+  "regularization": { "lambda_T": 0.1, "lambda_N": 0.2, "lambda_GRL": 0.3, "lambda_res": 0.4, "status": "recorded" },
   "uncertainty": { "probe_cov_ref": "bin:probe_cov", "density_ref": "bin:kde", "method": "bootstrap|sandwich" },
   "provenance": {
     "bodies": [{
@@ -496,6 +496,8 @@ Manual confirmations use canonical JSON request bytes from `looklab-wasm` carryi
 ```
 
 For a canonical family target, the `look.json` + `look.bin` pair is the immutable target artifact: it carries `θ_L`, evaluator metadata and probe uncertainty. It does not embed camera calibration, realization parameters, CRM coefficients or a camera's clip. A per-sim base realization artifact uses the same evaluator format but is derived from a pinned family target and its `RealizationRevision`; it is not a separately promoted target. `provenance.bodies[]` records dependency and revision identities used to fit it, and those are references, not target parameters; its per-body `control_response_version` and `clip_k` summarize the contributing realization revisions, whose ids are recorded in `provenance.bodies[].realization_revisions`, while the authoritative keyed values live on those `RealizationRevision` records. A `BodyRealization` publishes as a separate realization artifact plus `RealizationRevision` bound to this exact `look@version`; changing it does not change this artifact or its hash.
+
+The `regularization` object records the four configured smoothing strengths in the final photographic Look objective, from the same result or immutable native-stage memo as its coefficients. A `recorded` strength may genuinely be zero; the configured value does not imply that its layer had free coordinates. `unrecorded` denotes unavailable historical producer metadata, and `not_applicable` denotes a target without that photographic objective (e.g. a LUT composition or its separate explanatory projection). The numeric fields are retained with zeros for the latter two statuses for compatibility, not as measured values. Historical archives lack `status`; the verified old `looklab-worker` and `looklab-cli` native fit producer contract left the fields unrecorded, while unidentified or independently generated legacy records are not classified from zeros. Existing archive bytes, hashes and rendered outputs are preserved. Newly fitted targets must record the exact selected values; no selection is repeated at publication.
 
 A `lut_defined` Look stores the uploaded LUT, its declared encodings, base and license. Its target is that composition, evaluated directly; it stores no layered coefficients. A display-referred document pinned to a measured base Look embeds that base's archive as the `base.looklab` entry, so evaluation, previews, cards and matching never read the base Look at runtime. The entry is required exactly when the document is layer-less, display-referred and pinned to a base other than the neutral baseline, and must match the pin's slug and version. A legacy layered LUT document published before 2026-11-22 keeps its fitted layers and evaluates through them. The layered explanation of a composition is an optional derived artifact, never part of the document ([02 §3.8](02-color-pipeline.md#38-lut-defined-looks)).
 

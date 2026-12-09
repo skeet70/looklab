@@ -12,7 +12,7 @@ use looklab_fit::{
     ExposureModeId, FitImage, FitOptions, FitResult, OutlierReason, StationarityCertificate,
     Verdict, fit,
 };
-use looklab_model::file::{BodyProvenance, Provenance, RootProvenance};
+use looklab_model::file::{BodyProvenance, Provenance, Regularization, RootProvenance};
 use looklab_model::solve::ucs_of_xyz;
 use looklab_model::{
     LookDocument, ProbeCovariance, ProbeScalars, UncertaintyData, output_encode_clip,
@@ -188,6 +188,12 @@ fn build_document(
 ) -> Result<LookDocument> {
     let identity = looklab_model::file::identity(&args.look_slug, &args.look_version)?;
     let mut document = LookDocument::from_look(identity, result.look.clone())?;
+    document.file.regularization = Regularization::recorded(
+        result.lambdas.tone,
+        result.lambdas.tint,
+        result.lambdas.grl,
+        result.lambdas.residual,
+    );
 
     let count = result.probes.probes.len();
     let mut covariance = Vec::with_capacity(count * 9);
@@ -363,4 +369,131 @@ fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use looklab_color::ucs::Ucs;
+    use looklab_fit::{
+        Density, Diagnostics, ProbeEstimate, ProbeUncertainty, Realization, StageLambdas,
+    };
+    use looklab_model::file::RegularizationStatus;
+
+    #[test]
+    fn fitted_document_records_endpoint_look_strengths_including_zero() {
+        let args = FitArgs {
+            samples: PathBuf::new(),
+            transform: String::new(),
+            look_slug: "test".to_owned(),
+            look_version: "1.0.0".to_owned(),
+            body: "test/body".to_owned(),
+            holdout: 0,
+            seed: 0,
+            out: PathBuf::new(),
+            bodies_dir: PathBuf::new(),
+        };
+        let transform = TransformFile {
+            format: crate::body_transform::FORMAT.to_owned(),
+            version: 1,
+            body: None,
+            cct: None,
+            camera_to_xyz: None,
+            color_matrices: Vec::new(),
+            forward_matrices: Vec::new(),
+            per_image: Vec::new(),
+        };
+        let probe_set = looklab_model::probes::v1();
+        let look = looklab_model::Look::colorimetric_spline().expect("look");
+        let mut result = FitResult {
+            realization: Realization {
+                clip_k: look.clip.k,
+                exposure_offsets: Vec::new(),
+            },
+            look,
+            output_space: RgbSpace::Srgb,
+            images: Vec::new(),
+            lambdas: StageLambdas {
+                tone: 1.25,
+                tint: 2.5,
+                grl: 3.75,
+                residual: 0.0,
+                response_tone: 10.0,
+                response_tint: 20.0,
+                response_chroma: 30.0,
+                response_hue: 40.0,
+                response_lightness: 50.0,
+                response_wb: 60.0,
+            },
+            probes: ProbeUncertainty {
+                exposure_origin_sd: None,
+                probes: probe_set
+                    .probes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| ProbeEstimate {
+                        uncertainty_method: Default::default(),
+                        calibration_covariance: Default::default(),
+                        fit_covariance: Default::default(),
+                        band_factor: Default::default(),
+                        sampling_covariance: Default::default(),
+                        post_covariance_state: Default::default(),
+                        id_hint: index,
+                        ucs: Ucs::new(50.0, 0.0, 0.0),
+                        covariance: [[0.0; 3]; 3],
+                        prior_covariance: None,
+                        sigma_de: 0.0,
+                        post_ucs: Ucs::new(50.0, 0.0, 0.0),
+                        post_covariance: [[0.0; 3]; 3],
+                        post_sigma_de: 0.0,
+                        bias_de: 0.0,
+                        pre_clip_reliable: false,
+                        gamut_edge: false,
+                        density: 1.0,
+                        supported_sigma: false,
+                        supported_density: false,
+                        supported_clusters: false,
+                        supported_bias: false,
+                        supported_evidence: false,
+                        supported: false,
+                        support_withheld: false,
+                        clusters: 0,
+                    })
+                    .collect(),
+                ids: probe_set
+                    .probes
+                    .iter()
+                    .map(|probe| probe.id.clone())
+                    .collect(),
+                supported_fraction: 0.0,
+            },
+            density: Density {
+                s_bins: 1,
+                hue_bins: 1,
+                c_bins: 1,
+                counts: vec![1.0],
+                total: 1.0,
+                floor: 0.0,
+            },
+            image_stats: Vec::new(),
+            diagnostics: Diagnostics::default(),
+            control_response: None,
+            excluded: Vec::new(),
+        };
+        for [tone, tint, grl, residual] in [[1.25, 2.5, 3.75, 4.125], [0.0; 4]] {
+            result.lambdas.tone = tone;
+            result.lambdas.tint = tint;
+            result.lambdas.grl = grl;
+            result.lambdas.residual = residual;
+            let document = build_document(&args, &transform, &result, &[]).expect("document");
+            let decoded =
+                LookDocument::decode(&document.encode().expect("encode")).expect("decode");
+            let regularization = decoded.file.regularization;
+            assert_eq!(regularization.status, Some(RegularizationStatus::Recorded));
+            assert_eq!(regularization.lambda_t, tone);
+            assert_eq!(regularization.lambda_n, tint);
+            assert_eq!(regularization.lambda_grl, grl);
+            assert_eq!(regularization.lambda_res, residual);
+        }
+    }
 }

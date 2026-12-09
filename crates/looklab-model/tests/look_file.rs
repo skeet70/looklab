@@ -49,6 +49,85 @@ fn round_trip_is_exact_for_spline_looks() {
 }
 
 #[test]
+fn fitted_regularization_round_trips_without_changing_rendered_probes() {
+    use looklab_model::file::{Regularization, RegularizationStatus};
+
+    let document = LookDocument::from_look(
+        identity("smoothing", "1.0.0").unwrap(),
+        Look::colorimetric(),
+    )
+    .expect("reference document");
+    for regularization in [
+        Regularization::recorded(0.0, 0.125, 3.75, 8.0),
+        Regularization::recorded(0.0, 0.0, 0.0, 0.0),
+    ] {
+        let mut fitted = document.clone();
+        fitted.file.regularization = regularization;
+        let bytes = fitted.encode().expect("encode fitted");
+        let decoded = LookDocument::decode(&bytes).expect("decode fitted");
+        assert_eq!(decoded.file.regularization, regularization);
+        assert_eq!(
+            decoded.file.regularization_status(),
+            Some(RegularizationStatus::Recorded)
+        );
+        assert_eq!(decoded.encode().expect("re-encode fitted"), bytes);
+        let expected = document.target().expect("reference target");
+        let actual = decoded.target().expect("decoded target");
+        for probe in looklab_model::probes::v1().probes {
+            match (expected.encoded(probe.xyz), actual.encoded(probe.xyz)) {
+                (Ok(left), Ok(right)) => {
+                    assert_eq!(left.r.to_bits(), right.r.to_bits());
+                    assert_eq!(left.g.to_bits(), right.g.to_bits());
+                    assert_eq!(left.b.to_bits(), right.b.to_bits());
+                }
+                (left, right) => assert_eq!(left, right),
+            }
+        }
+    }
+}
+
+#[test]
+fn historical_regularization_is_not_inferred_from_zero_weights() {
+    use looklab_model::file::RegularizationStatus;
+
+    let mut legacy = LookDocument::from_look(
+        identity("legacy-smoothing", "1.0.0").unwrap(),
+        Look::colorimetric(),
+    )
+    .expect("legacy document");
+    legacy.file.provenance.software = "looklab-worker 0.1.0".to_string();
+    let bytes = legacy.encode().expect("historical wire");
+    let decoded = LookDocument::decode(&bytes).expect("decode historical");
+    assert_eq!(
+        decoded.file.regularization_status(),
+        Some(RegularizationStatus::Unrecorded)
+    );
+    assert_eq!(decoded.file.regularization.status, None);
+    assert_eq!(decoded.encode().expect("preserve historical wire"), bytes);
+    legacy.file.provenance.software = "independent-author".to_string();
+    let decoded = LookDocument::decode(&legacy.encode().expect("encode imported")).expect("decode");
+    assert_eq!(decoded.file.regularization_status(), None);
+}
+
+#[test]
+fn recorded_regularization_rejects_invalid_strengths() {
+    use looklab_model::file::{Regularization, RegularizationStatus};
+
+    let mut document = LookDocument::from_look(
+        identity("bad-smoothing", "1.0.0").unwrap(),
+        Look::colorimetric(),
+    )
+    .expect("document");
+    for bad in [-0.01, f64::INFINITY, f64::NAN] {
+        document.file.regularization = Regularization::recorded(0.0, bad, 1.0, 2.0);
+        assert!(document.encode().is_err());
+    }
+    document.file.regularization = Regularization::recorded(1.0, 0.0, 0.0, 0.0);
+    document.file.regularization.status = Some(RegularizationStatus::NotApplicable);
+    assert!(document.encode().is_err());
+}
+
+#[test]
 fn round_trip_is_exact_for_colorimetric_looks() {
     let look = Look::colorimetric();
     let document = LookDocument::from_look(identity("identity", "0.1.0").unwrap(), look.clone())
