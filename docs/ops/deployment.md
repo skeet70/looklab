@@ -61,6 +61,8 @@ nix develop -c cargo run --locked -p looklab-publish --features photo-scenes --e
   --manifest fixtures/manifest.toml --cache fixtures/cache --out /var/lib/looklab-scenes
 ```
 
+For an already seeded host, changing the prepared scene package does not replace the installed directory. In particular, when upgrading from the median-normalized photo scenes to capture-scale scenes ([08 §5](../08-ui.md#5-sample-photos)), stage the new configured source directory alongside `${dataDir}/scenes` and replace the whole directory while publication is stopped, retaining a backup of the previous source directory. Do not mix PNGs and indexes from different preparations. This changes only the preview scene inputs; no Look needs to be refitted.
+
 On a host that already published a catalog, seeding scenes or changing the manual catalog does not by itself trigger a new publication: the worker publishes at startup only when `data/index.json` is missing or the published index has no manuals. Publish once as the service user after the switch:
 
 ```sh

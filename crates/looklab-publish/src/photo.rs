@@ -117,7 +117,7 @@ pub fn prepare_photo_scenes(manifest: &str, cache: &Path) -> Result<Vec<Scene>, 
             )?)?;
         let matrix =
             looklab_body::camera_to_xyz_at_wb(profile.spec(), raw.as_shot_wb.map(|v| v as f32))?;
-        let mut xyz: Vec<[f32; 3]> = raw
+        let xyz: Vec<[f32; 3]> = raw
             .apply_wb()
             .as_chunks::<3>()
             .0
@@ -128,23 +128,10 @@ pub fn prepare_photo_scenes(manifest: &str, cache: &Path) -> Result<Vec<Scene>, 
                     .map(|v| v as f32)
             })
             .collect();
-        let mut luminance: Vec<f32> = xyz
-            .iter()
-            .map(|p| p[1])
-            .filter(|y| y.is_finite() && *y > 0.00001)
-            .collect();
-        if luminance.is_empty() {
+        if !xyz.iter().any(|p| p[1].is_finite() && p[1] > 0.00001) {
             return Err(PhotoError::Source(format!(
                 "{filename}: no usable luminance"
             )));
-        }
-        let middle = luminance.len() / 2;
-        luminance.select_nth_unstable_by(middle, f32::total_cmp);
-        let exposure = 0.18 / luminance[middle];
-        for pixel in &mut xyz {
-            for value in pixel {
-                *value *= exposure;
-            }
         }
         let mut scene = Scene::new(
             SceneName::new(format!("photo-{id}"))?,
