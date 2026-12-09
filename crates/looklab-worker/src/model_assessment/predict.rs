@@ -95,6 +95,22 @@ impl ExactModel {
         self.crm.is_some()
     }
 
+    pub(crate) fn supports_firmware(&self, firmware: &FirmwareId) -> bool {
+        self.realization_params
+            .firmware
+            .iter()
+            .any(|entry| &entry.firmware == firmware)
+    }
+
+    pub(crate) fn conditional_firmware(&self) -> bool {
+        self.realization_params
+            .firmware_binding
+            .as_ref()
+            .is_some_and(|binding| {
+                binding.owner == looklab_schema::FirmwareOwner::ConditionalRealization
+            })
+    }
+
     pub(crate) fn unsupported_at_reference(&self) -> Vec<looklab_schema::ControlKey> {
         self.crm
             .as_ref()
@@ -151,14 +167,12 @@ impl ExactModel {
         wb_mode: &WbModeKey,
         exposure_mode: &ExposureModeKey,
     ) -> Result<Realization, String> {
-        let mut look = family.clone();
-        if let Some(offset) = self
+        let offset = self
             .realization_params
             .firmware_offset(Some(firmware))
             .map_err(str::to_owned)?
-        {
-            look = looklab_fit::firmware_look(&look, offset);
-        }
+            .unwrap_or([0.0; 2]);
+        let mut look = looklab_fit::firmware_look(family, offset);
         look.clip.k = self.clip_k;
         let mut realization = match self.crm.as_ref() {
             Some(crm) => realize(&look, Some(crm), settings, ExposureInput::CapturedRaw)
@@ -191,7 +205,7 @@ impl ExactModel {
             .realization_params
             .firmware_offset(Some(firmware))
             .map_err(str::to_owned)?
-            .is_none_or(|offset| offset.into_iter().all(|value| value == 0.0));
+            .is_some_and(|offset| offset.into_iter().all(|value| value == 0.0));
         Ok(firmware_identity
             && self
                 .crm

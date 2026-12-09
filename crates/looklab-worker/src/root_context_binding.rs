@@ -663,6 +663,9 @@ async fn bind_candidate(
         if native.is_empty() || controls.is_empty() {
             return Err("capture settings, firmware or WB outside vetted report scope");
         }
+        if !loaded.model.supports_firmware(&physical.firmware) {
+            return Err("capture firmware is absent from the exact realization");
+        }
         let matrix = transform
             .matrix_for(None, samples.header().wb_multipliers)
             .map_err(|_| "capture input transform unavailable")?
@@ -1079,6 +1082,9 @@ fn render_case(
     if case.output_encoding != encoding {
         return Err("case output encoding differs from the frozen realization".to_owned());
     }
+    if !model.supports_firmware(&case.firmware) {
+        return Err("case firmware is absent from the frozen realization".to_owned());
+    }
     if frame.delta_xi != 0.0 && !model.supports_exposure_reframe(&case.settings, &case.firmware)? {
         return Err("incompatible_context_gauge".to_owned());
     }
@@ -1226,6 +1232,7 @@ mod tests {
                 version: 1,
                 control_response_version: 1,
                 clip_k: 1.,
+                firmware_binding: None,
                 firmware: vec![FirmwareOffset {
                     firmware: firmware.clone(),
                     t_shift: firmware_shift,
@@ -1276,6 +1283,22 @@ mod tests {
         for (a, e) in actual.into_iter().zip(expected) {
             assert!((a - e).abs() < 1e-8, "actual {a}, expected {e}");
         }
+    }
+
+    #[test]
+    fn frozen_root_cannot_substitute_zero_for_missing_firmware() {
+        let (model, _, mut case, _) = fixture(None, 0.0);
+        case.firmware.version = "99.99".parse().unwrap();
+        assert!(
+            render_case(
+                &model,
+                OutputEncoding::Srgb,
+                &case,
+                model.look(),
+                ExposureGauge::new(0.0),
+            )
+            .is_err()
+        );
     }
 
     #[test]

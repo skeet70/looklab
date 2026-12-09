@@ -78,18 +78,24 @@ pub(crate) fn run(
             &image.context.wb_mode,
             &exposure_mode,
         )?;
-        let nuisance = loaded
-            .capture_nuisance(pool_image.capture_id())
-            .unwrap_or_else(|| {
-                condition_nuisances(
-                    &loaded.model,
-                    &realization,
-                    transform,
-                    &pool_image.samples,
-                    &pool_image.admitted,
-                    space,
-                )
-            });
+        let nuisance = if loaded.model.conditional_firmware() {
+            // Independent predictive assessment of a local firmware endpoint
+            // cannot use the answer JPEG to fit capture corrections.
+            Default::default()
+        } else {
+            loaded
+                .capture_nuisance(pool_image.capture_id())
+                .unwrap_or_else(|| {
+                    condition_nuisances(
+                        &loaded.model,
+                        &realization,
+                        transform,
+                        &pool_image.samples,
+                        &pool_image.admitted,
+                        space,
+                    )
+                })
+        };
         let admitted: Vec<usize> = pool_image
             .admitted
             .iter()

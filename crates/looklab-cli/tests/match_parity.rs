@@ -406,6 +406,7 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
         version: REALIZATION_VERSION,
         control_response_version: body.model.crm.version,
         clip_k: body.model.base_look.clip.k,
+        firmware_binding: None,
         firmware: vec![FirmwareOffset {
             firmware: FirmwareId::parse("fujifilm/x-t5@1:1.00").expect("firmware"),
             t_shift: 0.0,

@@ -499,7 +499,13 @@ pub(crate) async fn load(
         }
         if is_training {
             training_groups.insert(group.clone());
-        } else {
+            // Retain the training membership proof even when the native
+            // endpoint did not certify this firmware for prediction.
+        }
+        if !loaded.model.supports_firmware(&context.firmware) {
+            continue;
+        }
+        if !is_training {
             assessment_groups.insert(group.clone());
         }
         images.push(EvidenceImage {

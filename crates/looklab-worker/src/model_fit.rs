@@ -157,6 +157,8 @@ struct StoredFitState<'a> {
     firmware: &'a [(FamilyFirmwareId, [f64; 2])],
     #[serde(skip_serializing_if = "Option::is_none")]
     firmware_reference: Option<&'a FirmwareId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_firmware: Option<&'a looklab_fit::LocalFirmwareReport>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     profiled_log_sigma: &'a ContributorNoise,
     #[serde(skip_serializing_if = "<[ImageId]>::is_empty")]
@@ -188,6 +190,8 @@ struct PinnedFirmwareState {
     firmware: Vec<(StoredFirmwareId, [f64; 2])>,
     #[serde(default)]
     firmware_reference: Option<FirmwareId>,
+    #[serde(default)]
+    local_firmware: Option<looklab_fit::LocalFirmwareReport>,
 }
 
 #[derive(Deserialize)]
@@ -3800,6 +3804,252 @@ fn native_recipe_fallback(
     })
 }
 
+fn schema_firmware_id(id: &FirmwareId) -> looklab_schema::FirmwareId {
+    looklab_schema::FirmwareId {
+        body: id.body.clone(),
+        epoch: id.epoch,
+        version: id.version.clone(),
+    }
+}
+
+fn local_firmware_effective(
+    report: &looklab_fit::LocalFirmwareReport,
+) -> Vec<(FirmwareId, [f64; 2])> {
+    if !report.entries.iter().any(|entry| {
+        Some(&entry.firmware) == report.reference.as_ref() && entry.offset == Some([0.0; 2])
+    }) {
+        return Vec::new();
+    }
+    report
+        .entries
+        .iter()
+        .filter_map(|entry| entry.offset.map(|offset| (entry.firmware.clone(), offset)))
+        .collect()
+}
+
+fn local_firmware_scope(
+    plan: &FamilyPlan,
+    target: &FamilyTargetId,
+    member: &ScopeMember,
+    pins: &PinnedFitInputs,
+) -> Result<looklab_fit::LocalFirmwareScope> {
+    if target.family != plan.family_id
+        || member.realization.body != member.body
+        || plan
+            .members
+            .iter()
+            .any(|item| item.realization == member.realization)
+        || !plan
+            .nonmembers
+            .iter()
+            .any(|item| item.realization == member.realization)
+        || pins
+            .firmware
+            .iter()
+            .any(|(key, _)| key.family == target.family && key.realization == member.realization)
+        || pins
+            .firmware_references
+            .iter()
+            .any(|(id, _)| id == &member.realization)
+    {
+        return Err(WorkerError::Data(
+            "invalid conditional local firmware ownership".into(),
+        ));
+    }
+    Ok(looklab_fit::LocalFirmwareScope {
+        target: target.clone(),
+        realization: member.realization.clone(),
+    })
+}
+
+fn validate_local_training_membership(realization: &RealizationData) -> Result<()> {
+    for row in realization
+        .images
+        .iter()
+        .filter(|row| row.image.intent == ImageIntent::Native)
+    {
+        if row.image.holdout_group.is_none() {
+            return Err(WorkerError::Data(
+                "local native training row lacks holdout membership".into(),
+            ));
+        }
+        if row.firmware.body != realization.id.body || row.firmware.epoch != realization.id.epoch {
+            return Err(WorkerError::Data(
+                "native training firmware is outside the realization".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn bind_local_firmware_reference(
+    conn: &mut sqlx::SqliteConnection,
+    realization: &BodyRealizationId,
+    counts: &BTreeMap<FirmwareId, usize>,
+    now: i64,
+) -> Result<Option<FirmwareId>> {
+    if counts
+        .keys()
+        .any(|firmware| firmware.body != realization.body || firmware.epoch != realization.epoch)
+    {
+        return Err(WorkerError::Data(
+            "local reference counts name another realization".into(),
+        ));
+    }
+    let versions = counts
+        .iter()
+        .map(|(firmware, count)| (firmware.version.clone(), *count))
+        .collect();
+    Ok(
+        model_store::bind_firmware_reference(conn, realization, &versions, now)
+            .await?
+            .into_version()
+            .map(|version| FirmwareId {
+                body: realization.body.clone(),
+                epoch: realization.epoch,
+                version,
+            }),
+    )
+}
+
+fn load_local_native_firmware(
+    config: &WorkerConfig,
+    revision: &model_store::StoredRealizationRevision,
+    scope: &looklab_fit::LocalFirmwareScope,
+) -> Result<Option<(Sha256Hex, looklab_fit::LocalFirmwareReport)>> {
+    let binding = revision
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.role == ArtifactRole::FitResume)
+        .ok_or_else(|| WorkerError::Data("native firmware fit resume is missing".into()))?;
+    let state =
+        serde_json::from_slice::<PinnedFirmware>(&read_blob(config, &binding.sha256)?)?.state;
+    let Some(report) = state.local_firmware else {
+        return Ok(None);
+    };
+    if report.scope != *scope
+        || state.firmware_reference != report.reference
+        || revision.subject != scope.realization
+        || revision.target != scope.target
+    {
+        return Err(WorkerError::Data(
+            "native firmware predecessor scope or reference differs".into(),
+        ));
+    }
+    let public = revision
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.role == ArtifactRole::RealizationParams)
+        .ok_or_else(|| {
+            WorkerError::Data("native firmware predecessor lacks public table".into())
+        })?;
+    let params: MatchRealizationParams =
+        serde_json::from_slice(&read_blob(config, &public.sha256)?)?;
+    validate_local_native_firmware_projection(scope, revision.version, &report, &params)?;
+    Ok(Some((binding.sha256, report)))
+}
+
+async fn known_local_firmware_upstream_units(
+    db_pool: &SqlitePool,
+    identity: &crate::pool::HoldoutIdentity,
+    target: &FamilyTargetId,
+    body: &BodyStateRecord,
+    calibration: looklab_schema::CalibrationVersionId,
+    reserve: &[ReservedRealization],
+) -> Result<BTreeSet<looklab_fit::HoldoutGroupId>> {
+    let mut conn = db_pool.acquire().await?;
+    let family_dependencies =
+        model_store::dependencies(&mut conn, "family_head", &target.to_key()).await?;
+    let mut images: BTreeSet<_> = family_dependencies
+        .iter()
+        .chain(&body.dependencies)
+        .filter(|dep| dep.kind == DependencyKind::Image)
+        .filter_map(|dep| ImageRef::new(dep.target.as_str()).ok())
+        .collect();
+    let mut captures = BTreeSet::new();
+    let family_pin = model_store::family_calibration_pin(&mut conn, target).await?;
+    let pins: BTreeSet<_> = family_pin
+        .into_iter()
+        .chain(std::iter::once(calibration))
+        .collect();
+    for pin in pins {
+        if let Some(record) = model_store::calibration_version(&mut conn, pin).await? {
+            images.extend(
+                record
+                    .evidence
+                    .blobs
+                    .iter()
+                    .filter(|blob| blob.role != StoredEvidenceRole::Excluded)
+                    .map(|blob| blob.image.clone()),
+            );
+            captures.extend(record.capture_ids);
+        }
+    }
+    let mut units: BTreeSet<_> = identity
+        .read_images(&mut conn, &body.body, &images)
+        .await?
+        .values()
+        .map(|(unit, _)| looklab_fit::HoldoutGroupId::new(unit.key()))
+        .collect();
+    for tag in reserve.iter().flat_map(|reserved| &reserved.images) {
+        if tag
+            .image
+            .capture_id
+            .is_some_and(|id| captures.contains(&id))
+        {
+            units.extend(tag.image.holdout_group);
+        }
+    }
+    Ok(units)
+}
+
+fn validate_local_native_firmware_projection(
+    scope: &looklab_fit::LocalFirmwareScope,
+    version: RealizationVersion,
+    report: &looklab_fit::LocalFirmwareReport,
+    params: &MatchRealizationParams,
+) -> Result<()> {
+    params
+        .validate_native()
+        .map_err(|error| WorkerError::Data(error.to_owned()))?;
+    let effective = local_firmware_effective(report);
+    if report.scope != *scope
+        || params.realization.realization != scope.realization
+        || params.realization.target != scope.target
+        || params.realization.version != version
+        || params.version != version.get()
+        || params.family != scope.target
+        || params.firmware_binding != Some(local_firmware_binding(report))
+        || params.firmware.len() != effective.len()
+        || effective.iter().any(|(id, offset)| {
+            params.firmware_offset(Some(&schema_firmware_id(id))) != Ok(Some(*offset))
+        })
+    {
+        return Err(WorkerError::Data(
+            "native firmware predecessor public and private tables differ".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn refresh_native_firmware_predecessor(
+    db_pool: &SqlitePool,
+    ownership: &JobOwnership,
+    subject: &SubjectKey,
+    observed_pending: PendingGeneration,
+) -> Result<()> {
+    let now = now_unix();
+    let mut tx = model_store::begin_immediate(db_pool).await?;
+    if scoped_work::lease_current(&mut tx, ownership, now).await? {
+        // Finish the blocked recipe request and let the existing pending-work
+        // dispatcher run a fresh native generation (which can also fit recipes).
+        ack_pending(&mut tx, subject, observed_pending, now).await?;
+        model_store::note_evidence_arrival(&mut tx, subject, now).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fit_pinned(
     db_pool: &SqlitePool,
@@ -3892,6 +4142,47 @@ async fn fit_pinned(
             .ok_or_else(|| WorkerError::Data("conditional body state is missing".to_owned()))?;
         (calibration, release.lane, stored, state)
     };
+    let local_scope = local_firmware_scope(plan, &target, member, &fit_pins)?;
+    let prior_native = prior_native
+        .filter(|revision| recipe_only && revision.body_state_version == body_state.version);
+    let local_native = if recipe_only {
+        prior_native
+            .as_ref()
+            .map(|revision| load_local_native_firmware(config, revision, &local_scope))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    if recipe_only && local_native.is_none() {
+        refresh_native_firmware_predecessor(db_pool, ownership, &subject, observed_pending).await?;
+        return Ok((
+            RefitOutcome::Unavailable(
+                "waiting for an exact native local firmware predecessor".into(),
+            ),
+            Vec::new(),
+        ));
+    }
+    if let Some((_, report)) = &local_native {
+        let durable =
+            model_store::firmware_reference(&mut *db_pool.acquire().await?, &member.realization)
+                .await?;
+        if durable.as_ref()
+            != report
+                .reference
+                .as_ref()
+                .map(|reference| &reference.version)
+        {
+            refresh_native_firmware_predecessor(db_pool, ownership, &subject, observed_pending)
+                .await?;
+            return Ok((
+                RefitOutcome::Unavailable(
+                    "native firmware reference changed; waiting for a native conditional".into(),
+                ),
+                Vec::new(),
+            ));
+        }
+    }
     fit_pins.log_sigma = stored.sigma;
     fit_pins.aliases = stored.aliases;
     let transforms = TransformDir::new(&config.transforms);
@@ -3905,7 +4196,7 @@ async fn fit_pinned(
             Vec::new(),
         ));
     }
-    let pool = crate::pool::build(
+    let mut pool = crate::pool::build(
         db_pool,
         config,
         &member.body,
@@ -3914,9 +4205,37 @@ async fn fit_pinned(
         &member.scope,
     )
     .await?;
+    let identity = crate::pool::HoldoutIdentity::load(&mut *db_pool.acquire().await?).await?;
+    let partition = scoped_work::reserved_partition(&pool, &identity)?;
+    let epoch = realization_epoch(&pool.resources.schema, &member.realization)?;
+    pool.images.retain(|row| {
+        crate::pool::physical_context(row).is_some()
+            && crate::model_assessment::evidence::complete_combination(row, epoch).is_some()
+    });
+    let mut unrestricted = None;
+    if let Some((_, report)) = &local_native {
+        let supported: BTreeSet<_> = local_firmware_effective(report)
+            .into_iter()
+            .map(|(id, _)| id.version)
+            .collect();
+        if pool.images.iter().any(|row| {
+            !row.contribution
+                .firmware
+                .parse::<looklab_schema::FirmwareVersion>()
+                .is_ok_and(|version| supported.contains(&version))
+        }) {
+            unrestricted = Some(pool.clone());
+        }
+        pool.images.retain(|row| {
+            row.contribution
+                .firmware
+                .parse::<looklab_schema::FirmwareVersion>()
+                .is_ok_and(|version| supported.contains(&version))
+        });
+    }
     let mut members = [(member.clone(), pool)];
     admit_calibration_pools(&mut members)?;
-    let [(_, pool)] = members;
+    let [(_, mut pool)] = members;
     if pool.images.is_empty() {
         ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
         return Ok((
@@ -3932,119 +4251,313 @@ async fn fit_pinned(
         std::slice::from_ref(&(member.clone(), pool.clone())),
     )
     .await?;
-    let identity = crate::pool::HoldoutIdentity::load(&mut *db_pool.acquire().await?).await?;
-    let partition = scoped_work::reserved_partition(&pool, &identity)?;
-    let training = training_pool(&pool, &partition)?;
     let partitions =
         BTreeMap::from([((member.body.clone(), member.realization.clone()), partition)]);
     let params = TrustParams {
         support_sigma_exit: fit_options(config).support_sigma_exit,
         ..TrustParams::default()
     };
-    let roots = roots::load(&training, &scores)?;
-    let weighted = weights::weigh_family(
-        std::slice::from_ref(&training),
-        &params,
-        &roots.weights,
-        &scores,
-    )?;
-    let contributors = weights::contributor_index(&training, &scores);
     let lineage = Lineage {
         gauge: Some(load_saved_gauge(config, &body_state)?),
         ..Lineage::default()
     };
     let options = fit_options(config);
     let targets = BTreeMap::from([(member.realization.clone(), target.clone())]);
-    let mut prepared_modes =
-        scoped_work::align_modes(body_modes_for_pools([&training])?, &stored.modes);
-    let BuiltBodies {
-        bodies: mut bodies_data,
-        modes: body_modes,
-        admitted: _admitted,
-        control: control_evidence,
-    } = build_bodies(
-        std::slice::from_ref(&(member.clone(), pool.clone())),
-        &weighted,
-        &contributors,
-        &targets,
-        &partitions,
-        &prepared_modes,
-    )?;
     let pinned = stored
         .pin
         .bodies
         .iter()
         .find(|pin| pin.id == member.body)
         .ok_or_else(|| WorkerError::Data("conditional body parameters are missing".to_owned()))?;
-    if bodies_data.is_empty() {
-        ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
-        return Ok((
-            RefitOutcome::Unavailable(format!(
-                "no native evidence for {} on {}",
-                plan.family, member.body
-            )),
-            Vec::new(),
-        ));
-    }
-    let body = &mut bodies_data[0];
-    if pinned.transform.version() != body.transform.version()
-        || body
-            .realizations
-            .iter()
-            .flat_map(|realization| &realization.images)
-            .filter(|image| image.image.intent == ImageIntent::Native)
-            .any(|image| {
-                !pinned
-                    .exposure
-                    .iter()
-                    .any(|offset| offset.mode == image.image.exposure_mode)
-                    || !pinned.wb.iter().any(|(class, _)| *class == image.wb_mode)
-            })
-    {
-        let mut tx = model_store::begin_immediate(db_pool).await?;
-        model_store::note_calibration_change(&mut tx, &member.body, calibration_lane, now_unix())
-            .await?;
-        tx.commit().await?;
-        return Ok((
-            RefitOutcome::Unavailable("waiting for a compatible body calibration".to_owned()),
-            Vec::new(),
-        ));
-    }
-    body.transform = pinned.transform.clone();
-    let control = &control_evidence[&member.realization];
-    if recipe_only
-        && prior_native.is_none()
-        && !control.native_fit_rows.is_empty()
-        && !model_store::pinned_native_waiting(&mut *db_pool.acquire().await?, &subject, &target)
+    let body_pin = BodyPin::Published(vec![BodyResume {
+        id: member.body.clone(),
+        state: BodyWarmStart {
+            delta: pinned.transform.delta(),
+            exposure: pinned.exposure.clone(),
+            wb: pinned.wb.clone(),
+        },
+    }]);
+    let previous_reference = if let Some((_, report)) = &local_native {
+        report.reference.clone()
+    } else {
+        model_store::firmware_reference(&mut *db_pool.acquire().await?, &member.realization)
             .await?
-    {
-        return Ok((
-            RefitOutcome::Unavailable("waiting for a native conditional at this pin".to_owned()),
-            Vec::new(),
-        ));
-    }
-    let prior_native =
-        prior_native.filter(|_| control.fit_rows.len() > control.native_fit_rows.len());
+            .map(|version| FirmwareId {
+                body: member.realization.body.clone(),
+                epoch: member.realization.epoch,
+                version,
+            })
+    };
+    let mut firmware_references: BTreeMap<_, _> = previous_reference
+        .into_iter()
+        .map(|reference| (member.realization.clone(), reference))
+        .collect();
+    let mut preflight_report = None;
+    let mut preflight_arms = BTreeSet::new();
+    let mut preflight_dependencies = Vec::new();
+    // Establish arm eligibility on the provisional actual native population.
+    // Rebuild all fit weights, caps, contributor indices and rows after removing
+    // the ineligible arms, without repartitioning the durable reserve.
+    let (
+        training,
+        roots,
+        contributors,
+        mut prepared_modes,
+        holdout_contributors,
+        reserved,
+        mut bodies_data,
+        body_modes,
+        control_evidence,
+    ) = loop {
+        let training = training_pool(
+            &pool,
+            &partitions[&(member.body.clone(), member.realization.clone())],
+        )?;
+        let roots = roots::load(&training, &scores)?;
+        let weighted = weights::weigh_family(
+            std::slice::from_ref(&training),
+            &params,
+            &roots.weights,
+            &scores,
+        )?;
+        let contributors = weights::contributor_index(&training, &scores);
+        let prepared_modes =
+            scoped_work::align_modes(body_modes_for_pools([&training])?, &stored.modes);
+        let mut holdout_contributors = contributors.clone();
+        let mut reserved = if recipe_only {
+            Vec::new()
+        } else {
+            reserved_holdouts(
+                std::slice::from_ref(&(member.clone(), pool.clone())),
+                &partitions,
+                &identity,
+                &prepared_modes,
+                &params,
+                &roots.weights,
+                &scores,
+                &mut holdout_contributors,
+            )?
+        };
+        let BuiltBodies {
+            bodies: mut bodies_data,
+            modes: body_modes,
+            control: control_evidence,
+            ..
+        } = build_bodies(
+            std::slice::from_ref(&(member.clone(), pool.clone())),
+            &weighted,
+            &contributors,
+            &targets,
+            &partitions,
+            &prepared_modes,
+        )?;
+        if bodies_data.is_empty() {
+            ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+            return Ok((
+                RefitOutcome::Unavailable("no native evidence for conditional firmware".into()),
+                Vec::new(),
+            ));
+        }
+        if bodies_data.len() != 1
+            || bodies_data[0].realizations.len() != 1
+            || bodies_data[0].realizations[0].id != member.realization
+            || bodies_data[0].realizations[0].target != target
+        {
+            return Err(WorkerError::Data(
+                "conditional local firmware input is not the exact realization scope".into(),
+            ));
+        }
+        let body = &mut bodies_data[0];
+        if pinned.transform.version() != body.transform.version()
+            || body
+                .realizations
+                .iter()
+                .flat_map(|realization| &realization.images)
+                .filter(|image| image.image.intent == ImageIntent::Native)
+                .any(|image| {
+                    !pinned
+                        .exposure
+                        .iter()
+                        .any(|offset| offset.mode == image.image.exposure_mode)
+                        || !pinned.wb.iter().any(|(class, _)| *class == image.wb_mode)
+                })
+        {
+            let mut tx = model_store::begin_immediate(db_pool).await?;
+            model_store::note_calibration_change(
+                &mut tx,
+                &member.body,
+                calibration_lane,
+                now_unix(),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok((
+                RefitOutcome::Unavailable("waiting for a compatible body calibration".into()),
+                Vec::new(),
+            ));
+        }
+        body.transform = pinned.transform.clone();
+        if !recipe_only && preflight_report.is_none() {
+            let mut preflight_options =
+                hier_options(config, &lineage, &bodies_data, None, body_pin.clone());
+            preflight_options.local_firmware.insert(local_scope.clone());
+            preflight_options.firmware_references = firmware_references.clone();
+            preflight_options.reserved_holdouts = reserved;
+            let input = HierInput {
+                families: vec![FamilyData::pinned(target.clone(), snapshot.look.clone())],
+                bodies: bodies_data,
+            };
+            validate_local_training_membership(&input.bodies[0].realizations[0])?;
+            let mut eligibility = looklab_fit::eligible_local_firmware(&input, &preflight_options)?;
+            // Reserve or temporarily unusable evidence may remove all reference
+            // rows from this training split without losing the recorded reference.
+            let previous = firmware_references.get(&member.realization);
+            let reference_still_exists = if let Some(reference) = previous
+                && !eligibility.native_capture_counts.contains_key(reference)
+            {
+                let unrestricted = crate::pool::build(
+                    db_pool,
+                    config,
+                    &member.body,
+                    &plan.family,
+                    &member.realization,
+                    &EvidenceScope::Experimental,
+                )
+                .await?;
+                unrestricted.images.iter().any(|row| {
+                    row.is_eligible()
+                        && row.role == EvidenceRole::Native
+                        && row
+                            .contribution
+                            .firmware
+                            .parse::<looklab_schema::FirmwareVersion>()
+                            .is_ok_and(|version| version == reference.version)
+                })
+            } else {
+                false
+            };
+            if !eligibility.native_capture_counts.is_empty() && !reference_still_exists {
+                let mut tx = model_store::begin_immediate(db_pool).await?;
+                if !scoped_work::lease_current(&mut tx, ownership, now_unix()).await? {
+                    return Ok((RefitOutcome::Skipped, Vec::new()));
+                }
+                let durable = model_store::firmware_reference(&mut tx, &member.realization).await?;
+                if durable.as_ref() != previous.map(|reference| &reference.version) {
+                    return Ok((RefitOutcome::Skipped, Vec::new()));
+                }
+                let reference = bind_local_firmware_reference(
+                    &mut tx,
+                    &member.realization,
+                    &eligibility.native_capture_counts,
+                    now_unix(),
+                )
+                .await?;
+                tx.commit().await?;
+                firmware_references = reference
+                    .iter()
+                    .cloned()
+                    .map(|reference| (member.realization.clone(), reference))
+                    .collect();
+                if eligibility.reference != reference {
+                    preflight_options.firmware_references = firmware_references.clone();
+                    eligibility = looklab_fit::eligible_local_firmware(&input, &preflight_options)?;
+                }
+            }
+            if eligibility
+                .reference
+                .as_ref()
+                .is_none_or(|reference| !eligibility.firmware.contains(reference))
+            {
+                tracing::info!(subject = %subject, firmware = ?eligibility.report.entries,
+                    "conditional native firmware reference unavailable");
+                ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+                return Ok((
+                    RefitOutcome::Unavailable(
+                        "no usable native firmware reference at this pin".into(),
+                    ),
+                    Vec::new(),
+                ));
+            }
+            if eligibility.scope != local_scope {
+                return Err(WorkerError::Data(
+                    "local firmware eligibility names another scope".into(),
+                ));
+            }
+            preflight_arms = eligibility.firmware;
+            preflight_report = Some(eligibility.report);
+            bodies_data = input.bodies;
+            reserved = preflight_options.reserved_holdouts;
+            let supported: BTreeSet<_> = preflight_arms
+                .iter()
+                .map(|firmware| firmware.version.clone())
+                .collect();
+            if pool.images.iter().any(|row| {
+                !row.contribution
+                    .firmware
+                    .parse::<looklab_schema::FirmwareVersion>()
+                    .is_ok_and(|version| supported.contains(&version))
+            }) {
+                preflight_dependencies = target_dependencies(
+                    config,
+                    plan,
+                    std::slice::from_ref(&(member.clone(), pool.clone())),
+                    &roots,
+                    snapshot_version,
+                    &options,
+                    &partitions,
+                    BodyStateStage::Native,
+                    EvidenceDependencyPartition::TrainingAndReserved,
+                )?;
+                unrestricted = Some(pool.clone());
+                pool.images.retain(|row| {
+                    row.contribution
+                        .firmware
+                        .parse::<looklab_schema::FirmwareVersion>()
+                        .is_ok_and(|version| supported.contains(&version))
+                });
+                crate::pool::resolve_contributors([&mut pool])?;
+                continue;
+            }
+        } else if !recipe_only {
+            // Admission can change contribution weights and usable support.
+            // Never fit against caps from an arm that is no longer eligible.
+            let mut check = hier_options(config, &lineage, &bodies_data, None, body_pin.clone());
+            check.local_firmware.insert(local_scope.clone());
+            check.firmware_references = firmware_references.clone();
+            check.reserved_holdouts = reserved;
+            let input = HierInput {
+                families: vec![FamilyData::pinned(target.clone(), snapshot.look.clone())],
+                bodies: bodies_data,
+            };
+            let eligibility = looklab_fit::eligible_local_firmware(&input, &check)?;
+            if eligibility.firmware != preflight_arms {
+                ack_subject_generation(db_pool, &subject, observed_pending, now_unix()).await?;
+                return Ok((
+                    RefitOutcome::Unavailable(
+                        "local firmware support changed after reweighting admitted arms".into(),
+                    ),
+                    Vec::new(),
+                ));
+            }
+            bodies_data = input.bodies;
+            reserved = check.reserved_holdouts;
+        }
+        break (
+            training,
+            roots,
+            contributors,
+            prepared_modes,
+            holdout_contributors,
+            reserved,
+            bodies_data,
+            body_modes,
+            control_evidence,
+        );
+    };
     let fallback = prior_native
         .as_ref()
         .map(|revision| native_recipe_fallback(config, revision))
         .transpose()?;
-    let firmware_references =
-        resolve_firmware_references(db_pool, config, &bodies_data, [(plan, member, &pool)]).await?;
-    if !fit_pins.firmware_reference_matches(
-        &member.realization,
-        firmware_references.get(&member.realization),
-    ) {
-        let mut tx = model_store::begin_immediate(db_pool).await?;
-        scoped_work::queue_firmware_family_update(&mut tx, plan, now_unix()).await?;
-        tx.commit().await?;
-        return Ok((
-            RefitOutcome::Unavailable(
-                "waiting for the family update to pin the firmware reference".to_owned(),
-            ),
-            Vec::new(),
-        ));
-    }
     let fingerprint = subject_fingerprint(
         &subject,
         std::slice::from_ref(&training),
@@ -4065,6 +4578,15 @@ async fn fit_pinned(
             &firmware_references,
         ));
         digest.update(fit_pin_hash.as_bytes());
+        digest.update(b"conditional-native-local-firmware/1");
+        if let Some(report) = &preflight_report {
+            serde_json::to_writer(&mut digest, report)?;
+            serde_json::to_writer(&mut digest, &preflight_dependencies)?;
+        }
+        if let Some((hash, _)) = &local_native {
+            digest.update(b"native-fit-resume");
+            digest.update(hash.as_bytes());
+        }
         digest.update(calibration.digest().as_bytes());
         digest.update(if recipe_only { b"recipe" } else { b"native" });
         if let Some(revision) = &prior_native {
@@ -4073,7 +4595,6 @@ async fn fit_pinned(
         db::hex(&digest.finalize())
     };
     drop(training);
-    drop(weighted);
     let prior_attempt = {
         let mut conn = db_pool.acquire().await?;
         model_store::fit_attempt(&mut conn, &subject).await?
@@ -4096,6 +4617,11 @@ async fn fit_pinned(
         .and_then(|checkpoint| {
             serde_json::from_str::<StoredCheckpoint>(checkpoint.as_str())
                 .ok()
+                .filter(|checkpoint| {
+                    checkpoint
+                        .input_fingerprint
+                        .is_some_and(|digest| digest.to_hex() == fingerprint)
+                })
                 .map(|checkpoint| {
                     resume_inventories = checkpoint.inventories;
                     checkpoint.state
@@ -4108,14 +4634,6 @@ async fn fit_pinned(
         resume = None;
     }
     let mut observed = crate::pool::EvidenceObservation::merge([&pool.observation])?;
-    let body_pin = BodyPin::Published(vec![BodyResume {
-        id: member.body.clone(),
-        state: BodyWarmStart {
-            delta: pinned.transform.delta(),
-            exposure: pinned.exposure.clone(),
-            wb: pinned.wb.clone(),
-        },
-    }]);
     let prefit_native = prefit_body_dependencies(
         config,
         &[plan],
@@ -4140,11 +4658,18 @@ async fn fit_pinned(
     all.extend(prefit_published.iter().cloned());
     all.push(target_version_dependency.clone());
     all.push(model_store::calibration_dependency(calibration));
+    all.extend(preflight_dependencies.iter().cloned());
     if let Some(revision) = &prior_native {
         all.extend(revision.dependencies.iter().cloned());
+        all.push(DependencyRef::required(
+            DependencyKind::RealizationRevision,
+            DependencyTarget::realization_revision(&revision.id),
+        ));
         all.sort();
         all.dedup();
     }
+    all.sort();
+    all.dedup();
     crate::pool::complete_observation(db_pool, &mut observed, &all).await?;
     let selection_snapshot = observed.snapshot_for(&all)?;
     let mut hier_options = hier_options(config, &lineage, &bodies_data, resume, body_pin);
@@ -4155,8 +4680,34 @@ async fn fit_pinned(
         &pool,
         &mut bodies_data,
         &control_evidence,
-        contributors.len(),
+        holdout_contributors.len(),
     )?;
+    hier_options.reserved_holdouts = reserved;
+    for (contributor, id) in &holdout_contributors {
+        if let Some(sigma) = fit_pins.log_sigma.get(contributor) {
+            hier_options.pinned_sigma.insert(ContributorId(*id), *sigma);
+        }
+    }
+    if let Some((_, report)) = &local_native {
+        hier_options
+            .firmware
+            .extend(
+                local_firmware_effective(report)
+                    .into_iter()
+                    .map(|(firmware, offset)| {
+                        (
+                            FamilyFirmwareId {
+                                family: target.family.clone(),
+                                realization: member.realization.clone(),
+                                firmware,
+                            },
+                            offset,
+                        )
+                    }),
+            );
+    } else {
+        hier_options.local_firmware.insert(local_scope.clone());
+    }
     let input = HierInput {
         families: vec![FamilyData::pinned(target.clone(), snapshot.look.clone())],
         bodies: bodies_data,
@@ -4182,7 +4733,7 @@ async fn fit_pinned(
         }
         Ok::<_, WorkerError>(())
     };
-    let fit = match fit {
+    let mut fit = match fit {
         Ok(fit) => fit,
         Err(looklab_fit::FitError::NoImages) => {
             settle_terminal().await?;
@@ -4208,10 +4759,90 @@ async fn fit_pinned(
         }
         Err(error) => return Err(error.into()),
     };
+    if let Some((_, report)) = local_native {
+        fit.local_firmware = vec![report];
+    }
+    if let Some(preflight) = preflight_report
+        && let Some(report) = fit
+            .local_firmware
+            .iter_mut()
+            .find(|report| report.scope == local_scope)
+    {
+        for mut entry in preflight.entries {
+            if let Some(existing) = report
+                .entries
+                .iter_mut()
+                .find(|existing| existing.firmware == entry.firmware)
+            {
+                existing.offered_native_images = entry.offered_native_images;
+                existing.eligible_training_units = entry.eligible_training_units;
+                existing.eligible_native_captures = entry.eligible_native_captures;
+            } else {
+                entry.offset = None;
+                entry.retained_native_rows = 0;
+                report.entries.push(entry);
+            }
+        }
+        report.entries.sort_by(|a, b| a.firmware.cmp(&b.firmware));
+    }
+    if !recipe_only
+        && fit
+            .local_firmware
+            .iter()
+            .flat_map(|report| &report.entries)
+            .any(|entry| {
+                entry
+                    .heldout
+                    .as_ref()
+                    .is_some_and(|heldout| heldout.contrast.is_some())
+            })
+    {
+        // Direct known overlap is a positive veto; absence is not proof of the dependency closure.
+        let upstream = known_local_firmware_upstream_units(
+            db_pool,
+            &identity,
+            &target,
+            &body_state,
+            calibration,
+            &hier_options.reserved_holdouts,
+        )
+        .await?;
+        for heldout in fit
+            .local_firmware
+            .iter_mut()
+            .flat_map(|report| &mut report.entries)
+            .filter_map(|entry| entry.heldout.as_mut())
+        {
+            heldout.mark_upstream_overlap(&upstream);
+        }
+    }
     let digest =
         Sha256Hex::parse(&fingerprint).map_err(|error| WorkerError::Data(error.to_string()))?;
-    let native_ready = !recipe_only && fit.native_publishable();
-    let recipe_ready = fit.recipe_publishable();
+    let effective: BTreeSet<_> = fit
+        .local_firmware
+        .iter()
+        .find(|report| report.scope == local_scope)
+        .map(local_firmware_effective)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let native_ready = !recipe_only && fit.native_publishable() && !effective.is_empty();
+    let defer_recipe = native_ready
+        && effective != preflight_arms
+        && pool.images.iter().any(|row| {
+            row.role == EvidenceRole::Recipe
+                && row.is_eligible()
+                && row
+                    .contribution
+                    .firmware
+                    .parse::<looklab_schema::FirmwareVersion>()
+                    .is_ok_and(|version| effective.iter().any(|id| id.version == version))
+        });
+    let recipe_ready = !effective.is_empty()
+        && !defer_recipe
+        && (recipe_only || (native_ready && effective == preflight_arms))
+        && fit.recipe_publishable();
     let native_waiting = fit.diagnostics.native_not_fitted;
     let recipe_waiting = fit.realizations.iter().find_map(|parameters| {
         let evidence = &control_evidence[&parameters.id];
@@ -4219,9 +4850,8 @@ async fn fit_pinned(
             .then_some(parameters.not_fitted)
             .flatten()
     });
-    let publishable = fit.numerically_publishable()
-        || (native_ready && recipe_waiting.is_some())
-        || (recipe_ready && native_waiting.is_some());
+    let publishable =
+        fit.numerically_publishable() || native_ready || (recipe_ready && native_waiting.is_some());
     let writes = match (native_ready, recipe_ready) {
         (true, true) => Some(RealizationWrites::Both),
         (true, false) => Some(RealizationWrites::Native),
@@ -4278,7 +4908,7 @@ async fn fit_pinned(
         let state = serde_json::to_string(&StoredCheckpoint {
             state: fit.state.clone(),
             inventories: body_modes.clone(),
-            input_fingerprint: None,
+            input_fingerprint: Some(digest),
         })?;
         let mut conn = model_store::begin_immediate(db_pool).await?;
         if !scoped_work::lease_current(&mut conn, ownership, now).await? {
@@ -4333,16 +4963,21 @@ async fn fit_pinned(
         &options,
         &partitions,
         BodyStateStage::Native,
-        EvidenceDependencyPartition::Training,
+        EvidenceDependencyPartition::TrainingAndReserved,
     )?;
     target_deps.push(model_store::calibration_dependency(calibration));
-    if native_waiting.is_some()
-        && let Some(revision) = &prior_native
-    {
+    target_deps.extend(preflight_dependencies);
+    if recipe_only && let Some(revision) = &prior_native {
         target_deps.extend(revision.dependencies.iter().cloned());
+        target_deps.push(DependencyRef::required(
+            DependencyKind::RealizationRevision,
+            DependencyTarget::realization_revision(&revision.id),
+        ));
         target_deps.sort();
         target_deps.dedup();
     }
+    target_deps.sort();
+    target_deps.dedup();
     let projection_pool = native_only(&pool);
     let split_deps = {
         let mut dependencies = target_deps.clone();
@@ -4392,8 +5027,19 @@ async fn fit_pinned(
         .await?
     };
     let mut tx = model_store::begin_immediate(db_pool).await?;
-    if scoped_work::conditional_calibration(&mut tx, &target, &member.body).await?
-        != Some(calibration)
+    if model_store::firmware_reference(&mut tx, &member.realization)
+        .await?
+        .as_ref()
+        != fit
+            .local_firmware
+            .iter()
+            .find(|report| {
+                report.scope.realization == member.realization && report.scope.target == target
+            })
+            .and_then(|report| report.reference.as_ref())
+            .map(|reference| &reference.version)
+        || scoped_work::conditional_calibration(&mut tx, &target, &member.body).await?
+            != Some(calibration)
         || model_store::family_head(&mut tx, &plan.family_id)
             .await?
             .is_none_or(|head| head.target != target)
@@ -4409,10 +5055,30 @@ async fn fit_pinned(
         return Ok((RefitOutcome::Skipped, Vec::new()));
     }
     record_conditional_eligibility(&mut tx, digest, &control_evidence, &fit, true, now).await?;
-    let membership = membership(
-        &pool,
-        &partitions[&(member.body.clone(), member.realization.clone())],
-    )?;
+    let partition = &partitions[&(member.body.clone(), member.realization.clone())];
+    let membership = if let Some(unrestricted) = &unrestricted {
+        let admitted_groups = pool
+            .images
+            .iter()
+            .map(evidence_group)
+            .collect::<Result<BTreeSet<_>>>()?;
+        let admitted_partition = Partition {
+            assessment: partition
+                .assessment
+                .intersection(&admitted_groups)
+                .cloned()
+                .collect(),
+            training_groups: partition
+                .training_groups
+                .intersection(&admitted_groups)
+                .cloned()
+                .collect(),
+            holdout: BTreeMap::new(),
+        };
+        membership(unrestricted, &admitted_partition)?
+    } else {
+        membership(&pool, partition)?
+    };
     let (native_version, recipe_version) = persist_realization(
         &mut tx,
         config,
@@ -4438,6 +5104,9 @@ async fn fit_pinned(
         now,
     )
     .await?;
+    if defer_recipe && native_version.is_some() {
+        model_store::note_fit_evidence(&mut tx, &member.realization, None, now).await?;
+    }
     for (scope, version) in [
         (looklab_schema::PinnedFitScope::Realization, native_version),
         (looklab_schema::PinnedFitScope::Recipe, recipe_version),
@@ -5897,17 +6566,37 @@ fn load_saved_gauge(config: &WorkerConfig, state: &BodyStateRecord) -> Result<Sa
     })
 }
 
+pub(crate) type DecodedFirmware = (
+    Vec<(FirmwareId, [f64; 2])>,
+    Option<looklab_schema::FirmwareBinding>,
+);
+
 pub(crate) fn decode_fit_firmware(
     bytes: &[u8],
     realization: &BodyRealizationId,
-    family: &LookId,
-) -> serde_json::Result<Vec<(FirmwareId, [f64; 2])>> {
+    target: &FamilyTargetId,
+) -> serde_json::Result<DecodedFirmware> {
     let state = serde_json::from_slice::<PinnedFirmware>(bytes)?.state;
+    if let Some(report) = &state.local_firmware {
+        if report.scope.realization != *realization
+            || report.scope.target != *target
+            || state.firmware_reference != report.reference
+        {
+            return Err(serde_json::Error::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local firmware scope mismatch",
+            )));
+        }
+        return Ok((
+            local_firmware_effective(report),
+            Some(local_firmware_binding(report)),
+        ));
+    }
     let mut firmware: Vec<_> = state
         .firmware
         .into_iter()
         .filter(|(id, _)| {
-            id.family == *family
+            id.family == target.family
                 && id
                     .realization
                     .as_ref()
@@ -5922,7 +6611,16 @@ pub(crate) fn decode_fit_firmware(
         firmware.push((reference, [0.0; 2]));
     }
     firmware.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-    Ok(firmware)
+    Ok((firmware, None))
+}
+
+fn local_firmware_binding(
+    report: &looklab_fit::LocalFirmwareReport,
+) -> looklab_schema::FirmwareBinding {
+    looklab_schema::FirmwareBinding {
+        owner: looklab_schema::FirmwareOwner::ConditionalRealization,
+        reference: report.reference.as_ref().map(schema_firmware_id),
+    }
 }
 
 async fn native_sibling(
@@ -6936,6 +7634,12 @@ trait FitOutput {
 
     fn bodies(&self) -> &[BodyParameters];
     fn firmware(&self) -> &[(FamilyFirmwareId, [f64; 2])];
+    fn local_firmware(
+        &self,
+        _scope: &looklab_fit::LocalFirmwareScope,
+    ) -> Option<&looklab_fit::LocalFirmwareReport> {
+        None
+    }
     fn family_firmware(
         &self,
         target: &FamilyTargetId,
@@ -7039,6 +7743,14 @@ impl FitOutput for looklab_fit::hierarchical::RealizationFit {
 
     fn firmware(&self) -> &[(FamilyFirmwareId, [f64; 2])] {
         &self.state.firmware
+    }
+    fn local_firmware(
+        &self,
+        scope: &looklab_fit::LocalFirmwareScope,
+    ) -> Option<&looklab_fit::LocalFirmwareReport> {
+        self.local_firmware
+            .iter()
+            .find(|report| &report.scope == scope)
     }
 
     fn native_body_warm(&self, body: &UploadBodyId) -> Option<BodyWarmStart> {
@@ -7155,7 +7867,32 @@ async fn persist_realization<F: FitOutput>(
     let published_covariance = published_crm
         .as_ref()
         .map(|crm| response_covariance_artifact(crm, realization.response_covariance.as_ref()));
-    let family_firmware = fit.family_firmware(target, &member.realization);
+    let local_firmware = fit.local_firmware(&looklab_fit::LocalFirmwareScope {
+        target: target.clone(),
+        realization: member.realization.clone(),
+    });
+    let family_firmware = local_firmware.map_or_else(
+        || fit.family_firmware(target, &member.realization),
+        local_firmware_effective,
+    );
+    let local_state_firmware = local_firmware.map(|_| {
+        family_firmware
+            .iter()
+            .map(|(firmware, offset)| {
+                (
+                    FamilyFirmwareId {
+                        family: target.family.clone(),
+                        realization: member.realization.clone(),
+                        firmware: firmware.clone(),
+                    },
+                    *offset,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let stored_firmware = local_state_firmware
+        .as_deref()
+        .unwrap_or_else(|| fit.firmware());
     let empty_noise = BTreeMap::new();
     let (native_sigma, published_sigma) = profiled_sigma.unwrap_or((&empty_noise, &empty_noise));
     let mut native_edges = dependencies.to_vec();
@@ -7196,8 +7933,12 @@ async fn persist_realization<F: FitOutput>(
                 native_covariance.as_ref(),
                 native_provenance.as_ref(),
                 StoredFitState {
-                    firmware: fit.firmware(),
-                    firmware_reference: realization.firmware_reference.as_ref(),
+                    firmware: stored_firmware,
+                    firmware_reference: local_firmware
+                        .map_or(realization.firmware_reference.as_ref(), |report| {
+                            report.reference.as_ref()
+                        }),
+                    local_firmware,
                     profiled_log_sigma: native_sigma,
                     fit_rows: &control.fit_rows,
                     response_coefficients: &native_warm.coefficients,
@@ -7221,6 +7962,22 @@ async fn persist_realization<F: FitOutput>(
     if writes == RealizationWrites::Native || !realization.recipe_fitted {
         return Ok((native_version, None));
     }
+    if local_firmware.is_some()
+        && let Some(version) = native_version
+    {
+        let revision =
+            RealizationRevisionId::for_version(&looklab_schema::BodyRealizationVersionId {
+                realization: member.realization.clone(),
+                target: target.clone(),
+                version,
+            });
+        published_edges.push(DependencyRef::required(
+            DependencyKind::RealizationRevision,
+            DependencyTarget::realization_revision(&revision),
+        ));
+        published_edges.sort();
+        published_edges.dedup();
+    }
     let recipe_version = persist_one_revision(
         conn,
         config,
@@ -7243,8 +8000,12 @@ async fn persist_realization<F: FitOutput>(
         published_covariance.as_ref(),
         published_provenance.as_ref(),
         StoredFitState {
-            firmware: fit.firmware(),
-            firmware_reference: realization.firmware_reference.as_ref(),
+            firmware: stored_firmware,
+            firmware_reference: local_firmware
+                .map_or(realization.firmware_reference.as_ref(), |report| {
+                    report.reference.as_ref()
+                }),
+            local_firmware,
             profiled_log_sigma: published_sigma,
             fit_rows: &control.fit_rows,
             response_coefficients: &published_warm.coefficients,
@@ -7344,7 +8105,7 @@ async fn persist_one_revision(
             artifacts.push(store_binding(config, &bytes, ArtifactRole::Covariance)?);
         }
     }
-    if stage == RealizationStage::Native || crm.is_some() {
+    if stage == RealizationStage::Native || crm.is_some() || state.local_firmware.is_some() {
         let params = realization_params(
             target,
             member,
@@ -7353,8 +8114,9 @@ async fn persist_one_revision(
             clip_k,
             family_firmware,
             state.firmware_reference,
+            state.local_firmware,
         )?;
-        if stage == RealizationStage::Native {
+        if crm.is_none() {
             params
                 .validate_native()
                 .map_err(|error| WorkerError::Data(error.to_owned()))?;
@@ -7490,6 +8252,7 @@ fn match_params(
     Ok(params)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn realization_params(
     target: &FamilyTargetId,
     member: &ScopeMember,
@@ -7498,12 +8261,17 @@ fn realization_params(
     clip_k: f64,
     firmware: &[(FirmwareId, [f64; 2])],
     firmware_reference: Option<&FirmwareId>,
+    local_firmware: Option<&looklab_fit::LocalFirmwareReport>,
 ) -> Result<MatchRealizationParams> {
     let mut firmware: Vec<_> = firmware
         .iter()
-        .filter(|(id, _)| Some(id) != firmware_reference)
+        .filter(|(id, _)| local_firmware.is_some() || Some(id) != firmware_reference)
         .map(|(id, offset)| (id, *offset))
-        .chain(firmware_reference.map(|reference| (reference, [0.0; 2])))
+        .chain(
+            firmware_reference
+                .filter(|_| local_firmware.is_none())
+                .map(|reference| (reference, [0.0; 2])),
+        )
         .filter(|(id, _)| id.body == member.body && id.epoch == member.realization.epoch)
         .map(|(id, offset)| FirmwareOffset {
             firmware: looklab_schema::FirmwareId {
@@ -7532,6 +8300,12 @@ fn realization_params(
             0.03
         },
         firmware,
+        firmware_binding: local_firmware.map(local_firmware_binding).or_else(|| {
+            firmware_reference.map(|reference| looklab_schema::FirmwareBinding {
+                owner: looklab_schema::FirmwareOwner::PinnedFamily,
+                reference: Some(schema_firmware_id(reference)),
+            })
+        }),
     };
     Ok(params)
 }
@@ -9153,6 +9927,7 @@ camera_to_xyz:
             control_response_version: 1,
             clip_k: 1.0,
             firmware: Vec::new(),
+            firmware_binding: None,
         };
         store_blob(
             config,
@@ -9370,6 +10145,7 @@ camera_to_xyz:
                     state: StoredFitState {
                         firmware: &[(saved_firmware(&body), [0.1, 0.01])],
                         firmware_reference: None,
+                        local_firmware: None,
                         profiled_log_sigma: &BTreeMap::new(),
                         fit_rows: &[],
                         response_coefficients: &[],
@@ -9902,6 +10678,196 @@ camera_to_xyz:
             "the inapplicable admission is reported: {:?}",
             plan.missing
         );
+    }
+
+    #[test]
+    fn conditional_local_scope_cannot_take_a_family_owned_table() {
+        let member = ScopeMember {
+            body: body(),
+            realization: realization(),
+            scope: EvidenceScope::Experimental,
+            admission: None,
+        };
+        let mut plan = FamilyPlan {
+            family: LookSlug::new(FAMILY).unwrap(),
+            family_id: family(),
+            head: None,
+            kind: PlanKind::Qualified,
+            members: Vec::new(),
+            nonmembers: vec![member.clone()],
+            missing: Vec::new(),
+            cohort_report: None,
+        };
+        let mut pins = PinnedFitInputs {
+            log_sigma: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            lambdas: StageLambdas::default(),
+            firmware: vec![(saved_firmware(&second_body()), [0.1, 0.01])],
+            firmware_references: Vec::new(),
+        };
+        assert!(local_firmware_scope(&plan, &target(), &member, &pins).is_ok());
+        pins.firmware.push((saved_firmware(&body()), [0.0; 2]));
+        assert!(local_firmware_scope(&plan, &target(), &member, &pins).is_err());
+        pins.firmware.pop();
+        plan.members.push(member.clone());
+        assert!(local_firmware_scope(&plan, &target(), &member, &pins).is_err());
+        plan.members.clear();
+        let mut foreign = member.clone();
+        foreign.realization.native_sim = SimKey::new("another").unwrap();
+        assert!(local_firmware_scope(&plan, &target(), &foreign, &pins).is_err());
+    }
+
+    #[tokio::test]
+    async fn local_reference_is_stable_until_actual_training_loss() {
+        let fixture = fixture().await;
+        let mut first = saved_firmware(&fixture.realization.body).firmware;
+        first.epoch = fixture.realization.epoch;
+        let mut second = first.clone();
+        second.version = OUT_OF_SCOPE_FIRMWARE.parse().unwrap();
+        let mut tx = model_store::begin_immediate(&fixture.pool).await.unwrap();
+        assert_eq!(
+            bind_local_firmware_reference(
+                &mut tx,
+                &fixture.realization,
+                &BTreeMap::from([(first.clone(), 2), (second.clone(), 1)]),
+                1
+            )
+            .await
+            .unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            bind_local_firmware_reference(
+                &mut tx,
+                &fixture.realization,
+                &BTreeMap::from([(first.clone(), 1), (second.clone(), 20)]),
+                2
+            )
+            .await
+            .unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            bind_local_firmware_reference(
+                &mut tx,
+                &fixture.realization,
+                &BTreeMap::from([(second.clone(), 3)]),
+                3
+            )
+            .await
+            .unwrap(),
+            Some(second)
+        );
+        let reasons: Vec<String> = sqlx::query_scalar(
+            "SELECT reason FROM model_firmware_reference_history WHERE subject_key = ? ORDER BY id",
+        )
+        .bind(SubjectKey::for_realization(&fixture.realization).as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(reasons, ["initial_fit", "reference_lost"]);
+    }
+
+    #[test]
+    fn recipe_predecessor_requires_the_exact_native_effective_table() {
+        let member = ScopeMember {
+            body: body(),
+            realization: realization(),
+            scope: EvidenceScope::Experimental,
+            admission: None,
+        };
+        let scope = looklab_fit::LocalFirmwareScope {
+            realization: member.realization.clone(),
+            target: target(),
+        };
+        let reference = saved_firmware(&body()).firmware;
+        let mut other = reference.clone();
+        other.version = OUT_OF_SCOPE_FIRMWARE.parse().unwrap();
+        let mut unknown = reference.clone();
+        unknown.version = "99.99".parse().unwrap();
+        let entry = |firmware: &looklab_fit::FirmwareId, offset: Option<[f64; 2]>, status: &str| {
+            serde_json::json!({
+                "firmware": firmware, "offset": offset, "status": status,
+                "matched_training_units": [2, 2], "rank": null, "boundary_dependent_rank": false,
+                "precision": "not_assessed", "heldout": null,
+            })
+        };
+        let report: looklab_fit::LocalFirmwareReport = serde_json::from_value(serde_json::json!({
+            "scope": scope, "reference": reference, "covariance": null,
+            "entries": [
+                entry(&reference, Some([0.0; 2]), "structural_reference"),
+                entry(&other, Some([0.2, -0.01]), "conditional_predictive_offset"),
+                entry(&unknown, None, "insufficient_training_support"),
+            ],
+        }))
+        .unwrap();
+        let version = RealizationVersion::new(1).unwrap();
+        let mut params = realization_params(
+            &scope.target,
+            &member,
+            version,
+            None,
+            1.0,
+            &local_firmware_effective(&report),
+            report.reference.as_ref(),
+            Some(&report),
+        )
+        .unwrap();
+        assert!(
+            validate_local_native_firmware_projection(&scope, version, &report, &params).is_ok()
+        );
+        assert_eq!(
+            params.firmware_offset(Some(&schema_firmware_id(&other))),
+            Ok(Some([0.2, -0.01]))
+        );
+        assert!(
+            params
+                .firmware
+                .iter()
+                .all(|entry| entry.firmware != schema_firmware_id(&unknown))
+        );
+        params
+            .firmware
+            .iter_mut()
+            .find(|entry| entry.firmware == schema_firmware_id(&other))
+            .unwrap()
+            .t_shift = 0.0;
+        assert!(
+            validate_local_native_firmware_projection(&scope, version, &report, &params).is_err()
+        );
+    }
+
+    #[test]
+    fn local_fit_resume_does_not_invent_a_reference_or_accept_another_target() {
+        let realization = realization();
+        let target = target();
+        let firmware = saved_firmware(&body());
+        let report = looklab_fit::LocalFirmwareReport {
+            scope: looklab_fit::LocalFirmwareScope {
+                target: target.clone(),
+                realization: realization.clone(),
+            },
+            reference: Some(firmware.firmware.clone()),
+            entries: Vec::new(),
+            covariance: None,
+        };
+        // Continuation state can contain an unqualified zero; only the report
+        // authorizes an effective offset, including the structural reference.
+        let bytes = serde_json::to_vec(&serde_json::json!({"state": {
+            "firmware": [(firmware.clone(), [0.0; 2])],
+            "firmware_reference": firmware.firmware,
+            "local_firmware": report,
+        }}))
+        .unwrap();
+        let (effective, binding) = decode_fit_firmware(&bytes, &realization, &target).unwrap();
+        assert!(effective.is_empty());
+        assert_eq!(
+            binding.unwrap().owner,
+            looklab_schema::FirmwareOwner::ConditionalRealization
+        );
+        let mut foreign = target.clone();
+        foreign.version = TargetVersion::new(2).unwrap();
+        assert!(decode_fit_firmware(&bytes, &realization, &foreign).is_err());
     }
 
     #[tokio::test]
@@ -12388,6 +13354,7 @@ camera_to_xyz:
             StoredFitState {
                 firmware: &firmware,
                 firmware_reference: None,
+                local_firmware: None,
                 profiled_log_sigma: &BTreeMap::new(),
                 fit_rows: std::slice::from_ref(&evidence.fit_row),
                 response_coefficients: &[],

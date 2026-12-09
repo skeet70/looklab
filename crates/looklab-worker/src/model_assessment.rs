@@ -573,6 +573,11 @@ async fn run_camera(
                         .report
                         .limitations
                         .extend(calibration_limitations(pool, version, &revision).await?);
+                    if loaded.model.conditional_firmware() {
+                        assessment.report.limitations.push(limitation(
+                            "Firmware offsets are conditional predictive parameters at this exact family and body pin; this assessment does not establish a causal firmware contrast.".to_owned(),
+                        ));
+                    }
                     if let Some(reason) = membership_error
                         .as_ref()
                         .or(loaded_evidence.membership_limitation.as_ref())

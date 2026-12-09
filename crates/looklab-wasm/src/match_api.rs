@@ -415,11 +415,23 @@ impl Case {
                             input.sim, params.control_response_version, crm.version
                         )));
                     }
-                    if let Some(firmware) = chosen_firmware
-                        && !params
-                            .firmware
-                            .iter()
-                            .any(|entry| &entry.firmware == firmware)
+                    let conditional = params.firmware_binding.as_ref().is_some_and(|binding| {
+                        binding.owner == looklab_schema::FirmwareOwner::ConditionalRealization
+                    });
+                    if conditional
+                        && inputs.selection.is_some()
+                        && chosen_firmware != input.firmware.as_ref()
+                    {
+                        return Err(FacadeError::Input(format!(
+                            "firmware selection for {} differs from the requested firmware",
+                            input.sim
+                        )));
+                    }
+                    if (chosen_firmware.is_some() || conditional)
+                        && !matches!(
+                            params.firmware_offset(chosen_firmware.or(input.firmware.as_ref())),
+                            Ok(Some(_))
+                        )
                     {
                         excluded.push(ExcludedSim {
                             sim: input.sim.clone(),
@@ -1602,6 +1614,7 @@ mod tests {
                 version: candidate.version.get(),
                 control_response_version: body.model.crm.version,
                 clip_k: 0.03,
+                firmware_binding: None,
                 firmware: pinned_firmware
                     .iter()
                     .map(|firmware| FirmwareOffset {

@@ -9,6 +9,10 @@
 //! *Multivariate t Distributions*, 2004, §1.11), so the term is
 //! `((ν+d)/2)·ln(1 + |r_O|²/(νσ²)) + d·ln σ − ln P(a < T_{ν+d} < b)` with
 //! `a = (A − u·r)/s`, `b = (B − u·r)/s`.
+//!
+//! The joint positive-part observed data GN convention uses Euclidean CAM16-UCS
+//! residual coordinates (1 ΔE per unit) and natural log σ. The signed observed
+//! NLL Hessian is spectrally clipped before weighting or model pullback.
 
 use looklab_color::{Mat3, Rgb, RgbSpace, Xyz};
 use looklab_model::solve::ucs_of_xyz;
@@ -468,6 +472,416 @@ impl Core {
             l_mq,
             l_qq,
             d_log_sigma,
+        }
+    }
+}
+
+/// Unweighted joint positive-part observed data factor and exact NLL gradient.
+pub(crate) struct DataInformation {
+    pub factor: [[f64; 4]; 4],
+    pub score: [f64; 4],
+}
+
+/// Joint positive-part observed data GN factor in fixed Euclidean row coordinates:
+/// residual CAM16-UCS components in units of 1 ΔE, and natural log σ. Rows are
+/// unweighted; the spectral positive part is taken before any model pullback.
+/// With pinned σ, restrict the signed Hessian to mean coordinates before clipping.
+pub(crate) fn point_data_information(
+    residual: [f64; 3],
+    sigma: f64,
+    nu: f64,
+    free_scale: bool,
+) -> Option<DataInformation> {
+    let (hessian, score) = point_data_derivatives(residual, sigma, nu);
+    positive_data_information(hessian, score, free_scale)
+}
+
+fn point_data_derivatives(residual: [f64; 3], sigma: f64, nu: f64) -> ([[f64; 4]; 4], [f64; 4]) {
+    let k = nu * sigma * sigma;
+    let q = dot(residual, residual);
+    let variance = k + q;
+    let alpha = (nu + 3.0) / variance;
+    // L = (ν+3)/2 ln(k+Q) − ν ln σ + constant.
+    let mut h = [[0.0; 4]; 4];
+    for i in 0..3 {
+        for j in 0..3 {
+            h[i][j] = if i == j { alpha } else { 0.0 }
+                - 2.0 * alpha * (residual[i] * residual[j] / variance);
+        }
+        h[i][3] = -2.0 * alpha * (k / variance) * residual[i];
+        h[3][i] = h[i][3];
+    }
+    h[3][3] = 2.0 * alpha * (k / variance) * q;
+    let score = [
+        alpha * residual[0],
+        alpha * residual[1],
+        alpha * residual[2],
+        3.0 - alpha * q,
+    ];
+    (h, score)
+}
+
+impl Slab {
+    /// Same fixed-unit convention as [`point_data_information`], for the actual
+    /// finite interval or one-sided event. Marginalized axes are not observed.
+    pub(crate) fn data_information(
+        &self,
+        residual: [f64; 3],
+        sigma: f64,
+        nu: f64,
+        free_scale: bool,
+    ) -> Option<DataInformation> {
+        let (hessian, score) = self.data_derivatives_in_basis(residual, sigma, nu);
+        let local = positive_data_information(hessian, score, free_scale)?;
+        let (basis, n) = self.basis();
+        // Spectral clipping in the orthonormal observed subspace is equivalent to
+        // clipping in all four Euclidean coordinates, including the exact nullspace.
+        let to_ucs = |row: [f64; 4]| {
+            let mut result = [0.0; 4];
+            for i in 0..3 {
+                result[i] = (0..n).map(|j| row[j] * basis[j][i]).sum();
+            }
+            result[3] = row[3];
+            result
+        };
+        let factor = local.factor.map(to_ucs);
+        let score = to_ucs(local.score);
+        score
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(DataInformation { factor, score })
+    }
+
+    /// Signed joint Hessian and gradient in the orthonormal slab basis, with unused axes zero.
+    fn data_derivatives_in_basis(
+        &self,
+        residual: [f64; 3],
+        sigma: f64,
+        nu: f64,
+    ) -> ([[f64; 4]; 4], [f64; 4]) {
+        let m = dot(self.u, residual);
+        let mut p = [0.0; 2];
+        let mut q = 0.0;
+        for (i, basis) in self.observed[..self.observed_dims].iter().enumerate() {
+            p[i] = dot(*basis, residual);
+            q += p[i] * p[i];
+        }
+        let core = Core::new(m, q, self.lower, self.upper, self.observed_dims, sigma, nu);
+        let k = nu * sigma * sigma;
+        // Write L = F(m, V) − ν η + const, with V = Q + ν exp(2η),
+        // η = ln σ. F includes the exact conditional event and marginal density.
+        // Thus F_V = L_Q, F_mV = L_mQ, F_VV = L_QQ from Core;
+        // V_η = 2k and V_ηη = 4k. This also includes the marginal normalization.
+        let mut h = [[0.0; 4]; 4];
+        h[0][0] = core.l_mm;
+        h[0][3] = 2.0 * k * core.l_mq;
+        h[3][0] = h[0][3];
+        for i in 0..self.observed_dims {
+            h[0][i + 1] = 2.0 * core.l_mq * p[i];
+            h[i + 1][0] = h[0][i + 1];
+            for j in 0..self.observed_dims {
+                h[i + 1][j + 1] =
+                    if i == j { 2.0 * core.l_q } else { 0.0 } + 4.0 * core.l_qq * (p[i] * p[j]);
+            }
+            h[i + 1][3] = 4.0 * k * core.l_qq * p[i];
+            h[3][i + 1] = h[i + 1][3];
+        }
+        h[3][3] = 4.0 * k * (core.l_q + k * core.l_qq);
+        let mut score = [0.0; 4];
+        score[0] = core.l_m;
+        score[3] = core.d_log_sigma;
+        for i in 0..self.observed_dims {
+            score[i + 1] = 2.0 * core.l_q * p[i];
+        }
+        (h, score)
+    }
+}
+
+/// Restriction to free row coordinates precedes spectral clipping; restricting
+/// the clipped joint Hessian instead would retain spurious mean curvature from
+/// an unavailable scale direction.
+fn positive_data_information(
+    mut hessian: [[f64; 4]; 4],
+    mut score: [f64; 4],
+    free_scale: bool,
+) -> Option<DataInformation> {
+    if !free_scale {
+        hessian[3] = [0.0; 4];
+        for row in &mut hessian[..3] {
+            row[3] = 0.0;
+        }
+        score[3] = 0.0;
+    }
+    let factor = positive_data_factor(hessian)?;
+    score
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(DataInformation { factor, score })
+}
+
+/// Four-dimensional Jacobi spectral positive-part square-root factor. No
+/// curvature floor or absolute-value replacement of negative eigenvalues.
+fn positive_data_factor(mut h: [[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    if !h.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut vectors = [[0.0; 4]; 4];
+    for (i, row) in vectors.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    // Unlike the optimizer's 3x3 helper, use explicit symmetric updates and
+    // a scaled rotation angle to avoid squaring widely disparate curvatures.
+    for _ in 0..32 {
+        let mut changed = false;
+        for p in 0..4 {
+            for q in p + 1..4 {
+                let off = h[p][q];
+                if off == 0.0 {
+                    continue;
+                }
+                changed = true;
+                let delta = 0.5 * h[q][q] - 0.5 * h[p][p];
+                let scale = delta.abs().max(off.abs());
+                let a = delta / scale;
+                let b = off / scale;
+                let t = if delta == 0.0 {
+                    1.0
+                } else {
+                    b / (a + libm::copysign(libm::hypot(a, b), a))
+                };
+                let c = 1.0 / libm::sqrt(1.0 + t * t);
+                let s = c * t;
+                h[p][p] -= t * off;
+                h[q][q] += t * off;
+                h[p][q] = 0.0;
+                h[q][p] = 0.0;
+                for i in 0..4 {
+                    if i != p && i != q {
+                        let x = h[i][p];
+                        let y = h[i][q];
+                        h[i][p] = c * x - s * y;
+                        h[i][q] = s * x + c * y;
+                        h[p][i] = h[i][p];
+                        h[q][i] = h[i][q];
+                    }
+                    let x = vectors[p][i];
+                    let y = vectors[q][i];
+                    vectors[p][i] = c * x - s * y;
+                    vectors[q][i] = s * x + c * y;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    if !h.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    for i in 0..4 {
+        let root = libm::sqrt(h[i][i].max(0.0));
+        for v in &mut vectors[i] {
+            *v *= root;
+        }
+    }
+    Some(vectors)
+}
+
+#[cfg(test)]
+mod joint_data_tests {
+    use super::*;
+
+    const NU: f64 = 4.0;
+    const SIGMA: f64 = 1.3;
+
+    fn check_derivatives(hessian: [[f64; 4]; 4], score: [f64; 4], value: impl Fn([f64; 4]) -> f64) {
+        let step = 2e-4;
+        for i in 0..4 {
+            let mut delta = [0.0; 4];
+            delta[i] = step;
+            let plus = value(delta);
+            delta[i] = -step;
+            let numeric = (plus - value(delta)) / (2.0 * step);
+            assert!(
+                (score[i] - numeric).abs() < 2e-6 * numeric.abs().max(1.0),
+                "{i}: {} vs {numeric}",
+                score[i],
+            );
+            for j in 0..4 {
+                let at = |di: f64, dj: f64| {
+                    let mut delta = [0.0; 4];
+                    delta[i] += di * step;
+                    delta[j] += dj * step;
+                    value(delta)
+                };
+                let numeric = (at(1.0, 1.0) - at(1.0, -1.0) - at(-1.0, 1.0) + at(-1.0, -1.0))
+                    / (4.0 * step * step);
+                assert!(
+                    (hessian[i][j] - numeric).abs() < 2e-6 * numeric.abs().max(1.0),
+                    "{i},{j}: {} vs {numeric}",
+                    hessian[i][j],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn joint_point_hessian_matches_exact_nll() {
+        for r in [[0.0; 3], [0.4, -0.7, 1.2], [-3.0, 2.0, 5.0]] {
+            let (hessian, _) = point_data_derivatives(r, SIGMA, NU);
+            let info = point_data_information(r, SIGMA, NU, true).unwrap();
+            check_derivatives(hessian, info.score, |delta| {
+                let residual = core::array::from_fn(|i| r[i] + delta[i]);
+                let sigma = SIGMA * libm::exp(delta[3]);
+                0.5 * (NU + 3.0) * libm::log1p(dot(residual, residual) / (NU * sigma * sigma))
+                    + 3.0 * libm::log(sigma)
+            });
+        }
+        let info = point_data_information([0.0; 3], SIGMA, NU, true).unwrap();
+        assert!(info.factor.iter().all(|row| row[3] == 0.0));
+        assert_eq!(info.score, [0.0, 0.0, 0.0, 3.0]);
+    }
+
+    #[test]
+    fn joint_slab_hessian_matches_actual_interval_and_tail_nll() {
+        for (lower, upper, d) in [
+            (-0.4, 0.7, 2),
+            (-0.4, f64::INFINITY, 2),
+            (f64::NEG_INFINITY, 0.7, 1),
+            (-0.4, f64::INFINITY, 0),
+        ] {
+            let slab = Slab {
+                u: [1.0, 0.0, 0.0],
+                observed: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                observed_dims: d,
+                lower,
+                upper,
+            };
+            let r = [0.3, -0.6, 0.8];
+            let (hessian, _) = slab.data_derivatives_in_basis(r, SIGMA, NU);
+            let info = slab.data_information(r, SIGMA, NU, true).unwrap();
+            check_derivatives(hessian, info.score, |delta| {
+                let residual = core::array::from_fn(|i| r[i] + delta[i]);
+                slab.term(residual, SIGMA * libm::exp(delta[3]), NU).value
+            });
+            for axis in (d + 1)..3 {
+                assert!(info.factor.iter().all(|row| row[axis] == 0.0));
+                assert_eq!(info.score[axis], 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn centered_symmetric_interval_has_no_mean_scale_cross() {
+        let slab = Slab {
+            u: [1.0, 0.0, 0.0],
+            observed: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            observed_dims: 2,
+            lower: -0.4,
+            upper: 0.4,
+        };
+        let (h, _) = slab.data_derivatives_in_basis([0.0; 3], SIGMA, NU);
+        assert!(h[3][..3].iter().all(|v| v.abs() < 1e-14));
+    }
+
+    fn factor_quadratic(rows: [[f64; 4]; 4], direction: [f64; 4]) -> f64 {
+        rows.iter()
+            .map(|row| {
+                let projection: f64 = (0..4).map(|i| row[i] * direction[i]).sum();
+                projection * projection
+            })
+            .sum()
+    }
+
+    #[test]
+    fn joint_factor_clips_negative_radial_scale_eigenvalue_not_its_absolute_value() {
+        let r = [3.0, 0.0, 0.0];
+        let (h, _) = point_data_derivatives(r, SIGMA, NU);
+        let rows = point_data_information(r, SIGMA, NU, true).unwrap().factor;
+        // The radial/log-scale 2x2 block has one positive and one negative
+        // eigenvalue; the other two directions are unchanged tangential modes.
+        let half_trace = 0.5 * (h[0][0] + h[3][3]);
+        let radius = libm::hypot(0.5 * (h[0][0] - h[3][3]), h[0][3]);
+        let positive = half_trace + radius;
+        let negative = half_trace - radius;
+        assert!(positive > 0.0 && negative < 0.0);
+        for (lambda, expected) in [(positive, positive), (negative, 0.0)] {
+            let x = h[0][3];
+            let y = lambda - h[0][0];
+            let norm = libm::hypot(x, y);
+            let actual = factor_quadratic(rows, [x / norm, 0.0, 0.0, y / norm]);
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        assert!((factor_quadratic(rows, [0.0, 1.0, 0.0, 0.0]) - h[1][1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pinned_scale_point_agrees_with_mean_only_positive_observed() {
+        for r in [[0.0; 3], [0.4, -0.7, 1.2], [3.0, 0.0, 0.0]] {
+            let info = point_data_information(r, SIGMA, NU, false).unwrap();
+            let k = NU * SIGMA * SIGMA;
+            let alpha = (NU + 3.0) / (k + dot(r, r));
+            let expected = PositiveObserved::point(r, k);
+            for direction in [[1.0, 0.0, 0.0], [0.2, -0.4, 0.8]] {
+                let projected = expected.transform(direction);
+                let actual =
+                    factor_quadratic(info.factor, [direction[0], direction[1], direction[2], 0.0]);
+                assert!((actual - alpha * dot(projected, projected)).abs() < 1e-12);
+            }
+            assert!(info.factor.iter().all(|row| row[3] == 0.0));
+            assert_eq!(info.score[3], 0.0);
+        }
+        let pinned = point_data_information([3.0, 0.0, 0.0], SIGMA, NU, false).unwrap();
+        assert_eq!(factor_quadratic(pinned.factor, [1.0, 0.0, 0.0, 0.0]), 0.0);
+    }
+
+    #[test]
+    fn pinned_scale_tail_clips_only_observed_mean_axis() {
+        let slab = Slab {
+            u: [1.0, 0.0, 0.0],
+            observed: [[0.0; 3]; 2],
+            observed_dims: 0,
+            lower: -0.4,
+            upper: f64::INFINITY,
+        };
+        let r = [-0.4, 1.1, -2.0];
+        let term = slab.term(r, SIGMA, NU);
+        let pinned = slab.data_information(r, SIGMA, NU, false).unwrap();
+        let free = slab.data_information(r, SIGMA, NU, true).unwrap();
+        let expected = term.hessian[0][0].max(0.0);
+        let actual = factor_quadratic(pinned.factor, [1.0, 0.0, 0.0, 0.0]);
+        let joint = factor_quadratic(free.factor, [1.0, 0.0, 0.0, 0.0]);
+        assert!((actual - expected).abs() < 1e-12);
+        assert!(joint > actual + 1e-3);
+        assert!(pinned.factor.iter().all(|row| row[1..] == [0.0; 3]));
+        assert_eq!(pinned.score, [term.gradient[0], 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn dense_joint_factor_preserves_positive_eigenspace() {
+        let directions = [
+            [0.5, 0.5, 0.5, 0.5],
+            [0.5, -0.5, 0.5, -0.5],
+            [0.5, 0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5, 0.5],
+        ];
+        let eigenvalues: [f64; 4] = [4.0, -2.0, 1.0, 0.0];
+        let h = core::array::from_fn(|i| {
+            core::array::from_fn(|j| {
+                (0..4)
+                    .map(|k| eigenvalues[k] * directions[k][i] * directions[k][j])
+                    .sum()
+            })
+        });
+        let rows = positive_data_factor(h).unwrap();
+        for i in 0..4 {
+            let expected = eigenvalues[i].max(0.0);
+            assert!((factor_quadratic(rows, directions[i]) - expected).abs() < 1e-12);
+            for j in 0..i {
+                let sum = core::array::from_fn(|k| directions[i][k] + directions[j][k]);
+                let expected = expected + eigenvalues[j].max(0.0);
+                assert!((factor_quadratic(rows, sum) - expected).abs() < 1e-12);
+            }
         }
     }
 }

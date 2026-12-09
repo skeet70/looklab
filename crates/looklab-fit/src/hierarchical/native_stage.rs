@@ -19,7 +19,7 @@ use crate::{
     types::{FitImage, FitStage, ImageWeights},
 };
 
-const FORMAT_VERSION: u8 = 7;
+const FORMAT_VERSION: u8 = 8;
 
 /// Bitwise identity of the input to the native stages of a component fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -321,6 +321,7 @@ pub(super) fn digest_with_gauges(
             options.pinned_origin_sd,
         ),
     );
+    hash(&mut digest, &options.local_firmware);
     hash(
         &mut digest,
         &super::resolved_firmware_references(input, &options.firmware_references)
@@ -696,6 +697,7 @@ impl RecipeStart {
                     response_covariance: state.response_covariance.clone(),
                     coefficients: state.coefficients.clone(),
                     damping: state.damping,
+                    local_firmware: None,
                     pinned_look_exclusions: Vec::new(),
                 }
             })
@@ -944,6 +946,7 @@ mod tests {
                             response_covariance: Some(covariance.clone()),
                             coefficients: vec![0.25],
                             damping: 0.125,
+                            local_firmware: None,
                             pinned_look_exclusions: vec![Some(PinnedLookEligibility::new(
                                 0,
                                 2,
@@ -959,6 +962,7 @@ mod tests {
                             response_covariance: None,
                             coefficients: Vec::new(),
                             damping: 0.125,
+                            local_firmware: None,
                             pinned_look_exclusions: Vec::new(),
                         },
                     ],

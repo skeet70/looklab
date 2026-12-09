@@ -154,14 +154,14 @@ pub(crate) struct Sample {
 /// Exposures and WB gains the eligibility probe covers, in prior standard deviations.
 const ELIGIBILITY_SIGMAS: f64 = 3.0;
 
-fn prior_input(transform: Mat3, rgb: [f64; 3], scale: f64) -> looklab_model::LookInput {
+pub(crate) fn prior_input(transform: Mat3, rgb: [f64; 3], scale: f64) -> looklab_model::LookInput {
     looklab_model::LookInput::new(looklab_color::Xyz::from_array(
         transform.mul_vec(rgb.map(|value| value * scale)),
     ))
 }
 
 /// Tests the prior-centre inverse and the input domain at the exposure/WB probe corners.
-fn eligible(
+pub(crate) fn eligible(
     prior: &looklab_model::LookInput,
     transform: Mat3,
     rgb: [f64; 3],
@@ -306,7 +306,7 @@ pub(crate) fn retained_sample_counts(
     )
 }
 
-fn sample_order(image: &FitImage, options: &FitOptions) -> Vec<u32> {
+pub(crate) fn sample_order(image: &FitImage, options: &FitOptions) -> Vec<u32> {
     let n = image.samples.n();
     let take = n.min(options.max_samples_per_image);
     let mut order: Vec<u32> = (0..n as u32).collect();

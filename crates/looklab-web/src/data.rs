@@ -1147,11 +1147,36 @@ pub(crate) async fn current_realizations(
     pages
 }
 
-pub async fn bundle_modes(
+#[derive(Default)]
+pub(crate) struct BundleModes {
+    pub wb: Vec<WbModeKey>,
+    pub firmware: Vec<FirmwareId>,
+    conditional_firmware: bool,
+}
+
+impl BundleModes {
+    pub(crate) fn needs_firmware_choice(&self) -> bool {
+        self.conditional_firmware || self.firmware.len() > 1
+    }
+
+    fn add_firmware(&mut self, realization: looklab_schema::MatchRealizationParams) {
+        self.conditional_firmware |= !realization.firmware.is_empty()
+            && realization.firmware_binding.is_some_and(|binding| {
+                binding.owner == looklab_schema::FirmwareOwner::ConditionalRealization
+            });
+        for entry in realization.firmware {
+            if !self.firmware.contains(&entry.firmware) {
+                self.firmware.push(entry.firmware);
+            }
+        }
+    }
+}
+
+pub(crate) async fn bundle_modes(
     index: &SiteIndex,
     page: &BodyPage,
     epoch: u32,
-) -> Result<(Vec<WbModeKey>, Vec<FirmwareId>), String> {
+) -> Result<BundleModes, String> {
     let mut sims_by_bundle = BTreeMap::<_, BTreeSet<_>>::new();
     for (sim, page) in current_realizations(index, page, epoch, None).await {
         for selection in page.bundles.iter().filter(|s| s.applicability.is_current()) {
@@ -1168,12 +1193,14 @@ pub async fn bundle_modes(
     }
     let mut wb_modes = BTreeSet::new();
     let mut firmware = BTreeSet::new();
+    let mut conditional_firmware = false;
     let mut error = None;
     for (bundle, sims) in sims_by_bundle {
         match modes_in_bundle(index, page, epoch, bundle, Some(&sims)).await {
-            Ok((wb, fw)) => {
-                wb_modes.extend(wb);
-                firmware.extend(fw);
+            Ok(modes) => {
+                wb_modes.extend(modes.wb);
+                firmware.extend(modes.firmware);
+                conditional_firmware |= modes.conditional_firmware;
             }
             Err(failed) => {
                 error.get_or_insert(failed);
@@ -1186,10 +1213,11 @@ pub async fn bundle_modes(
     {
         return Err(error);
     }
-    Ok((
-        wb_modes.into_iter().collect(),
-        firmware.into_iter().collect(),
-    ))
+    Ok(BundleModes {
+        wb: wb_modes.into_iter().collect(),
+        firmware: firmware.into_iter().collect(),
+        conditional_firmware,
+    })
 }
 
 async fn modes_in_bundle(
@@ -1198,12 +1226,12 @@ async fn modes_in_bundle(
     epoch: u32,
     bundle: MatchBundleRevisionId,
     sims: Option<&BTreeSet<SimKey>>,
-) -> Result<(Vec<WbModeKey>, Vec<FirmwareId>), String> {
+) -> Result<BundleModes, String> {
     let entry = bundle_sim_entry(index, &page.id, epoch, &bundle.to_hex())
         .ok_or_else(|| "The selected camera bundle is not listed in the site index.".to_owned())?;
     let manifest = bundle_revision(index, entry).await?;
     let Some(hash) = manifest.sims.iter().find_map(|sim| sim.body_params) else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(BundleModes::default());
     };
     let dir = bundle_dir(&manifest.body, epoch, &manifest.id).map_err(|error| error.to_string())?;
     let path = dir.join("body_params.json");
@@ -1216,7 +1244,10 @@ async fn modes_in_bundle(
     params
         .validate(&manifest.body)
         .map_err(|error| error.to_owned())?;
-    let mut firmware = Vec::new();
+    let mut modes = BundleModes {
+        wb: params.wb.into_iter().map(|entry| entry.mode).collect(),
+        ..Default::default()
+    };
     for sim in &manifest.sims {
         if sims.is_some_and(|sims| !sims.contains(&sim.native_sim)) {
             continue;
@@ -1232,16 +1263,9 @@ async fn modes_in_bundle(
         let realization: looklab_schema::MatchRealizationParams = serde_json::from_slice(&bytes)
             .map_err(|error| format!("{}: {error}", path.as_str()))?;
         realization.validate().map_err(|error| error.to_owned())?;
-        for entry in realization.firmware {
-            if !firmware.contains(&entry.firmware) {
-                firmware.push(entry.firmware);
-            }
-        }
+        modes.add_firmware(realization);
     }
-    Ok((
-        params.wb.into_iter().map(|entry| entry.mode).collect(),
-        firmware,
-    ))
+    Ok(modes)
 }
 
 pub async fn bundle_qualification(
@@ -2547,6 +2571,49 @@ async fn api_send<T: DeserializeOwned>(path: &str, request: Request) -> Result<T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_conditional_version_still_requires_confirmation() {
+        let firmware = FirmwareId::parse("fujifilm/x-m1@1:1.0").unwrap();
+        let target = looklab_schema::FamilyTargetId {
+            family: LookId::new("provia").unwrap(),
+            version: TargetVersion::new(1).unwrap(),
+        };
+        let mut params = looklab_schema::MatchRealizationParams {
+            format: looklab_schema::MatchParamsFormat::V1,
+            realization: looklab_schema::BodyRealizationVersionId {
+                realization: BodyRealizationId {
+                    body: firmware.body.clone(),
+                    epoch: firmware.epoch,
+                    native_sim: SimKey::new("provia").unwrap(),
+                },
+                target: target.clone(),
+                version: looklab_schema::RealizationVersion::new(1).unwrap(),
+            },
+            family: target,
+            version: 1,
+            control_response_version: 1,
+            clip_k: 0.03,
+            firmware: vec![looklab_schema::FirmwareOffset {
+                firmware: firmware.clone(),
+                t_shift: 0.0,
+                log_g_shift: 0.0,
+            }],
+            firmware_binding: None,
+        };
+        let mut legacy = BundleModes::default();
+        legacy.add_firmware(params.clone());
+        assert!(!legacy.needs_firmware_choice());
+        params.firmware_binding = Some(looklab_schema::FirmwareBinding {
+            owner: looklab_schema::FirmwareOwner::ConditionalRealization,
+            reference: Some(firmware.clone()),
+        });
+        params.validate().unwrap();
+        let mut bound = BundleModes::default();
+        bound.add_firmware(params);
+        assert_eq!(bound.firmware, vec![firmware]);
+        assert!(bound.needs_firmware_choice());
+    }
 
     #[test]
     fn decodes_numerical_progress_wait() {

@@ -411,6 +411,7 @@ mod tests {
             control_response_version: 1,
             clip_k: 0.005,
             firmware: vec![],
+            firmware_binding: None,
         };
         let hash = Sha256Hex::from_bytes([1; 32]);
         let mut entry = BundleSimEntry {

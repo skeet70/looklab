@@ -290,6 +290,8 @@ The model serializes as `crm.json`:
 
 Public eligibility snapshots name only public artifact, report and proof references. Private evidence membership and dependency rows remain private.
 
+For the prospective nonmember conditional firmware method, `RealizationParams` binds one effective firmware table, its owner and structural reference. Exact input eligibility, excluded arm counts, matched rank, conditional covariance, evaluated reserve-unit identities and differential diagnostics are in the revision's private fit-resume provenance. They do not enter contribution uploads or public matching artifacts. Recipe revisions pin the certified native predecessor's table and report; an absent version is not a zero shift.
+
 ### Rendered metric, output context and assessment status
 
 - `ScoringMetric` is `RenderedPostClipV1` or `LegacyPreClipV1`, serialized `rendered_post_clip_v1` / `legacy_pre_clip_v1`, with identity tokens `looklab-scoring-metric/rendered-post-clip/1` and `looklab-scoring-metric/legacy-pre-clip/1`. It is defined in `looklab_schema` and re-exported from `looklab_match`. A rendered score also carries `OutputContext`; a legacy score has none and keeps its historical pre-clip meaning. The metric identity and, when present, the output context identify the error definition; values from different identities are not comparable. `LegacyPreClipV1` records the historical estimand that compared a pre-clip target/prediction with the decoded post-clip JPEG; it does not assert that historical observations were inverse-clipped.

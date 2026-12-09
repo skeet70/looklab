@@ -1516,8 +1516,8 @@ pub fn fit_experimental_body_calibration(
     let mut options = options.clone();
     bind_firmware_references(&input, &mut options)?;
     options.gauges = vec![gauge.clone()];
-    let (mut fit, progressed) =
-        fit_realizations_native(&input, &options, NativeMode::Experimental)?;
+    let (mut fit, progressed, _) =
+        fit_realizations_native(&input, &options, NativeMode::Experimental, false)?;
     for parameters in &mut fit.realizations {
         remap_experimental_eligibility(
             original_input,

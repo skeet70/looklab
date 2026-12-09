@@ -2750,6 +2750,7 @@ async fn fit_recipe(
         StoredFitState {
             firmware: &pins.firmware,
             firmware_reference: parameters.firmware_reference.as_ref(),
+            local_firmware: None,
             profiled_log_sigma: &pins.log_sigma,
             fit_rows: &control.fit_rows,
             response_coefficients: &warm.coefficients,

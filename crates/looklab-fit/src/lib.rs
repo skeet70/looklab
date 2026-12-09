@@ -7,6 +7,7 @@ pub mod bootstrap;
 mod cam;
 mod density;
 pub mod epoch;
+mod firmware_information;
 mod fit;
 pub mod gauge;
 pub mod hierarchical;
@@ -23,6 +24,7 @@ mod trust_region;
 mod types;
 mod uncertainty;
 
+pub use firmware_information::ContrastRank;
 #[cfg(feature = "synth")]
 pub mod synth;
 
@@ -43,14 +45,17 @@ pub use gauge::{
     merge_gauges,
 };
 pub use hierarchical::{
-    BodyData, BodyGroup, BodyParameters, BodyPin, BodyResume, BodyWarmStart, FIRMWARE_PARAMETERS,
-    FamilyData, FamilyFirmwareId, FamilyMode, FamilyParameters, FamilyResume, FirmwareId,
-    FitThreads, GaugeBinding, GaugeScope, HeldOutEvidence, HierDiagnostics, HierFingerprint,
-    HierImage, HierInput, HierLimitation, HierOptions, HierState, HierStateGeneration,
-    HierarchicalFit, LookProvenance, NativeEndpoint, NativeEndpointFamilyClip,
-    NativeEndpointResidualMask, NativeRecipeFallback, PinnedFamily, PinnedLookEligibility,
-    PinnedNativeExposure, RealizationCaptureNuisance, RealizationData, RealizationFit,
-    RealizationParameters, RealizationResume, RealizationWarmStart, certify_native_endpoint,
+    BodyData, BodyGroup, BodyParameters, BodyPin, BodyResume, BodyWarmStart,
+    ConditionalFirmwareCovariance, FIRMWARE_PARAMETERS, FamilyData, FamilyFirmwareId, FamilyMode,
+    FamilyParameters, FamilyResume, FirmwareCovarianceCoordinate, FirmwareEstimateStatus,
+    FirmwareId, FitThreads, GaugeBinding, GaugeScope, HeldOutEvidence, HeldoutDifferential,
+    HierDiagnostics, HierFingerprint, HierImage, HierInput, HierLimitation, HierOptions, HierState,
+    HierStateGeneration, HierarchicalFit, LocalFirmwareEligibility, LocalFirmwareEntry,
+    LocalFirmwareReport, LocalFirmwareScope, LookProvenance, NativeEndpoint,
+    NativeEndpointFamilyClip, NativeEndpointResidualMask, NativeRecipeFallback, PinnedFamily,
+    PinnedLookEligibility, PinnedNativeExposure, PrecisionStatus, RealizationCaptureNuisance,
+    RealizationData, RealizationFit, RealizationParameters, RealizationResume,
+    RealizationWarmStart, UpstreamIndependence, certify_native_endpoint, eligible_local_firmware,
     firmware_images, firmware_look, firmware_probe_basis, fit_hierarchical, fit_realizations,
 };
 pub use hierarchical::{

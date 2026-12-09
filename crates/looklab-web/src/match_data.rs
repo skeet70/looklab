@@ -331,9 +331,14 @@ async fn inputs_for_bundle(
             .iter()
             .map(|entry| entry.firmware.clone())
             .collect();
-        if firmware
+        let conditional = realization
+            .firmware_binding
             .as_ref()
-            .is_some_and(|mode| !pinned_fw.contains(mode))
+            .is_some_and(|binding| {
+                binding.owner == looklab_schema::FirmwareOwner::ConditionalRealization
+            });
+        if ((firmware.is_some() || conditional)
+            && !matches!(realization.firmware_offset(firmware.as_ref()), Ok(Some(_))))
             || wb_mode
                 .as_ref()
                 .is_some_and(|mode| !pinned_wb.contains(mode))

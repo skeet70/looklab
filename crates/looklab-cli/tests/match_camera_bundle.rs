@@ -354,6 +354,7 @@ fn camera_fixture_with_stamp(stamp: Option<u32>) -> CameraFixture {
             version: record.params_version,
             control_response_version: record.truth.model.crm.version,
             clip_k: record.truth.model.base_look.clip.k,
+            firmware_binding: None,
             firmware: vec![FirmwareOffset {
                 firmware: FirmwareId::parse("fujifilm/x-t5@1:1.00").expect("firmware"),
                 t_shift: 0.0,

@@ -9,7 +9,7 @@ use looklab_body::{
     A0Source, AnchorOptions, Delta6, InputTransform, TransformVersion, chart_anchor_terms,
 };
 use looklab_color::{Mat3, RgbSpace};
-use looklab_model::basis::TONE_COEFS;
+use looklab_model::basis::{S_COEFS, TONE_COEFS, VOLUME_COEFS};
 use looklab_model::domain_penalty::{DOMAIN_AXES, PenaltyDerivatives};
 use looklab_model::output::REFERENCE_CLIP_K;
 use looklab_model::realization::{ControlResponseModel, Delta, ResponseComponent};
@@ -34,6 +34,13 @@ use crate::types::{
 };
 
 pub(crate) mod component;
+mod conditional_firmware;
+pub use conditional_firmware::{
+    ConditionalFirmwareCovariance, FirmwareCovarianceCoordinate, FirmwareEstimateStatus,
+    HeldoutDifferential, LocalFirmwareEligibility, LocalFirmwareEntry, LocalFirmwareReport,
+    LocalFirmwareScope, PrecisionStatus, UpstreamIndependence, eligible_local_firmware,
+};
+use conditional_firmware::{FirmwareDataRow, FirmwareDataSink, LocalFirmwareState};
 mod concurrency;
 #[cfg(all(test, feature = "synth"))]
 mod control_response_tests;
@@ -353,8 +360,8 @@ fn resolved_firmware_references(
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Shared capture nuisance constraints.
-    pub const CURRENT: Self = Self(13);
+    /// Conditional realization-local firmware ownership.
+    pub const CURRENT: Self = Self(14);
     /// Whether a fit can resume from a state of this generation.
     pub fn resumable(self) -> bool {
         self == Self::CURRENT
@@ -496,6 +503,8 @@ pub struct HierOptions {
     pub firmware: Vec<(FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS])>,
     #[cfg_attr(feature = "replay", serde(default, with = "firmware_reference_serde"))]
     pub firmware_references: BTreeMap<BodyRealizationId, FirmwareId>,
+    #[cfg_attr(feature = "replay", serde(default))]
+    pub local_firmware: BTreeSet<LocalFirmwareScope>,
     /// Component-native log noise scales, keyed by the conditional input's contributor IDs.
     #[cfg_attr(feature = "replay", serde(default))]
     pub pinned_sigma: BTreeMap<ContributorId, f64>,
@@ -541,6 +550,7 @@ impl Default for HierOptions {
             gauge_scopes: Vec::new(),
             firmware: Vec::new(),
             firmware_references: BTreeMap::new(),
+            local_firmware: BTreeSet::new(),
             pinned_sigma: BTreeMap::new(),
             pinned_lambdas: BTreeMap::new(),
             pinned_native_exposures: Vec::new(),
@@ -745,6 +755,7 @@ pub struct RealizationFit {
     pub state: HierState,
     pub profiled_sigma: BTreeMap<ContributorId, f64>,
     pub published_profiled_sigma: Option<BTreeMap<ContributorId, f64>>,
+    pub local_firmware: Vec<LocalFirmwareReport>,
 }
 
 impl HierarchicalFit {
@@ -1075,6 +1086,8 @@ struct RealizationState {
     response_covariance: Option<looklab_model::file::ResponseCovarianceEstimate>,
     coefficients: Vec<f64>,
     damping: f64,
+    #[serde(default)]
+    local_firmware: Option<LocalFirmwareState>,
     /// Per original image, ordinals in the fixed prior-eligible row order.
     #[serde(skip)]
     pinned_look_exclusions: Vec<Option<PinnedLookEligibility>>,
@@ -1091,6 +1104,7 @@ impl RealizationState {
                 response_covariance: None,
                 coefficients: Vec::new(),
                 damping: 1e-3,
+                local_firmware: None,
                 pinned_look_exclusions: Vec::new(),
             },
         }
@@ -1117,6 +1131,7 @@ impl RealizationState {
             response_covariance: None,
             coefficients: warm.coefficients.clone(),
             damping: warm.damping,
+            local_firmware: None,
             pinned_look_exclusions: Vec::new(),
         }
     }
@@ -1155,12 +1170,48 @@ fn pinned_look_exclusions(states: &[RealizationState]) -> Vec<SampleExclusion> {
 }
 
 fn no_usable_capture(states: &[RealizationState]) -> bool {
+    if states.iter().any(|state| {
+        state.local_firmware.as_ref().is_some_and(|local| {
+            local
+                .reference
+                .as_ref()
+                .is_none_or(|reference| !local.offsets.contains_key(reference))
+        })
+    }) {
+        return true;
+    }
     let mut records = states
         .iter()
         .flat_map(|state| state.pinned_look_exclusions.iter().flatten());
     records.next().is_some_and(|first| {
         first.record.unusable.is_some() && records.all(|record| record.record.unusable.is_some())
     })
+}
+
+fn local_recipe_supported(
+    realization: &RealizationData,
+    state: &RealizationState,
+    tag: &HierImage,
+) -> bool {
+    let Some(local) = &state.local_firmware else {
+        return true;
+    };
+    local.offsets.contains_key(&tag.firmware)
+        && realization
+            .images
+            .iter()
+            .enumerate()
+            .any(|(index, native)| {
+                native.image.intent == ImageIntent::Native
+                    && native.firmware == tag.firmware
+                    && state
+                        .pinned_look_exclusions
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|record| {
+                            record.record.unusable.is_none() && record.record.used > 0
+                        })
+            })
 }
 
 fn stage_not_fitted(
@@ -1179,10 +1230,36 @@ fn stage_not_fitted(
 }
 
 fn recipe_not_fitted(realization: &RealizationData, state: &RealizationState) -> bool {
+    if state.local_firmware.is_some()
+        && realization
+            .images
+            .iter()
+            .any(|tag| tag.image.intent == ImageIntent::Recipe)
+        && !realization.images.iter().any(|tag| {
+            tag.image.intent == ImageIntent::Recipe
+                && local_recipe_supported(realization, state, tag)
+        })
+    {
+        return true;
+    }
     stage_not_fitted(realization, state, ImageIntent::Recipe)
 }
 
 fn all_recipe_captures_unusable(input: &HierInput, states: &[RealizationState]) -> bool {
+    if states.iter().any(|state| state.local_firmware.is_some()) {
+        return input
+            .bodies
+            .iter()
+            .flat_map(|body| &body.realizations)
+            .zip(states)
+            .filter(|(realization, _)| {
+                realization
+                    .images
+                    .iter()
+                    .any(|tag| tag.image.intent == ImageIntent::Recipe)
+            })
+            .all(|(realization, state)| recipe_not_fitted(realization, state));
+    }
     let mut records = input
         .bodies
         .iter()
@@ -1220,6 +1297,7 @@ struct BodyLayout {
     response: Vec<usize>,
     /// Lower bound of each response coordinate; empty when unbounded.
     response_lower: Vec<f64>,
+    firmware: Vec<(FirmwareId, [usize; 2])>,
     total: usize,
     offset: usize,
 }
@@ -1351,6 +1429,7 @@ fn body_layout(
     fixed: bool,
     response_count: usize,
     offset: usize,
+    firmware_keys: Vec<FirmwareId>,
 ) -> BodyLayout {
     let mut next = 0usize;
     let mut alloc = || {
@@ -1391,6 +1470,10 @@ fn body_layout(
     let clip = alloc();
     let image = active.iter().map(|_| [alloc(), alloc(), alloc()]).collect();
     let response = (0..response_count).map(|_| alloc()).collect();
+    let firmware = firmware_keys
+        .into_iter()
+        .map(|key| (key, [alloc(), alloc()]))
+        .collect();
     BodyLayout {
         delta,
         xi,
@@ -1406,6 +1489,7 @@ fn body_layout(
         exposure_weights: Vec::new(),
         response,
         response_lower: Vec::new(),
+        firmware,
         total: next,
         offset,
     }
@@ -1523,7 +1607,14 @@ fn realized_body_look(
         .cloned()
         .unwrap_or_else(Look::colorimetric);
     let key = realization.firmware_key(&realization.images[image].firmware);
-    let offset = firmware.get(&key).copied().unwrap_or([0.0; 2]);
+    let offset = if let Some(local) = &state.local_firmware {
+        *local
+            .offsets
+            .get(&realization.images[image].firmware)
+            .ok_or_else(|| FitError::Firmware("unsupported local firmware arm".to_owned()))?
+    } else {
+        firmware.get(&key).copied().unwrap_or([0.0; 2])
+    };
     let look = firmware_look(&base, offset);
     let mut delta = Delta::default();
     for term in terms {
@@ -1649,6 +1740,53 @@ fn screen_pinned_body_rows(
     Ok(changed)
 }
 
+fn body_derivatives(
+    buffer: &mut Vec<(u32, [f64; 3], [f64; DOMAIN_AXES])>,
+    jac: &Jac,
+    axis_terms: &[[f64; DOMAIN_AXES]],
+    map: &[u32],
+    problem_layout: &Layout,
+    firmware_columns: Option<[usize; 2]>,
+) {
+    buffer.clear();
+    let mut firmware_derivatives = [[0.0; 3]; 2];
+    let mut firmware_axes = [[0.0; DOMAIN_AXES]; 2];
+    let gain_end = problem_layout.g.start + S_COEFS + VOLUME_COEFS;
+    for (index, (&column, derivative)) in jac.cols.iter().zip(&jac.derivs).enumerate() {
+        let column = column as usize;
+        if firmware_columns.is_some() {
+            let axis = if column == problem_layout.tone_c0 {
+                Some(0)
+            } else if (problem_layout.g.start..gain_end).contains(&column) {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(axis) = axis {
+                for (value, delta) in firmware_derivatives[axis].iter_mut().zip(derivative) {
+                    *value += delta;
+                }
+                for (value, delta) in firmware_axes[axis].iter_mut().zip(axis_terms[index]) {
+                    *value += delta;
+                }
+            }
+        }
+        let local = map[column];
+        if local != u32::MAX {
+            buffer.push((local, *derivative, axis_terms[index]));
+        }
+    }
+    if let Some(columns) = firmware_columns {
+        for (axis, column) in columns.into_iter().enumerate() {
+            buffer.push((
+                column as u32,
+                firmware_derivatives[axis],
+                firmware_axes[axis],
+            ));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn body_pass(
     body: &BodyData,
@@ -1671,6 +1809,7 @@ fn body_pass(
     gauge: Option<&DeltaGaugeTerm>,
     response_penalty: &[(usize, usize, f64)],
     mut uncertainty: Option<&mut BodyUncertainty>,
+    mut firmware_sink: Option<&mut dyn FirmwareDataSink>,
 ) -> Result<BodyPass> {
     let total = layout.total;
     let mut gradient = vec![0.0_f64; total];
@@ -1717,6 +1856,7 @@ fn body_pass(
         .collect::<Result<_>>()?;
 
     let mut jac = Jac::default();
+    let mut buffer = Vec::new();
     for sample in samples {
         let position = sample.image as usize;
         let body_index = active[position];
@@ -1775,6 +1915,34 @@ fn body_pass(
         );
         let contributor = active.contributor;
         let profile_noise = active.profile_noise;
+        let firmware_columns = layout
+            .firmware
+            .iter()
+            .find(|(key, _)| key == &tag.firmware)
+            .map(|(_, columns)| *columns);
+        if let Some(sink) = &mut firmware_sink
+            && sample.weight > 0.0
+            && evaluated.violation.is_none()
+        {
+            body_derivatives(
+                &mut buffer,
+                &jac,
+                &evaluated.axis_terms,
+                &map,
+                problem_layout,
+                firmware_columns,
+            );
+            sink.observe(FirmwareDataRow {
+                sample,
+                image_index: body_index,
+                contributor,
+                log_sigma: sigma[contributor],
+                profile_noise,
+                residual: evaluated.residual,
+                derivatives: &buffer,
+                penalty: evaluated.penalty.as_ref(),
+            })?;
+        }
         let mut observed = crate::observation::PositiveObserved::IDENTITY;
         let slab_row = match sample.observation.slab() {
             Some(slab) if evaluated.violation.is_none() => {
@@ -1858,14 +2026,14 @@ fn body_pass(
             }
         };
 
-        let mut buffer: Vec<(u32, [f64; 3], [f64; DOMAIN_AXES])> =
-            Vec::with_capacity(jac.cols.len());
-        for (index, (column, derivative)) in jac.cols.iter().zip(jac.derivs.iter()).enumerate() {
-            let local = map[*column as usize];
-            if local != u32::MAX {
-                buffer.push((local, *derivative, evaluated.axis_terms[index]));
-            }
-        }
+        body_derivatives(
+            &mut buffer,
+            &jac,
+            &evaluated.axis_terms,
+            &map,
+            problem_layout,
+            firmware_columns,
+        );
         for (a, (left, left_derivative, _)) in buffer.iter().enumerate() {
             let base = *left as usize * total;
             for (right, right_derivative, _) in buffer.iter().skip(a) {
@@ -2065,6 +2233,23 @@ fn body_pass(
         hessian[i * total + j] += precision;
         hessian_abs[i] += precision.abs();
     }
+    for (key, columns) in &layout.firmware {
+        let offset = state
+            .local_firmware
+            .as_ref()
+            .expect("local firmware owner")
+            .offsets[key];
+        for (axis, &slot) in columns.iter().enumerate() {
+            let sd = options.firmware_prior_sd[axis];
+            let precision = 1.0 / (sd * sd);
+            let value = offset[axis];
+            gradient[slot] += precision * value;
+            gradient_abs[slot] += (precision * value).abs();
+            hessian[slot * total + slot] += precision;
+            hessian_abs[slot] += precision;
+            cost += 0.5 * precision * value * value;
+        }
+    }
 
     let terms = samples
         .len()
@@ -2132,6 +2317,7 @@ fn recipe_response_covariance(
         None,
         &block.response_penalty,
         Some(&mut uncertainty),
+        None,
     )?;
     let (shared, locals) = body_floors(objective, &precision, options, None);
     let mut prior = vec![0.0; n * n];
@@ -2203,6 +2389,9 @@ fn local_indices(layout: &BodyLayout) -> Vec<usize> {
         indices.extend(image.iter().copied());
     }
     indices.extend(layout.response.iter().copied());
+    for (_, columns) in &layout.firmware {
+        indices.extend(columns);
+    }
     indices
 }
 
@@ -2501,6 +2690,18 @@ fn apply_local_step(layout: &BodyLayout, state: &mut RealizationState, step: &[f
                 (state.coefficients[position] + factor * step[*local - base]).max(lower);
         }
     }
+    for (key, columns) in &layout.firmware {
+        let offset = state
+            .local_firmware
+            .as_mut()
+            .expect("local firmware owner")
+            .offsets
+            .get_mut(key)
+            .expect("local firmware coordinates");
+        for (axis, &column) in columns.iter().enumerate() {
+            offset[axis] += factor * step[column - base];
+        }
+    }
     for (position, columns) in layout.image.iter().enumerate() {
         let image = layout.active[position];
         for channel in 0..3 {
@@ -2635,6 +2836,14 @@ fn build_body_objective_with_modes(
                 .enumerate()
                 .filter(|(index, tag)| {
                     (include_recipe || tag.image.intent == ImageIntent::Native)
+                        && if include_recipe {
+                            local_recipe_supported(realization, state, tag)
+                        } else {
+                            state
+                                .local_firmware
+                                .as_ref()
+                                .is_none_or(|local| local.offsets.contains_key(&tag.firmware))
+                        }
                         && state
                             .pinned_look_exclusions
                             .get(*index)
@@ -2753,6 +2962,14 @@ fn build_body_objective_with_modes(
             fixed_body,
             response_count,
             problem.layout.total,
+            if include_recipe {
+                Vec::new()
+            } else {
+                realization_states[state_index]
+                    .local_firmware
+                    .as_ref()
+                    .map_or_else(Vec::new, |local| local.free_keys(realization, active))
+            },
         );
         sample_cost += problem.samples.len() as f64;
         let spaces: Vec<RgbSpace> = problem.images.iter().map(|image| image.space).collect();
@@ -3156,6 +3373,7 @@ fn body_pass_objective<'a>(
             index == 0 && !fixed_body,
             gauge,
             &block.response_penalty,
+            None,
             None,
         )?;
         let lower = response_lower(block, body, looks);
@@ -4016,6 +4234,12 @@ fn body_floors(
             }
             for index in &block.layout.response {
                 floor[*index - s] = RESPONSE_PRIOR_PRECISION;
+            }
+            for (_, columns) in &block.layout.firmware {
+                for (axis, &slot) in columns.iter().enumerate() {
+                    let sd = options.firmware_prior_sd[axis];
+                    floor[slot - s] = 1.0 / (sd * sd);
+                }
             }
             floor
         })
@@ -6613,6 +6837,14 @@ fn realization_sample_counts(
         if stage == FitStage::Native && tag.image.intent != ImageIntent::Native {
             continue;
         }
+        if state
+            .local_firmware
+            .as_ref()
+            .is_some_and(|local| !local.offsets.contains_key(&tag.firmware))
+            || (stage == FitStage::Published && !local_recipe_supported(realization, state, tag))
+        {
+            continue;
+        }
         if let Some(eligibility) = state
             .pinned_look_exclusions
             .get(index)
@@ -6676,6 +6908,11 @@ fn realization_parameters(
     let mut captures = BTreeMap::new();
     for (index, tag) in realization.images.iter().enumerate() {
         if (!recipe_fitted && tag.image.intent != ImageIntent::Native)
+            || state
+                .local_firmware
+                .as_ref()
+                .is_some_and(|local| !local.offsets.contains_key(&tag.firmware))
+            || (recipe_fitted && !local_recipe_supported(realization, state, tag))
             || tag.image.capture_id.is_none()
             || state
                 .pinned_look_exclusions
@@ -6720,7 +6957,10 @@ fn realization_parameters(
     RealizationParameters {
         id: realization.id.clone(),
         target: realization.target.clone(),
-        firmware_reference: realization.firmware_reference(options),
+        firmware_reference: match &state.local_firmware {
+            Some(local) => local.reference.clone(),
+            None => realization.firmware_reference(options),
+        },
         clip_k: state.clip,
         images,
         captures: captures.into_values().collect(),
@@ -6991,6 +7231,12 @@ fn fingerprint_for_generation(
         resolved_firmware_references(input, &options.firmware_references)
             .unwrap_or_else(|_| options.firmware_references.clone())
             .hash(&mut hasher);
+    }
+    if generation.0 >= 14 {
+        for scope in &options.local_firmware {
+            scope.target.hash(&mut hasher);
+            scope.realization.hash(&mut hasher);
+        }
     }
     for (id, offset) in &options.firmware {
         id.hash(&mut hasher);
@@ -7765,6 +8011,11 @@ fn fit_native(
     mode: scoped::NativeMode<'_>,
 ) -> Result<NativeRun> {
     validate(input)?;
+    if !options.local_firmware.is_empty() {
+        return Err(FitError::Hierarchy(
+            "local firmware requires pinned families and body calibration".to_string(),
+        ));
+    }
     if options.body_pin.fixed() && !mode.fixed() {
         return Err(FitError::Hierarchy(
             "fit_hierarchical requires free body coordinates".to_string(),
@@ -9495,15 +9746,43 @@ pub fn fit_realizations(input: &HierInput, options: &HierOptions) -> Result<Real
 }
 
 fn fit_realizations_impl(input: &HierInput, options: &HierOptions) -> Result<RealizationFit> {
-    fit_realizations_native(input, options, scoped::NativeMode::Legacy).map(|(fit, _)| fit)
+    fit_realizations_native(input, options, scoped::NativeMode::Legacy, false)
+        .map(|(fit, _, _)| fit)
 }
 
 fn fit_realizations_native(
     input: &HierInput,
     options: &HierOptions,
     mode: scoped::NativeMode<'_>,
-) -> Result<(RealizationFit, bool)> {
+    force_noise_settlement: bool,
+) -> Result<(RealizationFit, bool, f64)> {
     validate(input)?;
+    if !options.local_firmware.is_empty()
+        && (!options.body_pin.fixed()
+            || options.local_firmware.len() != 1
+            || input.bodies.len() != 1
+            || input.bodies[0].realizations.len() != 1
+            || !input.bodies[0].realizations.iter().any(|realization| {
+                let scope = LocalFirmwareScope {
+                    target: realization.target.clone(),
+                    realization: realization.id.clone(),
+                };
+                options.local_firmware.contains(&scope)
+                    && realization
+                        .images
+                        .iter()
+                        .any(|tag| tag.image.intent == ImageIntent::Native)
+            })
+            || options.pinned_native_exposures.iter().any(|entry| {
+                options.local_firmware.iter().any(|scope| {
+                    scope.target == entry.target && scope.realization == entry.realization
+                })
+            }))
+    {
+        return Err(FitError::Hierarchy(
+            "local firmware requires one exact nonmember native realization and pinned body calibration".to_string()
+        ));
+    }
     if !options.pinned_native_exposures.is_empty() {
         let members: BTreeSet<_> = options
             .pinned_native_exposures
@@ -9618,7 +9897,12 @@ fn fit_realizations_native(
             },
         );
     }
-    anchor_firmware(input, options, &mut firmware);
+    let resumed_firmware = if options.resume.is_some() {
+        core::mem::take(&mut firmware)
+    } else {
+        BTreeMap::new()
+    };
+    firmware = options.firmware.iter().cloned().collect();
     let mut should_profile = false;
     for (id, sigma) in contributors.iter().zip(&mut sigma) {
         if let Some(value) = options.pinned_sigma.get(id) {
@@ -9628,6 +9912,26 @@ fn fit_realizations_native(
         }
     }
     apply_body_pin(input, options, &mut body_states)?;
+    for (body_index, body) in input.bodies.iter().enumerate() {
+        for (index, realization) in body.realizations.iter().enumerate() {
+            let scope = LocalFirmwareScope {
+                target: realization.target.clone(),
+                realization: realization.id.clone(),
+            };
+            if options.local_firmware.contains(&scope) {
+                firmware.retain(|key, _| {
+                    key.family != realization.target.family || key.realization != realization.id
+                });
+                realization_states[state_indices[body_index][index]].local_firmware =
+                    Some(conditional_firmware::initial_local_state(
+                        realization,
+                        &body_states[body_index],
+                        options,
+                        &resumed_firmware,
+                    )?);
+            }
+        }
+    }
     if !options.body_pin.fixed() {
         for (component, members) in groups.iter().enumerate() {
             for &index in members {
@@ -9793,7 +10097,9 @@ fn fit_realizations_native(
         let mut noise_settled = true;
         if let Some(rows) = &noise_rows {
             profiled_native.extend(profiled_ids(&contributors, rows));
-            let before = mode.strict().then(|| sigma.clone());
+            let before =
+                (force_noise_settlement || mode.strict() || !options.local_firmware.is_empty())
+                    .then(|| sigma.clone());
             update_sigma(&mut sigma, rows, &options.fit);
             if let Some(before) = before {
                 noise_settled = before
@@ -9854,6 +10160,22 @@ fn fit_realizations_native(
     }
     let native_not_attempted = !work_limited && no_usable_capture(&realization_states);
     let native_body_certified = native_certificate.certificate.is_certified_stationary();
+    let local_firmware = conditional_firmware::assess_local_firmware(
+        input,
+        &state_indices,
+        &body_states,
+        &realization_states,
+        &look_map,
+        &firmware,
+        &groups,
+        &gauges,
+        &designated,
+        &sigma,
+        &contributors,
+        options,
+        native_body_certified,
+        &mut remaining,
+    )?;
     let mut body_certificate = Some(native_certificate);
     let mut recipe_infeasible = false;
     let mut recipe_not_attempted = false;
@@ -9862,6 +10184,16 @@ fn fit_realizations_native(
     let native_snapshot =
         if (native_body_certified || native_not_attempted) && has_recipe(&input.bodies) {
             let snapshot = (body_states.clone(), realization_states.clone());
+            for (state, report) in realization_states.iter_mut().zip(&local_firmware) {
+                if let Some(local) = &mut state.local_firmware {
+                    local.offsets.retain(|key, _| {
+                        report
+                            .entries
+                            .iter()
+                            .any(|entry| &entry.firmware == key && entry.offset.is_some())
+                    });
+                }
+            }
             for (realization, state) in input
                 .bodies
                 .iter()
@@ -9878,6 +10210,7 @@ fn fit_realizations_native(
                     })
                 {
                     let eligibility = core::mem::take(&mut state.pinned_look_exclusions);
+                    let local = state.local_firmware.take();
                     *state = if let Some(fallback) =
                         options.native_recipe_fallbacks.iter().find(|fallback| {
                             fallback.id == realization.id && fallback.target == realization.target
@@ -9890,6 +10223,7 @@ fn fit_realizations_native(
                         RealizationState::initial(realization, options.fit.clip_prior.0)
                     };
                     state.pinned_look_exclusions = eligibility;
+                    state.local_firmware = local;
                 }
                 if let Some(previous) = options.resume.as_ref().and_then(|resume| {
                     resume.published_realizations.iter().find(|entry| {
@@ -9906,24 +10240,34 @@ fn fit_realizations_native(
                 }
             }
             let scales = published_sigma.insert(sigma.clone());
-            let stage = fit_recipe_stage(
-                input,
-                &state_indices,
-                &groups,
-                &gauges,
-                &designated,
-                &mut realization_states,
-                &mut body_states,
-                &look_map,
-                &firmware,
-                scales,
-                &contributors,
-                options,
-                &mut remaining,
-                &mut evaluations,
-                &options.pinned_lambdas,
-                should_profile.then_some(&mut profiled_published),
-            )?;
+            let stage = if !options.local_firmware.is_empty()
+                && all_recipe_captures_unusable(input, &realization_states)
+            {
+                RecipeStage {
+                    decrement: None,
+                    exhausted: false,
+                    infeasible: false,
+                }
+            } else {
+                fit_recipe_stage(
+                    input,
+                    &state_indices,
+                    &groups,
+                    &gauges,
+                    &designated,
+                    &mut realization_states,
+                    &mut body_states,
+                    &look_map,
+                    &firmware,
+                    scales,
+                    &contributors,
+                    options,
+                    &mut remaining,
+                    &mut evaluations,
+                    &options.pinned_lambdas,
+                    should_profile.then_some(&mut profiled_published),
+                )?
+            };
             last_body_decrement = stage.decrement;
             work_limited = stage.exhausted;
             recipe_infeasible = stage.infeasible;
@@ -9984,12 +10328,21 @@ fn fit_realizations_native(
     let mut state_index = 0usize;
     for body in &input.bodies {
         for realization in &body.realizations {
-            realizations_out.push(realization_parameters(
+            let mut parameters = realization_parameters(
                 realization,
                 &realization_states[state_index],
                 recipe_fitted,
                 options,
-            ));
+            );
+            if !options.local_firmware.is_empty() && native_snapshot.is_some() {
+                parameters.native_sample_counts = realization_sample_counts(
+                    realization,
+                    &native_realization_states[state_index],
+                    FitStage::Native,
+                    options,
+                );
+            }
+            realizations_out.push(parameters);
             state_index += 1;
         }
     }
@@ -10025,6 +10378,46 @@ fn fit_realizations_native(
             .limitations
             .push(HierLimitation::RecipeStageInfeasible);
     }
+    for (realization, state) in input
+        .bodies
+        .iter()
+        .flat_map(|body| &body.realizations)
+        .zip(native_realization_states)
+    {
+        if let Some(local) = &state.local_firmware {
+            for (key, offset) in &local.offsets {
+                if realization.images.iter().enumerate().any(|(i, tag)| {
+                    tag.firmware == *key
+                        && tag.image.intent == ImageIntent::Native
+                        && state
+                            .pinned_look_exclusions
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|entry| {
+                                entry.record.unusable.is_none() && entry.record.used > 0
+                            })
+                }) {
+                    firmware.insert(realization.firmware_key(key), *offset);
+                }
+            }
+        } else if let Some(reference) = realization.firmware_reference(options)
+            && realization.images.iter().enumerate().any(|(i, tag)| {
+                tag.firmware == reference
+                    && tag.image.intent == ImageIntent::Native
+                    && state
+                        .pinned_look_exclusions
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|entry| {
+                            entry.record.unusable.is_none() && entry.record.used > 0
+                        })
+            })
+        {
+            firmware
+                .entry(realization.firmware_key(&reference))
+                .or_insert([0.0; 2]);
+        }
+    }
     let state = build_state(
         fingerprint,
         outer_iterations,
@@ -10051,6 +10444,7 @@ fn fit_realizations_native(
         gauges: bindings,
         diagnostics,
         state,
+        local_firmware,
         profiled_sigma: contributors
             .iter()
             .copied()
@@ -10066,7 +10460,7 @@ fn fit_realizations_native(
                 .collect()
         }),
     };
-    Ok((fit, progressed))
+    Ok((fit, progressed, remaining))
 }
 
 /// Evaluate the restricted objective, omitting priors on fixed coordinates.
@@ -10351,6 +10745,37 @@ mod review_tests {
     }
 
     #[test]
+    fn firmware_derivatives_sum_only_shifted_look_coefficients() {
+        let layout = Layout::new(1, 0, 1);
+        let columns = [
+            layout.tone_c0,
+            layout.tone_beta.start,
+            layout.g.start,
+            layout.g.start + S_COEFS,
+            layout.g.start + S_COEFS + VOLUME_COEFS,
+            layout.images.start,
+        ];
+        let jac = Jac {
+            cols: columns.map(|column| column as u32).to_vec(),
+            derivs: (1..=6).map(|value| [value as f64; 3]).collect(),
+            ..Jac::default()
+        };
+        let axes: Vec<_> = (1..=6).map(|value| [value as f64; DOMAIN_AXES]).collect();
+        let mut map = vec![u32::MAX; layout.total];
+        map[layout.images.start] = 0;
+        let mut buffer = Vec::new();
+        body_derivatives(&mut buffer, &jac, &axes, &map, &layout, Some([1, 2]));
+        assert_eq!(
+            buffer,
+            vec![
+                (0, [6.0; 3], [6.0; DOMAIN_AXES]),
+                (1, [1.0; 3], [1.0; DOMAIN_AXES]),
+                (2, [7.0; 3], [7.0; DOMAIN_AXES]),
+            ]
+        );
+    }
+
+    #[test]
     fn local_steps_write_to_original_image_indices() {
         let layout = BodyLayout {
             delta: [0, 1, 2, 3, 4, 5],
@@ -10367,6 +10792,7 @@ mod review_tests {
             exposure_weights: Vec::new(),
             response: Vec::new(),
             response_lower: Vec::new(),
+            firmware: Vec::new(),
             total: 10,
             offset: 0,
         };
@@ -10377,6 +10803,7 @@ mod review_tests {
             response_covariance: None,
             coefficients: Vec::new(),
             damping: 1e-3,
+            local_firmware: None,
             pinned_look_exclusions: Vec::new(),
         };
         let mut step = vec![0.0_f64; 4];
@@ -10403,6 +10830,7 @@ mod review_tests {
             exposure_weights: Vec::new(),
             response: Vec::new(),
             response_lower: Vec::new(),
+            firmware: Vec::new(),
             total: 1,
             offset: 0,
         };
@@ -10455,6 +10883,7 @@ mod review_tests {
             exposure_weights: Vec::new(),
             response: Vec::new(),
             response_lower: Vec::new(),
+            firmware: Vec::new(),
             total: 6,
             offset: 0,
         };
@@ -10500,6 +10929,7 @@ mod review_tests {
             exposure_weights: Vec::new(),
             response: Vec::new(),
             response_lower: Vec::new(),
+            firmware: Vec::new(),
             total: 6,
             offset: 0,
         };

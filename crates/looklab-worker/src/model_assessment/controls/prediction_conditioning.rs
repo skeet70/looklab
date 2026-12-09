@@ -81,7 +81,12 @@ fn model(crm: ControlResponseModel) -> ExactModel {
             version: 1,
             control_response_version: 1,
             clip_k: CLIP,
-            firmware: vec![],
+            firmware: vec![FirmwareOffset {
+                firmware: FirmwareId::parse("test/body@1:1.00").unwrap(),
+                t_shift: 0.0,
+                log_g_shift: 0.0,
+            }],
+            firmware_binding: None,
         },
         CLIP,
         SPACE,

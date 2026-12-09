@@ -252,23 +252,21 @@ async fn reference_params(
         .find(|artifact| artifact.role == ArtifactRole::FitResume)
         .ok_or_else(|| "reference realization has no fit artifact".to_owned())?;
     let bytes = read_binding(config, fit, ArtifactRole::FitResume)?;
-    let firmware = crate::model_fit::decode_fit_firmware(
-        &bytes,
-        &candidate.realization,
-        &candidate.target.family,
-    )
-    .map_err(|error| format!("reference realization firmware does not decode: {error}"))?
-    .into_iter()
-    .map(|(id, [t_shift, log_g_shift])| FirmwareOffset {
-        firmware: FirmwareId {
-            body: id.body,
-            epoch: id.epoch,
-            version: id.version,
-        },
-        t_shift,
-        log_g_shift,
-    })
-    .collect();
+    let (firmware, firmware_binding) =
+        crate::model_fit::decode_fit_firmware(&bytes, &candidate.realization, &candidate.target)
+            .map_err(|error| format!("reference realization firmware does not decode: {error}"))?;
+    let firmware = firmware
+        .into_iter()
+        .map(|(id, [t_shift, log_g_shift])| FirmwareOffset {
+            firmware: FirmwareId {
+                body: id.body,
+                epoch: id.epoch,
+                version: id.version,
+            },
+            t_shift,
+            log_g_shift,
+        })
+        .collect();
     Ok(MatchRealizationParams {
         format: MatchParamsFormat::V1,
         realization: candidate.clone(),
@@ -277,6 +275,7 @@ async fn reference_params(
         control_response_version: 0,
         clip_k: revision.clip_k,
         firmware,
+        firmware_binding,
     })
 }
 

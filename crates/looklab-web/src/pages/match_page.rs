@@ -209,6 +209,8 @@ pub fn MatchPage() -> impl IntoView {
     let firmwares = RwSignal::new(Vec::<looklab_schema::FirmwareId>::new());
     let wb_choice = RwSignal::new(None::<looklab_schema::WbModeKey>);
     let fw_choice = RwSignal::new(None::<looklab_schema::FirmwareId>);
+    let modes_ready = RwSignal::new(false);
+    let firmware_choice_required = RwSignal::new(false);
     let output_encoding = RwSignal::new(looklab_schema::OutputEncoding::Srgb);
     let run = Callback::new(move |()| {
         if application.get_untracked() != Application::Camera {
@@ -420,49 +422,63 @@ pub fn MatchPage() -> impl IntoView {
             }
         });
     });
-    let choices_ready = Signal::derive(move || {
+    let camera_ready = Signal::derive(move || {
         let selected_camera = camera.get();
         selected.get().is_some()
             && epoch.get().is_some()
             && body
                 .get()
                 .is_some_and(|page| Some(&page.id) == selected_camera.as_ref())
+            && modes_ready.get()
+    });
+    let choices_ready = Signal::derive(move || {
+        camera_ready.get()
+            && (!firmware_choice_required.get() || fw_choice.get().is_some())
+            && (wb_modes.get().len() <= 1 || wb_choice.get().is_some())
     });
     Effect::new(move |_| {
-        let Some(page) = body.get() else {
-            wb_modes.set(Vec::new());
-            firmwares.set(Vec::new());
-            wb_choice.set(None);
-            fw_choice.set(None);
+        let page = body.get();
+        let epoch_value = epoch.get();
+        modes_ready.set(false);
+        firmware_choice_required.set(false);
+        wb_modes.set(Vec::new());
+        firmwares.set(Vec::new());
+        wb_choice.set(None);
+        fw_choice.set(None);
+        let (Some(page), Some(epoch_value)) = (page, epoch_value) else {
             return;
         };
-        let Some(epoch_value) = epoch.get() else {
-            return;
-        };
-        spawn_local(async move {
-            let Ok(index) = data::index().await else {
-                return;
+        camera_error.set(None);
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let modes = match data::index().await {
+                Ok(index) => data::bundle_modes(&index, &page, epoch_value).await,
+                Err(error) => Err(error),
             };
-            if let Ok((wb, fw)) = data::bundle_modes(&index, &page, epoch_value).await {
-                wb_choice.set(if wb.len() == 1 {
-                    Some(wb[0].clone())
-                } else {
-                    None
-                });
-                fw_choice.set(if fw.len() == 1 {
-                    Some(fw[0].clone())
-                } else {
-                    None
-                });
-                wb_modes.set(wb);
-                firmwares.set(fw);
+            match modes {
+                Ok(modes) => {
+                    let required = modes.needs_firmware_choice();
+                    firmware_choice_required.set(required);
+                    wb_choice.set((modes.wb.len() == 1).then(|| modes.wb[0].clone()));
+                    fw_choice.set(
+                        (modes.firmware.len() == 1 && !required).then(|| modes.firmware[0].clone()),
+                    );
+                    wb_modes.set(modes.wb);
+                    firmwares.set(modes.firmware);
+                    modes_ready.set(true);
+                }
+                Err(error) => camera_error.set(Some(error)),
             }
         });
     });
     Effect::new(move |_| {
-        if application.get() == Application::Camera && auto_run.get() && choices_ready.get() {
-            auto_run.set(false);
-            run.run(());
+        if application.get() == Application::Camera && auto_run.get() && camera_ready.get() {
+            if choices_ready.get() {
+                auto_run.set(false);
+                run.run(());
+            } else {
+                step.set(ui::StepIndex(1));
+                furthest.set(ui::StepIndex(1));
+            }
         }
     });
     view! {
@@ -537,7 +553,7 @@ pub fn MatchPage() -> impl IntoView {
                         ]
                         current=step
                         furthest
-                        can_advance=Signal::derive(move || choices_ready.get() && !running.get())
+                        can_advance=Signal::derive(move || !running.get() && if step.get().0 == 0 { camera_ready.get() } else { choices_ready.get() })
                         locked=running
                         on_finish=run
                         finish_label="Get my settings".to_owned()
@@ -545,7 +561,7 @@ pub fn MatchPage() -> impl IntoView {
                     <section class="match-step" hidden=move || step.get().0 != 0>
                         <h2>"What do you shoot?"</h2>
                         <ui::CameraPicker cameras=index.bodies selected=camera/>
-                        {move || (camera.get().is_some() && body.get().is_none() && camera_error.get().is_none())
+                        {move || (camera.get().is_some() && !modes_ready.get() && camera_error.get().is_none())
                             .then(|| view! { <p role="status">"Loading camera settings…"</p> })}
                         {move || camera_error.get().map(|error| view! {
                             <p role="alert">
@@ -656,23 +672,27 @@ pub fn MatchPage() -> impl IntoView {
                         }}
                         {move || {
                             let firmwares = firmwares.get();
-                            if firmwares.len() <= 1 {
+                            if firmwares.is_empty() || (firmwares.len() == 1 && !firmware_choice_required.get()) {
                                 return firmwares.first().map(|firmware| view! {
-                                    <p class="muted">{format!("Firmware: {}", firmware.as_text())}</p>
+                                    <p class="muted">{format!("Firmware: {}", firmware.version.as_str())}</p>
                                 }).into_any();
                             }
                             view! {
                                 <label>
                                     "Which firmware is on your camera?"
-                                    <select on:change=move |event| {
-                                        fw_choice.set(looklab_schema::FirmwareId::parse(&event_target_value(&event)).ok());
-                                    }>
+                                    <select
+                                        prop:value=move || fw_choice.get().map(|firmware| firmware.as_text()).unwrap_or_default()
+                                        on:change=move |event| {
+                                            fw_choice.set(looklab_schema::FirmwareId::parse(&event_target_value(&event)).ok());
+                                        }
+                                    >
                                         <option value="">"Choose one"</option>
                                         {firmwares.into_iter().map(|firmware| view! {
-                                            <option value=firmware.as_text()>{firmware.as_text()}</option>
+                                            <option value=firmware.as_text()>{firmware.version.as_str().to_owned()}</option>
                                         }).collect_view()}
                                     </select>
                                 </label>
+                                <p class="muted">"If your firmware version isn’t listed, we don't have a model for it yet."</p>
                             }.into_any()
                         }}
                     </section>

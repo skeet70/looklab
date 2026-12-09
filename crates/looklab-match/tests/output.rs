@@ -299,6 +299,84 @@ fn a_card_labels_control_values_without_coverage_as_prior_driven() {
 }
 
 #[test]
+fn conditional_firmware_applies_only_the_selected_exact_offset() {
+    use looklab_schema::{
+        BodyRealizationId, BodyRealizationVersionId, ControlEpochId, FamilyTargetId,
+        FirmwareBinding, FirmwareId, FirmwareOffset, FirmwareOwner, MatchParamsFormat,
+        MatchRealizationParams, RealizationVersion,
+    };
+
+    let body = synth::body(6).expect("synthetic body");
+    let target = FamilyTargetId {
+        family: LookId::new("provia").unwrap(),
+        version: TargetVersion::new(1).unwrap(),
+    };
+    let mut model = body.model;
+    let epoch = ControlEpochId::new(model.crm.epoch);
+    let reference = FirmwareId {
+        body: model.crm.body.clone(),
+        epoch,
+        version: "1.00".parse().unwrap(),
+    };
+    let alternate = FirmwareId {
+        version: "1.01".parse().unwrap(),
+        ..reference.clone()
+    };
+    let mut params = MatchRealizationParams {
+        format: MatchParamsFormat::V1,
+        realization: BodyRealizationVersionId {
+            realization: BodyRealizationId {
+                body: model.crm.body.clone(),
+                epoch,
+                native_sim: model.crm.base_sim.clone(),
+            },
+            target: target.clone(),
+            version: RealizationVersion::new(1).unwrap(),
+        },
+        family: target,
+        version: 1,
+        control_response_version: model.crm.version,
+        clip_k: model.base_look.clip.k,
+        firmware: vec![
+            FirmwareOffset {
+                firmware: reference.clone(),
+                t_shift: 0.0,
+                log_g_shift: 0.0,
+            },
+            FirmwareOffset {
+                firmware: alternate.clone(),
+                t_shift: 0.25,
+                log_g_shift: -0.125,
+            },
+        ],
+        firmware_binding: Some(FirmwareBinding {
+            owner: FirmwareOwner::ConditionalRealization,
+            reference: Some(reference.clone()),
+        }),
+    };
+    let expected = looklab_fit::firmware_look(&model.base_look, [0.25, -0.125]);
+    model = model.with_realization(params.clone());
+    assert!(model.realized_look().is_err());
+    model.firmware = Some(alternate);
+    assert_eq!(model.realized_look().unwrap(), expected);
+    model.firmware = Some(reference.clone());
+    assert_eq!(
+        model.realized_look().unwrap(),
+        looklab_fit::firmware_look(&model.base_look, [0.0; 2])
+    );
+    model.firmware = Some(FirmwareId {
+        version: "2.00".parse().unwrap(),
+        ..reference.clone()
+    });
+    assert!(model.realized_look().is_err());
+    params.firmware.clear();
+    model = model
+        .with_realization(params)
+        .with_modes(None, Some(reference));
+    assert!(model.realized_look().is_err());
+}
+
+#[test]
 fn covariance_round_trips_and_predicts_a_band() {
     let probes = synth::probes();
     let body = synth::body(6).expect("synthetic body");

@@ -1023,6 +1023,13 @@ fn load_camera_bundle(
                 entry.native_sim
             ),
         };
+        if realization_params.firmware_binding.is_some()
+            && realization_params
+                .firmware_offset(firmware.as_ref())
+                .is_err()
+        {
+            continue;
+        }
         let model = MatchModel::new(
             &schema,
             base_layers(&base_document)?,
