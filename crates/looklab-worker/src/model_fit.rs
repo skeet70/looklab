@@ -11560,6 +11560,9 @@ epochs:
 
     struct NativeEvidence {
         membership: EvidenceMembership,
+        fit_row: ImageId,
+        fit_samples: looklab_schema::FitSampleCounts,
+        training_combination: looklab_schema::SettingCombination,
         default_combination: looklab_schema::SettingCombination,
         nondefault_combination: looklab_schema::SettingCombination,
         firmware: looklab_schema::FirmwareId,
@@ -11756,6 +11759,7 @@ epochs:
         epoch: &Epoch,
         look: &Look,
         observed_exposure_ev: f64,
+        stage: RealizationStage,
     ) -> NativeEvidence {
         use looklab_samples::{
             InputSpace, OutputSpace, PrepParamsHash, PrepVersion, PriorTransformVersion,
@@ -11764,58 +11768,57 @@ epochs:
         let space = looklab_color::RgbSpace::Srgb;
         let selected = native_probe_indices(look);
         let probes = looklab_model::probes::v1();
-        let gain = libm::pow(2.0, observed_exposure_ev);
-        let mut in_rgb = Vec::new();
-        let mut out_rgb = Vec::new();
-        for index in &selected {
-            let scene = probes.probes[*index].xyz;
-            in_rgb.push([
-                (scene.x / gain) as f32,
-                (scene.y / gain) as f32,
-                (scene.z / gain) as f32,
-            ]);
-            out_rgb.push(native_render(look, scene, space, NATIVE_CLIP_K));
-        }
-        while in_rgb.len() < 2 {
-            let first = in_rgb[0];
-            let first_out = out_rgb[0];
-            in_rgb.push(first);
-            out_rgb.push(first_out);
-        }
-        let n = in_rgb.len();
-        let samples = SampleSet::new(
-            SampleHeader {
-                n: u32::try_from(n).expect("sample count"),
-                input_space: InputSpace::CameraRgbWbLinear,
-                output_space: OutputSpace::Srgb,
-                wb_multipliers: [1.0, 1.0, 1.0],
-                cct_hint_k: 0.0,
-                exposure_hint_ev: 0.0,
-                rerender_group: None,
-                prep_version: PrepVersion::new(1),
-                prior_transform_version: PriorTransformVersion::new(1),
-                prep_params_hash: PrepParamsHash::new([0; 32]),
-            },
-            in_rgb,
-            out_rgb,
-            vec![1.0; n],
-            vec![SampleFlags::NONE; n],
-        )
-        .expect("samples");
-
-        let credential = CredentialId::new();
-        sqlx::query(
-            "INSERT INTO credentials
-             (id, credential_id, webauthn_credential, tier, roles, reputation, created_at, status)
-             VALUES (?, ?, '{}', 'new', '[]', 0.5, 0, 'active')",
-        )
-        .bind(credential.as_str())
-        .bind(credential.as_str().as_bytes())
-        .execute(pool)
-        .await
-        .expect("credential");
+        let samples = |exposure_ev, capture: usize| {
+            let gain = libm::pow(2.0, exposure_ev);
+            let mut in_rgb = Vec::new();
+            let mut out_rgb = Vec::new();
+            for index in &selected {
+                // Distinct captures of neighbouring scenes remain inside the
+                // selected, supported cell, rather than reusing one sample blob.
+                for sample in 0..2 {
+                    let jitter = ((capture * 2 + sample) as f64 - 6.0) * 0.002;
+                    let scene = probes.probes[*index].xyz.scale(libm::pow(2.0, jitter));
+                    in_rgb.push([
+                        (scene.x / gain) as f32,
+                        (scene.y / gain) as f32,
+                        (scene.z / gain) as f32,
+                    ]);
+                    out_rgb.push(native_render(look, scene, space, NATIVE_CLIP_K));
+                }
+            }
+            let n = in_rgb.len();
+            SampleSet::new(
+                SampleHeader {
+                    n: u32::try_from(n).expect("sample count"),
+                    input_space: InputSpace::CameraRgbWbLinear,
+                    output_space: OutputSpace::Srgb,
+                    wb_multipliers: [1.0, 1.0, 1.0],
+                    cct_hint_k: 0.0,
+                    exposure_hint_ev: 0.0,
+                    rerender_group: None,
+                    prep_version: PrepVersion::new(1),
+                    prior_transform_version: PriorTransformVersion::new(1),
+                    prep_params_hash: PrepParamsHash::new([0; 32]),
+                },
+                in_rgb,
+                out_rgb,
+                vec![1.0; n],
+                vec![SampleFlags::NONE; n],
+            )
+            .expect("samples")
+        };
 
         let default_settings = native_default_settings(epoch);
+        let mut training_settings = default_settings.clone();
+        if stage == RealizationStage::Recipe {
+            // This controlled synthetic camera has zero color-control
+            // response. A recipe row at +1 fits the same pinned rendering,
+            // but the independently held reference setting is unseen.
+            training_settings.set(
+                looklab_schema::ControlKey::new("color").expect("control"),
+                ControlValue::Step(1),
+            );
+        }
         let mut nondefault_settings = default_settings.clone();
         nondefault_settings.set(
             looklab_schema::ControlKey::new("dynamic_range").expect("control"),
@@ -11826,30 +11829,61 @@ epochs:
             ControlValue::Step(1),
         );
         let default_json = native_wire_settings(epoch, &default_settings);
+        let training_json = native_wire_settings(epoch, &training_settings);
         let nondefault_json = native_wire_settings(epoch, &nondefault_settings);
 
-        let mut groups = Vec::new();
-        for _ in 0..5 {
-            let image =
-                native_insert_image(pool, config, &credential, &default_json, &samples).await;
-            groups.push(EvidenceGroupId::new(image).expect("group"));
+        let mut membership = EvidenceMembership::default();
+        // The candidate's pinned exposure is supported by honest training
+        // data even in the test with a contradictory, independently held
+        // out capture population. None of those captures was fitted.
+        let training = samples(NATIVE_PINNED_EXPOSURE_EV, 0);
+        let fit_samples = looklab_schema::FitSampleCounts::pinned_look_domain(training.n(), 0);
+        let fit_row = native_insert_image(
+            pool,
+            config,
+            &training_json,
+            if stage == RealizationStage::Recipe {
+                "recipe"
+            } else {
+                "native"
+            },
+            &training,
+            StoredEvidenceRole::Training,
+            &mut membership,
+        )
+        .await;
+        for capture in 1..=5 {
+            native_insert_image(
+                pool,
+                config,
+                &default_json,
+                "native",
+                &samples(observed_exposure_ev, capture),
+                StoredEvidenceRole::Assessment,
+                &mut membership,
+            )
+            .await;
         }
-        let image =
-            native_insert_image(pool, config, &credential, &nondefault_json, &samples).await;
-        groups.push(EvidenceGroupId::new(image).expect("group"));
-
-        let membership = EvidenceMembership {
-            groups: groups
-                .into_iter()
-                .map(|group| looklab_server::model_store::EvidenceGroup {
-                    group,
-                    role: StoredEvidenceRole::Assessment,
-                })
-                .collect(),
-            ..EvidenceMembership::default()
-        };
+        native_insert_image(
+            pool,
+            config,
+            &nondefault_json,
+            "native",
+            &samples(observed_exposure_ev, 6),
+            StoredEvidenceRole::Assessment,
+            &mut membership,
+        )
+        .await;
+        membership.blobs.sort_by(|a, b| a.image.cmp(&b.image));
+        membership.groups.sort_by(|a, b| a.group.cmp(&b.group));
+        membership
+            .roles
+            .sort_by(|a, b| a.contribution.cmp(&b.contribution));
         NativeEvidence {
             membership,
+            fit_row,
+            fit_samples,
+            training_combination: crate::assessment::setting_combination(&training_settings, epoch),
             default_combination: crate::assessment::setting_combination(&default_settings, epoch),
             nondefault_combination: crate::assessment::setting_combination(
                 &nondefault_settings,
@@ -11867,10 +11901,25 @@ epochs:
     async fn native_insert_image(
         pool: &SqlitePool,
         config: &WorkerConfig,
-        credential: &CredentialId,
         settings: &str,
+        intent: &str,
         samples: &looklab_samples::SampleSet,
-    ) -> String {
+        role: StoredEvidenceRole,
+        membership: &mut EvidenceMembership,
+    ) -> ImageId {
+        // A separate effective contributor for every capture makes the
+        // held-out identity genuinely disjoint from training.
+        let credential = CredentialId::new();
+        sqlx::query(
+            "INSERT INTO credentials
+             (id, credential_id, webauthn_credential, tier, roles, reputation, created_at, status)
+             VALUES (?, ?, '{}', 'new', '[]', 0.5, 0, 'active')",
+        )
+        .bind(credential.as_str())
+        .bind(credential.as_str().as_bytes())
+        .execute(pool)
+        .await
+        .expect("credential");
         let bytes = looklab_samples::encode(samples).expect("encode samples");
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         std::fs::write(config.blobs.join(db::hex(&hash)), &bytes).expect("blob file");
@@ -11887,10 +11936,11 @@ epochs:
             "INSERT INTO contributions
              (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac, intent,
               target_look_id, body_id, firmware_version, sim_key, settings, status, created_at)
-             VALUES (?, ?, x'00', x'00', 'pow', 'library', NULL, 'native', 'classic-chrome', ?, ?, 'classic_chrome', ?, 'pending', 0)",
+             VALUES (?, ?, x'00', x'00', 'pow', 'library', NULL, ?, 'classic-chrome', ?, ?, 'classic_chrome', ?, 'pending', 0)",
         )
         .bind(contribution.as_str())
         .bind(credential.as_str())
+        .bind(intent)
         .bind(NATIVE_BODY)
         .bind(NATIVE_FIRMWARE)
         .bind(settings)
@@ -11912,7 +11962,20 @@ epochs:
         .execute(pool)
         .await
         .expect("image");
-        image
+        membership.blobs.push(EvidenceBlob {
+            image: ImageRef::new(image.clone()).expect("image reference"),
+            samples_hash: Sha256Hex::from_bytes(hash),
+            role,
+        });
+        membership.groups.push(model_store::EvidenceGroup {
+            group: EvidenceGroupId::new(image.clone()).expect("group"),
+            role,
+        });
+        membership.roles.push(model_store::EvidenceRoleAssignment {
+            contribution: ContributionRef::new(contribution.as_str()).expect("contribution"),
+            role,
+        });
+        ImageId::parse(&image).expect("fit image id")
     }
 
     async fn native_assessment(
@@ -12105,8 +12168,29 @@ camera_to_xyz:
         } else {
             look
         };
-        let evidence =
-            native_evidence(&pool, &config, epoch, &observed_look, observed_exposure_ev).await;
+        let evidence = native_evidence(
+            &pool,
+            &config,
+            epoch,
+            &observed_look,
+            observed_exposure_ev,
+            stage,
+        )
+        .await;
+        let dependencies: Vec<_> = evidence
+            .membership
+            .blobs
+            .iter()
+            .map(|blob| {
+                DependencyRef::required(DependencyKind::Image, DependencyTarget::image(&blob.image))
+            })
+            .chain(evidence.membership.roles.iter().map(|role| {
+                DependencyRef::required(
+                    DependencyKind::Contribution,
+                    DependencyTarget::contribution(&role.contribution),
+                )
+            }))
+            .collect();
 
         let mut conn = pool.acquire().await.expect("connection");
         let body_state_version =
@@ -12170,7 +12254,7 @@ camera_to_xyz:
                 firmware: &firmware,
                 firmware_reference: None,
                 profiled_log_sigma: &BTreeMap::new(),
-                fit_rows: &[],
+                fit_rows: std::slice::from_ref(&evidence.fit_row),
                 response_coefficients: &[],
                 pooled_cap: false,
                 recipe_local_modes: None,
@@ -12178,10 +12262,10 @@ camera_to_xyz:
                 native_not_fitted: None,
             },
             &evidence.membership,
-            &[],
+            &dependencies,
             NATIVE_CLIP_K,
             &[],
-            looklab_schema::FitSampleCounts::pinned_look_domain(24, 1),
+            evidence.fit_samples,
             0,
         )
         .await
@@ -12198,10 +12282,7 @@ camera_to_xyz:
         .await
         .expect("read revision")
         .expect("persisted revision");
-        assert_eq!(
-            stored.fit_sample_counts,
-            Some(looklab_schema::FitSampleCounts::pinned_look_domain(24, 1))
-        );
+        assert_eq!(stored.fit_sample_counts, Some(evidence.fit_samples));
         drop(conn);
 
         let subject = ModelSubject::BodyRealization {
@@ -12324,6 +12405,7 @@ camera_to_xyz:
 
         let (report, evidence, queued_scoring) =
             native_assessment(NATIVE_PINNED_EXPOSURE_EV, RealizationStage::Recipe).await;
+        assert_ne!(evidence.training_combination, evidence.default_combination);
         assert_eq!(report.capability, QualificationCapability::ControlsMatching);
         assert_eq!(
             report.outcome,
@@ -12331,6 +12413,22 @@ camera_to_xyz:
             "limitations: {:?}; evidence requests: {:?}",
             report.limitations,
             report.evidence_requests,
+        );
+        assert!(
+            report
+                .evidence_requests
+                .iter()
+                .all(|request| { request.kind != EvidenceRequestKind::MissingIndependentCaptures }),
+            "{:?}",
+            report.evidence_requests
+        );
+        assert!(
+            report.evidence_requests.iter().any(|request| {
+                request.kind == EvidenceRequestKind::MissingSettings
+                    && request.detail.contains("non-default settings recovery")
+            }),
+            "{:?}",
+            report.evidence_requests
         );
         assert!(report.scope.defaults_assessed);
         assert_eq!(report.scope.points.len(), 1);
@@ -12349,7 +12447,10 @@ camera_to_xyz:
             report
                 .metrics
                 .get(MetricKey::MedianDePostClip)
-                .expect("reference error")
+                .unwrap_or_else(|| panic!(
+                    "missing reference error: {:?}",
+                    report.evidence_requests
+                ))
                 < 1e-3
         );
         assert_eq!(queued_scoring, 0);
