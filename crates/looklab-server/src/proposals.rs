@@ -1305,11 +1305,29 @@ pub async fn register_body(
     })
 }
 
-pub(crate) async fn lock_snapshot(
-    state: &AppState,
-) -> Result<MutexGuard<'static, ()>, ProposalError> {
-    let guard = SNAPSHOT_LOCK.lock().await;
-    publish_pending_locked(state).await?;
+/// Serialize intake against local snapshot changes without making a read of
+/// the active authority depend on a pending publication succeeding.
+pub(crate) struct SnapshotGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl SnapshotGuard {
+    pub(crate) async fn acquire() -> Self {
+        Self {
+            _lock: SNAPSHOT_LOCK.lock().await,
+        }
+    }
+
+    /// A new registration or review must finish earlier pending snapshots
+    /// before preparing a successor.
+    pub(crate) async fn settle_pending(&self, state: &AppState) -> Result<(), ProposalError> {
+        publish_pending_locked(state).await
+    }
+}
+
+async fn lock_snapshot(state: &AppState) -> Result<SnapshotGuard, ProposalError> {
+    let guard = SnapshotGuard::acquire().await;
+    guard.settle_pending(state).await?;
     Ok(guard)
 }
 
@@ -1880,8 +1898,8 @@ pub async fn expire_stale_lut_uploads(db: &SqlitePool, cutoff: i64) -> Result<()
 /// # Errors
 /// A pending publication that cannot be reproduced, or a filesystem failure.
 pub(crate) async fn publish_pending(state: &AppState) -> Result<(), ProposalError> {
-    let _guard = SNAPSHOT_LOCK.lock().await;
-    publish_pending_locked(state).await
+    let _guard = lock_snapshot(state).await?;
+    Ok(())
 }
 
 async fn publish_pending_locked(state: &AppState) -> Result<(), ProposalError> {

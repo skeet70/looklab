@@ -448,6 +448,8 @@ The prep module advertises postcard ABI 6 and a build identity derived from that
 
 The physical meaning of a signed control index is determined by its named schema. If the active schema would reinterpret the index, intake requires a new preparation against that schema rather than silently changing the setting. Approval of a schema edit that would reinterpret existing active evidence requires an explicit compatible migration or repair; a changed step size is not a reinterpretation of the existing signed bytes.
 
+Intake serializes with snapshot edits and checks the active snapshot again in the receipt transaction. An unactivated pending approval may have checked compatibility against the evidence already retained; new receipts must wait until it activates. A pending publication marker for an already activated or superseded snapshot does not block valid receipts under the active authority. An unactivated snapshot is never accepted as the named authority.
+
 `BatchManifest` also carries the signed `render_class` and optional monochrome model-development authorization. The server checks classification against the named schema and every image's sanitized rendering metadata before accepting a batch; changing the batch's label cannot route known monochrome measurements into colour analysis. The sample-blob format remains version 1.
 
 The signed `sim_key` value `unresolved` is reserved for a camera with no settings source and cannot be a schema simulation key. Such a batch signs no control settings and retains the existing sanitized metadata fields; the server derives its settings and render class when a mapping lands. Monochrome measurements still require explicit authorization. The field layout and envelope version do not change.

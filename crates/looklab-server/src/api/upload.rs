@@ -276,9 +276,7 @@ pub async fn upload(
         return Err(ApiError::new(ErrorCode::MalformedEnvelope));
     }
 
-    let snapshot_guard = proposals::lock_snapshot(&state)
-        .await
-        .map_err(registration_error)?;
+    let snapshot_guard = proposals::SnapshotGuard::acquire().await;
     state
         .refresh_body_snapshot()
         .await
@@ -322,7 +320,7 @@ pub async fn upload(
     }
     let mut version = envelope.manifest.community_snapshot_version;
     let mut bodies = Some(state.bodies.read().await);
-    let active_version = bodies
+    let mut active_version = bodies
         .as_ref()
         .expect("snapshot read guard")
         .current_version();
@@ -348,6 +346,15 @@ pub async fn upload(
         {
             return Err(ApiError::new(ErrorCode::BodyUnknown));
         }
+        snapshot_guard
+            .settle_pending(&state)
+            .await
+            .map_err(registration_error)?;
+        state
+            .refresh_body_snapshot()
+            .await
+            .map_err(snapshot_refresh_error)?;
+        active_version = state.bodies.read().await.current_version();
         let existing = proposals::registration_version(&state.db, id)
             .await
             .map_err(registration_error)?;
@@ -842,9 +849,18 @@ async fn complete(
         active_version,
     } = admission;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    // An approved but not yet activated snapshot may have checked that
+    // retained settings are safe to reinterpret. Do not admit more receipts
+    // until that change activates. Publication bookkeeping for an already
+    // activated or superseded snapshot cannot change the active authority.
     let (current, pending): (i64, bool) = sqlx::query_as(
-        "SELECT COALESCE((SELECT version FROM community_snapshot_activation WHERE id = 1), 0),
-                EXISTS(SELECT 1 FROM proposals WHERE publication = 'pending')",
+        "SELECT COALESCE(active.version, 0),
+                EXISTS(SELECT 1 FROM proposals p WHERE p.publication = 'pending'
+                  AND (p.published_version IS NULL
+                    OR p.published_version > COALESCE(active.version, 0)
+                    OR (p.published_version = active.version
+                      AND p.published_hash IS NOT active.content_hash)))
+         FROM (SELECT 1) LEFT JOIN community_snapshot_activation active ON active.id = 1",
     )
     .fetch_one(&mut *tx)
     .await?;

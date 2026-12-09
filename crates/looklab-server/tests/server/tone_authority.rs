@@ -112,3 +112,52 @@ async fn physical_lattice_approval_cannot_reinterpret_existing_receipts() {
         tone_settings(1)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_physical_lattice_approval_blocks_new_receipts_until_activation() {
+    let mut server = old_authority().await;
+    let token = server.moderator_token().await;
+    let (status, body) = server
+        .submit_proposal("schema_change", &snapshot_schema(mapped_color()), &[], true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "proposal: {body}");
+    let proposal = body["view"]["id"].as_str().expect("proposal id").to_owned();
+    sqlx::query(
+        "CREATE TRIGGER fail_lattice_activation
+         BEFORE INSERT ON community_snapshot_activation
+         BEGIN SELECT RAISE(ABORT, 'activation fault'); END",
+    )
+    .execute(&server.db)
+    .await
+    .expect("activation fault");
+    let (status, body) = server
+        .decide(&token, &proposal, "correct the half-step lattice")
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "approval: {body}"
+    );
+    let pending: (String, i64) =
+        sqlx::query_as("SELECT publication, published_version FROM proposals WHERE id = ?")
+            .bind(&proposal)
+            .fetch_one(&server.db)
+            .await
+            .expect("pending activation");
+    assert_eq!(pending, ("pending".to_owned(), 1));
+
+    let (manifest, blobs) = manifest(tone_settings(1));
+    let (status, body) = server.upload_manifest(&manifest, &blobs, None).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "old lattice upload: {body}"
+    );
+    assert_eq!(body["error"], "SCHEMA_INVALID");
+    assert_eq!(body["action"], "reload_and_prepare");
+    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contributions")
+        .fetch_one(&server.db)
+        .await
+        .expect("retained receipts");
+    assert_eq!(receipts, 0);
+}

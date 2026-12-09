@@ -3087,7 +3087,32 @@ async fn the_manifest_snapshot_version_decides_which_settings_are_reproducible()
 
     let (current, blobs) = manifest_at(CommunitySnapshotVersion::new(3), declared_color);
     let (status, body) = server.upload_manifest(&current, &blobs, None).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "v3 upload: {body}");
+    assert_eq!(status, StatusCode::CREATED, "v3 upload: {body}");
+
+    // A reproduced setting needs a mapping in the signed snapshot, even
+    // when the same physical step is valid in the active snapshot.
+    let reproduced_color = with_source(&valid_settings(), reproduced("color", 3));
+    let (old, blobs) = manifest_at(CommunitySnapshotVersion::new(2), reproduced_color.clone());
+    let (status, body) = server.upload_manifest(&old, &blobs, None).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "v2 reproduced upload: {body}"
+    );
+    assert_eq!(body["error"], "SCHEMA_INVALID");
+    let (current, blobs) = manifest_at(CommunitySnapshotVersion::new(3), reproduced_color);
+    let (status, body) = server.upload_manifest(&current, &blobs, None).await;
+    assert_eq!(status, StatusCode::CREATED, "v3 reproduced upload: {body}");
+
+    let removed_step = with_source(&valid_settings(), declared("color", 7));
+    let (old, blobs) = manifest_at(CommunitySnapshotVersion::new(2), removed_step.clone());
+    let (status, body) = server.upload_manifest(&old, &blobs, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "v2 removed step: {body}");
+    assert_eq!(body["error"], "SCHEMA_INVALID");
+    assert_eq!(body["action"], "reload_and_prepare");
+    let (current, blobs) = manifest_at(CommunitySnapshotVersion::new(3), removed_step);
+    let (status, body) = server.upload_manifest(&current, &blobs, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "v3 removed step: {body}");
     assert_eq!(body["error"], "SCHEMA_INVALID");
 
     let (stale, blobs) = manifest_at(CommunitySnapshotVersion::new(1), valid_settings());
@@ -6590,11 +6615,14 @@ async fn a_failed_activation_keeps_the_target_unexposed() {
     let (approved, blobs) = manifest_at(CommunitySnapshotVersion::new(1), valid_settings());
     let (status, body) = server.upload_manifest(&approved, &blobs, None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "unexposed: {body}");
+    assert_eq!(body["error"], "SNAPSHOT_UNKNOWN");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_snapshot_does_not_replace_a_newer_activation() {
     let mut server = TestServer::start().await;
+    let (status, body) = server.upload_valid(None).await;
+    assert_eq!(status, StatusCode::CREATED, "upload: {body}");
     sqlx::query(
         "INSERT INTO community_snapshot_activation
          (id, version, content_hash, activated_at)
@@ -6605,7 +6633,13 @@ async fn an_older_snapshot_does_not_replace_a_newer_activation() {
     .await
     .expect("newer activation");
     let (status, body) = server.upload_valid(None).await;
-    assert_eq!(status, StatusCode::CREATED, "upload: {body}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "inconsistent activation: {body}"
+    );
+    assert_eq!(body["error"], "SCHEMA_INVALID");
+    assert_eq!(body["action"], "reload_and_prepare");
     let payload = include_str!("../../../data/bodies/fujifilm-x-t5.body.yaml");
     let (status, body) = server.submit_proposal("body", payload, &[], true).await;
     assert_eq!(status, StatusCode::CREATED, "submit: {body}");
