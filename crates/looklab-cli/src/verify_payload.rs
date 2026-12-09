@@ -15,9 +15,10 @@ use clap::{Args, ValueEnum};
 use looklab_meta::{DrPriorityEvidence, ParsedMetadata, RawSerial};
 use looklab_prep::{LocalImageKey, PrepParams, RawFormat, SeedFile};
 use looklab_prep_module::{
-    BeginPrepareRequest, BuildManifestRequest, BuildManifestResponse, FinishPrepareRequest,
-    Function, ManifestImageInput, ModuleError, ObserveJpegRequest, PrepareRequest, PrepareResponse,
-    PriorTransformSpec, Response, SampleJpegRequest, VersionResponse,
+    AlignmentSummary, BeginPrepareRequest, BuildManifestRequest, BuildManifestResponse,
+    FinishPrepareRequest, Function, ManifestImageInput, ModuleError, ObserveJpegRequest,
+    PrepareRequest, PrepareResponse, PreparedImageView, PriorTransformSpec, Response,
+    SampleJpegRequest, VersionResponse,
 };
 use looklab_schema::{
     BodyId as SchemaBodyId, CapabilityKey, ConfirmationScope as SchemaConfirmationScope,
@@ -544,7 +545,7 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
     findings.note("looklab verify-payload");
     findings.note(format!("origin: {origin}"));
     findings.note(format!("rp id: {}", args.rp_id));
-    let version = module.version()?;
+    let version = &module.version;
     findings.note(format!(
         "module: {} (prep version {}, build id {})",
         args.module.display(),
@@ -574,13 +575,7 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
 
     let snapshot = manifest_snapshot_version(&hars, &origin, &mut findings);
     let reproduced = match &seeds {
-        Some(seeds) if has_uploads => reproduce(
-            &groups,
-            seeds,
-            &module,
-            version.module_abi_version >= 5,
-            &mut findings,
-        ),
+        Some(seeds) if has_uploads => reproduce(&groups, seeds, &module, &mut findings),
         _ => Vec::new(),
     };
     let card_firmware = args
@@ -3464,7 +3459,6 @@ fn reproduce(
     groups: &[Group],
     seeds: &SeedFile,
     module: &ModuleHost,
-    streaming: bool,
     findings: &mut Findings,
 ) -> Vec<ReproducedImage> {
     let version = seeds.prior_transform_version().get();
@@ -3484,7 +3478,7 @@ fn reproduce(
             findings.note("  no render to prepare");
             continue;
         }
-        match module.prepare(group, version, *seed.as_bytes(), streaming) {
+        match module.prepare(group, version, *seed.as_bytes()) {
             Ok(response) => {
                 findings.note(format!("  prepared {} image(s)", response.images.len()));
                 for image in response.images {
@@ -3678,6 +3672,128 @@ impl CredentialRecord {
 struct ModuleHost {
     engine: Engine,
     module: Module,
+    version: VersionResponse,
+}
+
+// ABI 3 preceded DR Priority. Postcard is positional: the missing fields cannot
+// be recovered with serde defaults or by decoding the current response layout.
+// These are the exact ABI 3 layouts for the operations used by this verifier.
+#[derive(Deserialize)]
+enum Abi3Response {
+    Version(VersionResponse),
+    Prepare(Abi3PrepareResponse),
+    BuildManifest(Abi3BuildManifestResponse),
+}
+
+#[derive(Deserialize)]
+struct Abi3PrepareResponse {
+    images: Vec<Abi3PreparedImage>,
+}
+
+#[derive(Deserialize)]
+struct Abi3PreparedImage {
+    blob: Vec<u8>,
+    metadata: ManifestMetadata,
+    removed: Vec<String>,
+    rerender_group: Option<[u8; 16]>,
+    alignment: AlignmentSummary,
+}
+
+impl From<Abi3PrepareResponse> for PrepareResponse {
+    fn from(response: Abi3PrepareResponse) -> Self {
+        Self {
+            images: response
+                .images
+                .into_iter()
+                .map(|image| PreparedImageView {
+                    blob: image.blob,
+                    metadata: image.metadata,
+                    dr_priority: None,
+                    removed: image.removed,
+                    rerender_group: image.rerender_group,
+                    alignment: image.alignment,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Abi3ManifestImageInput<'a> {
+    metadata: &'a ManifestMetadata,
+    rerender_group: Option<[u8; 16]>,
+    blob: &'a [u8],
+    kind: BlobKind,
+}
+
+#[derive(Serialize)]
+struct Abi3BuildManifestRequest<'a> {
+    kind: ContributionKind,
+    intent: &'a Intent,
+    render_class: RenderClass,
+    monochrome_authorization: Option<MonochromeAuthorization>,
+    body: &'a BodyId,
+    firmware: &'a FirmwareVersionString,
+    sim: &'a SimKey,
+    community_snapshot_version: CommunitySnapshotVersion,
+    settings: &'a ControlSettings,
+    images: Vec<Abi3ManifestImageInput<'a>>,
+    nonce: Nonce,
+}
+
+impl<'a> TryFrom<&'a BuildManifestRequest> for Abi3BuildManifestRequest<'a> {
+    type Error = ModuleFailure;
+
+    fn try_from(request: &'a BuildManifestRequest) -> Result<Self, Self::Error> {
+        let images = request
+            .images
+            .iter()
+            .map(|image| {
+                if image.dr_priority.is_some() {
+                    return Err(ModuleFailure::Protocol(
+                        "prep ABI 3 cannot encode DR Priority evidence".to_owned(),
+                    ));
+                }
+                Ok(Abi3ManifestImageInput {
+                    metadata: &image.metadata,
+                    rerender_group: image.rerender_group,
+                    blob: &image.blob,
+                    kind: image.kind,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            kind: request.kind,
+            intent: &request.intent,
+            render_class: request.render_class,
+            monochrome_authorization: request.monochrome_authorization,
+            body: &request.body,
+            firmware: &request.firmware,
+            sim: &request.sim,
+            community_snapshot_version: request.community_snapshot_version,
+            settings: &request.settings,
+            images,
+            nonce: request.nonce,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Abi3BuildManifestResponse {
+    manifest_bytes: Vec<u8>,
+    manifest_hash: ManifestHash,
+    challenge: Challenge,
+}
+
+impl From<Abi3BuildManifestResponse> for BuildManifestResponse {
+    fn from(response: Abi3BuildManifestResponse) -> Self {
+        Self {
+            version: VERSION,
+            manifest_bytes: response.manifest_bytes,
+            manifest_hash: response.manifest_hash,
+            challenge: response.challenge,
+        }
+    }
 }
 
 struct ModuleInstance {
@@ -3713,16 +3829,17 @@ impl ModuleHost {
         let engine = Engine::default();
         let module = Module::from_file(&engine, path)
             .map_err(|error| anyhow!("loading the prep module {}: {error}", path.display()))?;
-        Ok(Self { engine, module })
-    }
-
-    fn version(&self) -> Result<VersionResponse, ModuleFailure> {
-        match self.invoke(Function::Version, &[])? {
-            Response::Version(response) => Ok(response),
-            other => Err(ModuleFailure::Protocol(format!(
-                "the module answered a version request with {other:?}"
-            ))),
-        }
+        // The version response is unchanged across these ABIs and must be
+        // read before selecting any other request or response layout.
+        let version = match ModuleInstance::new(&engine, &module)?.invoke(Function::Version, &[])? {
+            Abi3Response::Version(version) => version,
+            _ => bail!("the module did not answer the version request"),
+        };
+        Ok(Self {
+            engine,
+            module,
+            version,
+        })
     }
 
     fn prepare(
@@ -3730,29 +3847,33 @@ impl ModuleHost {
         group: &Group,
         prior_version: u32,
         seed: [u8; 32],
-        streaming: bool,
     ) -> Result<PrepareResponse, ModuleFailure> {
-        let mut instance = self.instance()?;
+        let mut instance = ModuleInstance::new(&self.engine, &self.module)?;
         let prior = PriorTransformSpec::CameraMatrices {
             version: prior_version,
         };
         let params = PrepParams::default();
-        if !streaming {
-            let response = instance.request(
-                Function::Prepare,
-                PrepareRequest {
-                    raw: group.raw.read_bytes()?,
-                    jpegs: group
-                        .jpegs
-                        .iter()
-                        .map(InputFile::read_bytes)
-                        .collect::<Result<_, _>>()?,
-                    prior,
-                    seed,
-                    params,
-                },
-            )?;
-            return match response {
+        if self.version.module_abi_version < 5 {
+            let request = PrepareRequest {
+                raw: group.raw.read_bytes()?,
+                jpegs: group
+                    .jpegs
+                    .iter()
+                    .map(InputFile::read_bytes)
+                    .collect::<Result<_, _>>()?,
+                prior,
+                seed,
+                params,
+            };
+            if self.version.module_abi_version == 3 {
+                return match instance.request(Function::Prepare, request)? {
+                    Abi3Response::Prepare(response) => Ok(response.into()),
+                    _ => Err(ModuleFailure::Protocol(
+                        "unexpected ABI 3 reply to Prepare".to_owned(),
+                    )),
+                };
+            }
+            return match instance.request(Function::Prepare, request)? {
                 Response::Prepare(response) => Ok(response),
                 _ => Err(ModuleFailure::Protocol(
                     "unexpected reply to Prepare".to_owned(),
@@ -3805,24 +3926,30 @@ impl ModuleHost {
         &self,
         request: &BuildManifestRequest,
     ) -> Result<BuildManifestResponse, ModuleFailure> {
-        let input = postcard::to_allocvec(request)
-            .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
-        match self.invoke(Function::BuildManifest, &input)? {
+        let mut instance = ModuleInstance::new(&self.engine, &self.module)?;
+        if self.version.module_abi_version == 3 {
+            let request = Abi3BuildManifestRequest::try_from(request)?;
+            return match instance.request(Function::BuildManifest, request)? {
+                Abi3Response::BuildManifest(response) => Ok(response.into()),
+                _ => Err(ModuleFailure::Protocol(
+                    "unexpected ABI 3 reply to BuildManifest".to_owned(),
+                )),
+            };
+        }
+        match instance.request(Function::BuildManifest, request)? {
             Response::BuildManifest(response) => Ok(response),
             other => Err(ModuleFailure::Protocol(format!(
                 "the module answered a manifest request with {other:?}"
             ))),
         }
     }
+}
 
-    fn invoke(&self, function: Function, input: &[u8]) -> Result<Response, ModuleFailure> {
-        self.instance()?.invoke(function, input)
-    }
-
+impl ModuleInstance {
     /// A fresh instance per complete re-render group (or standalone operation).
-    fn instance(&self) -> Result<ModuleInstance, ModuleFailure> {
-        let mut store = Store::new(&self.engine, ());
-        let instance = Instance::new(&mut store, &self.module, &[]).map_err(wasm_failure)?;
+    fn new(engine: &Engine, module: &Module) -> Result<Self, ModuleFailure> {
+        let mut store = Store::new(engine, ());
+        let instance = Instance::new(&mut store, module, &[]).map_err(wasm_failure)?;
         let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
             ModuleFailure::Protocol("the prep module exports no memory".to_owned())
         })?;
@@ -3843,14 +3970,12 @@ impl ModuleHost {
             call,
         })
     }
-}
 
-impl ModuleInstance {
-    fn request<T: serde::Serialize>(
+    fn request<T: Serialize, R: serde::de::DeserializeOwned>(
         &mut self,
         function: Function,
         request: T,
-    ) -> Result<Response, ModuleFailure> {
+    ) -> Result<R, ModuleFailure> {
         let input = postcard::to_allocvec(&request)
             .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
         drop(request);
@@ -3870,7 +3995,11 @@ impl ModuleInstance {
         }
     }
 
-    fn invoke(&mut self, function: Function, input: &[u8]) -> Result<Response, ModuleFailure> {
+    fn invoke<R: serde::de::DeserializeOwned>(
+        &mut self,
+        function: Function,
+        input: &[u8],
+    ) -> Result<R, ModuleFailure> {
         let len = u32::try_from(input.len())
             .map_err(|_| ModuleFailure::Protocol("the request exceeds 4 GiB".to_owned()))?;
         let in_ptr = self
@@ -3897,17 +4026,27 @@ impl ModuleInstance {
             .call(&mut self.store, (out_ptr, out_len))
             .map_err(wasm_failure)?;
 
-        let (result, rest) = postcard::take_from_bytes::<Result<Response, ModuleError>>(&output)
-            .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
-        if !rest.is_empty() {
-            return Err(ModuleFailure::Protocol(format!(
-                "the module's response has {} trailing bytes",
-                rest.len()
-            )));
-        }
-        result.map_err(ModuleFailure::Reported)
+        decode_module_response(&output)
     }
 }
+
+fn decode_module_response<R: serde::de::DeserializeOwned>(
+    output: &[u8],
+) -> Result<R, ModuleFailure> {
+    let (result, rest) = postcard::take_from_bytes::<Result<R, ModuleError>>(output)
+        .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
+    if !rest.is_empty() {
+        return Err(ModuleFailure::Protocol(format!(
+            "the module's response has {} trailing bytes",
+            rest.len()
+        )));
+    }
+    result.map_err(ModuleFailure::Reported)
+}
+
+#[cfg(test)]
+#[path = "verify_payload_abi3_tests.rs"]
+mod abi3_tests;
 
 struct Group {
     raw: InputFile,
