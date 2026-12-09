@@ -42,7 +42,7 @@ fn body_pins(body: &BodyId) -> CalibrationBodyPins {
     }
 }
 
-async fn release(
+pub(super) async fn release(
     conn: &mut SqliteConnection,
     lane: CalibrationLane,
     members: BTreeSet<CalibrationMember>,
@@ -108,7 +108,7 @@ async fn release_with_dependencies(
         .expect("calibration")
 }
 
-async fn activate(
+pub(super) async fn activate(
     conn: &mut SqliteConnection,
     lane: CalibrationLane,
     ids: impl IntoIterator<Item = CalibrationVersionId>,
@@ -482,7 +482,7 @@ async fn calibration_component_replacements_cover_entire_merges_and_splits() {
     }
 }
 
-async fn revision(
+pub(super) async fn revision(
     conn: &mut SqliteConnection,
     subject: &BodyRealizationId,
     target: &FamilyTargetId,
@@ -612,7 +612,7 @@ async fn report_at(
         .expect("report")
 }
 
-async fn holdout_images(conn: &mut SqliteConnection, body: &BodyId) -> [ImageRef; 3] {
+pub(super) async fn holdout_images(conn: &mut SqliteConnection, body: &BodyId) -> [ImageRef; 3] {
     let credential =
         looklab_server::CredentialId::try_from("00000000-0000-4000-8000-000000000003").unwrap();
     let first = (2024_u16, 8_u8);

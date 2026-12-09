@@ -138,7 +138,20 @@ impl ExactModel {
         wb_mode: &WbModeKey,
         exposure_mode: &ExposureModeKey,
     ) -> Result<Realization, String> {
-        let mut look = self.look.clone();
+        self.realize_look(&self.look, settings, firmware, wb_mode, exposure_mode)
+    }
+
+    /// Substitute only the family Look. All camera and control parameters remain
+    /// the ones vetted for the bound realization.
+    pub(crate) fn realize_look(
+        &self,
+        family: &Look,
+        settings: &Settings,
+        firmware: &FirmwareId,
+        wb_mode: &WbModeKey,
+        exposure_mode: &ExposureModeKey,
+    ) -> Result<Realization, String> {
+        let mut look = family.clone();
         if let Some(offset) = self
             .realization_params
             .firmware_offset(Some(firmware))
@@ -164,6 +177,26 @@ impl ExactModel {
         realization.wb_gain[0] *= libm::exp(wb[0]);
         realization.wb_gain[2] *= libm::exp(wb[1]);
         Ok(realization)
+    }
+
+    /// A nonzero gauge conversion does not in general commute with the frozen
+    /// coefficient-space camera operator. Input exposure/WB shifts, already
+    /// included in the canonical stimulus, do not change this identity test.
+    pub(crate) fn supports_exposure_reframe(
+        &self,
+        settings: &Settings,
+        firmware: &FirmwareId,
+    ) -> Result<bool, String> {
+        let firmware_identity = self
+            .realization_params
+            .firmware_offset(Some(firmware))
+            .map_err(str::to_owned)?
+            .is_none_or(|offset| offset.into_iter().all(|value| value == 0.0));
+        Ok(firmware_identity
+            && self
+                .crm
+                .as_ref()
+                .is_none_or(|crm| crm.delta(settings).0.is_empty()))
     }
 
     fn exposure_offset(&self, settings: &Settings, exposure_mode: &ExposureModeKey) -> f64 {
@@ -197,21 +230,32 @@ impl ExactModel {
         rgb: [f64; 3],
         nuisance: Nuisance,
     ) -> (Ucs, LookInput) {
+        let scene = self.corrected_scene(realization, transform, rgb, nuisance);
+        (
+            self.predict_scene(realization, scene),
+            LookInput::new(scene),
+        )
+    }
+
+    /// The canonical stimulus after camera-side corrections, before the Look.
+    pub(crate) fn corrected_scene(
+        &self,
+        realization: &Realization,
+        transform: Mat3,
+        rgb: [f64; 3],
+        nuisance: Nuisance,
+    ) -> Xyz {
         let exposure = libm::pow(2.0, realization.exposure_ev + nuisance.exposure);
         let gains = [
             realization.wb_gain[0] * libm::exp(nuisance.wb_r) * exposure,
             realization.wb_gain[1] * exposure,
             realization.wb_gain[2] * libm::exp(nuisance.wb_b) * exposure,
         ];
-        let scene = Xyz::from_array(transform.mul_vec([
+        Xyz::from_array(transform.mul_vec([
             rgb[0] * gains[0],
             rgb[1] * gains[1],
             rgb[2] * gains[2],
-        ]));
-        (
-            self.predict_scene(realization, scene),
-            LookInput::new(scene),
-        )
+        ]))
     }
 
     pub(crate) fn predict_scene(&self, realization: &Realization, scene: Xyz) -> Ucs {

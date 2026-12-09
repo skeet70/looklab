@@ -19,6 +19,7 @@ pub mod pinned_transform;
 mod preparse;
 mod proposals;
 mod rate_limit;
+pub mod root_context;
 mod serve;
 mod state;
 mod store;
@@ -143,6 +144,15 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(api::admin::revoke_endorsement),
         )
         .route("/api/seeder/admit-root", post(api::admin::admit_root))
+        .route(
+            "/api/seeder/admit-root-bound",
+            post(api::admin::admit_root_bound),
+        )
+        .route(
+            "/api/seeder/root-context",
+            post(api::admin::prepare_root_context),
+        )
+        .route("/api/seeder/pending-roots", get(api::admin::pending_roots))
         .route("/api/seeder/revoke-root", post(api::admin::revoke_root))
         .route("/api/mod/queue", get(api::moderation::queue))
         .route("/api/mod/decision", post(api::moderation::decision))

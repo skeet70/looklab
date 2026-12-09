@@ -21,6 +21,8 @@ pub mod model_fit;
 pub mod pool;
 pub mod publish;
 pub mod refit;
+mod root_comparison;
+mod root_context_binding;
 mod roots;
 pub mod source_identity;
 mod split;

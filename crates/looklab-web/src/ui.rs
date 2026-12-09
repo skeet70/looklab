@@ -2,7 +2,7 @@
 //! Small presentational helpers shared by the pages.
 
 use leptos::prelude::*;
-use looklab_publish::{GateCheck, LookStatus};
+use looklab_publish::{GateCheck, GateCheckOutcome, LookStatus};
 
 #[path = "components/mod.rs"]
 pub mod components;
@@ -105,10 +105,11 @@ pub fn Gates(checks: Vec<GateCheck>) -> impl IntoView {
                             <tr>
                                 <th scope="row">{check.name}</th>
                                 <td>
-                                    {if check.passed {
-                                        view! { <span class="pass">"passed"</span> }.into_any()
-                                    } else {
-                                        view! { <span class="fail">"failed"</span> }.into_any()
+                                    {match check.outcome {
+                                        Some(GateCheckOutcome::NotApplicable) => view! { <span>"not applicable"</span> }.into_any(),
+                                        Some(GateCheckOutcome::Insufficient) => view! { <span class="fail">"insufficient"</span> }.into_any(),
+                                        _ if check.passed => view! { <span class="pass">"passed"</span> }.into_any(),
+                                        _ => view! { <span class="fail">"failed"</span> }.into_any(),
                                     }}
                                 </td>
                                 <td>{check.detail.unwrap_or_default()}</td>

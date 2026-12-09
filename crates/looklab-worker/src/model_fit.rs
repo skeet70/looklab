@@ -52,12 +52,13 @@ use looklab_server::model_store::{
     JobLease, NewRealizationRevision, RealizationEstimator, RealizationSelection, RealizationStage,
     SelectionOutcome, SelectionRef,
 };
+use looklab_server::root_context;
 use looklab_server::{BlobError, BlobHash, BlobStore, ContributionId, CredentialId, FsBlobStore};
 use looklab_trust::{
-    DriftGateReport, EffectiveContributorId, GateInput, GateKind, GateReport, GatedUnion,
-    ProbeEstimate as TrustProbeEstimate, ProbeSupport as TrustProbeSupport, Reputation,
+    BoundRootComparisons, DriftGateReport, EffectiveContributorId, GateInput, GateKind, GateReport,
+    GatedUnion, ProbeEstimate as TrustProbeEstimate, ProbeSupport as TrustProbeSupport, Reputation,
     ReputationUpdate, RootGateReport, RootObservation, Standing, Tier, TrustParams, VersionId,
-    VersionProbes, gate_reanchor, gate_release,
+    VersionProbes, gate_reanchor, gate_reanchor_bound, gate_release, gate_release_bound,
 };
 use looklab_upload::{BodyId as UploadBodyId, LookSlug};
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,7 @@ use crate::refit::{
     GaugeConvention, GaugeDesignationUse, GaugeReanchor, HeldOutRefit, LOOK_ARTIFACT, RefitOutcome,
     ReleaseRecord, ReleaseTarget, StoredProbe,
 };
+use crate::root_comparison::{Decision as BoundRootDecision, FamilyOperand, SavedFamilyOperand};
 use crate::roots::{self, RootData};
 use crate::source_identity;
 use crate::weights::{self, ConsistencyScores, WeightedFamily};
@@ -1561,6 +1563,7 @@ async fn fit_pinned_family(
             })?;
         (observed, release, payload)
     };
+    let root_inventory = root_context::load_family_inventory(db_pool, &plan.family).await?;
     let designation_history =
         if release_calibration.lane == looklab_schema::CalibrationLane::Experimental {
             Vec::new()
@@ -1721,7 +1724,11 @@ async fn fit_pinned_family(
         support_sigma_exit: fit_options(config).support_sigma_exit,
         ..TrustParams::default()
     };
-    let roots = roots::load_family(&training_pools, &scores)?;
+    let mut roots = if root_inventory.state.is_bound() {
+        roots::load_family(&training_pools, &scores)?
+    } else {
+        roots::load_family_legacy_gate(&training_pools, &scores)?
+    };
     let weighted = weights::weigh_family(&training_pools, &params, &roots.weights, &scores)?;
     let contributors = weights::family_contributor_index(&training_pools, &scores);
     let mut holdout_contributors = contributors.clone();
@@ -1759,6 +1766,18 @@ async fn fit_pinned_family(
         EvidenceDependencyPartition::TrainingAndReserved,
     )?;
     target_deps.push(model_store::calibration_dependency(calibration));
+    if root_inventory.state.is_bound() {
+        for root in &root_inventory.roots {
+            let id = looklab_schema::RootAdmissionRef::new(root.admission.id.as_str())
+                .map_err(|error| WorkerError::Data(error.to_string()))?;
+            target_deps.push(DependencyRef::required(
+                DependencyKind::RootAdmission,
+                DependencyTarget::root_admission(&id),
+            ));
+        }
+        target_deps.sort();
+        target_deps.dedup();
+    }
     let mut split_deps = {
         let mut dependencies = target_deps.clone();
         dependencies.extend(crate::pool::stage_dependencies(
@@ -1892,6 +1911,7 @@ async fn fit_pinned_family(
             .await?
             .as_deref()
             == Some(fingerprint.as_str())
+            && root_context::family_gate_current(&mut conn, &root_inventory).await?
     } {
         ack_subject_generation(db_pool, &subject, request.generation, now_unix()).await?;
         return Ok((Vec::new(), Vec::new()));
@@ -2124,78 +2144,139 @@ async fn fit_pinned_family(
         Some(origin),
     );
     let candidate_probes = stored_probes(&family.look, &family.probes);
-    let (gate, anchor_id, published_gated, gauge_use) = match (&designation, &previous) {
-        (Some(designation), Some(snapshot)) if reanchor => {
-            let (gate, published_gated, gauge_use) = reanchor_release(
-                &params,
-                designation,
-                shift.as_ref(),
-                snapshot,
-                &candidate,
-                roots.observations.clone(),
-                gauge_value,
-            )?;
-            (gate, target.version.get(), published_gated, Some(gauge_use))
-        }
-        _ => {
-            let anchor_version = select_anchor(db_pool, &plan.family, target.version).await?;
-            let anchor = match anchor_version {
-                Some(version) => Some(
-                    load_target_snapshot(
-                        db_pool,
-                        config,
-                        &plan.family,
-                        TargetVersion::new(version).ok_or_else(|| {
-                            WorkerError::Data("anchor target version is zero".to_owned())
-                        })?,
-                    )
-                    .await?,
-                ),
-                None => None,
-            };
-            if let Some(snapshot) = &anchor
-                && relative_gauge(&snapshot.record).is_none()
-            {
-                return migration_outcome(db_pool, plan, &target, snapshot.record.version).await;
+    let candidate_operand = FamilyOperand {
+        target: target.clone(),
+        look: &family.look,
+        gauge: gauge_value,
+        wb_reference: UploadBodyId::new(gauge.designated.as_str())
+            .ok()
+            .and_then(|body| {
+                let wb = stored_calibration
+                    .modes
+                    .get(&body)?
+                    .wb
+                    .get(&gauge.wb_mode)?;
+                Some(crate::root_context_binding::wb_reference(&body, wb))
+            })
+            .ok_or_else(|| "candidate has no pinned WB reference".to_owned()),
+    };
+    let previous_operand = previous
+        .as_ref()
+        .map(|snapshot| saved_family_operand(&plan.family_id, snapshot));
+    let (mut gate, anchor_id, published_gated, gauge_use, bound_decision) =
+        match (&designation, &previous) {
+            (Some(designation), Some(snapshot)) if reanchor => {
+                let decision = BoundRootDecision::prepare(
+                    db_pool,
+                    config,
+                    &root_inventory,
+                    &candidate_operand,
+                    previous_operand.as_ref(),
+                    None,
+                    false,
+                )
+                .await?;
+                let (gate, published_gated, gauge_use) = reanchor_release(
+                    &params,
+                    designation,
+                    shift.as_ref(),
+                    snapshot,
+                    &candidate,
+                    roots.observations.clone(),
+                    gauge_value,
+                    decision.as_ref().map(|decision| &decision.input),
+                )?;
+                (
+                    gate,
+                    target.version.get(),
+                    published_gated,
+                    Some(gauge_use),
+                    decision,
+                )
             }
-            let previous_probes = match &previous {
-                Some(snapshot) => {
-                    stored_estimates(&snapshot.look, &snapshot.record, gauge_value, family.clip_k)?
+            _ => {
+                let anchor_version = select_anchor(db_pool, &plan.family, target.version).await?;
+                let anchor = match anchor_version {
+                    Some(version) => Some(
+                        load_target_snapshot(
+                            db_pool,
+                            config,
+                            &plan.family,
+                            TargetVersion::new(version).ok_or_else(|| {
+                                WorkerError::Data("anchor target version is zero".to_owned())
+                            })?,
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                if let Some(snapshot) = &anchor
+                    && relative_gauge(&snapshot.record).is_none()
+                {
+                    return migration_outcome(db_pool, plan, &target, snapshot.record.version)
+                        .await;
                 }
-                None => candidate.clone(),
-            };
-            let anchor_probes = match &anchor {
-                Some(snapshot) => {
-                    stored_estimates(&snapshot.look, &snapshot.record, gauge_value, family.clip_k)?
-                }
-                None => previous_probes.clone(),
-            };
-            let anchor_id = anchor_version.unwrap_or(target.version.get());
-            let gated = gated_since_anchor(previous.as_ref(), anchor_id, &anchor_probes)
-                .for_transition(&candidate, &previous_probes);
-            let mut published_gated = if anchor_id == target.version.get() {
-                GatedUnion::at_anchor(&candidate)
-            } else {
-                gated.clone()
-            };
-            published_gated.include(&candidate);
-            let gate = gate_release(
-                &params,
-                &GateInput {
+                let previous_probes = match &previous {
+                    Some(snapshot) => stored_estimates(
+                        &snapshot.look,
+                        &snapshot.record,
+                        gauge_value,
+                        family.clip_k,
+                    )?,
+                    None => candidate.clone(),
+                };
+                let anchor_probes = match &anchor {
+                    Some(snapshot) => stored_estimates(
+                        &snapshot.look,
+                        &snapshot.record,
+                        gauge_value,
+                        family.clip_k,
+                    )?,
+                    None => previous_probes.clone(),
+                };
+                let anchor_id = anchor_version.unwrap_or(target.version.get());
+                let gated = gated_since_anchor(previous.as_ref(), anchor_id, &anchor_probes)
+                    .for_transition(&candidate, &previous_probes);
+                let mut published_gated = if anchor_id == target.version.get() {
+                    GatedUnion::at_anchor(&candidate)
+                } else {
+                    gated.clone()
+                };
+                published_gated.include(&candidate);
+                let anchor_operand = anchor
+                    .as_ref()
+                    .map(|snapshot| saved_family_operand(&plan.family_id, snapshot));
+                let decision = BoundRootDecision::prepare(
+                    db_pool,
+                    config,
+                    &root_inventory,
+                    &candidate_operand,
+                    previous_operand.as_ref(),
+                    anchor_operand.as_ref(),
+                    previous.is_some() || anchor.is_some(),
+                )
+                .await?;
+                let gate_input = GateInput {
                     candidate: candidate.clone(),
                     previous: previous_probes,
                     anchor: anchor_probes,
                     root_observations: roots.observations.clone(),
                     gated_since_anchor: gated,
-                },
-            );
-            let gauge_use = designation.as_ref().map(|designation| GaugeDesignationUse {
-                designation: designation.id,
-                reanchor: None,
-            });
-            (gate, anchor_id, published_gated, gauge_use)
-        }
-    };
+                };
+                let gate = match &decision {
+                    Some(decision) => gate_release_bound(&params, &gate_input, &decision.input),
+                    None => gate_release(&params, &gate_input),
+                };
+                let gauge_use = designation.as_ref().map(|designation| GaugeDesignationUse {
+                    designation: designation.id,
+                    reanchor: None,
+                });
+                (gate, anchor_id, published_gated, gauge_use, decision)
+            }
+        };
+    if let Some(decision) = &bound_decision {
+        decision.attach(&mut gate);
+    }
     tracing::info!(
         family = %plan.family,
         version = target.version.get(),
@@ -2205,7 +2286,8 @@ async fn fit_pinned_family(
     );
     if !gate.passed {
         let mut tx = model_store::begin_immediate(db_pool).await?;
-        if scoped_work::family_pin(&mut tx, plan).await? != Some(calibration)
+        if !root_context::assert_current(&mut tx, &root_inventory).await?
+            || scoped_work::family_pin(&mut tx, plan).await? != Some(calibration)
             || (release_calibration.lane != looklab_schema::CalibrationLane::Experimental
                 && component_designation_conn(&mut tx, stored_calibration.modes.keys())
                     .await?
@@ -2227,6 +2309,10 @@ async fn fit_pinned_family(
         {
             return Ok((Vec::new(), Vec::new()));
         }
+        if let Some(decision) = &bound_decision {
+            decision.record(&mut tx, &root_inventory).await?;
+        }
+        root_context::mark_family_gate_evaluated(&mut tx, &root_inventory).await?;
         admin::insert_gate_failure_conn(
             &mut tx,
             &plan.family,
@@ -2348,7 +2434,8 @@ async fn fit_pinned_family(
     let mut touched = Vec::new();
     let mut candidates: Vec<(ModelSubject, ModelVersionId)> = Vec::new();
     let mut tx = model_store::begin_immediate(db_pool).await?;
-    if scoped_work::family_pin(&mut tx, plan).await? != Some(calibration)
+    if !root_context::assert_current(&mut tx, &root_inventory).await?
+        || scoped_work::family_pin(&mut tx, plan).await? != Some(calibration)
         || (release_calibration.lane != looklab_schema::CalibrationLane::Experimental
             && component_designation_conn(&mut tx, stored_calibration.modes.keys())
                 .await?
@@ -2357,6 +2444,18 @@ async fn fit_pinned_family(
     {
         return Ok((Vec::new(), Vec::new()));
     }
+    if let Some(decision) = &bound_decision {
+        decision.record(&mut tx, &root_inventory).await?;
+        roots.admissions.extend(
+            root_inventory
+                .roots
+                .iter()
+                .map(|root| root.admission.id.clone()),
+        );
+        roots.admissions.sort();
+        roots.admissions.dedup();
+    }
+    root_context::mark_family_gate_evaluated(&mut tx, &root_inventory).await?;
     let published = match publish_target(
         &mut tx,
         config,
@@ -6357,6 +6456,24 @@ fn tier_counts(counts: [usize; 3]) -> String {
 }
 
 fn root_gate_metric(label: &str, report: &RootGateReport) -> String {
+    if let Some(context) = &report.context {
+        use looklab_trust::RootComparisonStatus;
+        match context.status {
+            RootComparisonStatus::NoAdmittedRoots => {
+                return format!("root vs {label}: not applicable (no admitted roots)");
+            }
+            RootComparisonStatus::NoReference => {
+                return format!("root vs {label}: not applicable (no reference version)");
+            }
+            RootComparisonStatus::Insufficient => {
+                return format!(
+                    "root vs {label}: insufficient ({} of {} cases comparable)",
+                    context.comparable_cases, context.cases
+                );
+            }
+            RootComparisonStatus::Pass | RootComparisonStatus::Fail => {}
+        }
+    }
     format!(
         "root vs {label} median ΔE {:.3} (allowance {:.3}), p95 {:.3} (allowance {:.3}), {} probes, {}",
         report.median,
@@ -8108,8 +8225,24 @@ fn candidate_estimates(
     }
 }
 
+fn saved_family_operand<'a>(
+    family: &LookId,
+    snapshot: &'a TargetSnapshot,
+) -> SavedFamilyOperand<'a> {
+    SavedFamilyOperand {
+        target: FamilyTargetId {
+            family: family.clone(),
+            version: TargetVersion::new(snapshot.record.version)
+                .expect("a loaded family target has a positive version"),
+        },
+        look: &snapshot.look,
+        record: &snapshot.record,
+    }
+}
+
 /// The gate of a family's first release under `designation`: the previous release in the
 /// new exposure gauge, for root non-regression only.
+#[allow(clippy::too_many_arguments)]
 fn reanchor_release(
     params: &TrustParams,
     designation: &admin::GaugeDesignation,
@@ -8118,23 +8251,25 @@ fn reanchor_release(
     candidate: &VersionProbes,
     root_observations: Vec<RootObservation>,
     gauge_value: f64,
+    bound: Option<&BoundRootComparisons>,
 ) -> Result<(GateReport, GatedUnion, GaugeDesignationUse)> {
     let delta_xi = shift.map_or(0.0, |shift| shift.delta_xi);
-    let gate = gate_reanchor(
-        params,
-        &GateInput {
-            candidate: candidate.clone(),
-            previous: stored_estimates(
-                &previous.look,
-                &previous.record,
-                gauge_value + delta_xi,
-                looklab_model::output::REFERENCE_CLIP_K,
-            )?,
-            anchor: VersionProbes::default(),
-            root_observations,
-            gated_since_anchor: previous.record.gated_since_anchor.clone(),
-        },
-    );
+    let gate_input = GateInput {
+        candidate: candidate.clone(),
+        previous: stored_estimates(
+            &previous.look,
+            &previous.record,
+            gauge_value + delta_xi,
+            looklab_model::output::REFERENCE_CLIP_K,
+        )?,
+        anchor: VersionProbes::default(),
+        root_observations,
+        gated_since_anchor: previous.record.gated_since_anchor.clone(),
+    };
+    let gate = match bound {
+        Some(bound) => gate_reanchor_bound(params, &gate_input, bound),
+        None => gate_reanchor(params, &gate_input),
+    };
     Ok((
         gate,
         GatedUnion::at_anchor(candidate),
@@ -12611,6 +12746,7 @@ camera_to_xyz:
             p95_reference: 0.20,
             p95_allowance: 0.50,
             pass: true,
+            context: None,
         };
         let drift = |reference| DriftGateReport {
             reference,
@@ -14983,6 +15119,7 @@ epochs:
             &candidate,
             roots.clone(),
             0.0,
+            None,
         )
         .expect("gate");
         assert!(gate.passed, "{:?}", gate.violations);
@@ -15070,6 +15207,7 @@ epochs:
             &candidate,
             roots,
             0.0,
+            None,
         )
         .expect("gate");
         assert!(!gate.passed);

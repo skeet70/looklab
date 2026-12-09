@@ -48,6 +48,21 @@ pub fn load_family<'a>(
     pools: impl IntoIterator<Item = &'a LookPool> + Clone,
     scores: &crate::weights::ConsistencyScores,
 ) -> Result<RootData> {
+    load_family_inner(pools, scores, false)
+}
+
+pub fn load_family_legacy_gate<'a>(
+    pools: impl IntoIterator<Item = &'a LookPool> + Clone,
+    scores: &crate::weights::ConsistencyScores,
+) -> Result<RootData> {
+    load_family_inner(pools, scores, true)
+}
+
+fn load_family_inner<'a>(
+    pools: impl IntoIterator<Item = &'a LookPool> + Clone,
+    scores: &crate::weights::ConsistencyScores,
+    measure_legacy_gate: bool,
+) -> Result<RootData> {
     let mut observations = pools.clone().into_iter().peekable();
     if observations.peek().is_none() {
         return Ok(RootData::default());
@@ -99,12 +114,14 @@ pub fn load_family<'a>(
             if !admission.scope.covers(&pool.look, &pool.body) {
                 continue;
             }
-            measure(
-                &image.samples,
-                &image.transform,
-                &image.admitted,
-                &mut measured,
-            )?;
+            if measure_legacy_gate {
+                measure(
+                    &image.samples,
+                    &image.transform,
+                    &image.admitted,
+                    &mut measured,
+                )?;
+            }
             let entry = pending
                 .entry(image.contribution.id.clone())
                 .or_insert_with(|| (BTreeSet::new(), image, admission, pool));

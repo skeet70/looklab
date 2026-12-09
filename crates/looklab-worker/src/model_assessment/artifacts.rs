@@ -14,6 +14,7 @@ use looklab_schema::{
 };
 use looklab_server::model_store::{self, StoredRealizationRevision};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use crate::config::WorkerConfig;
@@ -294,7 +295,13 @@ pub(crate) async fn read_target_artifact(
         .find(|artifact| artifact.name == name)
         .ok_or_else(|| format!("target {} has no `{name}` artifact", target.to_key()))?;
     let path = config.blobs.join(&artifact.sha256);
-    std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))
+    let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if db::hex(&Sha256::digest(&bytes)) != artifact.sha256 {
+        return Err(format!(
+            "target {name} bytes differ from their immutable hash"
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn read_binding(
@@ -302,9 +309,19 @@ pub(crate) fn read_binding(
     binding: &ArtifactBinding,
     role: ArtifactRole,
 ) -> Result<Vec<u8>, String> {
+    if binding.role != role {
+        return Err("artifact role differs from its pinned role".to_owned());
+    }
     let path = config.blobs.join(binding.sha256.to_hex());
-    std::fs::read(&path)
-        .map_err(|error| format!("{} {}: {error}", role.as_str(), binding.sha256.to_hex()))
+    let bytes = std::fs::read(&path)
+        .map_err(|error| format!("{} {}: {error}", role.as_str(), binding.sha256.to_hex()))?;
+    if looklab_schema::Sha256Hex::from_bytes(Sha256::digest(&bytes).into()) != binding.sha256 {
+        return Err(format!(
+            "{} bytes differ from their immutable hash",
+            role.as_str()
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(crate) struct FitMembershipEvidence {

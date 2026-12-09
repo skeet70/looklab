@@ -330,13 +330,13 @@ pub(crate) fn actor_text(actor: Actor) -> Result<ActorId, AdminError> {
     }
 }
 
-async fn begin_write(db: &SqlitePool) -> Result<PoolConnection<Sqlite>, AdminError> {
+pub(crate) async fn begin_write(db: &SqlitePool) -> Result<PoolConnection<Sqlite>, AdminError> {
     let mut conn = db.acquire().await?;
     sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
     Ok(conn)
 }
 
-async fn finish<T>(
+pub(crate) async fn finish<T>(
     conn: &mut SqliteConnection,
     result: Result<T, AdminError>,
 ) -> Result<T, AdminError> {
@@ -374,7 +374,7 @@ fn merge_grant(authority: &mut GrantAuthority, scope: Option<Scope>) {
 
 /// Seeder scope comes only from active seeder grants; endorsed scope only from the
 /// latest active endorsement.
-async fn trust_state(conn: &mut SqliteConnection) -> Result<TrustState, AdminError> {
+pub(crate) async fn trust_state(conn: &mut SqliteConnection) -> Result<TrustState, AdminError> {
     let mut grant_authority: HashMap<CredentialId, GrantAuthority> = HashMap::new();
     let grants = sqlx::query(
         "SELECT subject_credential, scope FROM grants
@@ -1044,6 +1044,126 @@ struct ContributionAdmissionRow {
     render_class: String,
 }
 
+async fn root_admission_subject(
+    conn: &mut SqliteConnection,
+    actor_trust: TrustCredentialId,
+    contribution_id: &ContributionId,
+    scope: &Scope,
+) -> Result<CredentialId, AdminError> {
+    let state = trust_state(conn).await?;
+    let actor_record = state
+        .credential(actor_trust)
+        .ok_or(AdminError::UnknownCredential)?;
+    if actor_record.tier != TrustTier::Seeder {
+        return Err(AdminError::NotAuthorized);
+    }
+    let row: Option<ContributionAdmissionRow> = sqlx::query_as(
+        "SELECT credential_id, kind, status, body_id, target_look_id, intent, render_class
+                 FROM contributions WHERE id = ?",
+    )
+    .bind(contribution_id.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Err(AdminError::UnknownContribution);
+    };
+    if crate::store::render_class_from_db(&row.render_class)
+        != Some(looklab_upload::RenderClass::Colour)
+    {
+        return Err(AdminError::IneligibleContribution);
+    }
+    let kind = parse_contribution_kind(&row.kind)?;
+    match ContributionStatus::from_db(&row.status).ok_or(AdminError::Corrupt)? {
+        ContributionStatus::Pending | ContributionStatus::Accepted => {}
+        ContributionStatus::Quarantined | ContributionStatus::Withdrawn => {
+            return Err(AdminError::IneligibleContribution);
+        }
+    }
+    let contribution_body =
+        looklab_upload::BodyId::new(&row.body_id).map_err(|_| AdminError::Corrupt)?;
+    let target_look = row
+        .target_look_id
+        .as_deref()
+        .map(|look| LookSlug::try_from(look).map_err(|_| AdminError::Corrupt))
+        .transpose()?;
+    let intent = match row.intent.as_str() {
+        "native" => Intent::Native,
+        "recipe" => Intent::Recipe {
+            target_look: target_look.clone().ok_or(AdminError::Corrupt)?,
+        },
+        "card" => return Err(AdminError::IneligibleContribution),
+        _ => return Err(AdminError::Corrupt),
+    };
+    let subject = CredentialId::try_from(row.credential_id).map_err(|_| AdminError::Corrupt)?;
+    let subject_trust = trust_id(&subject)?;
+    let subject_record = state
+        .credential(subject_trust)
+        .ok_or(AdminError::UnknownCredential)?;
+    let seeder = TrustRootAdmission {
+        seeder: actor_trust,
+        seeder_tier: TrustTier::Seeder,
+        seeder_scope: actor_record.scope.clone(),
+    };
+    for rule in &scope.rules {
+        let body = rule
+            .body
+            .clone()
+            .unwrap_or_else(|| contribution_body.clone());
+        if body != contribution_body {
+            return Err(AdminError::IneligibleContribution);
+        }
+        let target = match &rule.look {
+            Some(look) => {
+                if let Some(actual) = &target_look
+                    && actual != look
+                {
+                    return Err(AdminError::IneligibleContribution);
+                }
+                RootTarget::Look {
+                    look: look.clone(),
+                    body,
+                }
+            }
+            None => RootTarget::Body(body),
+        };
+        let session = RootSession {
+            credential: subject_trust,
+            tier: subject_record.tier,
+            scope: subject_record.scope.clone(),
+            anchored: true,
+            kind: RootDataKind::Session(kind),
+            target,
+            covered_regions: BTreeSet::new(),
+        };
+        if !admission_eligible(&session, &seeder, &intent) {
+            return Err(AdminError::IneligibleContribution);
+        }
+    }
+    Ok(subject)
+}
+
+pub async fn authorize_root_preparation(
+    db: &SqlitePool,
+    actor: Actor,
+    contribution_id: &ContributionId,
+    scope: &Scope,
+) -> Result<(), AdminError> {
+    let Actor::Credential(actor) = actor else {
+        return Err(AdminError::NotAuthorized);
+    };
+    let scope = normalize_scope(scope)?;
+    let mut conn = db.acquire().await?;
+    root_admission_subject(&mut conn, actor, contribution_id, &scope).await?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "outcome", content = "record", rename_all = "snake_case")]
+pub enum RootAdmissionOutcome {
+    Pending(crate::root_context::RootContextPreparation),
+    Admitted(RootAdmissionRecord),
+}
+
 pub async fn admit_root(
     db: &SqlitePool,
     actor: Actor,
@@ -1051,6 +1171,31 @@ pub async fn admit_root(
     scope: Scope,
     reason: &str,
 ) -> Result<RootAdmissionRecord, AdminError> {
+    match admit_root_action(db, actor, contribution_id, scope, reason, None).await? {
+        RootAdmissionOutcome::Admitted(record) => Ok(record),
+        RootAdmissionOutcome::Pending(_) => Err(AdminError::Conflict),
+    }
+}
+
+pub async fn admit_root_bound(
+    db: &SqlitePool,
+    actor: Actor,
+    contribution_id: &ContributionId,
+    scope: Scope,
+    reason: &str,
+    digest: Option<&str>,
+) -> Result<RootAdmissionOutcome, AdminError> {
+    admit_root_action(db, actor, contribution_id, scope, reason, Some(digest)).await
+}
+
+async fn admit_root_action(
+    db: &SqlitePool,
+    actor: Actor,
+    contribution_id: &ContributionId,
+    scope: Scope,
+    reason: &str,
+    bound: Option<Option<&str>>,
+) -> Result<RootAdmissionOutcome, AdminError> {
     let reason = normalize_reason(reason)?;
     let scope = normalize_scope(&scope)?;
     let Actor::Credential(actor_trust) = actor else {
@@ -1062,94 +1207,26 @@ pub async fn admit_root(
     let scope_text = scope_json(&scope)?;
     let mut conn = begin_write(db).await?;
     let result = async {
-        let state = trust_state(&mut conn).await?;
-        let actor_record = state
-            .credential(actor_trust)
-            .ok_or(AdminError::UnknownCredential)?;
-        if actor_record.tier != TrustTier::Seeder {
-            return Err(AdminError::NotAuthorized);
+        let subject =
+            root_admission_subject(&mut conn, actor_trust, contribution_id, &scope).await?;
+        let inventory = crate::root_context::inventory_state_conn(&mut conn).await?;
+        if inventory.is_bound() != bound.is_some() {
+            return Err(AdminError::Conflict);
         }
-        let row: Option<ContributionAdmissionRow> = sqlx::query_as(
-            "SELECT credential_id, kind, status, body_id, target_look_id, intent, render_class
-                 FROM contributions WHERE id = ?",
-        )
-        .bind(contribution_id.as_str())
-        .fetch_optional(&mut *conn)
-        .await?;
-        let Some(row) = row else {
-            return Err(AdminError::UnknownContribution);
-        };
-        if crate::store::render_class_from_db(&row.render_class)
-            != Some(looklab_upload::RenderClass::Colour)
-        {
-            return Err(AdminError::IneligibleContribution);
+        if bound == Some(None) {
+            let preparation = crate::root_context::propose(
+                &mut conn,
+                contribution_id,
+                &scope,
+                &admitted_by,
+                &reason,
+            )
+            .await?;
+            return Ok(RootAdmissionOutcome::Pending(preparation));
         }
-        let kind = parse_contribution_kind(&row.kind)?;
-        match ContributionStatus::from_db(&row.status).ok_or(AdminError::Corrupt)? {
-            ContributionStatus::Pending | ContributionStatus::Accepted => {}
-            ContributionStatus::Quarantined | ContributionStatus::Withdrawn => {
-                return Err(AdminError::IneligibleContribution);
-            }
-        }
-        let contribution_body =
-            looklab_upload::BodyId::new(&row.body_id).map_err(|_| AdminError::Corrupt)?;
-        let target_look = row
-            .target_look_id
-            .as_deref()
-            .map(|look| LookSlug::try_from(look).map_err(|_| AdminError::Corrupt))
-            .transpose()?;
-        let intent = match row.intent.as_str() {
-            "native" => Intent::Native,
-            "recipe" => Intent::Recipe {
-                target_look: target_look.clone().ok_or(AdminError::Corrupt)?,
-            },
-            "card" => return Err(AdminError::IneligibleContribution),
-            _ => return Err(AdminError::Corrupt),
-        };
-        let subject = CredentialId::try_from(row.credential_id).map_err(|_| AdminError::Corrupt)?;
-        let subject_trust = trust_id(&subject)?;
-        let subject_record = state
-            .credential(subject_trust)
-            .ok_or(AdminError::UnknownCredential)?;
-        let seeder = TrustRootAdmission {
-            seeder: actor_trust,
-            seeder_tier: TrustTier::Seeder,
-            seeder_scope: actor_record.scope.clone(),
-        };
-        for rule in &scope.rules {
-            let body = rule
-                .body
-                .clone()
-                .unwrap_or_else(|| contribution_body.clone());
-            if body != contribution_body {
-                return Err(AdminError::IneligibleContribution);
-            }
-            let target = match &rule.look {
-                Some(look) => {
-                    if let Some(actual) = &target_look
-                        && actual != look
-                    {
-                        return Err(AdminError::IneligibleContribution);
-                    }
-                    RootTarget::Look {
-                        look: look.clone(),
-                        body,
-                    }
-                }
-                None => RootTarget::Body(body),
-            };
-            let session = RootSession {
-                credential: subject_trust,
-                tier: subject_record.tier,
-                scope: subject_record.scope.clone(),
-                anchored: true,
-                kind: RootDataKind::Session(kind),
-                target,
-                covered_regions: BTreeSet::new(),
-            };
-            if !admission_eligible(&session, &seeder, &intent) {
-                return Err(AdminError::IneligibleContribution);
-            }
+        if let Some(Some(digest)) = bound {
+            crate::root_context::validate_admission(&mut conn, contribution_id, &scope, digest)
+                .await?;
         }
         sqlx::query(
             "INSERT INTO root_admissions
@@ -1164,7 +1241,11 @@ pub async fn admit_root(
         .bind(admitted_at)
         .execute(&mut *conn)
         .await?;
-        let payload = json!({
+        if let Some(Some(digest)) = bound {
+            crate::root_context::link_admission(&mut conn, &id, contribution_id, &scope, digest)
+                .await?;
+        }
+        let mut payload = json!({
             "event": "root_admitted",
             "actor": admitted_by,
             "subject": subject,
@@ -1172,9 +1253,18 @@ pub async fn admit_root(
             "scope": scope,
             "reason": reason,
         });
+        if bound.is_some() {
+            payload["method"] = json!(inventory.method);
+            payload["root_admission"] = json!(id);
+            payload["inventory_revision"] = json!(
+                crate::root_context::inventory_state_conn(&mut conn)
+                    .await?
+                    .revision
+            );
+        }
         audit::insert(&mut conn, AuditKind::RootAdmitted, &payload).await?;
         crate::model_events::root_admitted(&mut conn, &scope, contribution_id, admitted_at).await?;
-        Ok(RootAdmissionRecord {
+        Ok(RootAdmissionOutcome::Admitted(RootAdmissionRecord {
             id: id.clone(),
             admitted_by: admitted_by.clone(),
             contribution_id: contribution_id.clone(),
@@ -1184,7 +1274,7 @@ pub async fn admit_root(
             reason: reason.clone(),
             admitted_at,
             revoked_at: None,
-        })
+        }))
     }
     .await;
     finish(&mut conn, result).await
@@ -1251,104 +1341,125 @@ pub async fn revoke_root(
             }
         }
         let now = now_unix();
-        sqlx::query("UPDATE root_admissions SET revoked_at = ? WHERE id = ?")
-            .bind(now)
-            .bind(root_admission.as_str())
-            .execute(&mut *conn)
-            .await?;
-        crate::model_events::root_revoked(&mut conn, root_admission, now).await?;
-
-        let mut looks: BTreeSet<LookSlug> = scope
-            .rules
-            .iter()
-            .filter_map(|rule| rule.look.clone())
-            .collect();
-        let dependent: Vec<(String,)> = sqlx::query_as(
-            "SELECT DISTINCT v.look FROM version_depends_on_root d
-             JOIN look_versions v ON v.id = d.look_version_id
-             WHERE d.root_admission_id = ?",
-        )
-        .bind(root_admission.as_str())
-        .fetch_all(&mut *conn)
-        .await?;
-        for (look,) in dependent {
-            looks.insert(LookSlug::try_from(look).map_err(|_| AdminError::Corrupt)?);
-        }
-        let target: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT target_look_id FROM contributions WHERE id = ?")
-                .bind(&contribution_id)
-                .fetch_optional(&mut *conn)
+        let revoked =
+            revoke_root_evidence_conn(&mut conn, root_admission, &scope, &contribution_id, now)
                 .await?;
-        if let Some((Some(look),)) = target {
-            looks.insert(LookSlug::try_from(look).map_err(|_| AdminError::Corrupt)?);
-        }
-
-        let changelog = format!("root admission {root_admission} revoked");
-        let mut new_versions = Vec::new();
-        for look in looks {
-            let version = next_version(&mut conn, &look).await?;
-            let id = LookVersionId::new();
-            sqlx::query(
-                "INSERT INTO look_versions (id, look, version, status, changelog, created_at)
-                 VALUES (?, ?, ?, 'provisional', ?, ?)",
-            )
-            .bind(id.as_str())
-            .bind(look.as_str())
-            .bind(version.get())
-            .bind(&changelog)
-            .bind(now)
-            .execute(&mut *conn)
-            .await?;
-            new_versions.push(VersionRef {
-                look: look.clone(),
-                version: version.get(),
-            });
-        }
-
-        sqlx::query(
-            "INSERT INTO version_regating (look_version_id, reason, marked_at)
-             SELECT look_version_id, ?, ? FROM version_depends_on_root
-             WHERE root_admission_id = ?
-             ON CONFLICT (look_version_id) DO UPDATE
-             SET reason = excluded.reason, marked_at = excluded.marked_at",
-        )
-        .bind(&changelog)
-        .bind(now)
-        .bind(root_admission.as_str())
-        .execute(&mut *conn)
-        .await?;
-        let regating: Vec<(String,)> = sqlx::query_as(
-            "SELECT d.look_version_id FROM version_depends_on_root d
-             WHERE d.root_admission_id = ? ORDER BY d.look_version_id",
-        )
-        .bind(root_admission.as_str())
-        .fetch_all(&mut *conn)
-        .await?;
-        let regating = regating
-            .into_iter()
-            .map(|(id,)| LookVersionId::try_from(id).map_err(|_| AdminError::Corrupt))
-            .collect::<Result<Vec<_>, _>>()?;
-        let lut_dependents = affected_lut_dependents_conn(&mut conn, root_admission).await?;
-        mark_lut_dependents_conn(&mut conn, now, None).await?;
-        enqueue_lut_rebase(&mut conn, now).await?;
         let payload = json!({
             "event": "root_revoked",
             "actor": actor_text(actor)?,
             "root_admission": root_admission,
             "scope": scope,
             "reason": reason,
-            "lut_dependents": &lut_dependents,
+            "lut_dependents": &revoked.lut_dependents,
         });
         audit::insert(&mut conn, AuditKind::RootRevoked, &payload).await?;
-        Ok(RootRevocation {
-            root_admission: root_admission.clone(),
-            new_versions,
-            regating,
-            lut_dependents,
-        })
+        Ok(revoked)
     }
     .await;
     finish(&mut conn, result).await
+}
+
+pub(crate) async fn revoke_root_evidence_conn(
+    conn: &mut SqliteConnection,
+    root_admission: &RootAdmissionId,
+    scope: &Scope,
+    contribution_id: &str,
+    now: i64,
+) -> Result<RootRevocation, AdminError> {
+    sqlx::query("UPDATE root_admissions SET revoked_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(root_admission.as_str())
+        .execute(&mut *conn)
+        .await?;
+    crate::model_events::root_revoked(conn, root_admission, now).await?;
+
+    let mut looks: BTreeSet<LookSlug> = scope
+        .rules
+        .iter()
+        .filter_map(|rule| rule.look.clone())
+        .collect();
+    let family: Option<String> =
+        sqlx::query_scalar("SELECT family FROM root_context_admission_links WHERE root_id=?")
+            .bind(root_admission.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(family) = family {
+        looks.insert(LookSlug::try_from(family).map_err(|_| AdminError::Corrupt)?);
+    }
+    let dependent: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT v.look FROM version_depends_on_root d
+             JOIN look_versions v ON v.id = d.look_version_id
+             WHERE d.root_admission_id = ?",
+    )
+    .bind(root_admission.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    for (look,) in dependent {
+        looks.insert(LookSlug::try_from(look).map_err(|_| AdminError::Corrupt)?);
+    }
+    let target: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT target_look_id FROM contributions WHERE id = ?")
+            .bind(contribution_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some((Some(look),)) = target {
+        looks.insert(LookSlug::try_from(look).map_err(|_| AdminError::Corrupt)?);
+    }
+
+    let changelog = format!("root admission {root_admission} revoked");
+    let mut new_versions = Vec::new();
+    for look in looks {
+        let version = next_version(conn, &look).await?;
+        let id = LookVersionId::new();
+        sqlx::query(
+            "INSERT INTO look_versions (id, look, version, status, changelog, created_at)
+                 VALUES (?, ?, ?, 'provisional', ?, ?)",
+        )
+        .bind(id.as_str())
+        .bind(look.as_str())
+        .bind(version.get())
+        .bind(&changelog)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+        new_versions.push(VersionRef {
+            look: look.clone(),
+            version: version.get(),
+        });
+    }
+
+    sqlx::query(
+        "INSERT INTO version_regating (look_version_id, reason, marked_at)
+             SELECT look_version_id, ?, ? FROM version_depends_on_root
+             WHERE root_admission_id = ?
+             ON CONFLICT (look_version_id) DO UPDATE
+             SET reason = excluded.reason, marked_at = excluded.marked_at",
+    )
+    .bind(&changelog)
+    .bind(now)
+    .bind(root_admission.as_str())
+    .execute(&mut *conn)
+    .await?;
+    let regating: Vec<(String,)> = sqlx::query_as(
+        "SELECT d.look_version_id FROM version_depends_on_root d
+             WHERE d.root_admission_id = ? ORDER BY d.look_version_id",
+    )
+    .bind(root_admission.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let regating = regating
+        .into_iter()
+        .map(|(id,)| LookVersionId::try_from(id).map_err(|_| AdminError::Corrupt))
+        .collect::<Result<Vec<_>, _>>()?;
+    let lut_dependents = affected_lut_dependents_conn(conn, root_admission).await?;
+    mark_lut_dependents_conn(conn, now, None).await?;
+    enqueue_lut_rebase(conn, now).await?;
+    Ok(RootRevocation {
+        root_admission: root_admission.clone(),
+        new_versions,
+        regating,
+        lut_dependents,
+    })
 }
 
 /// Publishes `target_version` as a new version, rejects named contributions and requests an immediate refit (docs/05 §8).

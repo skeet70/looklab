@@ -310,6 +310,7 @@ pub(crate) async fn contribution_withdrawn(
     contribution: &ContributionId,
     now: i64,
 ) -> Result<(), sqlx::Error> {
+    crate::root_context::withdraw(conn, contribution, now).await?;
     contribution_changed(conn, contribution, InvalidationReason::Withdrawal, now).await?;
     contribution_identity_changed(conn, contribution, now).await
 }

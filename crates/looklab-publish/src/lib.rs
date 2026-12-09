@@ -50,9 +50,9 @@ pub use interface::{
 pub use looklab_schema::{MatchBundleRevision, MatchBundleRevisionId, SelectionScope};
 pub use manifest::{
     ArtifactBlob, ArtifactEntry, BodyUse, CARD_ARTIFACT, CameraModelProvenance, DOCUMENT_ARTIFACT,
-    GateCheck, GateSummary, HashMismatch, LookArtifact, LookStatus, PREVIEW_LUT_ARTIFACT,
-    ProvenanceSummary, RELEASE_ARTIFACT, SYNTHETIC_FIXTURE_GATE, SYNTHETIC_SAMPLE_GATE,
-    VersionManifest, verify_artifact,
+    GateCheck, GateCheckOutcome, GateSummary, HashMismatch, LookArtifact, LookStatus,
+    PREVIEW_LUT_ARTIFACT, ProvenanceSummary, RELEASE_ARTIFACT, SYNTHETIC_FIXTURE_GATE,
+    SYNTHETIC_SAMPLE_GATE, VersionManifest, verify_artifact,
 };
 pub use manual::{ManualArtifact, ManualCapabilityPage, ManualPage, ManualSummary};
 pub use match_bundle::{

@@ -30,7 +30,8 @@ impl Worker {
         }
         std::fs::create_dir_all(&config.blobs)?;
         let pool = looklab_server::open_database(&config.db).await?;
-        crate::source_identity::activate(&pool).await?;
+        let activation = crate::source_identity::activate(&pool).await?;
+        looklab_server::root_context::activate_transition(&pool, activation.generation).await?;
         if config.lane.includes(&JobKind::ModelAssessment) {
             crate::model_assessment::enqueue_engine_verification(&pool, &config, now_unix())
                 .await?;
@@ -370,6 +371,18 @@ impl Worker {
             JobPayload::ModelAssessment { request } => {
                 crate::model_assessment::run(&self.pool, &self.config, &request, &job.ownership())
                     .await
+            }
+            JobPayload::RootContextPrepare {
+                contribution_id,
+                scope,
+            } => {
+                crate::root_context_binding::prepare(
+                    &self.pool,
+                    &self.config,
+                    &contribution_id,
+                    &scope,
+                )
+                .await
             }
             JobPayload::ConsistencyScore { contribution_id } => {
                 self.score_contribution(&contribution_id, &job.ownership())

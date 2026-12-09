@@ -440,11 +440,13 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
         GateCheck {
             name: "license declaration".to_owned(),
             passed: true,
+            outcome: None,
             detail: Some(format!("{DONOR_LICENSE}; {DONOR_ATTRIBUTION}")),
         },
         GateCheck {
             name: "composition".to_owned(),
             passed: matchable,
+            outcome: None,
             detail: Some(if matchable {
                 "the LUT composition is the target; nothing is approximated".to_owned()
             } else {
@@ -457,12 +459,14 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
         checks.push(GateCheck {
             name: "declared encoding".to_owned(),
             passed: true,
+            outcome: None,
             detail: Some("matches the imported LUT".to_owned()),
         });
     } else {
         checks.push(GateCheck {
             name: "base".to_owned(),
             passed: false,
+            outcome: None,
             detail: Some(base_note.unwrap_or("base unknown").to_owned()),
         });
     }
@@ -645,6 +649,7 @@ fn synthetic_looks(bodies: &[BodyPage]) -> Result<Vec<LookPage>, Box<dyn Error>>
         gate_summary.checks.push(GateCheck {
             name: SYNTHETIC_SAMPLE_GATE.into(),
             passed: true,
+            outcome: None,
             detail: Some("Synthetic camera response data for UI demonstrations, not measured camera recipes.".into()),
         });
         let slug = looklab_model::file::Slug::new(slug)?;
@@ -1157,21 +1162,25 @@ fn gates() -> Result<GateSummary, Box<dyn Error>> {
             GateCheck {
                 name: "identity tolerance".to_owned(),
                 passed: true,
+                outcome: None,
                 detail: Some("chromatic probes within 0.05 J'".to_owned()),
             },
             GateCheck {
                 name: "tone monotone".to_owned(),
                 passed: true,
+                outcome: None,
                 detail: None,
             },
             GateCheck {
                 name: "held-out prediction".to_owned(),
                 passed: true,
+                outcome: None,
                 detail: Some("median ΔE 0.41".to_owned()),
             },
             GateCheck {
                 name: "artifact manifest".to_owned(),
                 passed: true,
+                outcome: None,
                 detail: Some("every artifact listed by SHA-256".to_owned()),
             },
         ],

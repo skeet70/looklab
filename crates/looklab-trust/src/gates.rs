@@ -12,6 +12,11 @@ use looklab_model::ProbeId;
 use serde::{Deserialize, Serialize};
 
 use crate::params::TrustParams;
+pub use crate::root_context::{
+    BoundRootCase, BoundRootComparisons, ROOT_CONTEXT_METHOD, RootCasePrediction,
+    RootComparisonStatus, RootContextReport, RootMissingAdmission,
+};
+
 use crate::region::{EXPOSURE_MAX, EXPOSURE_MIN};
 
 /// Smallest soft-clip derivative at which the pre-clip value counts as identified
@@ -209,6 +214,8 @@ pub struct RootGateReport {
     pub p95_reference: f64,
     pub p95_allowance: f64,
     pub pass: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<RootContextReport>,
 }
 
 /// A gated probe and its computed drift bound.
@@ -351,6 +358,9 @@ pub enum Violation {
         #[serde(default)]
         threshold: f64,
     },
+    RootContextInsufficient {
+        reference: GateReference,
+    },
 }
 
 /// Which comparison a gate report ran.
@@ -386,10 +396,37 @@ pub struct GateReport {
 }
 
 pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
+    gate_release_impl(params, input, None)
+}
+
+/// Prospective family-only root comparison against independently bound contexts.
+/// The legacy root observations must be empty; they can never substitute for a
+/// missing bound case.
+pub fn gate_release_bound(
+    params: &TrustParams,
+    input: &GateInput,
+    roots: &BoundRootComparisons,
+) -> GateReport {
+    gate_release_impl(params, input, Some(roots))
+}
+
+fn gate_release_impl(
+    params: &TrustParams,
+    input: &GateInput,
+    bound: Option<&BoundRootComparisons>,
+) -> GateReport {
     let mut violations = Vec::new();
     let candidate = index(&input.candidate, VersionRole::Candidate, &mut violations);
-    let previous = index(&input.previous, VersionRole::Previous, &mut violations);
-    let anchor = index(&input.anchor, VersionRole::Anchor, &mut violations);
+    let previous = if bound.is_some_and(|roots| !roots.previous_required) {
+        candidate.clone()
+    } else {
+        index(&input.previous, VersionRole::Previous, &mut violations)
+    };
+    let anchor = if bound.is_some_and(|roots| !roots.anchor_required) {
+        candidate.clone()
+    } else {
+        index(&input.anchor, VersionRole::Anchor, &mut violations)
+    };
 
     let all_ids: BTreeSet<ProbeId> = candidate
         .keys()
@@ -399,6 +436,7 @@ pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
             input
                 .root_observations
                 .iter()
+                .filter(|_| bound.is_none())
                 .map(|observation| &observation.id),
         )
         .cloned()
@@ -419,24 +457,34 @@ pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
     }
     let input_valid = violations.is_empty();
 
-    let root_previous = root_gate(
-        params,
-        &candidate,
-        &previous,
-        &anchor,
-        &input.root_observations,
-        GateReference::Previous,
-        input_valid,
-    );
-    let root_anchor = root_gate(
-        params,
-        &candidate,
-        &previous,
-        &anchor,
-        &input.root_observations,
-        GateReference::Anchor,
-        input_valid,
-    );
+    let (root_previous, root_anchor) = match bound {
+        Some(roots) => crate::root_context::compare(
+            params,
+            roots,
+            false,
+            input_valid && input.root_observations.is_empty(),
+        ),
+        None => (
+            root_gate(
+                params,
+                &candidate,
+                &previous,
+                &anchor,
+                &input.root_observations,
+                GateReference::Previous,
+                input_valid,
+            ),
+            root_gate(
+                params,
+                &candidate,
+                &previous,
+                &anchor,
+                &input.root_observations,
+                GateReference::Anchor,
+                input_valid,
+            ),
+        ),
+    };
     let sticky = input
         .gated_since_anchor
         .for_transition(&input.candidate, &input.previous);
@@ -494,9 +542,31 @@ pub fn gate_release(params: &TrustParams, input: &GateInput) -> GateReport {
 /// The gate of a gauge re-anchor release ([`GateKind::ReAnchor`]). `input.anchor` is
 /// ignored.
 pub fn gate_reanchor(params: &TrustParams, input: &GateInput) -> GateReport {
+    gate_reanchor_impl(params, input, None)
+}
+
+/// Bound family-only re-anchor: only the previous release is an active root
+/// reference. The new anchor is not a second historical comparison.
+pub fn gate_reanchor_bound(
+    params: &TrustParams,
+    input: &GateInput,
+    roots: &BoundRootComparisons,
+) -> GateReport {
+    gate_reanchor_impl(params, input, Some(roots))
+}
+
+fn gate_reanchor_impl(
+    params: &TrustParams,
+    input: &GateInput,
+    bound: Option<&BoundRootComparisons>,
+) -> GateReport {
     let mut violations = Vec::new();
     let candidate = index(&input.candidate, VersionRole::Candidate, &mut violations);
-    let previous = index(&input.previous, VersionRole::Previous, &mut violations);
+    let previous = if bound.is_some_and(|roots| !roots.previous_required) {
+        candidate.clone()
+    } else {
+        index(&input.previous, VersionRole::Previous, &mut violations)
+    };
     let all_ids: BTreeSet<ProbeId> = candidate
         .keys()
         .chain(previous.keys())
@@ -504,6 +574,7 @@ pub fn gate_reanchor(params: &TrustParams, input: &GateInput) -> GateReport {
             input
                 .root_observations
                 .iter()
+                .filter(|_| bound.is_none())
                 .map(|observation| &observation.id),
         )
         .cloned()
@@ -522,24 +593,34 @@ pub fn gate_reanchor(params: &TrustParams, input: &GateInput) -> GateReport {
         }
     }
     let input_valid = violations.is_empty();
-    let root_previous = root_gate(
-        params,
-        &candidate,
-        &previous,
-        &candidate,
-        &input.root_observations,
-        GateReference::Previous,
-        input_valid,
-    );
-    let root_anchor = root_gate(
-        params,
-        &candidate,
-        &previous,
-        &candidate,
-        &input.root_observations,
-        GateReference::Anchor,
-        input_valid,
-    );
+    let (root_previous, root_anchor) = match bound {
+        Some(roots) => crate::root_context::compare(
+            params,
+            roots,
+            true,
+            input_valid && input.root_observations.is_empty(),
+        ),
+        None => (
+            root_gate(
+                params,
+                &candidate,
+                &previous,
+                &candidate,
+                &input.root_observations,
+                GateReference::Previous,
+                input_valid,
+            ),
+            root_gate(
+                params,
+                &candidate,
+                &previous,
+                &candidate,
+                &input.root_observations,
+                GateReference::Anchor,
+                input_valid,
+            ),
+        ),
+    };
     let restarted = GatedUnion::at_anchor(&input.candidate);
     let drift_previous = drift_gate(
         params,
@@ -683,11 +764,21 @@ fn index<'a>(
     map
 }
 
-fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+pub(crate) fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     let d0 = a[0] - b[0];
     let d1 = a[1] - b[1];
     let d2 = a[2] - b[2];
     (d0 * d0 + d1 * d1 + d2 * d2).sqrt()
+}
+
+pub(crate) fn root_allowances(params: &TrustParams, reference: GateReference) -> (f64, f64) {
+    match reference {
+        GateReference::Previous => (
+            params.gate_root_median_previous,
+            params.gate_root_p95_previous,
+        ),
+        GateReference::Anchor => (params.gate_root_median_anchor, params.gate_root_p95_anchor),
+    }
 }
 
 fn root_gate(
@@ -699,13 +790,7 @@ fn root_gate(
     reference: GateReference,
     input_valid: bool,
 ) -> RootGateReport {
-    let (median_allowance, p95_allowance) = match reference {
-        GateReference::Previous => (
-            params.gate_root_median_previous,
-            params.gate_root_p95_previous,
-        ),
-        GateReference::Anchor => (params.gate_root_median_anchor, params.gate_root_p95_anchor),
-    };
+    let (median_allowance, p95_allowance) = root_allowances(params, reference);
 
     let mut candidate_errors = Vec::new();
     let mut reference_errors = Vec::new();
@@ -734,6 +819,7 @@ fn root_gate(
             p95_reference: 0.0,
             p95_allowance,
             pass: input_valid,
+            context: None,
         };
     }
 
@@ -755,6 +841,7 @@ fn root_gate(
         p95_reference,
         p95_allowance,
         pass,
+        context: None,
     }
 }
 
@@ -959,6 +1046,18 @@ fn drift_gate(
 }
 
 fn collect_root_violations(report: &RootGateReport, violations: &mut Vec<Violation>) {
+    if let Some(context) = &report.context {
+        match context.status {
+            RootComparisonStatus::Insufficient => {
+                violations.push(Violation::RootContextInsufficient {
+                    reference: report.reference,
+                });
+                return;
+            }
+            RootComparisonStatus::NoAdmittedRoots | RootComparisonStatus::NoReference => return,
+            RootComparisonStatus::Pass | RootComparisonStatus::Fail => {}
+        }
+    }
     if report.median - report.median_reference > report.median_allowance {
         violations.push(Violation::RootMedian {
             reference: report.reference,
@@ -1048,7 +1147,7 @@ fn hue_drift_ucs(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 }
 
 /// Nearest-rank for `q > 0.5`; an even-length median is the mean of the two middle values.
-fn quantile(values: &[f64], q: f64) -> f64 {
+pub(crate) fn quantile(values: &[f64], q: f64) -> f64 {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();

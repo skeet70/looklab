@@ -300,6 +300,7 @@ pub async fn active_root_admissions(
     )
     .fetch_all(&mut *conn)
     .await?;
+    let eligible = looklab_server::root_context::weight_eligible_admissions(conn).await?;
     rows.into_iter()
         .map(|(id, contribution, scope, admitted_at)| {
             Ok(admin::ActiveRootAdmission {
@@ -313,6 +314,10 @@ pub async fn active_root_admissions(
                     .ok_or_else(|| WorkerError::Data("root admission has no scope".to_owned()))?,
                 admitted_at,
             })
+        })
+        .filter(|result| match result {
+            Ok(admission) => eligible.contains(&admission.id),
+            Err(_) => true,
         })
         .collect()
 }
@@ -959,6 +964,7 @@ pub async fn expire_deferred_contribution(
         .execute(&mut *tx)
         .await?;
     looklab_server::contribution_identity_changed(&mut tx, contribution, now).await?;
+    looklab_server::root_context::withdraw(&mut tx, contribution, now).await?;
     sqlx::query(
         "UPDATE contribution_images SET meta = json_remove(meta, '$.dynamic_range_priority')
          WHERE contribution_id = ? AND json_type(meta, '$.dynamic_range_priority') IS NOT NULL",

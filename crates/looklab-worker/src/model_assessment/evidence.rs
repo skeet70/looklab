@@ -621,7 +621,11 @@ fn independent_assessment(
 
 pub(crate) fn cell_for_scene(scene: looklab_color::Xyz) -> Option<CellId> {
     let input = looklab_model::LookInput::new(scene);
-    CellId::new(format!("cell-{}", looklab_fit::model_error::cell(&input))).ok()
+    cell_for_input(&input)
+}
+
+pub(crate) fn cell_for_input(input: &looklab_model::LookInput) -> Option<CellId> {
+    CellId::new(format!("cell-{}", looklab_fit::model_error::cell(input))).ok()
 }
 
 #[cfg(test)]

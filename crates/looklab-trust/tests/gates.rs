@@ -1148,3 +1148,361 @@ fn gauge_exclusion_only_touches_the_clamped_ends() {
     assert!(exposure_gauge_excluded(-11.5, -1.0));
     assert!(!exposure_gauge_excluded(0.0, 3.0));
 }
+
+mod bound {
+    use super::*;
+    use looklab_model::{Look, OutputPin, Tone, basis::TONE_COEFS};
+    use looklab_trust::{
+        BoundRootCase, BoundRootComparisons, ROOT_CONTEXT_METHOD, RootCasePrediction,
+        RootComparisonStatus, RootContextReport, RootGateReport, RootMissingAdmission,
+        gate_reanchor_bound, gate_release_bound,
+    };
+
+    fn family(c0: f64) -> Look {
+        let mut look = Look::colorimetric();
+        look.tone = Tone::spline(c0, [7.0; TONE_COEFS]).unwrap();
+        look
+    }
+
+    fn rendered(prediction: &RootCasePrediction) -> [f64; 3] {
+        match prediction {
+            RootCasePrediction::Rendered(jab) => *jab,
+            RootCasePrediction::Unavailable(_) => panic!("fixture requires a prediction"),
+        }
+    }
+
+    // Same compact known-truth shoulder control used for the architecture study.
+    fn inventory(family_shift: bool, realization_specific: bool) -> BoundRootComparisons {
+        let truth = family(1.0);
+        let previous = family(1.25);
+        let anchor = family(0.75);
+        let candidate = family(if family_shift { 3.5 } else { 1.25 });
+        let mut cases = Vec::new();
+        for (body, pin, exposure) in [
+            ("A", OutputPin::parse("srgb@0.005").unwrap(), 1.0),
+            ("B", OutputPin::parse("srgb@0.1").unwrap(), 1.125),
+        ] {
+            for i in 0..20 {
+                let level = 0.36 + 0.036 * i as f64;
+                let mut rgb = pin
+                    .space()
+                    .xyz_to_rgb_linear(looklab_model::solve::reference_white());
+                rgb.r = level;
+                rgb.g = level * (0.92 + 0.004 * i as f64);
+                rgb.b = level * 0.90;
+                let xyz = pin.space().rgb_linear_to_xyz(rgb);
+                let render = |look: &Look, correction: f64| {
+                    pin.try_render(look.eval(xyz.scale(exposure * correction)))
+                        .unwrap()
+                        .to_array()
+                };
+                let correction = |value| if realization_specific { value } else { 1.0 };
+                cases.push(BoundRootCase {
+                    case_id: format!("{body}:{i}"),
+                    admission_ids: vec![body.to_owned()],
+                    probe: ProbeId::new(format!("p{i}")),
+                    weight: 0.5,
+                    observed: render(&truth, 1.0),
+                    candidate: RootCasePrediction::Rendered(render(
+                        &candidate,
+                        correction(if family_shift { 0.85 } else { 1.0 }),
+                    )),
+                    previous: RootCasePrediction::Rendered(render(&previous, correction(1.125))),
+                    anchor: RootCasePrediction::Rendered(render(&anchor, correction(1.0625))),
+                });
+            }
+        }
+        BoundRootComparisons {
+            inventory_revision: 4,
+            inventory_digest: "private-inventory".to_owned(),
+            required_admission_ids: vec!["A".to_owned(), "B".to_owned()],
+            cases,
+            missing: Vec::new(),
+            previous_required: true,
+            anchor_required: true,
+        }
+    }
+
+    fn input() -> GateInput {
+        let mut input = baseline();
+        input.root_observations.clear();
+        input
+    }
+
+    fn context(report: &RootGateReport) -> &RootContextReport {
+        report.context.as_ref().unwrap()
+    }
+
+    fn status(report: &RootGateReport) -> RootComparisonStatus {
+        context(report).status
+    }
+
+    fn compare(roots: &BoundRootComparisons) -> looklab_trust::GateReport {
+        gate_release_bound(&TrustParams::default(), &input(), roots)
+    }
+
+    #[test]
+    fn bound_single_context_matches_existing_root_gate_exactly() {
+        let mut roots = inventory(true, false);
+        roots.required_admission_ids.retain(|id| id == "A");
+        roots.cases.retain(|case| case.admission_ids[0] == "A");
+        let versions = |prediction: fn(&BoundRootCase) -> &RootCasePrediction| VersionProbes {
+            probes: roots
+                .cases
+                .iter()
+                .enumerate()
+                .map(|(i, case)| probe(i, rendered(prediction(case)), 0.2))
+                .collect(),
+        };
+        let mut input = GateInput {
+            candidate: versions(|case| &case.candidate),
+            previous: versions(|case| &case.previous),
+            anchor: versions(|case| &case.anchor),
+            root_observations: roots
+                .cases
+                .iter()
+                .map(|case| RootObservation {
+                    id: case.probe.clone(),
+                    jab: case.observed,
+                })
+                .collect(),
+            gated_since_anchor: Default::default(),
+        };
+        let params = TrustParams::default();
+        let legacy = gate_release(&params, &input);
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized["root_previous"].get("context").is_none());
+        assert_eq!(
+            serde_json::from_value::<looklab_trust::GateReport>(serialized).unwrap(),
+            legacy
+        );
+        input.root_observations.clear();
+        let mut bound = gate_release_bound(&params, &input, &roots);
+        assert_eq!(status(&bound.root_previous), RootComparisonStatus::Fail);
+        assert_eq!(context(&bound.root_previous).method, ROOT_CONTEXT_METHOD);
+        bound.root_previous.context = None;
+        bound.root_anchor.context = None;
+        assert_eq!(bound, legacy);
+    }
+
+    #[test]
+    fn bound_root_detects_camera_compensation_of_family_change() {
+        let unchanged = compare(&inventory(false, false));
+        assert!(unchanged.passed, "{:?}", unchanged.violations);
+        assert_eq!(
+            unchanged.root_previous.median,
+            unchanged.root_previous.median_reference
+        );
+        assert_eq!(
+            unchanged.root_previous.p95,
+            unchanged.root_previous.p95_reference
+        );
+        let corrected = compare(&inventory(false, true));
+        assert!(corrected.root_previous.median < corrected.root_previous.median_reference - 0.9);
+        let shifted = compare(&inventory(true, false));
+        assert_eq!(status(&shifted.root_previous), RootComparisonStatus::Fail);
+        assert_eq!(status(&shifted.root_anchor), RootComparisonStatus::Fail);
+        assert!(!shifted.passed);
+        assert!((shifted.root_previous.median - 1.8252441630476277).abs() < 1e-10);
+        assert!((shifted.root_previous.p95 - 2.4916376736382695).abs() < 1e-10);
+        assert_eq!(shifted.root_previous.median_allowance, 0.3);
+        assert_eq!(shifted.root_previous.p95_allowance, 0.5);
+        assert_eq!(shifted.root_anchor.median_allowance, 0.5);
+        assert_eq!(shifted.root_anchor.p95_allowance, 0.8);
+        // Each shipped version uses its own correction; this is not a family-only
+        // comparison and is deliberately shown as the discriminating control.
+        let compensated = compare(&inventory(true, true));
+        assert!(compensated.root_previous.pass);
+        assert!(compensated.root_anchor.pass);
+    }
+
+    #[test]
+    fn bound_root_weights_apply_to_errors_before_probe_quantiles() {
+        let mut roots = inventory(false, false);
+        roots.cases.retain(|case| case.probe == ProbeId::new("p0"));
+        let a = &mut roots.cases[0];
+        a.weight = 1.0;
+        a.observed = [10.0, 0.0, 0.0];
+        a.candidate = RootCasePrediction::Rendered([14.0, 0.0, 0.0]);
+        a.previous = RootCasePrediction::Rendered(a.observed);
+        a.anchor = a.previous.clone();
+        let b = &mut roots.cases[1];
+        b.weight = 3.0;
+        b.observed = [20.0, 0.0, 0.0];
+        b.candidate = RootCasePrediction::Rendered([18.0, 0.0, 0.0]);
+        b.previous = RootCasePrediction::Rendered(b.observed);
+        b.anchor = b.previous.clone();
+        let report = compare(&roots);
+        assert_eq!(report.root_previous.probes, 1);
+        assert_eq!(report.root_previous.median, 2.5);
+        assert_eq!(report.root_previous.p95, 2.5);
+        assert_eq!(report.root_previous.median_reference, 0.0);
+        assert_eq!(context(&report.root_previous).cases, 2);
+    }
+
+    #[test]
+    fn bound_root_duplicate_case_does_not_change_votes() {
+        let mut roots = inventory(true, false);
+        let original = compare(&roots);
+        roots.cases.extend_from_within(..9);
+        roots.cases.reverse();
+        assert_eq!(compare(&roots), original);
+        let mut alias = roots.cases[0].clone();
+        alias.admission_ids = vec!["alias".to_owned()];
+        roots.required_admission_ids.push("alias".to_owned());
+        roots.cases.push(alias.clone());
+        let merged = compare(&roots);
+        assert_eq!(
+            merged.root_previous.median.to_bits(),
+            original.root_previous.median.to_bits()
+        );
+        assert_eq!(
+            merged.root_previous.p95.to_bits(),
+            original.root_previous.p95.to_bits()
+        );
+        assert_eq!(context(&merged.root_previous).cases, 40);
+        assert_eq!(context(&merged.root_previous).required_roots, 3);
+        alias.weight *= 2.0;
+        roots.cases.push(alias);
+        assert_eq!(
+            status(&compare(&roots).root_previous),
+            RootComparisonStatus::Insufficient
+        );
+    }
+
+    #[test]
+    fn bound_root_missing_case_uses_common_subset_but_never_passes() {
+        let mut roots = inventory(false, false);
+        roots.cases[39].candidate = RootCasePrediction::Unavailable("private-context".to_owned());
+        let report = compare(&roots);
+        for root in [&report.root_previous, &report.root_anchor] {
+            assert!(!root.pass);
+            assert_eq!(status(root), RootComparisonStatus::Insufficient);
+            assert_eq!(context(root).cases, 40);
+            assert_eq!(context(root).comparable_cases, 39);
+            assert_eq!(context(root).complete_probes, 19);
+            assert_eq!(root.probes, 19);
+        }
+        assert_eq!(
+            report.root_previous.median,
+            report.root_previous.median_reference
+        );
+        assert!(!report.passed);
+        assert!(
+            report
+                .violations
+                .contains(&Violation::RootContextInsufficient {
+                    reference: GateReference::Previous,
+                })
+        );
+        let public = serde_json::to_string(&report).unwrap();
+        assert!(!public.contains("private-context"));
+        assert!(!public.contains("private-inventory"));
+        roots.cases.pop();
+        roots.missing.push(RootMissingAdmission {
+            admission_id: "B".to_owned(),
+            reason: "private-admission".to_owned(),
+        });
+        assert_eq!(
+            status(&compare(&roots).root_previous),
+            RootComparisonStatus::Insufficient
+        );
+    }
+
+    #[test]
+    fn bound_root_no_roots_and_no_reference_are_distinct_from_insufficient() {
+        let mut roots = inventory(false, false);
+        roots.cases.clear();
+        roots.required_admission_ids.clear();
+        let empty = compare(&roots);
+        assert!(empty.passed);
+        assert_eq!(
+            status(&empty.root_previous),
+            RootComparisonStatus::NoAdmittedRoots
+        );
+        roots.required_admission_ids.push("missing".to_owned());
+        assert_eq!(
+            status(&compare(&roots).root_previous),
+            RootComparisonStatus::Insufficient
+        );
+
+        let mut roots = inventory(false, false);
+        for case in &mut roots.cases {
+            case.previous = RootCasePrediction::Unavailable("missing historic pin".to_owned());
+            case.anchor = case.previous.clone();
+        }
+        let missing = compare(&roots);
+        assert!(!missing.passed);
+        assert_eq!(
+            status(&missing.root_previous),
+            RootComparisonStatus::Insufficient
+        );
+        roots.previous_required = false;
+        roots.anchor_required = false;
+        let mut first = input();
+        first.previous = VersionProbes::default();
+        first.anchor = VersionProbes::default();
+        let report = gate_release_bound(&TrustParams::default(), &first, &roots);
+        assert!(report.passed, "{:?}", report.violations);
+        assert_eq!(
+            status(&report.root_previous),
+            RootComparisonStatus::NoReference
+        );
+        assert_eq!(
+            status(&report.root_anchor),
+            RootComparisonStatus::NoReference
+        );
+        assert_eq!(context(&report.root_previous).complete_probes, 20);
+        roots.cases[0].candidate = RootCasePrediction::Unavailable("missing context".to_owned());
+        let report = gate_release_bound(&TrustParams::default(), &first, &roots);
+        assert!(!report.passed);
+        assert_eq!(
+            status(&report.root_previous),
+            RootComparisonStatus::Insufficient
+        );
+    }
+
+    #[test]
+    fn bound_reanchor_only_requires_previous_root_operands() {
+        let mut roots = inventory(false, false);
+        for case in &mut roots.cases {
+            case.anchor = RootCasePrediction::Unavailable("ignored old anchor".to_owned());
+        }
+        assert!(!compare(&roots).passed);
+        let report = gate_reanchor_bound(&TrustParams::default(), &input(), &roots);
+        assert_eq!(report.kind, GateKind::ReAnchor);
+        assert!(report.passed, "{:?}", report.violations);
+        assert_eq!(status(&report.root_previous), RootComparisonStatus::Pass);
+        assert_eq!(
+            status(&report.root_anchor),
+            RootComparisonStatus::NoReference
+        );
+        roots.cases[0].previous = RootCasePrediction::Unavailable("previous required".to_owned());
+        assert!(!gate_reanchor_bound(&TrustParams::default(), &input(), &roots).passed);
+    }
+
+    #[test]
+    fn bound_root_rejects_invalid_data_and_never_falls_back_to_legacy() {
+        let roots = inventory(false, false);
+        let legacy = gate_release_bound(&TrustParams::default(), &baseline(), &roots);
+        assert!(!legacy.passed);
+        assert_eq!(
+            status(&legacy.root_previous),
+            RootComparisonStatus::Insufficient
+        );
+        for weight in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut invalid = roots.clone();
+            invalid.cases[0].weight = weight;
+            assert_eq!(
+                status(&compare(&invalid).root_previous),
+                RootComparisonStatus::Insufficient
+            );
+        }
+        let mut invalid = roots;
+        invalid.cases[0].observed[0] = f64::NAN;
+        assert_eq!(
+            status(&compare(&invalid).root_previous),
+            RootComparisonStatus::Insufficient
+        );
+    }
+}

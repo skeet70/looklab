@@ -27,6 +27,9 @@ pub enum RequestDomain {
     Endorse,
     RevokeEndorsement,
     AdmitRoot,
+    AdmitRootBound,
+    PrepareRootContext,
+    PendingRoots,
     RevokeRoot,
     Proposal,
     ProposalConfirmation,
@@ -45,7 +48,7 @@ pub enum RequestDomain {
 }
 
 impl RequestDomain {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 31] = [
         Self::Session,
         Self::SessionRead,
         Self::SessionRevokeOne,
@@ -59,6 +62,9 @@ impl RequestDomain {
         Self::Endorse,
         Self::RevokeEndorsement,
         Self::AdmitRoot,
+        Self::AdmitRootBound,
+        Self::PrepareRootContext,
+        Self::PendingRoots,
         Self::RevokeRoot,
         Self::Proposal,
         Self::ProposalConfirmation,
@@ -91,6 +97,9 @@ impl RequestDomain {
             Self::Endorse => "endorse",
             Self::RevokeEndorsement => "revoke-endorsement",
             Self::AdmitRoot => "admit-root",
+            Self::AdmitRootBound => "admit-root-bound",
+            Self::PrepareRootContext => "prepare-root-context",
+            Self::PendingRoots => "pending-roots",
             Self::RevokeRoot => "revoke-root",
             Self::Proposal => "proposal",
             Self::ProposalConfirmation => "proposal-confirmation",
@@ -263,6 +272,27 @@ mod tests {
         assert_eq!(
             hex(request_digest(RequestDomain::FixtureUpload, b"").as_bytes()),
             "9246b775ae9396d771c2238d3f7bd3ca04a7ba988e5dbc63e28b5bb61da42aad"
+        );
+    }
+
+    #[test]
+    fn root_context_approval_cannot_be_replayed_for_another_binding_or_pending() {
+        let payload = |digest: &[u8]| bind(&[b"contribution", b"scope", b"reason", digest]);
+        let ready = request_digest(RequestDomain::AdmitRootBound, &payload(b"binding-a"));
+        assert_ne!(
+            ready,
+            request_digest(RequestDomain::AdmitRootBound, &payload(b"binding-b"))
+        );
+        assert_ne!(
+            ready,
+            request_digest(RequestDomain::AdmitRootBound, &payload(b""))
+        );
+        assert_ne!(
+            request_digest(RequestDomain::AdmitRootBound, &payload(b"")),
+            request_digest(
+                RequestDomain::AdmitRoot,
+                &bind(&[b"contribution", b"scope", b"reason"])
+            )
         );
     }
 

@@ -999,6 +999,13 @@ pub fn ModQueuePage() -> impl IntoView {
                             <ul>{gate.report.violations.iter().map(|violation| view! {
                                 <li>{violation_summary(violation)}</li>
                             }).collect_view()}</ul>
+                            {[
+                                ("Previous version", &gate.report.root_previous),
+                                ("Anchor version", &gate.report.root_anchor),
+                            ].into_iter().filter_map(|(label, report)| {
+                                let summary = root_context_summary(report.as_ref()?)?;
+                                Some(view! { <p><strong>{label}</strong> ": " {summary}</p> })
+                            }).collect_view()}
                             <ui::Disclosure summary="Technical details".to_owned()>
                                 <pre class="json">{report}</pre>
                             </ui::Disclosure>
@@ -1393,6 +1400,32 @@ fn manual_check_status_text(status: &ManualCheckReviewStatus) -> &'static str {
     }
 }
 
+fn root_context_summary(report: &looklab_trust::RootGateReport) -> Option<String> {
+    use looklab_trust::RootComparisonStatus;
+    let context = report.context.as_ref()?;
+    Some(match context.status {
+        RootComparisonStatus::Pass => format!(
+            "Reference check passed ({} complete probes).",
+            context.complete_probes
+        ),
+        RootComparisonStatus::Fail => format!(
+            "Reference check failed ({} complete probes).",
+            context.complete_probes
+        ),
+        RootComparisonStatus::NoAdmittedRoots => {
+            "Not applicable: no admitted reference roots.".to_owned()
+        }
+        RootComparisonStatus::NoReference => "Not applicable: no reference version.".to_owned(),
+        RootComparisonStatus::Insufficient => format!(
+            "Insufficient reference context: {} required roots, {} of {} cases comparable, {} complete probes.",
+            context.required_roots,
+            context.comparable_cases,
+            context.cases,
+            context.complete_probes
+        ),
+    })
+}
+
 fn violation_summary(violation: &looklab_trust::Violation) -> &'static str {
     use looklab_trust::Violation;
     match violation {
@@ -1401,6 +1434,9 @@ fn violation_summary(violation: &looklab_trust::Violation) -> &'static str {
         Violation::InvalidOriginUncertainty { .. } => "Exposure reference uncertainty is invalid.",
         Violation::RootMedian { .. } | Violation::RootP95 { .. } => {
             "The fit moved too far from the reference photos."
+        }
+        Violation::RootContextInsufficient { .. } => {
+            "Required reference context or comparison data is incomplete."
         }
         Violation::OverCeiling { .. }
         | Violation::OverBound { .. }
@@ -1426,6 +1462,49 @@ fn evidence_profile_name(profile: &data::CredentialEvidenceStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_non_applicability_and_insufficiency_are_not_displayed_as_passes() {
+        use looklab_trust::{RootComparisonStatus as Status, RootContextReport};
+        let mut report: looklab_trust::RootGateReport = serde_json::from_value(serde_json::json!({
+            "reference": "previous", "probes": 0, "median": 0.0, "median_reference": 0.0,
+            "median_allowance": 0.3, "p95": 0.0, "p95_reference": 0.0,
+            "p95_allowance": 0.5, "pass": true
+        }))
+        .unwrap();
+        assert!(root_context_summary(&report).is_none()); // legacy
+        report.context = Some(RootContextReport {
+            method: "family-root/2-bound-context".into(),
+            inventory_revision: 1,
+            decision_id: None,
+            status: Status::NoAdmittedRoots,
+            required_roots: 0,
+            cases: 0,
+            comparable_cases: 0,
+            complete_probes: 0,
+        });
+        assert!(
+            root_context_summary(&report)
+                .unwrap()
+                .contains("no admitted")
+        );
+        report.context.as_mut().unwrap().status = Status::NoReference;
+        assert!(
+            root_context_summary(&report)
+                .unwrap()
+                .contains("no reference version")
+        );
+        let context = report.context.as_mut().unwrap();
+        context.status = Status::Insufficient;
+        context.required_roots = 1;
+        context.cases = 3;
+        context.comparable_cases = 2;
+        assert!(
+            root_context_summary(&report)
+                .unwrap()
+                .contains("2 of 3 cases comparable")
+        );
+    }
 
     #[test]
     fn queue_lists_blockers_with_their_subjects_and_times() {

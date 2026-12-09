@@ -129,6 +129,7 @@ pub enum JobKind {
     PublishSite,
     LutImport,
     RevertRefit,
+    RootContextPrepare,
 }
 
 impl JobKind {
@@ -140,6 +141,7 @@ impl JobKind {
             Self::PublishSite => "publish_site",
             Self::LutImport => "lut_import",
             Self::RevertRefit => "revert_refit",
+            Self::RootContextPrepare => "root_context_prepare",
         }
     }
 }

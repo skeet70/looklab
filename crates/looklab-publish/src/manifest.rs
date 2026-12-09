@@ -30,11 +30,22 @@ impl LookStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateCheckOutcome {
+    Passed,
+    Failed,
+    NotApplicable,
+    Insufficient,
+}
+
 /// A release gate and its outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateCheck {
     pub name: String,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<GateCheckOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -322,6 +333,7 @@ mod tests {
                     .map(|name| GateCheck {
                         name: String::from(*name),
                         passed: true,
+                        outcome: None,
                         detail: None,
                     })
                     .collect(),

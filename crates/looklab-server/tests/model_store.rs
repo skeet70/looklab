@@ -4055,3 +4055,425 @@ async fn a_source_change_keeps_published_versions_served_and_schedules_refits() 
         SelectionOutcome::Rejected(model_store::SelectionRejection::SupersededSources)
     ));
 }
+
+#[tokio::test]
+async fn bound_root_exact_preparation_activation_and_withdrawal() {
+    use looklab_server::{ContributionId, CredentialId, admin, root_context as roots};
+    use looklab_trust::{Actor, Scope, ScopeRule};
+    let (_dir, pool) = fixture().await;
+    let target = family_target(1);
+    let subject = realization(1, "classic_chrome");
+    family_version(&pool, target.family.as_str(), 1).await;
+    roots::authorize_transition(&pool, 1, "prospective rule")
+        .await
+        .unwrap();
+    let activation = model_store::sync_active_numerical_sources_fenced(&pool, &test_sources(), 0)
+        .await
+        .unwrap();
+    assert!(
+        roots::activate_transition(&pool, activation.generation)
+            .await
+            .unwrap()
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let [training, _, independent] = calibration::holdout_images(&mut conn, &subject.body).await;
+    let calibration_evidence = EvidenceMembership {
+        blobs: vec![model_store::EvidenceBlob {
+            image: training,
+            samples_hash: Sha256Hex::from_bytes([0; 32]),
+            role: EvidenceRole::Training,
+        }],
+        ..EvidenceMembership::default()
+    };
+    let calibration = calibration::release(
+        &mut conn,
+        looklab_schema::CalibrationLane::Seed,
+        std::collections::BTreeSet::from([model_store::CalibrationMember {
+            family: target.family.clone(),
+            realization: subject.clone(),
+        }]),
+        &calibration_evidence,
+        30,
+        1,
+    )
+    .await;
+    calibration::activate(
+        &mut conn,
+        looklab_schema::CalibrationLane::Seed,
+        [calibration],
+    )
+    .await;
+    assert!(
+        model_store::bind_family_calibration(&mut conn, &target, calibration, 1)
+            .await
+            .unwrap()
+    );
+    let body_state = model_store::calibration_body_state(&mut conn, calibration, &subject.body)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    publishable_target(&pool, &target).await;
+
+    let key = SubjectKey::for_realization(&subject);
+    let transform = transform_dependency();
+    let mut conn = pool.acquire().await.unwrap();
+    let candidate = calibration::revision(
+        &mut conn,
+        &subject,
+        &target,
+        body_state,
+        model_store::RealizationEstimator::FamilyUpdate,
+        SafetyCheck::Passed,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let revision_id = RealizationRevisionId::for_version(&candidate);
+    let firmware = FirmwareId {
+        body: subject.body.clone(),
+        epoch: subject.epoch,
+        version: "2.10".parse().unwrap(),
+    };
+    let wb = looklab_schema::WbModeKey::new("Auto").unwrap();
+    let mut assessed = scope("root", vec![subject.body.clone()]);
+    assessed.points[0].firmware = Some(firmware.clone());
+    assessed.points[0].wb_mode = Some(wb.clone());
+    assessed.exposure_cells.clear();
+    let job = JobId::new();
+    running_job(&pool, &job).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut reports = Vec::new();
+    for capability in [
+        QualificationCapability::NativePrediction,
+        QualificationCapability::ControlsMatching,
+    ] {
+        assessed.assessed_domain =
+            DomainId::new(if capability == QualificationCapability::NativePrediction {
+                "native-held-out"
+            } else {
+                "controls-held-out"
+            })
+            .unwrap();
+        let mut report = pass_report(
+            looklab_schema::ModelSubject::BodyRealization {
+                realization: subject.clone(),
+            },
+            ModelVersionId::BodyRealization {
+                realization: candidate.clone(),
+            },
+            capability,
+            assessed.clone(),
+        );
+        if capability == QualificationCapability::NativePrediction {
+            report.provenance.rule_revision = RuleRevision::new("native-prediction/2").unwrap();
+        }
+        let report_id = model_store::insert_report(
+            &mut conn,
+            &report,
+            std::slice::from_ref(&transform),
+            &[],
+            &EvidenceMembership {
+                evaluated_images: vec![independent.clone()],
+                ..EvidenceMembership::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let snapshot = selection_snapshot(&mut conn, &revision_id, Some(&report_id)).await;
+        let observed_pending = model_store::pending_generation(&mut conn, &key)
+            .await
+            .unwrap();
+        let selected = model_store::select_realization(
+            &mut conn,
+            &RealizationSelection {
+                subject: &key,
+                sources: &test_sources(),
+                expected_anchor: None,
+                use_: ProjectionUse::QualifiedMatch,
+                capability,
+                scope_key: &assessed.key(),
+                revision: &revision_id,
+                target: &target,
+                report: Some(&report_id),
+                supersedes: &[],
+                expected: ExpectedSelection::Absent,
+                lease: JobLease {
+                    job: &job,
+                    attempts: 1,
+                },
+                snapshot: &snapshot,
+                observed_pending,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected, SelectionOutcome::Selected);
+        reports.push(report_id);
+    }
+    drop(conn);
+
+    let seeder = CredentialId::new();
+    sqlx::query("INSERT INTO credentials(id,credential_id,webauthn_credential,tier,roles,reputation,created_at,status) VALUES(?,?,'{}','seeder','[]',1.2,0,'active')")
+        .bind(seeder.as_str()).bind(seeder.as_str().as_bytes()).execute(&pool).await.unwrap();
+    let contributor = CredentialId::new();
+    sqlx::query("INSERT INTO credentials(id,credential_id,webauthn_credential,tier,roles,reputation,created_at,status) VALUES(?,?,'{}','new','[]',0.5,0,'active')")
+        .bind(contributor.as_str()).bind(contributor.as_str().as_bytes()).execute(&pool).await.unwrap();
+    let scope = Scope::new([ScopeRule::body_all_looks(subject.body.clone())]);
+    let actor = Actor::Credential(admin::trust_id(&seeder).unwrap());
+    admin::endorse(
+        &pool,
+        actor,
+        &contributor,
+        scope.clone(),
+        "trusted evidence",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let contribution = ContributionId::new();
+    sqlx::query("INSERT INTO contributions(id,credential_id,batch_manifest_hash,session_token_hash,pow,kind,intent,body_id,firmware_version,sim_key,settings,status,created_at) VALUES(?,?,x'00',x'00','pow','chart','native',?,'2.10',?,'{}','accepted',0)")
+        .bind(contribution.as_str()).bind(contributor.as_str()).bind(subject.body.as_str()).bind(subject.native_sim.as_str()).execute(&pool).await.unwrap();
+    let image = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO blobs (hash, ref_count) VALUES (?, 1)")
+        .bind([4_u8; 32].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO contribution_images(id,contribution_id,samples_hash,n_samples,meta,status) VALUES(?,?,?,3,'{}','accepted')")
+        .bind(image.as_str()).bind(contribution.as_str()).bind([4u8;32].as_slice()).execute(&pool).await.unwrap();
+    let observation_dependencies = [
+        DependencyRef::required(
+            DependencyKind::Contribution,
+            DependencyTarget::new(contribution.as_str()).unwrap(),
+        ),
+        DependencyRef::required(
+            DependencyKind::Image,
+            DependencyTarget::new(image.as_str()).unwrap(),
+        ),
+        DependencyRef::required(
+            DependencyKind::Standing,
+            DependencyTarget::new(contributor.as_str()).unwrap(),
+        ),
+        transform,
+    ];
+    let mut conn = pool.acquire().await.unwrap();
+    let dependencies =
+        model_store::observe_dependency_snapshot(&mut conn, &observation_dependencies, 0)
+            .await
+            .unwrap();
+    drop(conn);
+
+    let binding = roots::RootBinding {
+        contribution_id: contribution.clone(),
+        scope: scope.clone(),
+        realization: candidate,
+        calibration,
+        gauge: 0.0,
+        wb_reference: serde_json::to_string(&(subject.body.clone(), wb.clone())).unwrap(),
+        dependencies,
+        cases: vec![roots::RootBoundCase {
+            case_id: "case".into(),
+            capture: "\"capture\"".into(),
+            probe: looklab_model::probes::v1().probes[0].id.clone(),
+            assessed_cell: CellId::new("neutral").unwrap(),
+            stimulus: [0.1, 0.2, 0.3],
+            observed: [0.2, 0.3, 0.4],
+            settings: looklab_model::realization::Settings::new(),
+            assessed_settings: SettingCombination::new(),
+            native_assessed_settings: SettingCombination::new(),
+            firmware,
+            wb_mode: wb,
+            exposure_mode: looklab_schema::ExposureModeKey::new("default").unwrap(),
+            output_encoding: OutputEncoding::Srgb,
+            native_report: reports[0],
+            controls_report: Some(reports[1]),
+            samples: vec![roots::RootSampleMembership {
+                image_id: image.as_str().into(),
+                blob_hash: "04".repeat(32),
+                row_digest: "01".repeat(32),
+                rows: 3,
+            }],
+        }],
+    };
+    let prepared = roots::prepare_binding(&pool, &binding).await.unwrap();
+    assert_eq!(prepared.case_count, 1);
+    assert_eq!(prepared.status, "ready");
+    let digest = prepared.digest.unwrap();
+    sqlx::query("UPDATE contribution_images SET status='quarantined' WHERE id=?")
+        .bind(image.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin::admit_root_bound(
+            &pool,
+            actor,
+            &contribution,
+            scope.clone(),
+            "stale",
+            Some(&digest)
+        )
+        .await,
+        Err(admin::AdminError::Conflict)
+    ));
+    sqlx::query("UPDATE contribution_images SET status='accepted' WHERE id=?")
+        .bind(image.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let digest = roots::prepare_binding(&pool, &binding)
+        .await
+        .unwrap()
+        .digest
+        .unwrap();
+    let action = admin::admit_root_bound(
+        &pool,
+        actor,
+        &contribution,
+        scope.clone(),
+        "exact frozen context",
+        Some(&digest),
+    )
+    .await
+    .unwrap();
+    let admin::RootAdmissionOutcome::Admitted(admission) = action else {
+        panic!("bound admission");
+    };
+    assert!(matches!(
+        admin::admit_root_bound(
+            &pool,
+            actor,
+            &contribution,
+            scope,
+            "reused digest",
+            Some(&digest)
+        )
+        .await,
+        Err(admin::AdminError::Conflict)
+    ));
+    let family = looklab_upload::LookSlug::try_from(target.family.as_str()).unwrap();
+    let inventory = roots::load_family_inventory(&pool, &family).await.unwrap();
+    assert_eq!(inventory.roots.len(), 1);
+    assert_eq!(inventory.roots[0].admission.id, admission.id);
+    assert_eq!(
+        inventory.roots[0].binding.as_ref().unwrap().cases[0].observed,
+        [0.2, 0.3, 0.4]
+    );
+    let other = looklab_upload::LookSlug::try_from("other-look").unwrap();
+    assert!(
+        roots::load_family_inventory(&pool, &other)
+            .await
+            .unwrap()
+            .roots
+            .is_empty()
+    );
+    sqlx::query("UPDATE credentials SET tier='new' WHERE id=?")
+        .bind(seeder.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(roots::assert_current(&mut conn, &inventory).await.unwrap());
+    drop(conn);
+    sqlx::query(
+        "INSERT INTO credential_evidence_exclusions(credential_id,excluded_at) VALUES(?,1)",
+    )
+    .bind(contributor.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let excluded = roots::load_family_inventory(&pool, &family).await.unwrap();
+    assert_eq!(excluded.roots.len(), 1);
+    assert!(excluded.roots[0].binding.is_none());
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(!roots::assert_current(&mut conn, &inventory).await.unwrap());
+    assert!(
+        !roots::weight_eligible_admissions(&mut conn)
+            .await
+            .unwrap()
+            .contains(&admission.id)
+    );
+    drop(conn);
+    sqlx::query("DELETE FROM credential_evidence_exclusions WHERE credential_id=?")
+        .bind(contributor.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE credentials SET tier='new' WHERE id=?")
+        .bind(contributor.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        roots::load_family_inventory(&pool, &family)
+            .await
+            .unwrap()
+            .roots[0]
+            .binding
+            .is_none()
+    );
+    sqlx::query("UPDATE credentials SET tier='endorsed' WHERE id=?")
+        .bind(contributor.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let inventory = roots::load_family_inventory(&pool, &family).await.unwrap();
+    assert!(inventory.roots[0].binding.is_some());
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    assert!(
+        roots::weight_eligible_admissions(&mut tx)
+            .await
+            .unwrap()
+            .contains(&admission.id)
+    );
+    roots::record_decision(
+        &mut tx,
+        &inventory,
+        "opaque-decision",
+        &[(contribution.clone(), serde_json::json!({"error":0.125}))],
+    )
+    .await
+    .unwrap();
+    roots::mark_family_gate_evaluated(&mut tx, &inventory)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE contributions SET status='withdrawn' WHERE id=?")
+        .bind(contribution.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    roots::withdraw(&mut tx, &contribution, 1).await.unwrap();
+    assert!(!roots::assert_current(&mut tx, &inventory).await.unwrap());
+    tx.commit().await.unwrap();
+    assert!(
+        roots::load_family_inventory(&pool, &family)
+            .await
+            .unwrap()
+            .roots
+            .is_empty()
+    );
+    for table in [
+        "root_context_bindings",
+        "root_context_admission_links",
+        "root_context_decisions",
+        "root_family_gate_cache",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "private retention: {table}");
+    }
+    let public_digest: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE instr(payload,?)>0)")
+            .bind(&digest)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!public_digest);
+}

@@ -16,6 +16,7 @@ pub mod region;
 pub mod reputation;
 pub mod rollback;
 pub mod root;
+mod root_context;
 pub mod standing;
 pub mod state;
 pub mod weight;
@@ -35,10 +36,12 @@ pub use bounty::{
 pub use error::{Result, TrustError};
 pub use evidence::{EvidenceGrid, coverage_gain, evidence};
 pub use gates::{
-    DriftGateReport, GateInput, GateKind, GateReference, GateReport, GatedProbe, GatedUnion,
-    IDENTIFIED_CLIP_DERIVATIVE, ProbeEstimate, ProbeSupport, RootGateReport, RootObservation,
-    VersionProbes, VersionRole, Violation, convert_exposure_gauge, exposure_gauge_excluded,
-    gate_reanchor, gate_release,
+    BoundRootCase, BoundRootComparisons, DriftGateReport, GateInput, GateKind, GateReference,
+    GateReport, GatedProbe, GatedUnion, IDENTIFIED_CLIP_DERIVATIVE, ProbeEstimate, ProbeSupport,
+    ROOT_CONTEXT_METHOD, RootCasePrediction, RootComparisonStatus, RootContextReport,
+    RootGateReport, RootMissingAdmission, RootObservation, VersionProbes, VersionRole, Violation,
+    convert_exposure_gauge, exposure_gauge_excluded, gate_reanchor, gate_reanchor_bound,
+    gate_release, gate_release_bound,
 };
 pub use ids::{
     ArtifactHash, ContributionId, CredentialId, EffectiveContributorId, ImageRef, SerialLink,

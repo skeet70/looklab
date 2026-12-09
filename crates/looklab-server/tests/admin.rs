@@ -698,6 +698,225 @@ async fn admitting_root_queues_a_refit() {
     assert_eq!(kind, "nightly_refit");
 }
 
+async fn test_numerical_generation(db: &SqlitePool, generation: i64) {
+    sqlx::query("INSERT INTO model_active_numerical_sources(id,fitter,evaluator,model,activated_generation,activated_at) VALUES(1,'fit@1','eval@1','model@1',?,0) ON CONFLICT(id) DO UPDATE SET activated_generation=excluded.activated_generation")
+        .bind(generation).execute(db).await.unwrap();
+}
+
+#[tokio::test]
+async fn bound_root_transition_requires_authorization_and_empty_boundary() {
+    use looklab_server::root_context as roots;
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    test_numerical_generation(db, 6).await;
+    let family = look("test-look");
+    let legacy = roots::load_family_inventory(db, &family).await.unwrap();
+    assert!(!legacy.state.is_bound());
+    assert!(legacy.roots.is_empty());
+    assert!(!roots::activate_transition(db, 6).await.unwrap());
+    assert!(matches!(
+        roots::authorize_transition(db, 6, "stale transition").await,
+        Err(AdminError::Conflict)
+    ));
+    roots::authorize_transition(db, 7, "prospective transition")
+        .await
+        .unwrap();
+    roots::authorize_transition(db, 7, "prospective transition")
+        .await
+        .unwrap();
+    assert!(!roots::activate_transition(db, 6).await.unwrap());
+    assert!(matches!(
+        roots::activate_transition(db, 8).await,
+        Err(AdminError::Conflict)
+    ));
+    assert!(!roots::inventory_state(db).await.unwrap().is_bound());
+
+    let seeder = credential(db, "seeder", "[]", 1.2).await;
+    let contributor = credential(db, "new", "[]", 0.5).await;
+    admin::endorse(
+        db,
+        actor(&seeder),
+        &contributor,
+        body_scope(BODY_B),
+        "body B",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let contribution = add_contribution(db, &contributor, BODY_B, "chart", None).await;
+    let record = admin::admit_root(
+        db,
+        actor(&seeder),
+        &contribution,
+        body_scope(BODY_B),
+        "late legacy admission",
+    )
+    .await
+    .unwrap();
+    test_numerical_generation(db, 7).await;
+    assert!(matches!(
+        roots::activate_transition(db, 7).await,
+        Err(AdminError::Conflict)
+    ));
+    admin::revoke_root(db, Actor::Cli, &record.id, "clear legacy inventory")
+        .await
+        .unwrap();
+    assert!(roots::activate_transition(db, 7).await.unwrap());
+    assert!(!roots::activate_transition(db, 7).await.unwrap());
+    let mut conn = db.acquire().await.unwrap();
+    assert!(!roots::assert_current(&mut conn, &legacy).await.unwrap());
+}
+
+#[tokio::test]
+async fn bound_pending_action_has_no_root_inventory_or_weight_effect() {
+    use looklab_server::root_context as roots;
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    let seeder = credential(db, "seeder", "[]", 1.2).await;
+    let contributor = credential(db, "new", "[]", 0.5).await;
+    admin::endorse(
+        db,
+        actor(&seeder),
+        &contributor,
+        body_scope(BODY_B),
+        "body B",
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let contribution = add_contribution(db, &contributor, BODY_B, "chart", None).await;
+    let scope = body_scope(BODY_B);
+    assert!(matches!(
+        admin::admit_root_bound(
+            db,
+            actor(&seeder),
+            &contribution,
+            scope.clone(),
+            "bound",
+            None
+        )
+        .await,
+        Err(AdminError::Conflict)
+    ));
+    test_numerical_generation(db, 3).await;
+    roots::authorize_transition(db, 4, "prospective transition")
+        .await
+        .unwrap();
+    test_numerical_generation(db, 4).await;
+    roots::activate_transition(db, 4).await.unwrap();
+    let before = roots::load_family_inventory(db, &look("test-look"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        admin::admit_root(db, actor(&seeder), &contribution, scope.clone(), "legacy").await,
+        Err(AdminError::Conflict)
+    ));
+    let action = admin::admit_root_bound(
+        db,
+        actor(&seeder),
+        &contribution,
+        scope.clone(),
+        "awaiting context",
+        None,
+    )
+    .await
+    .unwrap();
+    let admin::RootAdmissionOutcome::Pending(summary) = action else {
+        panic!("expected pending proposal");
+    };
+    assert!(summary.pending);
+    assert_eq!(summary.status, "awaiting_context");
+    assert!(summary.digest.is_none());
+    assert!(matches!(
+        admin::admit_root_bound(
+            db,
+            actor(&seeder),
+            &contribution,
+            scope.clone(),
+            "invented digest",
+            Some(&"0".repeat(64))
+        )
+        .await,
+        Err(AdminError::Conflict)
+    ));
+    assert_eq!(roots::inventory_state(db).await.unwrap(), before.state);
+    let mut conn = db.acquire().await.unwrap();
+    assert!(roots::assert_current(&mut conn, &before).await.unwrap());
+    assert!(
+        roots::weight_eligible_admissions(&mut conn)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(roots::pending_proposals(db).await.unwrap().len(), 1);
+    let jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM jobs WHERE kind='root_context_prepare'")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(jobs, 1);
+}
+
+#[tokio::test]
+async fn missing_bound_root_is_required_but_ineligible_for_weights() {
+    use looklab_server::root_context as roots;
+    let fixture = fixture().await;
+    let db = &fixture.db;
+    test_numerical_generation(db, 2).await;
+    roots::authorize_transition(db, 3, "prospective transition")
+        .await
+        .unwrap();
+    test_numerical_generation(db, 3).await;
+    roots::activate_transition(db, 3).await.unwrap();
+    let seeder = credential(db, "seeder", "[]", 1.2).await;
+    let contribution = add_contribution(db, &seeder, BODY_B, "chart", None).await;
+    let family = look("test-look");
+    let before = roots::load_family_inventory(db, &family).await.unwrap();
+    let id = looklab_server::RootAdmissionId::new();
+    sqlx::query("INSERT INTO root_admissions(id,admitted_by,contribution_id,scope,reason,admitted_at) VALUES(?,?,?,?,?,0)")
+        .bind(id.as_str()).bind(seeder.as_str()).bind(contribution.as_str())
+        .bind(admin::scope_json(&body_scope(BODY_B)).unwrap()).bind("missing context fixture")
+        .execute(db).await.unwrap();
+    let inventory = roots::load_family_inventory(db, &family).await.unwrap();
+    assert_eq!(inventory.roots.len(), 1);
+    assert_eq!(inventory.roots[0].admission.id, id);
+    assert!(inventory.roots[0].binding.is_none());
+    assert_eq!(
+        inventory.roots[0].missing.as_deref(),
+        Some("missing_context")
+    );
+    let mut conn = db.acquire().await.unwrap();
+    assert!(!roots::assert_current(&mut conn, &before).await.unwrap());
+    assert!(
+        roots::weight_eligible_admissions(&mut conn)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !roots::family_gate_current(&mut conn, &inventory)
+            .await
+            .unwrap()
+    );
+    roots::mark_family_gate_evaluated(&mut conn, &inventory)
+        .await
+        .unwrap();
+    assert!(
+        roots::family_gate_current(&mut conn, &inventory)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+    admin::revoke_root(db, Actor::Cli, &id, "withdraw invalid root")
+        .await
+        .unwrap();
+    let next = roots::load_family_inventory(db, &family).await.unwrap();
+    assert!(next.roots.is_empty());
+    let mut conn = db.acquire().await.unwrap();
+    assert!(!roots::assert_current(&mut conn, &inventory).await.unwrap());
+    assert!(!roots::family_gate_current(&mut conn, &next).await.unwrap());
+}
+
 #[tokio::test]
 async fn a_running_nightly_refit_does_not_swallow_a_root_request() {
     let fixture = fixture().await;

@@ -2,8 +2,10 @@
 
 use looklab_color::RgbSpace;
 use looklab_model::ProbeId;
-use looklab_publish::{GateCheck, GateSummary, ProvenanceSummary};
-use looklab_trust::{GateKind, GateReport, GatedUnion, ProbeSupport};
+use looklab_publish::{GateCheck, GateCheckOutcome, GateSummary, ProvenanceSummary};
+use looklab_trust::{
+    GateKind, GateReport, GatedUnion, ProbeSupport, RootComparisonStatus, RootGateReport,
+};
 use looklab_upload::{BodyId, LookSlug};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -205,6 +207,32 @@ pub async fn run_forced(
     crate::model_fit::run_forced(db_pool, config, ownership).await
 }
 
+fn root_gate_check(name: &str, root: &RootGateReport) -> GateCheck {
+    let (outcome, detail) = match root.context.as_ref().map(|context| context.status) {
+        Some(RootComparisonStatus::NoAdmittedRoots) => (
+            Some(GateCheckOutcome::NotApplicable),
+            Some("No admitted reference roots".to_owned()),
+        ),
+        Some(RootComparisonStatus::NoReference) => (
+            Some(GateCheckOutcome::NotApplicable),
+            Some("No reference version".to_owned()),
+        ),
+        Some(RootComparisonStatus::Insufficient) => (
+            Some(GateCheckOutcome::Insufficient),
+            Some("Required bound reference context is incomplete".to_owned()),
+        ),
+        Some(RootComparisonStatus::Pass) => (Some(GateCheckOutcome::Passed), None),
+        Some(RootComparisonStatus::Fail) => (Some(GateCheckOutcome::Failed), None),
+        None => (None, None),
+    };
+    GateCheck {
+        name: name.to_owned(),
+        passed: root.pass,
+        outcome,
+        detail,
+    }
+}
+
 pub fn gate_summary(release: &ReleaseRecord) -> GateSummary {
     let mut checks = Vec::with_capacity(6);
     if let Some(report) = release.gate.as_ref() {
@@ -216,17 +244,17 @@ pub fn gate_summary(release: &ReleaseRecord) -> GateSummary {
             GateKind::Release => &drift[..],
             GateKind::ReAnchor => &[],
         };
-        for (name, passed) in [
-            ("root_previous", report.root_previous.pass),
-            ("root_anchor", report.root_anchor.pass),
-        ]
-        .into_iter()
-        .chain(gated_drift.iter().copied())
-        .chain([("supported_regions", report.supported_regressions.is_empty())])
+        checks.push(root_gate_check("root_previous", &report.root_previous));
+        checks.push(root_gate_check("root_anchor", &report.root_anchor));
+        for (name, passed) in gated_drift
+            .iter()
+            .copied()
+            .chain([("supported_regions", report.supported_regressions.is_empty())])
         {
             checks.push(GateCheck {
                 name: name.to_owned(),
                 passed,
+                outcome: None,
                 detail: None,
             });
         }
@@ -235,11 +263,13 @@ pub fn gate_summary(release: &ReleaseRecord) -> GateSummary {
         (ReleaseTarget::LutComposition, _) => checks.push(GateCheck {
             name: "composition".to_owned(),
             passed: true,
+            outcome: None,
             detail: Some("the LUT composition is the target; nothing is approximated".to_owned()),
         }),
         (ReleaseTarget::Fitted, Some(p95)) => checks.push(GateCheck {
             name: "approximation".to_owned(),
             passed: p95.is_finite() && p95 <= 1.0,
+            outcome: None,
             detail: Some(if release.converged {
                 format!("p95 {p95:.3} ΔE")
             } else {
@@ -249,6 +279,7 @@ pub fn gate_summary(release: &ReleaseRecord) -> GateSummary {
         (ReleaseTarget::Fitted, None) => checks.push(GateCheck {
             name: "converged".to_owned(),
             passed: release.converged,
+            outcome: None,
             detail: (!release.converged)
                 .then(|| "the native stage exhausted its sweep budget".to_owned()),
         }),
@@ -260,6 +291,41 @@ pub fn gate_summary(release: &ReleaseRecord) -> GateSummary {
 mod tests {
     use super::*;
     use looklab_model::file::ProbeUncertaintyMethod;
+
+    #[test]
+    fn root_manifest_distinguishes_absence_from_a_hold() {
+        use looklab_trust::{
+            BoundRootComparisons, GateInput, RootMissingAdmission, TrustParams, gate_release_bound,
+        };
+        let mut inventory = BoundRootComparisons {
+            inventory_revision: 1,
+            inventory_digest: "empty".to_owned(),
+            required_admission_ids: Vec::new(),
+            cases: Vec::new(),
+            missing: Vec::new(),
+            previous_required: true,
+            anchor_required: true,
+        };
+        let params = TrustParams::default();
+        let inputs = GateInput::default();
+        let report = gate_release_bound(&params, &inputs, &inventory);
+        let check = root_gate_check("root_previous", &report.root_previous);
+        assert_eq!(check.outcome, Some(GateCheckOutcome::NotApplicable));
+        assert!(check.passed);
+        assert_eq!(
+            serde_json::to_value(check).unwrap()["outcome"],
+            "not_applicable"
+        );
+        inventory.required_admission_ids.push("root".to_owned());
+        inventory.missing.push(RootMissingAdmission {
+            admission_id: "root".to_owned(),
+            reason: "missing context".to_owned(),
+        });
+        let report = gate_release_bound(&params, &inputs, &inventory);
+        let check = root_gate_check("root_previous", &report.root_previous);
+        assert_eq!(check.outcome, Some(GateCheckOutcome::Insufficient));
+        assert!(!check.passed);
+    }
 
     #[test]
     fn legacy_stored_probe_keeps_its_estimate() {

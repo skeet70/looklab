@@ -37,6 +37,8 @@ enum AdminCommand {
     DesignateGauge(DesignateGaugeArgs),
     /// Request an early calibration release for a body.
     RequestCalibration(RequestCalibrationArgs),
+    /// Authorize the prospective root-context gate at an exact future numerical generation.
+    AuthorizeRootContext(AuthorizeRootContextArgs),
     /// Admit a community LUT as an approved custom look.
     ImportLut(Box<ImportLutArgs>),
     /// Revert a Look to a published version and reject named contributions.
@@ -179,6 +181,17 @@ struct RequestCalibrationArgs {
     db: PathBuf,
     #[arg(long)]
     body: String,
+}
+
+#[derive(Debug, Args)]
+struct AuthorizeRootContextArgs {
+    #[arg(long)]
+    db: PathBuf,
+    /// The numerical source generation at which the transition may activate.
+    #[arg(long)]
+    generation: u64,
+    #[arg(long)]
+    reason: String,
 }
 
 #[derive(Debug, Args)]
@@ -433,6 +446,7 @@ async fn run_async(args: &AdminArgs) -> Result<()> {
         AdminCommand::ReAnchor(args) => reanchor(args).await,
         AdminCommand::DesignateGauge(args) => designate_gauge(args).await,
         AdminCommand::RequestCalibration(args) => request_calibration(args).await,
+        AdminCommand::AuthorizeRootContext(args) => authorize_root_context(args).await,
         AdminCommand::ImportLut(args) => import_lut(args).await,
         AdminCommand::Revert(args) => revert(args).await,
         AdminCommand::BlockIntake(args) => block_intake(args).await,
@@ -621,6 +635,19 @@ async fn request_calibration(args: &RequestCalibrationArgs) -> Result<()> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     looklab_server::admin::request_calibration(&db, &body, i64::try_from(now.as_secs())?).await?;
     println!("requested calibration for {body}");
+    Ok(())
+}
+
+async fn authorize_root_context(args: &AuthorizeRootContextArgs) -> Result<()> {
+    if !args.db.is_file() {
+        bail!("{} is not an existing database file", args.db.display());
+    }
+    let db = open(&args.db).await?;
+    looklab_server::root_context::authorize_transition(&db, args.generation, &args.reason).await?;
+    println!(
+        "Authorized the prospective bound root-context method for numerical generation {}. Activation rechecks the empty legacy inventory.",
+        args.generation
+    );
     Ok(())
 }
 

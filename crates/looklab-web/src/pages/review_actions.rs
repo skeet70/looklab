@@ -8,6 +8,95 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct RecordedAction {}
+
+#[derive(Deserialize)]
+struct RecordedRootAction {
+    status: RootAdmissionStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RootAdmissionStatus {
+    Admitted,
+    AwaitingContext,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RootPreparationStatus {
+    Legacy,
+    Ready,
+    AwaitingContext,
+}
+
+#[derive(Clone, Deserialize)]
+struct RootContextPreparation {
+    contribution_id: String,
+    scope: Scope,
+    status: RootPreparationStatus,
+    digest: Option<String>,
+    case_count: usize,
+    reason: Option<String>,
+    pending: bool,
+}
+
+#[derive(Serialize)]
+struct PrepareRootContext<'a> {
+    nonce: &'a str,
+    session_signature: SessionSignature,
+    contribution_id: &'a ContributionId,
+    scope: &'a Scope,
+}
+
+async fn prepare_root_context(
+    contribution_id: &ContributionId,
+    scope: &Scope,
+) -> Result<RootContextPreparation, String> {
+    let scope_bytes = serde_json::to_vec(scope).map_err(|error| error.to_string())?;
+    let binding = bind(&[contribution_id.0.as_bytes(), &scope_bytes]);
+    let signed = webauthn::authorized_json(RequestDomain::PrepareRootContext, &binding).await?;
+    let request = PrepareRootContext {
+        nonce: &signed.nonce,
+        session_signature: signed.session_signature,
+        contribution_id,
+        scope,
+    };
+    let response = signed
+        .post(&api_url("/api/seeder/root-context"), &request)
+        .await?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(format!(
+            "Reference context could not be checked (HTTP {}). Check your role, scope and contribution.",
+            response.status()
+        ));
+    }
+    let preparation: RootContextPreparation =
+        response.json().await.map_err(|error| error.to_string())?;
+    if preparation.contribution_id != contribution_id.0 || preparation.scope != *scope {
+        return Err(
+            "The prepared context does not match the exact contribution and scope.".to_owned(),
+        );
+    }
+    Ok(preparation)
+}
+
+async fn pending_roots() -> Result<Vec<RootContextPreparation>, String> {
+    let response = webauthn::signed_get("/api/seeder/pending-roots", RequestDomain::PendingRoots)
+        .await?
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !response.ok() {
+        return Err(format!(
+            "Pending proposals could not be loaded (HTTP {}).",
+            response.status()
+        ));
+    }
+    response.json().await.map_err(|error| error.to_string())
+}
 use crate::base::api_url;
 use crate::{data, session::use_session, ui, webauthn};
 
@@ -130,6 +219,12 @@ enum ActionBody {
         scope: Scope,
         reason: Reason,
     },
+    AdmitRootBound {
+        contribution_id: ContributionId,
+        scope: Scope,
+        reason: Reason,
+        binding_digest: Option<String>,
+    },
     RevokeRoot {
         root_admission_id: RootAdmissionId,
         reason: Reason,
@@ -224,6 +319,17 @@ impl ActionBody {
                 &json(scope)?,
                 reason.0.as_bytes(),
             ]),
+            Self::AdmitRootBound {
+                contribution_id,
+                scope,
+                reason,
+                binding_digest,
+            } => bind(&[
+                contribution_id.0.as_bytes(),
+                &json(scope)?,
+                reason.0.as_bytes(),
+                binding_digest.as_deref().unwrap_or_default().as_bytes(),
+            ]),
             Self::RevokeRoot {
                 root_admission_id,
                 reason,
@@ -263,6 +369,24 @@ struct Preview {
     target: String,
 }
 
+impl Preview {
+    fn domain(&self) -> RequestDomain {
+        if matches!(self.body, ActionBody::AdmitRootBound { .. }) {
+            RequestDomain::AdmitRootBound
+        } else {
+            self.kind.domain()
+        }
+    }
+
+    fn path(&self) -> &'static str {
+        if matches!(self.body, ActionBody::AdmitRootBound { .. }) {
+            "/api/seeder/admit-root-bound"
+        } else {
+            self.kind.path()
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct SignedBody<'a> {
     nonce: &'a str,
@@ -298,6 +422,17 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
     let busy = RwSignal::new(false);
     let dialog = RwSignal::new(false);
     let pending = RwSignal::new(None::<Preview>);
+    let root_preparation = RwSignal::new(None::<RootContextPreparation>);
+    let pending_list = RwSignal::new(None::<Result<Vec<RootContextPreparation>, String>>);
+    let selected_proposal = RwSignal::new(None::<RootContextPreparation>);
+    let refresh_pending = move || {
+        if seeder {
+            spawn_local(async move {
+                pending_list.set(Some(pending_roots().await));
+            });
+        }
+    };
+    refresh_pending();
     spawn_local(async move {
         match data::index().await {
             Ok(index) => catalog.set(Some(index)),
@@ -305,6 +440,10 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
         }
     });
     let preview = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        root_preparation.set(None);
         target_error.set(None);
         scope_error.set(None);
         evidence_error.set(None);
@@ -321,33 +460,37 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
             reason_error.set(Some("Explain the decision before reviewing it.".to_owned()));
             return;
         }
-        let parsed_scope =
-            if action.scoped() && !(action == ActionKind::Grant && unrestricted.get_untracked()) {
-                let parsed = (|| {
-                    let camera = body.get_untracked();
-                    let look = look.get_untracked();
-                    let camera = if camera.is_empty() {
-                        None
-                    } else {
-                        Some(BodyId::try_from(camera).map_err(|_| "Choose a valid camera.")?)
-                    };
-                    let look = if look.is_empty() {
-                        None
-                    } else {
-                        Some(LookSlug::try_from(look).map_err(|_| "Choose a valid look.")?)
-                    };
-                    Ok::<_, &str>(Scope::new([ScopeRule::new(camera, look)]))
-                })();
-                match parsed {
-                    Ok(scope) => Some(scope),
-                    Err(message) => {
-                        scope_error.set(Some(message.to_owned()));
-                        return;
-                    }
+        let parsed_scope = if action == ActionKind::AdmitRoot
+            && let Some(proposal) = selected_proposal.get_untracked()
+        {
+            Some(proposal.scope)
+        } else if action.scoped() && !(action == ActionKind::Grant && unrestricted.get_untracked())
+        {
+            let parsed = (|| {
+                let camera = body.get_untracked();
+                let look = look.get_untracked();
+                let camera = if camera.is_empty() {
+                    None
+                } else {
+                    Some(BodyId::try_from(camera).map_err(|_| "Choose a valid camera.")?)
+                };
+                let look = if look.is_empty() {
+                    None
+                } else {
+                    Some(LookSlug::try_from(look).map_err(|_| "Choose a valid look.")?)
+                };
+                Ok::<_, &str>(Scope::new([ScopeRule::new(camera, look)]))
+            })();
+            match parsed {
+                Ok(scope) => Some(scope),
+                Err(message) => {
+                    scope_error.set(Some(message.to_owned()));
+                    return;
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         let target_text = target.get_untracked();
         let reason = Reason(reason_text.clone());
         let evidence_list = if action == ActionKind::Endorse {
@@ -433,13 +576,77 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                     String::new()
                 }
             });
-        pending.set(Some(Preview {
+        let mut entry = Preview {
             kind: action,
             body,
             line: format!("{verb} {label}.{scope_line} Reason: {reason_text}"),
             target: target_text.trim().to_ascii_lowercase(),
-        }));
-        dialog.set(true);
+        };
+        if let ActionBody::AdmitRoot {
+            contribution_id,
+            scope,
+            reason,
+        } = &entry.body
+        {
+            let contribution_id = contribution_id.clone();
+            let scope = scope.clone();
+            let reason = reason.clone();
+            let label = label.to_owned();
+            busy.set(true);
+            spawn_local(async move {
+                let result = prepare_root_context(&contribution_id, &scope).await;
+                busy.set(false);
+                let prepared = match result {
+                    Ok(prepared) => prepared,
+                    Err(message) => {
+                        error.set(Some(message));
+                        return;
+                    }
+                };
+                root_preparation.set(Some(prepared.clone()));
+                match prepared.status {
+                    RootPreparationStatus::Legacy => {}
+                    RootPreparationStatus::Ready => {
+                        let Some(digest) = prepared.digest.filter(|digest| !digest.is_empty())
+                        else {
+                            error.set(Some(
+                                "Ready context did not contain a binding digest.".to_owned(),
+                            ));
+                            return;
+                        };
+                        entry.body = ActionBody::AdmitRootBound {
+                            contribution_id,
+                            scope,
+                            reason,
+                            binding_digest: Some(digest),
+                        };
+                    }
+                    RootPreparationStatus::AwaitingContext => {
+                        if prepared.pending {
+                            status.set(Some(
+                                "Proposal already recorded; check again when context is available."
+                                    .to_owned(),
+                            ));
+                            return;
+                        }
+                        entry.line = format!(
+                            "Proposed reference data from {label}, awaiting context (not admitted).{scope_line} Reason: {reason_text}"
+                        );
+                        entry.body = ActionBody::AdmitRootBound {
+                            contribution_id,
+                            scope,
+                            reason,
+                            binding_digest: None,
+                        };
+                    }
+                }
+                pending.set(Some(entry));
+                dialog.set(true);
+            });
+        } else {
+            pending.set(Some(entry));
+            dialog.set(true);
+        }
     };
     let submit = move |_| {
         if busy.get_untracked() {
@@ -462,27 +669,45 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                     return Err("Your current profile does not have permission for this action.".to_owned());
                 }
                 let binding = preview.body.binding()?;
-                let signed = webauthn::authorized_json(preview.kind.domain(), &binding).await?;
+                let signed = webauthn::authorized_json(preview.domain(), &binding).await?;
                 let body = SignedBody {
                     nonce: &signed.nonce,
                     session_signature: signed.session_signature,
                     body: &preview.body,
                 };
                 let response = signed
-                    .post(&api_url(preview.kind.path()), &body)
+                    .post(&api_url(preview.path()), &body)
                     .await?
                     .send()
                     .await
                     .map_err(|error| error.to_string())?;
                 if !response.ok() { return Err(format!("The action was not recorded (HTTP {}). Check your role, scope and target, then review and confirm again.", response.status())); }
-                response.json::<RecordedAction>().await
-                    .map_err(|_| "The server did not return a recorded action. Review the public log before trying again.".to_owned())?;
-                Ok(())
+                if matches!(preview.body, ActionBody::AdmitRootBound { .. }) {
+                    let recorded = response.json::<RecordedRootAction>().await
+                        .map_err(|_| "The server did not return an admission status. Check pending proposals before trying again.".to_owned())?;
+                    Ok(Some(recorded.status))
+                } else {
+                    response.json::<RecordedAction>().await
+                        .map_err(|_| "The server did not return a recorded action. Review the public log before trying again.".to_owned())?;
+                    Ok(None)
+                }
             }.await;
             busy.set(false);
             match result {
-                Ok(()) => {
-                    status.set(Some("Action recorded in the public audit log.".to_owned()));
+                Ok(recorded) => {
+                    status.set(Some(match recorded {
+                        Some(RootAdmissionStatus::AwaitingContext) => {
+                            "Pending proposal recorded; not admitted and has no reference weight."
+                                .to_owned()
+                        }
+                        Some(RootAdmissionStatus::Admitted) => {
+                            "Bound reference data admitted.".to_owned()
+                        }
+                        None => "Action recorded in the public audit log.".to_owned(),
+                    }));
+                    root_preparation.set(None);
+                    selected_proposal.set(None);
+                    refresh_pending();
                     pending.set(None);
                     reason.set(String::new());
                 }
@@ -494,6 +719,30 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
         <section class="trust-actions" hidden=!(seeder || admin)>
             <h3>"Trust actions"</h3>
             <p>"Every action is public and requires a reason."</p>
+            <div hidden=!seeder>
+                <h4>"Pending reference proposals"</h4>
+                <button type="button" disabled=move || busy.get() on:click=move |_| refresh_pending()>"Refresh proposals"</button>
+                {move || match pending_list.get() {
+                    None => view! { <p>"Loading proposals…"</p> }.into_any(),
+                    Some(Err(message)) => view! { <p role="alert" class="error">{message}</p> }.into_any(),
+                    Some(Ok(proposals)) if proposals.is_empty() => view! { <p>"No pending proposals."</p> }.into_any(),
+                    Some(Ok(proposals)) => view! {
+                        <ul>{proposals.into_iter().map(|proposal| {
+                            let description = format!("{} — {} — {}", proposal.contribution_id,
+                                proposal.scope.rules.iter().map(ScopeRule::render).collect::<Vec<_>>().join("; "),
+                                if proposal.status == RootPreparationStatus::Ready { "Context ready" } else { "Awaiting context" });
+                            view! { <li>{description} " "
+                                <button type="button" disabled=move || busy.get() on:click=move |_| {
+                                    target.set(proposal.contribution_id.clone());
+                                    kind.set(ActionKind::AdmitRoot);
+                                    selected_proposal.set(Some(proposal.clone()));
+                                    root_preparation.set(None);
+                                }>"Review binding"</button>
+                            </li> }
+                        }).collect_view()}</ul>
+                    }.into_any(),
+                }}
+            </div>
             <form on:submit=move |event| {
                 event.prevent_default();
                 preview(event);
@@ -507,6 +756,8 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                                     .filter(|action| action.allowed(seeder, admin))
                                 {
                                     kind.set(action);
+                                    selected_proposal.set(None);
+                                    root_preparation.set(None);
                                 }
                             }>
                                 {[ActionKind::Endorse, ActionKind::RevokeEndorsement,
@@ -538,7 +789,11 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                                 required=true
                                 aria-invalid=move || target_error.get().is_some().to_string()
                                 prop:value=move || target.get()
-                                on:input=move |event| target.set(event_target_value(&event))
+                                on:input=move |event| {
+                                    target.set(event_target_value(&event));
+                                    selected_proposal.set(None);
+                                    root_preparation.set(None);
+                                }
                             />
                         </label>
                         {move || target_error.get().map(|message| view! {
@@ -566,6 +821,12 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                         </label>
                     </div>
                     <div hidden=move || !kind.get().scoped()>
+                        {move || selected_proposal.get().map(|proposal| view! {
+                            <p>"Exact pending scope: "
+                                {proposal.scope.rules.iter().map(ScopeRule::render).collect::<Vec<_>>().join("; ")}
+                                <button type="button" on:click=move |_| { selected_proposal.set(None); root_preparation.set(None); }>"Change scope"</button>
+                            </p>
+                        })}
                         <h4>"Applies to"</h4>
                         <label hidden=move || kind.get() != ActionKind::Grant>
                             <input
@@ -575,13 +836,13 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                             />
                             "Unrestricted grant"
                         </label>
-                        <div hidden=move || kind.get() == ActionKind::Grant && unrestricted.get()>
+                        <div hidden=move || selected_proposal.get().is_some() || kind.get() == ActionKind::Grant && unrestricted.get()>
                             <div class="review-form-grid">
                                 <label>
                                     "Camera"
                                     <select
                                         prop:value=move || body.get()
-                                        on:change=move |event| body.set(event_target_value(&event))
+                                        on:change=move |event| { body.set(event_target_value(&event)); root_preparation.set(None); }
                                     >
                                         <option value="">"Any camera"</option>
                                         {move || catalog.get().map(|index| index.bodies.into_iter()
@@ -596,7 +857,7 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                                     "Look"
                                     <select
                                         prop:value=move || look.get()
-                                        on:change=move |event| look.set(event_target_value(&event))
+                                        on:change=move |event| { look.set(event_target_value(&event)); root_preparation.set(None); }
                                     >
                                         <option value="">"Any look"</option>
                                         {move || catalog.get().map(|index| index.looks.into_iter()
@@ -649,7 +910,17 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                     {move || reason_error.get().map(|message| view! {
                         <p class="error" role="alert">{message}</p>
                     })}
-                    <button type="submit">"Review public audit entry"</button>
+                    {move || root_preparation.get().map(|prepared| view! {
+                        <p role="status">{match prepared.status {
+                            RootPreparationStatus::Legacy => "Legacy reference method; no bound context required.".to_owned(),
+                            RootPreparationStatus::Ready => format!("Context ready ({} cases). Binding digest: {}", prepared.case_count, prepared.digest.unwrap_or_default()),
+                            RootPreparationStatus::AwaitingContext => match prepared.reason {
+                                Some(reason) => format!("Awaiting context; not admitted. Reason: {}.", reason.replace('_', " ")),
+                                None => "Awaiting context; not admitted.".to_owned(),
+                            },
+                        }}</p>
+                    })}
+                    <button type="submit">{move || if kind.get() == ActionKind::AdmitRoot { "Check context and review decision" } else { "Review public audit entry" }}</button>
                 </fieldset>
             </form>
             <ui::Dialog title="Review trust action".to_owned() open=dialog>
@@ -657,6 +928,13 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                 <p>
                     {move || pending.get().map(|preview| preview.line).unwrap_or_default()}
                 </p>
+                {move || root_preparation.get().map(|prepared| view! {
+                    <p>{match prepared.status {
+                        RootPreparationStatus::Ready => format!("Prepared {} cases. Exact binding digest: {}", prepared.case_count, prepared.digest.unwrap_or_default()),
+                        RootPreparationStatus::AwaitingContext => "This proposal is pending only; it does not admit reference data.".to_owned(),
+                        RootPreparationStatus::Legacy => "Legacy method; no context binding required.".to_owned(),
+                    }}</p>
+                })}
                 <p>
                     "Your profile is recorded as the actor. Display labels here are for review; the public record identifies the exact target below."
                 </p>
@@ -673,11 +951,15 @@ pub(super) fn TrustActions(seeder: bool, admin: bool) -> impl IntoView {
                     </pre>
                 </ui::Disclosure>
                 <button type="button" disabled=move || busy.get() on:click=submit>
-                    "Submit action"
+                    {move || match pending.get().map(|preview| preview.body) {
+                        Some(ActionBody::AdmitRootBound { binding_digest: None, .. }) => "Record pending proposal (no admission)",
+                        Some(ActionBody::AdmitRootBound { binding_digest: Some(_), .. }) => "Approve exact binding and admit",
+                        _ => "Submit action",
+                    }}
                 </button>
             </ui::Dialog>
             {move || busy.get().then(|| view! {
-                <p role="status">"Submitting the action…"</p>
+                <p role="status">"Checking or submitting the action…"</p>
             })}
             {move || error.get().map(|message| view! {
                 <p class="error" role="alert">{message}</p>
@@ -731,6 +1013,22 @@ mod tests {
         assert!(evidence_refs("contribution:not-a-uuid").is_err());
         assert!(evidence_refs("image:1234").is_err());
         assert!(evidence_refs("contribution:").is_err());
+    }
+
+    #[test]
+    fn pending_and_admitted_responses_are_distinct() {
+        let parse = |status: &str| {
+            serde_json::from_value::<RecordedRootAction>(serde_json::json!({"status": status}))
+                .unwrap()
+                .status
+        };
+        assert_eq!(
+            parse("awaiting_context"),
+            RootAdmissionStatus::AwaitingContext
+        );
+        assert_eq!(parse("admitted"), RootAdmissionStatus::Admitted);
+        assert!(serde_json::from_str::<RecordedRootAction>("{}").is_err());
+        assert!(serde_json::from_str::<RecordedRootAction>(r#"{"status":"ready"}"#).is_err());
     }
 
     #[test]

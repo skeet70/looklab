@@ -361,7 +361,11 @@ impl TransformDir {
         Ok(())
     }
 
-    fn parse(text: &str, path: &std::path::Path, body: &BodyId) -> Result<BodyTransforms> {
+    pub(crate) fn parse(
+        text: &str,
+        path: &std::path::Path,
+        body: &BodyId,
+    ) -> Result<BodyTransforms> {
         let file: TransformFile = serde_norway::from_str(text)?;
         if let Some(named) = &file.body
             && named.as_str() != body.as_str()

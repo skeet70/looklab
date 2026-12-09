@@ -8,6 +8,7 @@ use looklab_schema::{
     Sha256Hex, SourceRef, SubjectKey,
 };
 use looklab_server::{ContributionId, ProposalId};
+use looklab_trust::Scope;
 use looklab_upload::BodyId;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, SqliteConnection, SqlitePool};
@@ -70,6 +71,7 @@ pub enum JobKind {
     LutImport,
     RevertRefit,
     ModelAssessment,
+    RootContextPrepare,
     Other(String),
 }
 
@@ -94,6 +96,7 @@ const JOB_KINDS: &[(&str, JobKind)] = &[
     ("lut_import", JobKind::LutImport),
     ("revert_refit", JobKind::RevertRefit),
     ("model_assessment", JobKind::ModelAssessment),
+    ("root_context_prepare", JobKind::RootContextPrepare),
 ];
 
 impl Lane {
@@ -150,6 +153,7 @@ impl JobKind {
             Self::Bounties => Some(Lane::Fit),
             // Evaluates fitted probes and can queue a refit.
             Self::ModelAssessment => Some(Lane::Fit),
+            Self::RootContextPrepare => Some(Lane::Fit),
             // Composes a LUT with its base uncertainty over the probe grid with `import_lut_look`.
             Self::LutRebase | Self::LutImport => Some(Lane::Fit),
             Self::Other(_) => None,
@@ -179,6 +183,7 @@ impl JobKind {
             Self::LutImport => "lut_import",
             Self::RevertRefit => "revert_refit",
             Self::ModelAssessment => "model_assessment",
+            Self::RootContextPrepare => "root_context_prepare",
             Self::Other(value) => value,
         }
     }
@@ -282,11 +287,21 @@ pub enum JobPayload {
     ModelAssessment {
         request: Box<AssessmentJob>,
     },
+    RootContextPrepare {
+        contribution_id: ContributionId,
+        scope: Scope,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 struct ConsistencyWire {
     contribution_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RootContextWire {
+    contribution_id: String,
+    scope: Scope,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -323,6 +338,7 @@ impl JobPayload {
             Self::LutImport { .. } => JobKind::LutImport,
             Self::RevertRefit => JobKind::RevertRefit,
             Self::ModelAssessment { .. } => JobKind::ModelAssessment,
+            Self::RootContextPrepare { .. } => JobKind::RootContextPrepare,
         }
     }
 
@@ -353,6 +369,13 @@ impl JobPayload {
                 proposal_id: proposal_id.as_str().to_owned(),
             })?,
             Self::ModelAssessment { request } => serde_json::to_string(request)?,
+            Self::RootContextPrepare {
+                contribution_id,
+                scope,
+            } => serde_json::to_string(&RootContextWire {
+                contribution_id: contribution_id.as_str().to_owned(),
+                scope: scope.clone(),
+            })?,
         };
         Ok((self.kind(), payload))
     }
@@ -406,6 +429,15 @@ impl JobPayload {
             JobKind::ModelAssessment => Self::ModelAssessment {
                 request: Box::new(serde_json::from_str(payload)?),
             },
+            JobKind::RootContextPrepare => {
+                let wire: RootContextWire = serde_json::from_str(payload)?;
+                let contribution_id = ContributionId::try_from(wire.contribution_id)
+                    .map_err(|_| WorkerError::Job("invalid root contribution id".to_owned()))?;
+                Self::RootContextPrepare {
+                    contribution_id,
+                    scope: wire.scope,
+                }
+            }
             JobKind::Other(kind) => {
                 return Err(WorkerError::Job(format!("unknown job kind `{kind}`")));
             }
@@ -992,6 +1024,33 @@ mod tests {
             .expect("queued fit job");
         assert_eq!(next.id, fit);
         assert_eq!(next.kind, JobKind::ConsistencyScore);
+    }
+
+    #[tokio::test]
+    async fn root_context_preparation_is_claimed_only_by_the_fit_lane() {
+        let (_dir, pool) = claim_fixture().await;
+        let payload = JobPayload::RootContextPrepare {
+            contribution_id: ContributionId::new(),
+            scope: Scope::new(vec![looklab_trust::ScopeRule {
+                body: Some(BodyId::new("fujifilm/x-t4").expect("body")),
+                look: Some(looklab_upload::LookSlug::new("provia").expect("look")),
+            }]),
+        };
+        let job = enqueue(&pool, &payload, 0)
+            .await
+            .expect("enqueue preparation");
+        assert!(
+            claim(&pool, 60, 100, Lane::Publish)
+                .await
+                .expect("publisher claim")
+                .is_none()
+        );
+        let claimed = claim(&pool, 60, 100, Lane::Fit)
+            .await
+            .expect("fit claim")
+            .expect("preparation job");
+        assert_eq!(claimed.id, job);
+        assert_eq!(claimed.payload().expect("decode preparation"), payload);
     }
 
     #[tokio::test]

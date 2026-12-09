@@ -150,7 +150,7 @@ pub fn physical_context(image: &PoolImage) -> Option<PhysicalContext> {
     physical_context_from_meta(&image.contribution, image.epoch, &image.image.meta_json)
 }
 
-fn physical_context_from_meta(
+pub(crate) fn physical_context_from_meta(
     contribution: &ContributionRow,
     epoch: u32,
     meta_json: &str,
@@ -1327,7 +1327,7 @@ pub async fn family_pools(
     Ok(pools)
 }
 
-fn model_settings(
+pub(crate) fn model_settings(
     wire: &ControlSettings,
     epoch: &looklab_schema::Epoch,
 ) -> Result<(Settings, Vec<ControlKey>)> {
@@ -1464,7 +1464,7 @@ fn states_non_default(epoch: &looklab_schema::Epoch, family: &LookId, settings: 
         })
 }
 
-fn point_matches(
+pub(crate) fn point_matches(
     point: &looklab_schema::AssessedPoint,
     defaults_assessed: bool,
     epoch: &looklab_schema::Epoch,
@@ -1502,7 +1502,7 @@ fn scalar_of(control: &Control, value: &ControlValue) -> Option<ScalarValue> {
     }
 }
 
-fn eligibility(
+pub(crate) fn eligibility(
     epoch: &looklab_schema::Epoch,
     family: &LookId,
     body: &BodyId,
