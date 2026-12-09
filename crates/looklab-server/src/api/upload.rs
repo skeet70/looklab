@@ -1034,8 +1034,25 @@ impl StagedUpload {
     }
 }
 
-fn settings_error(_problem: SettingsProblem) -> ApiError {
-    ApiError::new(ErrorCode::SchemaInvalid)
+fn settings_error(problem: SettingsProblem) -> ApiError {
+    use looklab_upload::SettingsSourceError;
+
+    let reason = match problem {
+        SettingsProblem::NoEpoch => "NO_FIRMWARE_EPOCH",
+        SettingsProblem::UnknownSim(_) => "UNKNOWN_SIMULATION",
+        SettingsProblem::UnknownControl(_) => "UNKNOWN_CONTROL",
+        SettingsProblem::StepOutOfRange(_) => "SETTING_OUT_OF_RANGE",
+        SettingsProblem::SpatialNotTolerated(_) => "SPATIAL_NOT_TOLERATED",
+        SettingsProblem::Source(SettingsSourceError::MissingLookAffectingControl { .. }) => {
+            "MISSING_SETTING"
+        }
+        SettingsProblem::Source(SettingsSourceError::ReproducedWithoutMapping { .. }) => {
+            "SETTING_WITHOUT_MAPPING"
+        }
+        SettingsProblem::ChangedPhysicalValue(_) => "CHANGED_PHYSICAL_VALUE",
+        SettingsProblem::PriorityOverride(_) => "PRIORITY_OVERRIDE",
+    };
+    ApiError::with_reason(ErrorCode::SchemaInvalid, reason)
 }
 
 fn render_class_error(problem: RenderClassProblem) -> ApiError {
@@ -1050,9 +1067,15 @@ fn render_class_error(problem: RenderClassProblem) -> ApiError {
         RenderClassProblem::Mapping(looklab_schema::MappingError::RenderClassConflict {
             ..
         }) => ApiError::new(ErrorCode::RenderClassMismatch),
-        RenderClassProblem::NoEpoch
-        | RenderClassProblem::UnknownSim(_)
-        | RenderClassProblem::Mapping(_) => ApiError::new(ErrorCode::SchemaInvalid),
+        RenderClassProblem::NoEpoch => {
+            ApiError::with_reason(ErrorCode::SchemaInvalid, "NO_FIRMWARE_EPOCH")
+        }
+        RenderClassProblem::UnknownSim(_) => {
+            ApiError::with_reason(ErrorCode::SchemaInvalid, "UNKNOWN_SIMULATION")
+        }
+        RenderClassProblem::Mapping(_) => {
+            ApiError::with_reason(ErrorCode::SchemaInvalid, "RENDER_MAPPING_INVALID")
+        }
     }
 }
 
@@ -1133,6 +1156,101 @@ mod tests {
 
     use super::*;
     use crate::config::{Config, PowConfig, SiteConfig};
+
+    #[tokio::test]
+    async fn colour_clarity_rejection_exposes_a_safe_reason() {
+        use looklab_upload::{ControlEntry, ControlKey, SettingSource, SimKey, StepIndex};
+
+        let record = BodyRecord {
+            make: "Fujifilm".to_owned(),
+            model: "X100VI".to_owned(),
+            exif_aliases: Vec::new(),
+            schema: looklab_schema::validate_control_schema(
+                r#"
+body: fujifilm/x100vi
+epochs:
+  - id: 1
+    firmware: { from: "0", to: "1.31" }
+    native_sims:
+      - key: provia
+        look: provia
+        makernote: { tag: FilmMode, value: 0 }
+    exposure_modes: [{ key: dr100 }]
+    controls:
+      - key: highlight_tone
+        type: decimal
+        range: [-2, 4]
+        step: 1/2
+        default: 0
+        look_affecting: true
+        affects: [tone]
+        makernote: { tag: HighlightTone, encoding: { scale: -16 } }
+      - key: clarity
+        type: int
+        range: [-5, 5]
+        step: 1
+        default: 0
+        look_affecting: false
+        spatial: true
+        tolerated: [0]
+        makernote: { tag: Clarity, encoding: { scale: 1000 } }
+      - key: noise_reduction
+        type: int
+        range: [-4, 4]
+        step: 1
+        default: 0
+        look_affecting: false
+        spatial: true
+        tolerated: any
+    solve_plan:
+      - stage: tone
+        controls: [highlight_tone]
+"#,
+            )
+            .expect("synthetic schema"),
+        };
+        let validate = |clarity| {
+            let settings = ControlSettings::new(
+                [("clarity", clarity), ("highlight_tone", 0), ("noise_reduction", -4)]
+                    .into_iter()
+                    .map(|(key, step)| {
+                        ControlEntry::new(
+                            ControlKey::new(key).unwrap(),
+                            StepIndex::new(step),
+                            SettingSource::Reproduced,
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            validate_settings(
+                &record,
+                "1.31",
+                &SimKey::new("provia").unwrap(),
+                None,
+                &settings,
+                false,
+                false,
+            )
+        };
+        assert_eq!(validate(0), Ok(()));
+        let problem = validate(3).expect_err("valid camera setting outside fitting domain");
+        assert_eq!(
+            problem,
+            SettingsProblem::SpatialNotTolerated(ControlKey::new("clarity").unwrap())
+        );
+        let response = settings_error(problem).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"error": "SCHEMA_INVALID", "reason": "SPATIAL_NOT_TOLERATED"})
+        );
+        assert_eq!(
+            validate(6),
+            Err(SettingsProblem::StepOutOfRange(ControlKey::new("clarity").unwrap()))
+        );
+    }
 
     async fn state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().expect("temp dir");

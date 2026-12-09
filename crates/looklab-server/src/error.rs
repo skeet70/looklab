@@ -132,17 +132,31 @@ impl ErrorCode {
 pub struct ApiError {
     code: ErrorCode,
     action: Option<&'static str>,
+    reason: Option<&'static str>,
 }
 
 impl ApiError {
     pub const fn new(code: ErrorCode) -> Self {
-        Self { code, action: None }
+        Self {
+            code,
+            action: None,
+            reason: None,
+        }
     }
 
     pub const fn with_action(code: ErrorCode, action: &'static str) -> Self {
         Self {
             code,
             action: Some(action),
+            reason: None,
+        }
+    }
+
+    pub const fn with_reason(code: ErrorCode, reason: &'static str) -> Self {
+        Self {
+            code,
+            action: None,
+            reason: Some(reason),
         }
     }
 }
@@ -165,6 +179,8 @@ struct ErrorBody {
     error: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 impl IntoResponse for ApiError {
@@ -179,6 +195,7 @@ impl IntoResponse for ApiError {
             Json(ErrorBody {
                 error: self.code.as_str(),
                 action: self.action,
+                reason: self.reason,
             }),
         )
             .into_response()
