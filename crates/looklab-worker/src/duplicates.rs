@@ -15,18 +15,9 @@ use crate::meta;
 type GroupKey = (EffectiveContributorId, String, String, CaptureTuple);
 
 pub async fn run(pool: &SqlitePool) -> Result<()> {
-    let contributions = db::all_contributions(pool).await?;
-    let mut by_id = BTreeMap::new();
-    for contribution in &contributions {
-        by_id.insert(contribution.id.as_str().to_owned(), contribution.clone());
-    }
-    let ids: Vec<_> = contributions
-        .iter()
-        .map(|contribution| contribution.id.clone())
-        .collect();
-    let images = db::images_for_contributions(pool, &ids).await?;
-
-    let links: Vec<SerialLink> = db::serial_links(pool)
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let contributions = db::all_contributions_conn(&mut tx).await?;
+    let links: Vec<SerialLink> = db::serial_links_conn(&mut tx)
         .await?
         .into_iter()
         .map(|(credential, hmac)| {
@@ -43,37 +34,36 @@ pub async fn run(pool: &SqlitePool) -> Result<()> {
     let effective = resolve_effective_contributors(credentials, &links);
 
     let mut groups: BTreeMap<GroupKey, Vec<(i64, db::ImageId)>> = BTreeMap::new();
-    for image in images {
-        // An excluded render cannot represent or absorb camera evidence.
-        if image.status == Some(db::ImageOutcome::Quarantined)
-            || meta::renderer(&image.meta_json).is_ok_and(|disposition| disposition.excluded())
-        {
-            continue;
-        }
-        let Some(contribution) = by_id.get(image.contribution.as_str()) else {
-            continue;
-        };
-        let Some(tuple) = capture(&image.meta_json) else {
-            continue;
-        };
+    for contribution in &contributions {
         let credential = looklab_server::admin::trust_id(&contribution.credential)?;
         let contributor = effective
             .get(&credential)
             .copied()
             .unwrap_or_else(|| EffectiveContributorId::from(credential));
-        let key = (
-            contributor,
-            contribution.body.as_str().to_owned(),
-            contribution.sim_key.clone(),
-            tuple,
-        );
-        groups
-            .entry(key)
-            .or_default()
-            .push((contribution.created_at, image.id));
+        for image in db::images_conn(&mut tx, &contribution.id).await? {
+            // An excluded render cannot represent or absorb camera evidence.
+            if image.status == Some(db::ImageOutcome::Quarantined)
+                || meta::renderer(&image.meta_json).is_ok_and(|disposition| disposition.excluded())
+            {
+                continue;
+            }
+            let Some(tuple) = capture(&image.meta_json) else {
+                continue;
+            };
+            let key = (
+                contributor,
+                contribution.body.as_str().to_owned(),
+                contribution.sim_key.clone(),
+                tuple,
+            );
+            groups
+                .entry(key)
+                .or_default()
+                .push((contribution.created_at, image.id));
+        }
     }
 
-    db::clear_duplicates(pool).await?;
+    let mut desired = BTreeMap::new();
     for mut group in groups.into_values() {
         group.sort_by(|left, right| {
             left.0
@@ -84,9 +74,11 @@ pub async fn run(pool: &SqlitePool) -> Result<()> {
             continue;
         };
         for (_, image) in &group[1..] {
-            db::mark_duplicate(pool, image, representative).await?;
+            desired.insert(image.as_str(), representative.as_str());
         }
     }
+    db::reconcile_duplicates(&mut tx, desired).await?;
+    tx.commit().await?;
     Ok(())
 }
 

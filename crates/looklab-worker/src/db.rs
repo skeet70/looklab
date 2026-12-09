@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Row access for uploads, credentials, blobs, versions and moderation items.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use looklab_meta::SerialHmac;
@@ -516,12 +517,20 @@ pub async fn contribution(pool: &SqlitePool, id: &ContributionId) -> Result<Cont
 }
 
 pub async fn images(pool: &SqlitePool, id: &ContributionId) -> Result<Vec<ImageRow>> {
+    let mut conn = pool.acquire().await?;
+    images_conn(&mut conn, id).await
+}
+
+pub(crate) async fn images_conn(
+    conn: &mut SqliteConnection,
+    id: &ContributionId,
+) -> Result<Vec<ImageRow>> {
     let rows = sqlx::query(
         "SELECT id, contribution_id, samples_hash, n_samples, meta, duplicate_of, status
          FROM contribution_images WHERE contribution_id = ? ORDER BY id",
     )
     .bind(id.as_str())
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
     rows.iter().map(image_row).collect()
 }
@@ -603,6 +612,13 @@ pub async fn deferred_serial_links_conn(
 }
 
 pub async fn all_contributions(pool: &SqlitePool) -> Result<Vec<ContributionRow>> {
+    let mut conn = pool.acquire().await?;
+    all_contributions_conn(&mut conn).await
+}
+
+pub(crate) async fn all_contributions_conn(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<ContributionRow>> {
     let sql = format!(
         "SELECT {CONTRIBUTION_COLUMNS} FROM contributions c
          WHERE c.status NOT IN ('withdrawn', 'quarantined')
@@ -612,24 +628,8 @@ pub async fn all_contributions(pool: &SqlitePool) -> Result<Vec<ContributionRow>
                            WHERE e.credential_id = c.credential_id)
          ORDER BY c.id"
     );
-    let rows = sqlx::query(&sql).fetch_all(pool).await?;
+    let rows = sqlx::query(&sql).fetch_all(&mut *conn).await?;
     rows.iter().map(contribution_row).collect()
-}
-
-pub async fn images_for_contributions(
-    pool: &SqlitePool,
-    ids: &[ContributionId],
-) -> Result<Vec<ImageRow>> {
-    let mut out = Vec::new();
-    for id in ids {
-        out.extend(images(pool, id).await?);
-    }
-    Ok(out)
-}
-
-pub async fn serial_links(pool: &SqlitePool) -> Result<Vec<(CredentialId, [u8; 32])>> {
-    let mut conn = pool.acquire().await?;
-    serial_links_conn(&mut conn).await
 }
 
 pub async fn serial_links_conn(
@@ -708,21 +708,33 @@ pub async fn set_contribution_status(
     Ok(result.rows_affected() == 1)
 }
 
-pub async fn clear_duplicates(pool: &SqlitePool) -> Result<()> {
-    sqlx::query(
-        "UPDATE contribution_images SET duplicate_of = NULL WHERE duplicate_of IS NOT NULL",
+/// Reconcile the global duplicate links in the caller's write transaction.
+pub(crate) async fn reconcile_duplicates(
+    conn: &mut SqliteConnection,
+    desired: BTreeMap<String, String>,
+) -> Result<()> {
+    let mut existing: BTreeMap<String, String> = sqlx::query_as(
+        "SELECT id, duplicate_of FROM contribution_images WHERE duplicate_of IS NOT NULL",
     )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-pub async fn mark_duplicate(pool: &SqlitePool, image: &ImageId, of: &ImageId) -> Result<()> {
-    sqlx::query("UPDATE contribution_images SET duplicate_of = ? WHERE id = ?")
-        .bind(of.as_str())
-        .bind(image.as_str())
-        .execute(pool)
-        .await?;
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    for (image, representative) in desired {
+        if existing.remove(&image).as_ref() != Some(&representative) {
+            sqlx::query("UPDATE contribution_images SET duplicate_of = ? WHERE id = ?")
+                .bind(representative)
+                .bind(image)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    for image in existing.into_keys() {
+        sqlx::query("UPDATE contribution_images SET duplicate_of = NULL WHERE id = ?")
+            .bind(image)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 

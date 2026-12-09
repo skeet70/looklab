@@ -136,6 +136,12 @@ impl DataDir {
     }
 
     pub fn load(&self, body: &BodyId) -> Result<BodyResources> {
+        self.load_with_bytes(body)
+            .map(|(resources, _, _)| resources)
+    }
+
+    /// The validated resources together with their exact source text.
+    pub(crate) fn load_with_bytes(&self, body: &BodyId) -> Result<(BodyResources, String, String)> {
         let stem = Self::stem(body);
         let root = self.root.join("bodies");
         let exported = self.root.join(looklab_schema::body_export_path(body));
@@ -159,7 +165,7 @@ impl DataDir {
             .map_err(|errors| WorkerError::Data(format!("body {stem}: {errors:?}")))?;
         let schema = looklab_schema::validate_control_schema(&schema_text)
             .map_err(|errors| WorkerError::Data(format!("schema {stem}: {errors:?}")))?;
-        Ok(BodyResources { body, schema })
+        Ok((BodyResources { body, schema }, body_text, schema_text))
     }
 
     pub fn bodies(&self) -> Result<Vec<BodyResources>> {

@@ -3627,6 +3627,7 @@ fn native_only(pool: &LookPool) -> LookPool {
         snapshot_version: pool.snapshot_version,
         data: pool.data.clone(),
         observation: pool.observation.clone(),
+        consistency_snapshot: None,
     }
 }
 
@@ -5340,6 +5341,7 @@ fn training_pool(pool: &LookPool, partition: &Partition) -> Result<LookPool> {
         snapshot_version: pool.snapshot_version,
         data: pool.data.clone(),
         observation: pool.observation.clone(),
+        consistency_snapshot: None,
     })
 }
 
@@ -14335,6 +14337,7 @@ camera_to_xyz:
                 native_contributors: BTreeMap::new(),
                 published_contributors: BTreeMap::new(),
             },
+            consistency_snapshot: None,
         }
     }
 

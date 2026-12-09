@@ -599,6 +599,7 @@ pub struct LookPool {
     pub data: DataDir,
     /// The metadata rows and dependency generations read with the evidence.
     pub observation: EvidenceObservation,
+    pub(crate) consistency_snapshot: Option<ConsistencySnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -797,9 +798,123 @@ struct ObservedPool {
     observation: EvidenceObservation,
 }
 
+/// Private, exact experimental input identity. Raw inventory and join keys never
+/// leave the capture; only the digest and query scope survive the scoring pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConsistencySnapshot {
+    pub(crate) digest: Sha256Hex,
+    body: BodyId,
+    look: LookSlug,
+    realization: BodyRealizationId,
+    published_identity: Option<(u64, String)>,
+    source_digest: Sha256Hex,
+}
+
+struct CapturedPool {
+    data: DataDir,
+    resources: BodyResources,
+    transforms: BodyTransforms,
+    observed: ObservedPool,
+    consistency_snapshot: Option<ConsistencySnapshot>,
+}
+
+/// Stream framed JSON records straight into SHA-256 instead of copying metadata
+/// (or retaining a serialized inventory containing private serial join keys).
+struct SnapshotHasher(Sha256);
+
+impl std::io::Write for SnapshotHasher {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SnapshotHasher {
+    fn record(&mut self, value: &impl serde::Serialize) -> Result<()> {
+        serde_json::to_writer(&mut *self, value)?;
+        self.0.update(b"\n");
+        Ok(())
+    }
+
+    fn finish(self) -> Sha256Hex {
+        Sha256Hex::from_bytes(self.0.finalize().into())
+    }
+}
+
+fn hash_inventory(hasher: &mut SnapshotHasher, observed: &ObservedPool) -> Result<()> {
+    let mut contributions: Vec<_> = observed.contributions.iter().collect();
+    contributions.sort_unstable_by(|(left, _), (right, _)| left.id.cmp(&right.id));
+    for (row, images) in contributions {
+        hasher.record(&(
+            "contribution",
+            row.id.as_str(),
+            row.credential.as_str(),
+            row.kind,
+            row.intent.as_str(),
+            row.target_look.as_ref(),
+            &row.body,
+            &row.firmware,
+            &row.sim_key,
+            &row.settings,
+            row.render_class,
+            row.deferred_until,
+            row.community_snapshot_version,
+            row.serial_hmac.as_ref(),
+            row.status.as_str(),
+            row.created_at,
+        ))?;
+        let credential = &observed.credentials[&row.credential];
+        hasher.record(&(
+            "credential",
+            credential.id.as_str(),
+            credential.trust,
+            credential.tier,
+            credential.reputation.value().to_bits(),
+            credential.scope.as_ref(),
+        ))?;
+        let mut images: Vec<_> = images.iter().collect();
+        images.sort_unstable_by_key(|row| row.id);
+        for row in images {
+            hasher.record(&(
+                "image",
+                row.id.as_str(),
+                row.contribution.as_str(),
+                &row.samples_hash,
+                row.n_samples,
+                &row.meta_json,
+                row.duplicate_of,
+                row.status.map(ImageOutcome::as_str),
+            ))?;
+        }
+    }
+    let observation = &observed.observation;
+    let mut links: Vec<_> = observation.identity_links.iter().collect();
+    links.sort_unstable_by(|left, right| {
+        (&left.0, left.1.as_bytes()).cmp(&(&right.0, right.1.as_bytes()))
+    });
+    for (credential, hmac) in links {
+        hasher.record(&("serial_link", credential, hmac.as_bytes()))?;
+    }
+    for admission in &observation.root_admissions {
+        hasher.record(&(
+            "root_admission",
+            admission.id.as_str(),
+            admission.contribution.as_str(),
+            &admission.scope,
+            admission.admitted_at,
+        ))?;
+    }
+    hasher.record(&("dependencies", &observation.dependencies))?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn observe(
-    db_pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     body: &BodyId,
     look: &LookSlug,
     realization: &BodyRealizationId,
@@ -807,19 +922,8 @@ async fn observe(
     transforms_version: u32,
     profile: Option<&ProfileId>,
     snapshot_version: u64,
-    snapshot_hash: Option<&str>,
 ) -> Result<ObservedPool> {
-    let mut tx = model_store::begin_immediate(db_pool).await?;
-    let identity = db::published_snapshot_identity(&mut tx).await?;
-    let observed_identity = identity
-        .as_ref()
-        .map(|(version, hash)| (*version, hash.as_str()));
-    if observed_identity != snapshot_hash.map(|hash| (snapshot_version, hash)) {
-        return Err(WorkerError::Data(
-            "the published schema snapshot changed while observing evidence".to_owned(),
-        ));
-    }
-    let rows = db::body_pool_conn(&mut tx, body).await?;
+    let rows = db::body_pool_conn(conn, body).await?;
     let mut contributions = Vec::new();
     for (contribution, images) in rows {
         if contribution.body != *body || !is_colour_contribution(&contribution) || images.is_empty()
@@ -835,7 +939,7 @@ async fn observe(
         contributions.push((contribution, images));
     }
     let mut identity_links = Vec::new();
-    for (credential, hmac) in db::deferred_serial_links_conn(&mut tx, body, now_unix()).await? {
+    for (credential, hmac) in db::deferred_serial_links_conn(conn, body, now_unix()).await? {
         identity_links.push((
             looklab_server::admin::trust_id(&credential).map_err(WorkerError::Admin)?,
             hmac,
@@ -844,7 +948,7 @@ async fn observe(
     let mut credentials: HashMap<looklab_server::CredentialId, CredentialInfo> = HashMap::new();
     for (contribution, _) in &contributions {
         if !credentials.contains_key(&contribution.credential) {
-            let info = db::credential_conn(&mut tx, &contribution.credential).await?;
+            let info = db::credential_conn(conn, &contribution.credential).await?;
             credentials.insert(contribution.credential.clone(), info);
         }
     }
@@ -852,7 +956,7 @@ async fn observe(
         .iter()
         .map(|(contribution, _)| contribution.id.clone())
         .collect();
-    let root_admissions: Vec<ActiveRootAdmission> = db::active_root_admissions(&mut tx)
+    let root_admissions: Vec<ActiveRootAdmission> = db::active_root_admissions(conn)
         .await?
         .into_iter()
         .filter(|admission| {
@@ -930,8 +1034,7 @@ async fn observe(
     dependencies.sort();
     dependencies.dedup();
     let generations =
-        model_store::observe_dependency_snapshot(&mut tx, &dependencies, now_unix()).await?;
-    tx.commit().await?;
+        model_store::observe_dependency_snapshot(conn, &dependencies, now_unix()).await?;
     Ok(ObservedPool {
         contributions,
         credentials,
@@ -946,34 +1049,78 @@ async fn observe(
     })
 }
 
-/// Build one realization's pool for one native family.
-pub async fn build(
-    db_pool: &SqlitePool,
+async fn capture_pool(
+    conn: &mut SqliteConnection,
     config: &WorkerConfig,
     body: &BodyId,
     look: &LookSlug,
     realization: &BodyRealizationId,
-    scope: &EvidenceScope,
-) -> Result<LookPool> {
+    experimental: bool,
+) -> Result<CapturedPool> {
+    Ok(
+        capture_pool_if_current(conn, config, body, look, realization, experimental, None)
+            .await?
+            .expect("unconditional capture"),
+    )
+}
+
+async fn capture_pool_if_current(
+    conn: &mut SqliteConnection,
+    config: &WorkerConfig,
+    body: &BodyId,
+    look: &LookSlug,
+    realization: &BodyRealizationId,
+    experimental: bool,
+    expected: Option<&ConsistencySnapshot>,
+) -> Result<Option<CapturedPool>> {
     if &realization.body != body {
         return Err(WorkerError::Data(format!(
             "realization body {} does not match {body}",
             realization.body
         )));
     }
-    let identity = {
-        let mut conn = db_pool.acquire().await?;
-        db::published_snapshot_identity(&mut conn).await?
-    };
-    let (snapshot_version, snapshot_hash, snapshot_root) = match identity {
+    let identity = db::published_snapshot_identity(conn).await?;
+    if expected.is_some_and(|snapshot| snapshot.published_identity != identity) {
+        return Ok(None);
+    }
+    let (snapshot_version, snapshot_root) = match &identity {
         Some((version, hash)) => {
-            let root = crate::body::verified_snapshot_root(config, version, &hash)?;
-            (version, Some(hash), root)
+            let root = crate::body::verified_snapshot_root(config, *version, hash)?;
+            (*version, root)
         }
-        None => (0, None, config.data.clone()),
+        None => (0, config.data.clone()),
     };
     let data = DataDir::new(snapshot_root);
-    let resources = data.load(body)?;
+    let (resources, body_source, schema_source) = data.load_with_bytes(body)?;
+    let (transforms, profile_bytes) =
+        match TransformDir::new(&config.transforms).load_with_bytes(body) {
+            Err(WorkerError::TransformUnavailable { .. }) if expected.is_some() => return Ok(None),
+            result => result?,
+        };
+    let profile_hash = Sha256Hex::from_bytes(Sha256::digest(&profile_bytes).into());
+    let profile = ProfileId::new(profile_hash.to_hex()).ok();
+    let source_digest = if experimental {
+        let mut hasher = SnapshotHasher(Sha256::new());
+        hasher.record(&(
+            "looklab-experimental-sources-v1",
+            body,
+            look,
+            realization,
+            &identity,
+            transforms.version(),
+            &profile_hash,
+            &body_source,
+            &schema_source,
+        ))?;
+        Some(hasher.finish())
+    } else {
+        None
+    };
+    if expected.is_some_and(|snapshot| Some(&snapshot.source_digest) != source_digest.as_ref()) {
+        return Ok(None);
+    }
+    // Only validate the requested scope after checking that its authority has
+    // not changed. A replaced schema may no longer define this realization.
     let epoch = resources
         .schema
         .epochs
@@ -996,19 +1143,8 @@ pub async fn build(
             realization.epoch.get()
         )));
     }
-    let family = family_id(look)?;
-    let (transforms, profile_bytes) =
-        TransformDir::new(&config.transforms).load_with_bytes(body)?;
-    let profile = {
-        let hash = Sha256Hex::from_bytes(Sha256::digest(&profile_bytes).into());
-        ProfileId::new(hash.to_hex()).ok()
-    };
-    let ObservedPool {
-        contributions,
-        credentials,
-        observation,
-    } = observe(
-        db_pool,
+    let observed = observe(
+        conn,
         body,
         look,
         realization,
@@ -1016,9 +1152,111 @@ pub async fn build(
         transforms.version(),
         profile.as_ref(),
         snapshot_version,
-        snapshot_hash.as_deref(),
     )
     .await?;
+    let consistency_snapshot = if let Some(source_digest) = source_digest {
+        let mut hasher = SnapshotHasher(Sha256::new());
+        hasher.record(&("looklab-experimental-pool-v1", &source_digest))?;
+        hash_inventory(&mut hasher, &observed)?;
+        // Honest duplicate reconciliation resolves serial identity across all
+        // bodies; a new external bridge can alter the local duplicate groups.
+        let mut global_links = db::serial_links_conn(conn).await?;
+        global_links.sort_unstable();
+        for (credential, hmac) in global_links {
+            hasher.record(&("global_serial_link", credential.as_str(), hmac))?;
+        }
+        Some(ConsistencySnapshot {
+            digest: hasher.finish(),
+            body: body.clone(),
+            look: look.clone(),
+            realization: realization.clone(),
+            published_identity: identity,
+            source_digest,
+        })
+    } else {
+        None
+    };
+    Ok(Some(CapturedPool {
+        data,
+        resources,
+        transforms,
+        observed,
+        consistency_snapshot,
+    }))
+}
+
+/// Capture the exact input without decoding any sample blobs.
+pub(crate) async fn consistency_snapshot(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    body: &BodyId,
+    look: &LookSlug,
+    realization: &BodyRealizationId,
+) -> Result<ConsistencySnapshot> {
+    let mut tx = model_store::begin_immediate(db_pool).await?;
+    let captured = capture_pool(&mut tx, config, body, look, realization, true).await?;
+    tx.commit().await?;
+    Ok(captured.consistency_snapshot.expect("experimental capture"))
+}
+
+/// Re-read input under the caller's write transaction, including newly admitted
+/// rows and any expired identity links. No sample blobs are decoded.
+pub(crate) async fn consistency_snapshot_matches(
+    conn: &mut SqliteConnection,
+    config: &WorkerConfig,
+    snapshot: &ConsistencySnapshot,
+) -> Result<bool> {
+    let captured = match capture_pool_if_current(
+        conn,
+        config,
+        &snapshot.body,
+        &snapshot.look,
+        &snapshot.realization,
+        true,
+        Some(snapshot),
+    )
+    .await
+    {
+        Err(WorkerError::ModelStore(model_store::StoreError::RevokedDependency { .. })) => {
+            return Ok(false);
+        }
+        result => result?,
+    };
+    Ok(captured.and_then(|pool| pool.consistency_snapshot).as_ref() == Some(snapshot))
+}
+
+/// Build one realization's pool for one native family.
+pub async fn build(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    body: &BodyId,
+    look: &LookSlug,
+    realization: &BodyRealizationId,
+    scope: &EvidenceScope,
+) -> Result<LookPool> {
+    let mut tx = model_store::begin_immediate(db_pool).await?;
+    let CapturedPool {
+        data,
+        resources,
+        transforms,
+        consistency_snapshot,
+        observed:
+            ObservedPool {
+                contributions,
+                credentials,
+                observation,
+            },
+    } = capture_pool(
+        &mut tx,
+        config,
+        body,
+        look,
+        realization,
+        *scope == EvidenceScope::Experimental,
+    )
+    .await?;
+    tx.commit().await?;
+    let family = family_id(look)?;
 
     let mut images = Vec::new();
     let mut charts = Vec::new();
@@ -1172,9 +1410,10 @@ pub async fn build(
         transforms,
         images,
         charts: charts.into(),
-        snapshot_version: CommunitySnapshotVersion::new(snapshot_version),
+        snapshot_version: observation.snapshot_version,
         data,
         observation,
+        consistency_snapshot,
     })
 }
 
@@ -1718,5 +1957,228 @@ mod tests {
             observation.contributor(EvidenceStage::Published, credential_x),
             published
         );
+    }
+
+    #[tokio::test]
+    async fn experimental_snapshot_fences_inventory_and_source_pins_without_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("looklab.sqlite3");
+        let db_pool = looklab_server::open_database(&db_path).await.unwrap();
+        // No sample directory or blob files: this must stay a metadata-only read.
+        let mut config = WorkerConfig::new(db_path, dir.path().join("blobs"));
+        config.data = dir.path().join("data");
+        config.transforms = dir.path().join("transforms");
+        std::fs::create_dir_all(config.data.join("bodies")).unwrap();
+        std::fs::create_dir_all(&config.transforms).unwrap();
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/bodies");
+        for file in ["fujifilm-x-t5.body.yaml", "fujifilm-x-t5.yaml"] {
+            std::fs::copy(shipped.join(file), config.data.join("bodies").join(file)).unwrap();
+        }
+        let transform_path = config.transforms.join("fujifilm-x-t5.yaml");
+        let transform = "format: looklab-transform/1\nversion: 1\ncamera_to_xyz:\n  - [1.0, 0.0, 0.0]\n  - [0.0, 1.0, 0.0]\n  - [0.0, 0.0, 1.0]\n";
+        std::fs::write(&transform_path, transform).unwrap();
+        let body = BodyId::new("fujifilm/x-t5").unwrap();
+        let look = LookSlug::new("classic-chrome").unwrap();
+        let realization = BodyRealizationId {
+            body: body.clone(),
+            epoch: ControlEpochId::new(1),
+            native_sim: SimKey::new("classic_chrome").unwrap(),
+        };
+        let read = || consistency_snapshot(&db_pool, &config, &body, &look, &realization);
+        let empty = read().await.unwrap();
+        let credential = looklab_server::CredentialId::new();
+        sqlx::query(
+            "INSERT INTO credentials
+            (id, credential_id, webauthn_credential, tier, roles, reputation, created_at, status)
+            VALUES (?, ?, '{}', 'new', '[]', 1.0, 0, 'active')",
+        )
+        .bind(credential.as_str())
+        .bind(b"test-key".as_slice())
+        .execute(&db_pool)
+        .await
+        .unwrap();
+        let contribution = looklab_server::ContributionId::new();
+        let serial = [0x97u8; 32];
+        sqlx::query(
+            "INSERT INTO contributions
+            (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac,
+             intent, body_id, firmware_version, sim_key, settings, status, created_at)
+            VALUES (?, ?, x'00', x'00', 'pow', 'library', ?, 'native', ?, '1.50',
+                    'classic_chrome', '[]', 'pending', 100)",
+        )
+        .bind(contribution.as_str())
+        .bind(credential.as_str())
+        .bind(serial.as_slice())
+        .bind(body.as_str())
+        .execute(&db_pool)
+        .await
+        .unwrap();
+        let sample_hash = [0x13u8; 32];
+        sqlx::query("INSERT INTO blobs (hash, ref_count) VALUES (?, 3)")
+            .bind(sample_hash.as_slice())
+            .execute(&db_pool)
+            .await
+            .unwrap();
+        async fn append(
+            db: &SqlitePool,
+            contribution: &looklab_server::ContributionId,
+            samples: &[u8],
+        ) {
+            sqlx::query(
+                "INSERT INTO contribution_images
+                (id, contribution_id, samples_hash, n_samples, meta, status)
+                VALUES (?, ?, ?, 9, '{}', 'pending')",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(contribution.as_str())
+            .bind(samples)
+            .execute(db)
+            .await
+            .unwrap();
+        }
+        append(&db_pool, &contribution, &sample_hash).await;
+        let first = read().await.unwrap();
+        assert_ne!(empty.digest, first.digest);
+        append(&db_pool, &contribution, &sample_hash).await;
+        let another = looklab_server::ContributionId::new();
+        sqlx::query("INSERT INTO contributions
+            (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac,
+             intent, body_id, firmware_version, sim_key, settings, status, created_at)
+            SELECT ?, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac,
+             intent, body_id, firmware_version, sim_key, settings, status, created_at
+            FROM contributions WHERE id = ?")
+            .bind(another.as_str()).bind(contribution.as_str())
+            .execute(&db_pool).await.unwrap();
+        append(&db_pool, &another, &sample_hash).await;
+        let second = read().await.unwrap();
+        assert_ne!(first.digest, second.digest);
+        let mut tx = model_store::begin_immediate(&db_pool).await.unwrap();
+        assert!(
+            !consistency_snapshot_matches(&mut tx, &config, &first)
+                .await
+                .unwrap()
+        );
+        assert!(
+            consistency_snapshot_matches(&mut tx, &config, &second)
+                .await
+                .unwrap()
+        );
+        let mut observed = capture_pool(&mut tx, &config, &body, &look, &realization, true)
+            .await
+            .unwrap()
+            .observed;
+        let mut hasher = SnapshotHasher(Sha256::new());
+        hash_inventory(&mut hasher, &observed).unwrap();
+        let digest = hasher.finish();
+        observed.contributions.reverse();
+        for (_, images) in &mut observed.contributions {
+            images.reverse();
+        }
+        let mut hasher = SnapshotHasher(Sha256::new());
+        hash_inventory(&mut hasher, &observed).unwrap();
+        assert_eq!(digest, hasher.finish());
+        tx.commit().await.unwrap();
+        assert!(!format!("{second:?}").contains(&db::hex(&serial)));
+        assert!(!format!("{second:?}").contains("test-key"));
+
+        std::fs::write(
+            &transform_path,
+            format!("{transform}\n# exact source changed\n"),
+        )
+        .unwrap();
+        assert_ne!(second.digest, read().await.unwrap().digest);
+        let mut tx = model_store::begin_immediate(&db_pool).await.unwrap();
+        assert!(
+            !consistency_snapshot_matches(&mut tx, &config, &second)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        std::fs::write(&transform_path, transform).unwrap();
+        assert_eq!(second, read().await.unwrap());
+        let schema_path = config.data.join("bodies/fujifilm-x-t5.yaml");
+        let schema = std::fs::read_to_string(&schema_path).unwrap();
+        std::fs::write(
+            &schema_path,
+            format!("{schema}\n# exact schema source changed\n"),
+        )
+        .unwrap();
+        assert_ne!(second.digest, read().await.unwrap().digest);
+        let mut tx = model_store::begin_immediate(&db_pool).await.unwrap();
+        assert!(
+            !consistency_snapshot_matches(&mut tx, &config, &second)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        std::fs::write(&schema_path, schema).unwrap();
+        let external = looklab_server::ContributionId::new();
+        sqlx::query(
+            "INSERT INTO contributions
+            (id, credential_id, batch_manifest_hash, session_token_hash, pow, kind, serial_hmac,
+             intent, body_id, firmware_version, sim_key, settings, status, created_at)
+            SELECT ?, credential_id, batch_manifest_hash, session_token_hash, pow, kind, ?,
+             intent, 'fujifilm/x-t4', firmware_version, sim_key, settings, status, created_at
+            FROM contributions WHERE id = ?",
+        )
+        .bind(external.as_str())
+        .bind([0x81u8; 32].as_slice())
+        .bind(contribution.as_str())
+        .execute(&db_pool)
+        .await
+        .unwrap();
+        let changed_links = read().await.unwrap();
+        assert_ne!(second.digest, changed_links.digest);
+        let mut tx = model_store::begin_immediate(&db_pool).await.unwrap();
+        assert!(
+            !consistency_snapshot_matches(&mut tx, &config, &second)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+
+        sqlx::query(
+            "UPDATE model_dependency_generations SET generation = generation + 1
+            WHERE kind = ?",
+        )
+        .bind(DependencyKind::Image.as_str())
+        .execute(&db_pool)
+        .await
+        .unwrap();
+        let changed_generation = read().await.unwrap();
+        assert_ne!(changed_links.digest, changed_generation.digest);
+        sqlx::query("UPDATE credentials SET reputation = 1.3 WHERE id = ?")
+            .bind(credential.as_str())
+            .execute(&db_pool)
+            .await
+            .unwrap();
+        assert_ne!(changed_generation.digest, read().await.unwrap().digest);
+        sqlx::query("UPDATE contributions SET status = 'withdrawn' WHERE credential_id = ?")
+            .bind(credential.as_str())
+            .execute(&db_pool)
+            .await
+            .unwrap();
+        let mut tx = model_store::begin_immediate(&db_pool).await.unwrap();
+        assert!(
+            !consistency_snapshot_matches(&mut tx, &config, &second)
+                .await
+                .unwrap()
+        );
+        // The global duplicate graph retains stored links even on withdrawals.
+        assert!(
+            !consistency_snapshot_matches(&mut tx, &config, &empty)
+                .await
+                .unwrap()
+        );
+        sqlx::query("UPDATE contributions SET serial_hmac = NULL")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            consistency_snapshot_matches(&mut tx, &config, &empty)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
     }
 }

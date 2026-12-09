@@ -6,11 +6,13 @@ use looklab_fit::{FitOptions, OutlierReason, Verdict, score_controlled};
 use looklab_schema::{
     BodyRealizationId, ContributorRef, ImageRef, LookId, ModelReportId, ModelSubject,
     ModelVersionId, ProjectionUse, QualificationCapability, RealizationRevisionId, ScopeKey,
-    SubjectKey,
+    Sha256Hex, SubjectKey,
 };
 use looklab_server::ContributionId;
 use looklab_trust::TrustParams;
+use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
+use std::ops::ControlFlow;
 
 use crate::assessment::PinnedModes;
 use crate::config::WorkerConfig;
@@ -21,8 +23,8 @@ use crate::pool::{self, EvidenceScope};
 use crate::roots;
 use crate::weights;
 use looklab_server::model_store::{
-    self, DiagnosticImageStats, DiagnosticVerdict, DiagnosticWeightComponents, NumericalSources,
-    QualifiedImageOutcome, QualifiedImageStats, QualifiedImageWrite,
+    self, DiagnosticImageStats, DiagnosticVerdict, DiagnosticWeightComponents, JobLease,
+    NumericalSources, QualifiedImageOutcome, QualifiedImageStats, QualifiedImageWrite,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,202 @@ pub enum ConsistencyOutcome {
     Superseded,
     /// The contribution has no scorable evidence in the requested scope.
     Skipped,
+}
+
+struct ExperimentalPass {
+    snapshot: pool::ConsistencySnapshot,
+    input: Sha256Hex,
+    prior: Sha256Hex,
+    job: looklab_server::JobId,
+    attempts: i64,
+}
+
+impl ExperimentalPass {
+    fn lease(&self) -> JobLease<'_> {
+        JobLease {
+            job: &self.job,
+            attempts: self.attempts,
+        }
+    }
+}
+
+fn digest<T: serde::Serialize + ?Sized>(value: &T) -> Result<Sha256Hex> {
+    Ok(Sha256Hex::from_bytes(
+        Sha256::digest(serde_json::to_vec(value)?).into(),
+    ))
+}
+
+fn reusable_verdict_state(stats: &[DiagnosticImageStats]) -> bool {
+    stats.iter().all(|stat| {
+        stat.z.is_finite()
+            && stat.rms_de.is_finite()
+            && diagnostic_verdict(Verdict::from_z(
+                stat.z,
+                stat.verdict == DiagnosticVerdict::Quarantined,
+            )) == stat.verdict
+    })
+}
+
+async fn experimental_current(
+    conn: &mut SqliteConnection,
+    config: &WorkerConfig,
+    subject: &SubjectKey,
+    pass: &ExperimentalPass,
+) -> Result<bool> {
+    // The pool digest separately binds and rechecks the entire observed
+    // dependency inventory, including append-only arrivals.
+    let sources = crate::source_identity::sources().storage();
+    if !model_store::execution_current(conn, pass.lease(), &sources, &[], &[]).await? {
+        return Ok(false);
+    }
+    if model_store::current_projections(conn, subject, ProjectionUse::QualifiedMatch)
+        .await?
+        .iter()
+        .any(|projection| {
+            projection.capability == QualificationCapability::NativePrediction
+                && projection.applicability.is_current()
+        })
+    {
+        return Ok(false);
+    }
+    pool::consistency_snapshot_matches(conn, config, &pass.snapshot).await
+}
+
+async fn requeue_experimental(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    lease: JobLease<'_>,
+) -> Result<()> {
+    model_store::release_experimental_consistency_scope(conn, subject, lease).await?;
+    // An old attempt cannot requeue a newer claimant. The ordinary completion
+    // update also requires `running`, so it cannot consume this successor.
+    sqlx::query(
+        "UPDATE jobs SET status = 'queued', locked_until = NULL, run_after = ?
+        WHERE id = ? AND attempts = ? AND status = 'running'",
+    )
+    .bind(crate::clock::now_unix() + 30)
+    .bind(lease.job.as_str())
+    .bind(lease.attempts)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+async fn attach_experimental(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    contribution: &ContributionId,
+    lease: JobLease<'_>,
+    pass: i64,
+) -> Result<ConsistencyOutcome> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_diagnostic_image_stats s
+         JOIN contribution_images i ON i.id = s.image_id
+         WHERE s.subject_key = ? AND i.contribution_id = ?",
+    )
+    .bind(subject.as_str())
+    .bind(contribution.as_str())
+    .fetch_one(&mut *conn)
+    .await?;
+    if !model_store::attach_experimental_consistency_job(
+        conn,
+        lease,
+        pass,
+        usize::try_from(count).map_err(|_| {
+            crate::error::WorkerError::Data("invalid scored image count".to_owned())
+        })?,
+    )
+    .await?
+    {
+        return Ok(ConsistencyOutcome::Superseded);
+    }
+    model_store::release_experimental_consistency_scope(conn, subject, lease).await?;
+    Ok(if count == 0 {
+        ConsistencyOutcome::Skipped
+    } else {
+        ConsistencyOutcome::Experimental
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_experimental(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    contribution: &db::ContributionRow,
+    realization: &BodyRealizationId,
+    look: &looklab_upload::LookSlug,
+    subject: &SubjectKey,
+    job: &crate::jobs::JobId,
+    attempts: i64,
+    options: &FitOptions,
+) -> Result<ControlFlow<ConsistencyOutcome, ExperimentalPass>> {
+    let snapshot =
+        pool::consistency_snapshot(db_pool, config, &contribution.body, look, realization).await?;
+    let input = digest(&(
+        crate::source_identity::consistency_identity(),
+        &snapshot.digest,
+        options,
+    ))?;
+    let mut pass = ExperimentalPass {
+        snapshot,
+        input,
+        prior: Sha256Hex::from_bytes([0; 32]),
+        job: looklab_server::JobId::try_from(job.as_str())
+            .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?,
+        attempts,
+    };
+    let mut tx = model_store::begin_immediate(db_pool).await?;
+    if !experimental_current(&mut tx, config, subject, &pass).await? {
+        requeue_experimental(&mut tx, subject, pass.lease()).await?;
+        tx.commit().await?;
+        return Ok(ControlFlow::Break(ConsistencyOutcome::Superseded));
+    }
+    model_store::register_subject(
+        &mut tx,
+        &ModelSubject::BodyRealization {
+            realization: realization.clone(),
+        },
+        crate::clock::now_unix(),
+    )
+    .await?;
+    if !model_store::claim_experimental_consistency_scope(
+        &mut tx,
+        subject,
+        pass.lease(),
+        crate::clock::now_unix(),
+    )
+    .await?
+    {
+        requeue_experimental(&mut tx, subject, pass.lease()).await?;
+        tx.commit().await?;
+        return Ok(ControlFlow::Break(ConsistencyOutcome::Superseded));
+    }
+    let previous = model_store::diagnostic_image_stats(&mut tx, subject).await?;
+    pass.prior = digest(&previous)?;
+    if reusable_verdict_state(&previous)
+        && let Some(id) = model_store::find_experimental_consistency_pass(
+            &mut tx,
+            subject,
+            &pass.input,
+            &pass.prior,
+        )
+        .await?
+    {
+        let outcome =
+            attach_experimental(&mut tx, subject, &contribution.id, pass.lease(), id).await?;
+        tx.commit().await?;
+        return Ok(ControlFlow::Break(outcome));
+    }
+    tx.commit().await?;
+    Ok(ControlFlow::Continue(pass))
+}
+
+fn scoring_options(config: &WorkerConfig) -> FitOptions {
+    FitOptions {
+        seed: config.seed,
+        max_samples_per_image: config.max_samples_per_image,
+        ..FitOptions::default()
+    }
 }
 
 pub async fn run(
@@ -159,6 +357,32 @@ pub async fn run(
     };
 
     crate::duplicates::run(db_pool).await?;
+    let options = scoring_options(config);
+    // Recipe-triggered work has different downstream side effects. Only an
+    // experimental native trigger can reuse this exact transition.
+    let experimental = if !qualified
+        && contribution.intent == ContributionIntent::Native
+        && *scope == ScopeKey::all()
+    {
+        match prepare_experimental(
+            db_pool,
+            config,
+            &contribution,
+            &realization,
+            &look,
+            &subject,
+            job,
+            attempts,
+            &options,
+        )
+        .await?
+        {
+            ControlFlow::Continue(pass) => Some(pass),
+            ControlFlow::Break(outcome) => return Ok(outcome),
+        }
+    } else {
+        None
+    };
     let mut pool = pool::build(
         db_pool,
         config,
@@ -168,6 +392,14 @@ pub async fn run(
         &evidence_scope,
     )
     .await?;
+    if let Some(pass) = &experimental
+        && pool.consistency_snapshot.as_ref() != Some(&pass.snapshot)
+    {
+        let mut tx = model_store::begin_immediate(db_pool).await?;
+        requeue_experimental(&mut tx, &subject, pass.lease()).await?;
+        tx.commit().await?;
+        return Ok(ConsistencyOutcome::Superseded);
+    }
     pool::resolve_contributors(std::slice::from_mut(&mut pool))?;
     let roots = roots::load(&pool, &scores)?;
     let params = TrustParams::default();
@@ -178,9 +410,28 @@ pub async fn run(
     let (indices, fit_images): (Vec<usize>, Vec<looklab_fit::FitImage>) =
         entries.iter().map(|(index, _)| *index).zip(images).unzip();
     if indices.is_empty() {
+        if let Some(pass) = &experimental {
+            let mut tx = model_store::begin_immediate(db_pool).await?;
+            if !experimental_current(&mut tx, config, &subject, pass).await?
+                || !model_store::owns_experimental_consistency_scope(
+                    &mut tx,
+                    &subject,
+                    pass.lease(),
+                )
+                .await?
+            {
+                requeue_experimental(&mut tx, &subject, pass.lease()).await?;
+                tx.commit().await?;
+                return Ok(ConsistencyOutcome::Superseded);
+            }
+            model_store::release_experimental_consistency_scope(&mut tx, &subject, pass.lease())
+                .await?;
+            tx.commit().await?;
+        }
         return Ok(ConsistencyOutcome::Skipped);
     }
-    let epoch = resources
+    let epoch = pool
+        .resources
         .schema
         .epochs
         .iter()
@@ -192,14 +443,9 @@ pub async fn run(
                 contribution.body
             ))
         })?;
-    let options = FitOptions {
-        seed: config.seed,
-        max_samples_per_image: config.max_samples_per_image,
-        ..FitOptions::default()
-    };
     let result = score_controlled(
         &fit_images,
-        &resources.schema,
+        &pool.resources.schema,
         epoch,
         &realization.native_sim,
         &options,
@@ -320,6 +566,17 @@ pub async fn run(
     }
 
     let mut tx = model_store::begin_immediate(db_pool).await?;
+    let previous_stats = model_store::diagnostic_image_stats(&mut tx, &subject).await?;
+    if let Some(pass) = &experimental
+        && (!experimental_current(&mut tx, config, &subject, pass).await?
+            || !model_store::owns_experimental_consistency_scope(&mut tx, &subject, pass.lease())
+                .await?
+            || digest(&previous_stats)? != pass.prior)
+    {
+        requeue_experimental(&mut tx, &subject, pass.lease()).await?;
+        tx.commit().await?;
+        return Ok(ConsistencyOutcome::Superseded);
+    }
     // Rows that predate the model store reach scoring before any refit registered them.
     model_store::register_subject(
         &mut tx,
@@ -336,7 +593,7 @@ pub async fn run(
             .map(|stat| stat.image.clone())
             .collect()
     };
-    let previous = quarantined(&model_store::diagnostic_image_stats(&mut tx, &subject).await?);
+    let previous = quarantined(&previous_stats);
     let mut stats = Vec::new();
     for ((index, image_stats), position) in indices
         .iter()
@@ -376,6 +633,26 @@ pub async fn run(
             .map_err(|error| crate::error::WorkerError::Data(error.to_string()))?;
         let native_family = (contribution.intent == ContributionIntent::Native).then_some(&family);
         model_store::note_fit_evidence(&mut tx, &realization, native_family, now).await?;
+    }
+    if let Some(pass) = &experimental {
+        let output = model_store::diagnostic_image_stats(&mut tx, &subject).await?;
+        let id = model_store::record_experimental_consistency_pass(
+            &mut tx,
+            &subject,
+            &pass.input,
+            &pass.prior,
+            &digest(&output)?,
+            now,
+        )
+        .await?;
+        let outcome =
+            attach_experimental(&mut tx, &subject, contribution_id, pass.lease(), id).await?;
+        if outcome == ConsistencyOutcome::Superseded {
+            tx.rollback().await?;
+            return Ok(outcome);
+        }
+        tx.commit().await?;
+        return Ok(outcome);
     }
     tx.commit().await?;
     Ok(ConsistencyOutcome::Experimental)

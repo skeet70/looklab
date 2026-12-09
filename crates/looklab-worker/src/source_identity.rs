@@ -46,6 +46,40 @@ pub fn checkpoint_identity() -> Sha256Hex {
         .expect("build-time checkpoint identity is a lowercase sha256 digest")
 }
 
+/// Private consistency work receipts have a separate identity from published
+/// numerical sources. A scheduler-only change must not activate a new fitter.
+pub(crate) fn consistency_identity() -> &'static Sha256Hex {
+    use sha2::{Digest, Sha256};
+    static ID: LazyLock<Sha256Hex> = LazyLock::new(|| {
+        let parts: &[&[u8]] = &[
+            CHECKPOINT_IDENTITY.as_bytes(),
+            include_bytes!("source_identity.rs"),
+            include_bytes!("consistency.rs"),
+            include_bytes!("pool.rs"),
+            include_bytes!("body.rs"),
+            include_bytes!("weights.rs"),
+            include_bytes!("roots.rs"),
+            include_bytes!("duplicates.rs"),
+            include_bytes!("db.rs"),
+            include_bytes!("meta.rs"),
+            include_bytes!("config.rs"),
+            include_bytes!("jobs.rs"),
+            include_bytes!("worker.rs"),
+            include_bytes!("../../looklab-server/src/intake.rs"),
+            include_bytes!("../../looklab-server/src/model_store.rs"),
+            include_bytes!("../../looklab-server/src/pinned_transform.rs"),
+        ];
+        let mut hash = Sha256::new();
+        hash.update(b"looklab-experimental-consistency/1\0");
+        for bytes in parts {
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        Sha256Hex::from_bytes(hash.finalize().into())
+    });
+    &ID
+}
+
 /// Registers `sources()` once for this database; on a change, schedules refit and
 /// reassessment for subjects built under the previous sources in the same transaction.
 ///

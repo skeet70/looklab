@@ -3148,6 +3148,362 @@ async fn diagnostic_stats_are_subject_scoped_and_separate() {
 }
 
 #[tokio::test]
+async fn experimental_consistency_pass_lookup_requires_exact_subject_input_and_output() {
+    let (_dir, pool) = fixture().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let subject = model_store::register_subject(
+        &mut conn,
+        &looklab_schema::ModelSubject::BodyRealization {
+            realization: realization(1, "classic_chrome"),
+        },
+        0,
+    )
+    .await
+    .unwrap();
+    let other = model_store::register_subject(
+        &mut conn,
+        &looklab_schema::ModelSubject::BodyRealization {
+            realization: realization(1, "provia"),
+        },
+        0,
+    )
+    .await
+    .unwrap();
+    let input = Sha256Hex::from_bytes([1; 32]);
+    let revised_input = Sha256Hex::from_bytes([2; 32]);
+    let prior = Sha256Hex::from_bytes([3; 32]);
+    let output = Sha256Hex::from_bytes([4; 32]);
+    let revised_output = Sha256Hex::from_bytes([5; 32]);
+    let first = model_store::record_experimental_consistency_pass(
+        &mut conn, &subject, &input, &prior, &output, 10,
+    )
+    .await
+    .unwrap();
+    for (key, inputs, outputs) in [
+        (&other, &input, &output),
+        (&subject, &revised_input, &output),
+        (&subject, &input, &revised_output),
+    ] {
+        assert_eq!(
+            model_store::find_experimental_consistency_pass(&mut conn, key, inputs, outputs)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    let shadow = model_store::record_experimental_consistency_pass(
+        &mut conn,
+        &subject,
+        &input,
+        &output,
+        &revised_output,
+        20,
+    )
+    .await
+    .unwrap();
+    assert_ne!(first, shadow);
+    for (outputs, expected) in [(&output, first), (&revised_output, shadow)] {
+        assert_eq!(
+            model_store::find_experimental_consistency_pass(&mut conn, &subject, &input, outputs)
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    }
+    let repeated = model_store::record_experimental_consistency_pass(
+        &mut conn,
+        &subject,
+        &input,
+        &revised_output,
+        &output,
+        30,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        model_store::find_experimental_consistency_pass(&mut conn, &subject, &input, &output)
+            .await
+            .unwrap(),
+        Some(repeated)
+    );
+    let history: Vec<(i64, String, String, i64)> = sqlx::query_as(
+        "SELECT id, prior_digest, output_digest, recorded_at
+         FROM model_experimental_consistency_passes ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        history,
+        vec![
+            (first, prior.to_hex(), output.to_hex(), 10),
+            (shadow, output.to_hex(), revised_output.to_hex(), 20),
+            (repeated, revised_output.to_hex(), output.to_hex(), 30),
+        ]
+    );
+    assert!(
+        sqlx::query("UPDATE model_experimental_consistency_passes SET recorded_at = 99")
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM model_experimental_consistency_passes")
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn experimental_consistency_job_attachments_are_lease_fenced_and_atomic() {
+    let (_dir, pool) = fixture().await;
+    let covered = JobId::new();
+    let unscored = JobId::new();
+    running_job(&pool, &covered).await;
+    running_job(&pool, &unscored).await;
+    let subject = model_store::register_subject(
+        &mut pool.acquire().await.unwrap(),
+        &looklab_schema::ModelSubject::BodyRealization {
+            realization: realization(1, "provia"),
+        },
+        0,
+    )
+    .await
+    .unwrap();
+    let input = Sha256Hex::from_bytes([1; 32]);
+    let prior = Sha256Hex::from_bytes([2; 32]);
+    let output = Sha256Hex::from_bytes([3; 32]);
+    let lease = JobLease {
+        job: &covered,
+        attempts: 1,
+    };
+    let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+    let pass = model_store::record_experimental_consistency_pass(
+        &mut tx, &subject, &input, &prior, &output, 1,
+    )
+    .await
+    .unwrap();
+    assert!(
+        model_store::attach_experimental_consistency_job(&mut tx, lease, pass, 3)
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+    assert_eq!(
+        model_store::find_experimental_consistency_pass(&mut tx, &subject, &input, &output)
+            .await
+            .unwrap(),
+        None
+    );
+    let pass = model_store::record_experimental_consistency_pass(
+        &mut tx, &subject, &input, &prior, &output, 2,
+    )
+    .await
+    .unwrap();
+    let shadow = model_store::record_experimental_consistency_pass(
+        &mut tx, &subject, &input, &output, &prior, 3,
+    )
+    .await
+    .unwrap();
+    for (job, count) in [(&covered, 3), (&unscored, 0)] {
+        let lease = JobLease { job, attempts: 1 };
+        for _ in 0..2 {
+            assert!(
+                model_store::attach_experimental_consistency_job(&mut tx, lease, pass, count)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+    assert!(
+        model_store::attach_experimental_consistency_job(&mut tx, lease, shadow, 3)
+            .await
+            .is_err()
+    );
+    assert!(
+        model_store::attach_experimental_consistency_job(&mut tx, lease, pass, 0)
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE jobs SET attempts = 2 WHERE id = ?")
+        .bind(covered.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE jobs SET status = 'done' WHERE id = ?")
+        .bind(unscored.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+    for job in [&covered, &unscored] {
+        assert!(
+            !model_store::attach_experimental_consistency_job(
+                &mut tx,
+                JobLease { job, attempts: 1 },
+                pass,
+                0,
+            )
+            .await
+            .unwrap()
+        );
+    }
+    assert!(
+        model_store::attach_experimental_consistency_job(
+            &mut tx,
+            JobLease {
+                job: &covered,
+                attempts: 2
+            },
+            shadow,
+            2,
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    for (job, expected) in [
+        (&covered, vec![(1, pass, 3), (2, shadow, 2)]),
+        (&unscored, vec![(1, pass, 0)]),
+    ] {
+        let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT attempts, pass_id, scored_images FROM model_experimental_consistency_jobs
+             WHERE job_id = ? ORDER BY attempts",
+        )
+        .bind(job.as_str())
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, expected);
+    }
+    assert!(
+        sqlx::query("UPDATE model_experimental_consistency_jobs SET scored_images = 7")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM model_experimental_consistency_jobs")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn experimental_consistency_scope_reservation_reclaims_only_stale_owners() {
+    let (_dir, pool) = fixture().await;
+    let first = JobId::new();
+    let second = JobId::new();
+    running_job(&pool, &first).await;
+    running_job(&pool, &second).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let subject = model_store::register_subject(
+        &mut conn,
+        &looklab_schema::ModelSubject::BodyRealization {
+            realization: realization(1, "provia"),
+        },
+        0,
+    )
+    .await
+    .unwrap();
+    let first_lease = JobLease {
+        job: &first,
+        attempts: 1,
+    };
+    let second_lease = JobLease {
+        job: &second,
+        attempts: 1,
+    };
+    sqlx::query("UPDATE jobs SET locked_until = 10 WHERE id = ?")
+        .bind(first.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            model_store::claim_experimental_consistency_scope(&mut conn, &subject, first_lease, 1)
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        !model_store::claim_experimental_consistency_scope(&mut conn, &subject, second_lease, 9)
+            .await
+            .unwrap()
+    );
+    model_store::release_experimental_consistency_scope(&mut conn, &subject, second_lease)
+        .await
+        .unwrap();
+    assert!(
+        model_store::owns_experimental_consistency_scope(&mut conn, &subject, first_lease)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !model_store::claim_experimental_consistency_scope(&mut conn, &subject, first_lease, 10)
+            .await
+            .unwrap()
+    );
+    assert!(
+        model_store::claim_experimental_consistency_scope(&mut conn, &subject, second_lease, 10)
+            .await
+            .unwrap()
+    );
+    model_store::release_experimental_consistency_scope(&mut conn, &subject, first_lease)
+        .await
+        .unwrap();
+    assert!(
+        !model_store::owns_experimental_consistency_scope(&mut conn, &subject, first_lease)
+            .await
+            .unwrap()
+    );
+    assert!(
+        model_store::owns_experimental_consistency_scope(&mut conn, &subject, second_lease)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE jobs SET attempts = 2 WHERE id = ?")
+        .bind(second.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        !model_store::owns_experimental_consistency_scope(&mut conn, &subject, second_lease)
+            .await
+            .unwrap()
+    );
+    let reclaimed_lease = JobLease {
+        job: &second,
+        attempts: 2,
+    };
+    assert!(
+        model_store::claim_experimental_consistency_scope(&mut conn, &subject, reclaimed_lease, 11)
+            .await
+            .unwrap()
+    );
+    model_store::release_experimental_consistency_scope(&mut conn, &subject, second_lease)
+        .await
+        .unwrap();
+    assert!(
+        model_store::owns_experimental_consistency_scope(&mut conn, &subject, reclaimed_lease)
+            .await
+            .unwrap()
+    );
+    model_store::release_experimental_consistency_scope(&mut conn, &subject, reclaimed_lease)
+        .await
+        .unwrap();
+    assert!(
+        !model_store::owns_experimental_consistency_scope(&mut conn, &subject, reclaimed_lease)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn family_head_advancement_is_compare_and_swap() {
     let (_dir, pool) = fixture().await;
     family_version(&pool, "classic-chrome", 1).await;

@@ -6343,6 +6343,164 @@ pub async fn clear_diagnostic_image_stats(
     Ok(())
 }
 
+/// Finds a completed experimental pass whose pure inputs and full diagnostic
+/// output both match. The caller supplies the fingerprint of the current table.
+pub async fn find_experimental_consistency_pass(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    input: &Sha256Hex,
+    output: &Sha256Hex,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM model_experimental_consistency_passes
+         WHERE subject_key = ? AND input_digest = ? AND output_digest = ?
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(subject.as_str())
+    .bind(input.to_hex())
+    .bind(output.to_hex())
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// Records an actual scoring transition in the caller's diagnostic write transaction.
+pub async fn record_experimental_consistency_pass(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    input: &Sha256Hex,
+    prior: &Sha256Hex,
+    output: &Sha256Hex,
+    now: i64,
+) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO model_experimental_consistency_passes
+         (subject_key, input_digest, prior_digest, output_digest, recorded_at)
+         VALUES (?, ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(subject.as_str())
+    .bind(input.to_hex())
+    .bind(prior.to_hex())
+    .bind(output.to_hex())
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Attaches an actual running job attempt to a pass in the caller's transaction.
+/// Zero scored images means that the job's contribution was not scored.
+pub async fn attach_experimental_consistency_job(
+    conn: &mut SqliteConnection,
+    lease: JobLease<'_>,
+    pass: i64,
+    scored_images: usize,
+) -> Result<bool> {
+    if !lease_valid(conn, lease).await? {
+        return Ok(false);
+    }
+    let scored_images = i64::try_from(scored_images)
+        .map_err(|error| StoreError::InvalidInput(error.to_string()))?;
+    let result = sqlx::query(
+        "INSERT INTO model_experimental_consistency_jobs
+         (job_id, attempts, pass_id, scored_images)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (job_id, attempts) DO NOTHING",
+    )
+    .bind(lease.job.as_str())
+    .bind(lease.attempts)
+    .bind(pass)
+    .bind(scored_images)
+    .execute(&mut *conn)
+    .await?;
+    if result.rows_affected() == 0 {
+        let existing: (i64, i64) = sqlx::query_as(
+            "SELECT pass_id, scored_images FROM model_experimental_consistency_jobs
+             WHERE job_id = ? AND attempts = ?",
+        )
+        .bind(lease.job.as_str())
+        .bind(lease.attempts)
+        .fetch_one(&mut *conn)
+        .await?;
+        if existing != (pass, scored_images) {
+            return Err(StoreError::InvalidInput(
+                "conflicting experimental consistency job attachment".to_owned(),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// Reserves a subject for the current job attempt, replacing only a stale owner.
+pub async fn claim_experimental_consistency_scope(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    lease: JobLease<'_>,
+    now: i64,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO model_experimental_consistency_work (subject_key, job_id, attempts)
+         SELECT ?, id, attempts FROM jobs
+         WHERE id = ? AND attempts = ? AND status = 'running'
+           AND (locked_until IS NULL OR locked_until > ?)
+         ON CONFLICT (subject_key) DO UPDATE
+         SET job_id = excluded.job_id, attempts = excluded.attempts
+         WHERE (model_experimental_consistency_work.job_id = excluded.job_id
+                AND model_experimental_consistency_work.attempts = excluded.attempts)
+            OR NOT EXISTS (
+                SELECT 1 FROM jobs
+                WHERE id = model_experimental_consistency_work.job_id
+                  AND attempts = model_experimental_consistency_work.attempts
+                  AND status = 'running'
+                  AND (locked_until IS NULL OR locked_until > ?)
+            )",
+    )
+    .bind(subject.as_str())
+    .bind(lease.job.as_str())
+    .bind(lease.attempts)
+    .bind(now)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Checks that the running job attempt still owns this subject.
+pub async fn owns_experimental_consistency_scope(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    lease: JobLease<'_>,
+) -> Result<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_experimental_consistency_work w
+         JOIN jobs j ON j.id = w.job_id AND j.attempts = w.attempts
+         WHERE w.subject_key = ? AND w.job_id = ? AND w.attempts = ?
+           AND j.status = 'running'",
+    )
+    .bind(subject.as_str())
+    .bind(lease.job.as_str())
+    .bind(lease.attempts)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(count == 1)
+}
+
+/// Releases only the named owner, even if its job has since lost the lease.
+pub async fn release_experimental_consistency_scope(
+    conn: &mut SqliteConnection,
+    subject: &SubjectKey,
+    lease: JobLease<'_>,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM model_experimental_consistency_work
+         WHERE subject_key = ? AND job_id = ? AND attempts = ?",
+    )
+    .bind(subject.as_str())
+    .bind(lease.job.as_str())
+    .bind(lease.attempts)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 fn candidate_columns(candidate: &ModelVersionId) -> (String, String, String) {
     match candidate {
         ModelVersionId::SharedFamily { target } => (

@@ -1831,7 +1831,6 @@ async fn withdrawal_gc_deletes_blobs_after_retention() {
     assert_eq!(status.as_deref(), Some("deleted"));
 }
 
-#[cfg(feature = "integration")]
 async fn admit_root(worker: &Worker, seeder: &CredentialId, contribution: &ContributionId) {
     let scope = serde_json::json!({"rules": [{"body": BODY, "look": LOOK}]}).to_string();
     sqlx::query(
@@ -3592,6 +3591,214 @@ async fn a_consistency_retry_preserves_a_quarantine() {
 }
 
 #[tokio::test]
+#[cfg(feature = "integration")]
+async fn experimental_native_consistency_reuses_the_exact_pool_pass() {
+    use looklab_server::model_store::{self, DiagnosticImageStats, DiagnosticVerdict};
+    use looklab_worker::consistency::{self, ConsistencyOutcome};
+    use looklab_worker::jobs::{self, Lane};
+
+    async fn score(
+        worker: &Worker,
+        contribution: &ContributionId,
+        expected: ConsistencyOutcome,
+    ) -> (i64, i64) {
+        let job = worker
+            .enqueue(
+                &JobPayload::ConsistencyScore {
+                    contribution_id: contribution.clone(),
+                },
+                -1,
+            )
+            .await
+            .expect("enqueue experimental consistency");
+        // Claim exactly this job, never drain the newly requested fit work.
+        let claimed = jobs::claim(
+            worker.pool(),
+            worker.config().lease_seconds,
+            looklab_worker::clock::now_unix(),
+            Lane::Fit,
+        )
+        .await
+        .expect("claim")
+        .expect("consistency job");
+        assert_eq!(claimed.id, job);
+        let outcome = consistency::run(
+            worker.pool(),
+            worker.config(),
+            contribution,
+            &looklab_schema::ScopeKey::all(),
+            &job,
+            claimed.attempts,
+        )
+        .await
+        .expect("experimental consistency");
+        assert_eq!(outcome, expected);
+        assert!(
+            jobs::complete(worker.pool(), &job, claimed.attempts)
+                .await
+                .expect("complete consistency")
+        );
+        sqlx::query_as(
+            "SELECT pass_id, scored_images FROM model_experimental_consistency_jobs
+             WHERE job_id = ? AND attempts = ?",
+        )
+        .bind(job.as_str())
+        .bind(claimed.attempts)
+        .fetch_one(worker.pool())
+        .await
+        .expect("job's immutable pass and coverage")
+    }
+
+    async fn diagnostics(worker: &Worker) -> Vec<DiagnosticImageStats> {
+        let mut conn = worker.pool().acquire().await.expect("connection");
+        model_store::diagnostic_image_stats(&mut conn, &realization_subject())
+            .await
+            .expect("full diagnostic vector")
+    }
+
+    async fn fit_work(worker: &Worker) -> Vec<(String, i64)> {
+        sqlx::query_as(
+            "SELECT subject_key, generation FROM model_pending_work ORDER BY subject_key",
+        )
+        .fetch_all(worker.pool())
+        .await
+        .expect("pending fit generations")
+    }
+
+    let fixture = fixture_with(true, |config| {
+        config.seed = 0;
+        config.max_samples_per_image = 128;
+    })
+    .await;
+    let worker = &fixture.worker;
+    let config = SynthConfig {
+        seed: 21,
+        images: 9,
+        samples_per_image: 128,
+        ..SynthConfig::default()
+    };
+    let truth = looklab_fit::synth::truth_look(config.seed);
+    let mislabel = mislabelled_look(&truth);
+    let dataset = looklab_fit::synth::dataset_with(
+        &config,
+        &truth,
+        &LookSelector::Replace {
+            image: 3,
+            look: &mislabel,
+        },
+    );
+    let credential = holdout_fixture_credential(worker).await;
+    let (first, first_images) =
+        add_reference_contribution(worker, &credential, &dataset, &[0, 1, 2, 3], 100).await;
+    let (second, second_images) =
+        add_reference_contribution(worker, &credential, &dataset, &[4, 5, 6, 7], 200).await;
+    let (excluded, excluded_images) = add_contribution_with(
+        worker,
+        &credential,
+        &dataset,
+        &[8],
+        300,
+        ContributionKind::Library,
+        ContributionIntent::Native,
+        None,
+        r#"[{"key":"grain","step":1,"source":"reproduced"}]"#,
+    )
+    .await;
+    let image_ids = fixture_image_ids(9);
+    assign_image_ids(worker, &first_images, &image_ids[..4]).await;
+    assign_image_ids(worker, &second_images, &image_ids[4..8]).await;
+    assign_image_ids(worker, &excluded_images, &image_ids[8..]).await;
+    set_capture_months(worker, &image_ids, 3).await;
+
+    // Both realizations start from exactly the same pool and no previous pass or
+    // diagnostics. The independent fit deliberately uses the other trigger.
+    let independent = fork_fixture(&fixture).await;
+    let before = fit_work(worker).await;
+    let (pass, coverage) = score(worker, &first, ConsistencyOutcome::Experimental).await;
+    assert_eq!(coverage, 4);
+    let vector = diagnostics(worker).await;
+    assert_eq!(
+        vector
+            .iter()
+            .map(|stat| stat.image.as_str())
+            .collect::<Vec<_>>(),
+        image_ids[..8]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        "every scorable render, and no excluded render, must have a diagnostic"
+    );
+    assert_eq!(vector[0].verdict, DiagnosticVerdict::Accepted);
+    assert_eq!(vector[3].verdict, DiagnosticVerdict::Quarantined);
+    let generations = fit_work(worker).await;
+    assert_ne!(before, generations, "the new quarantine requested fit work");
+    assert_eq!(
+        score(
+            &independent.worker,
+            &second,
+            ConsistencyOutcome::Experimental
+        )
+        .await
+        .1,
+        4
+    );
+    assert_eq!(
+        serde_json::to_vec(&diagnostics(&independent.worker).await).unwrap(),
+        serde_json::to_vec(&vector).unwrap(),
+        "independent trigger order produces the exact stored vector"
+    );
+    assert_eq!(fit_work(&independent.worker).await, generations);
+
+    // A reused pass must not replace diagnostics, even with the identical
+    // output in the same wall-clock second. Protect all three write operations.
+    for action in ["INSERT", "UPDATE", "DELETE"] {
+        sqlx::query(&format!(
+            "CREATE TRIGGER test_cached_diagnostics_{action}
+             BEFORE {action} ON model_diagnostic_image_stats
+             BEGIN SELECT RAISE(ABORT, 'cache hit replaced diagnostics'); END"
+        ))
+        .execute(worker.pool())
+        .await
+        .expect("guard diagnostic writes on cache hits");
+    }
+    assert_eq!(
+        score(worker, &second, ConsistencyOutcome::Experimental).await,
+        (pass, 4)
+    );
+    assert_eq!(
+        score(worker, &excluded, ConsistencyOutcome::Skipped).await,
+        (pass, 0)
+    );
+    assert_eq!(diagnostics(worker).await, vector);
+    assert_eq!(fit_work(worker).await, generations);
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM model_experimental_consistency_passes"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM model_experimental_consistency_jobs"
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        count(
+            worker,
+            "SELECT COUNT(*) FROM contribution_images WHERE status != 'pending'"
+        )
+        .await,
+        0
+    );
+    assert!(qualified_verdicts(worker).await.is_empty());
+}
+
+#[tokio::test]
 async fn deferred_monochrome_stays_out_of_the_pool_and_never_scores() {
     let fixture = fixture().await;
     let worker = &fixture.worker;
@@ -4022,6 +4229,13 @@ async fn excluded_rows_never_join_duplicate_merging() {
         .await
         .expect("bypass intake status");
     }
+    // A stale link on an excluded image must be cleared too.
+    sqlx::query("UPDATE contribution_images SET duplicate_of = ? WHERE id = ?")
+        .bind(&first[0].0)
+        .bind(&second[0].0)
+        .execute(worker.pool())
+        .await
+        .unwrap();
 
     looklab_worker::duplicates::run(worker.pool())
         .await
@@ -4030,6 +4244,128 @@ async fn excluded_rows_never_join_duplicate_merging() {
     assert_eq!(
         image_field(worker, &second[0].0, "duplicate_of").await,
         None
+    );
+}
+
+#[tokio::test]
+async fn duplicate_reconciliation_is_idempotent_and_atomic() {
+    let fixture = fixture().await;
+    let worker = &fixture.worker;
+    let dataset = looklab_fit::synth::dataset(&SynthConfig {
+        seed: 21,
+        images: 1,
+        samples_per_image: 200,
+        ..SynthConfig::default()
+    });
+    let credential = add_credential(worker, "new", 0.5).await;
+    let (first, a) = add_contribution(worker, &credential, &dataset, &[0], 100).await;
+    let (second, b) = add_contribution(worker, &credential, &dataset, &[0], 200).await;
+    let (third, c) = add_contribution(worker, &credential, &dataset, &[0], 300).await;
+    for contribution in [&first, &second, &third] {
+        admit_root(worker, &credential, contribution).await;
+    }
+    let revision = "SELECT revision FROM root_inventory_state WHERE id = 1";
+    let initial = count(worker, revision).await;
+    looklab_worker::duplicates::run(worker.pool())
+        .await
+        .unwrap();
+    assert_eq!(count(worker, revision).await, initial + 2);
+    assert_eq!(image_field(worker, &a[0], "duplicate_of").await, None);
+    for image in [&b[0], &c[0]] {
+        assert_eq!(
+            image_field(worker, image, "duplicate_of").await,
+            Some(a[0].clone())
+        );
+    }
+    looklab_worker::duplicates::run(worker.pool())
+        .await
+        .unwrap();
+    assert_eq!(count(worker, revision).await, initial + 2);
+
+    let (fourth, d) = add_contribution(worker, &credential, &dataset, &[0], 400).await;
+    admit_root(worker, &credential, &fourth).await;
+    let before_new = count(worker, revision).await;
+    looklab_worker::duplicates::run(worker.pool())
+        .await
+        .unwrap();
+    assert_eq!(count(worker, revision).await, before_new + 1);
+    assert_eq!(
+        image_field(worker, &d[0], "duplicate_of").await,
+        Some(a[0].clone())
+    );
+
+    // Excluding the oldest render requires reselecting the representative.
+    sqlx::query("UPDATE contribution_images SET status = 'quarantined' WHERE id = ?")
+        .bind(&a[0])
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    let before_reselect = count(worker, revision).await;
+    // Force a failure after one link update. No partial reconciliation (or
+    // root inventory revision) may escape the failed write transaction.
+    sqlx::raw_sql(
+        "CREATE TABLE duplicate_test_writes (n INTEGER NOT NULL);
+         INSERT INTO duplicate_test_writes VALUES (0);
+         CREATE TRIGGER duplicate_test_fail_second
+         BEFORE UPDATE OF duplicate_of ON contribution_images
+         BEGIN
+             UPDATE duplicate_test_writes SET n = n + 1;
+             SELECT CASE WHEN (SELECT n FROM duplicate_test_writes) > 1
+                         THEN RAISE(ABORT, 'injected duplicate failure') END;
+         END;",
+    )
+    .execute(worker.pool())
+    .await
+    .unwrap();
+    assert!(
+        looklab_worker::duplicates::run(worker.pool())
+            .await
+            .is_err()
+    );
+    assert_eq!(count(worker, revision).await, before_reselect);
+    assert_eq!(
+        count(worker, "SELECT n FROM duplicate_test_writes").await,
+        0
+    );
+    for image in [&b[0], &c[0], &d[0]] {
+        assert_eq!(
+            image_field(worker, image, "duplicate_of").await,
+            Some(a[0].clone())
+        );
+    }
+    sqlx::query("DROP TRIGGER duplicate_test_fail_second")
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    looklab_worker::duplicates::run(worker.pool())
+        .await
+        .unwrap();
+    assert_eq!(count(worker, revision).await, before_reselect + 3);
+    for image in [&a[0], &b[0]] {
+        assert_eq!(image_field(worker, image, "duplicate_of").await, None);
+    }
+    for image in [&c[0], &d[0]] {
+        assert_eq!(
+            image_field(worker, image, "duplicate_of").await,
+            Some(b[0].clone())
+        );
+    }
+
+    // An ineligible contribution cannot keep its former duplicate link.
+    sqlx::query("UPDATE contributions SET status = 'withdrawn' WHERE id = ?")
+        .bind(third.as_str())
+        .execute(worker.pool())
+        .await
+        .unwrap();
+    let before_clear = count(worker, revision).await;
+    looklab_worker::duplicates::run(worker.pool())
+        .await
+        .unwrap();
+    assert_eq!(count(worker, revision).await, before_clear + 1);
+    assert_eq!(image_field(worker, &c[0], "duplicate_of").await, None);
+    assert_eq!(
+        image_field(worker, &d[0], "duplicate_of").await,
+        Some(b[0].clone())
     );
 }
 
