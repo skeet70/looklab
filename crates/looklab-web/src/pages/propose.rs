@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The proposal form ([docs/08 §4](../../../docs/08-ui.md)).
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use leptos::prelude::*;
@@ -9,9 +10,9 @@ use looklab_model::file::{BaseField, BaseReference, BaseStatus};
 use looklab_publish::{BodyPage, SiteIndex};
 use looklab_schema::{
     BodyId, Control, ControlChange, ControlDefault, ControlDefinition, ControlEdit, ControlKey,
-    ControlSchema, ControlType, LutBase, LutDynamicRange, LutRenderer, MakerName, MappingStatus,
-    ProposalKind, ProposalView, Range, RenderingName, ScalarValue, SimKey, ValidatedPayload,
-    validate_proposal,
+    ControlSchema, ControlType, ExposureModeKey, LutBase, LutDynamicRange, LutRenderer, MakerName,
+    MappingStatus, NominalExposureOffset, ProposalKind, ProposalView, Range, RenderingName,
+    ScalarValue, SimKey, ValidatedPayload, validate_proposal,
 };
 
 use crate::proposal_form::{self, BaseLookVersion, FixtureFile, SimIdentity};
@@ -425,6 +426,7 @@ struct Form {
     schema_epoch: RwSignal<u32>,
     schema_selected: RwSignal<Vec<ControlKey>>,
     schema_edits: RwSignal<Vec<SchemaEditRow>>,
+    schema_nominal_offsets: RwSignal<BTreeMap<ExposureModeKey, String>>,
     first_schema_camera: RwSignal<Option<BodyId>>,
     first_schema_text: RwSignal<String>,
     first_schema_error: RwSignal<Option<String>>,
@@ -520,6 +522,7 @@ impl Form {
             schema_epoch: RwSignal::new(1),
             schema_selected: RwSignal::new(Vec::new()),
             schema_edits: RwSignal::new(Vec::new()),
+            schema_nominal_offsets: RwSignal::new(BTreeMap::new()),
             first_schema_camera: RwSignal::new(None),
             first_schema_text: RwSignal::new(String::new()),
             first_schema_error: RwSignal::new(None),
@@ -755,14 +758,37 @@ fn schema_payload(form: &Form) -> Result<String, String> {
         .get()
         .ok_or_else(|| "Choose a camera.".to_owned())?;
     let edits = form.schema_edits.get();
-    if edits.is_empty() {
-        return Err("Add at least one control change.".to_owned());
+    let offsets = form.schema_nominal_offsets.get();
+    if edits.is_empty() && offsets.is_empty() {
+        return Err("Add at least one control or nominal exposure offset change.".to_owned());
     }
     let changes = edits
         .into_iter()
         .map(|row| (row.epoch, row.change))
         .collect::<Vec<_>>();
-    proposal_form::schema_payload(&page.schema, &changes).map_err(|errors| join_errors(&errors))
+    let payload = if changes.is_empty() {
+        page.schema.clone()
+    } else {
+        proposal_form::schema_payload(&page.schema, &changes)
+            .map_err(|errors| join_errors(&errors))?
+    };
+    if offsets.is_empty() {
+        return Ok(payload);
+    }
+    let offsets = offsets
+        .into_iter()
+        .map(|(key, text)| {
+            let offset = text
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(|ev| NominalExposureOffset::try_from(ev).ok())
+                .ok_or_else(|| format!("{key}: enter a finite exposure offset in EV."))?;
+            Ok((key, offset))
+        })
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    looklab_schema::apply_nominal_exposure_offsets(&payload, &offsets)
+        .map_err(|errors| join_errors(&errors))
 }
 
 /// Loads the published control schema for a base camera, when the index knows it.
@@ -1117,6 +1143,7 @@ fn load_camera(form: Form, id: BodyId, for_schema: bool) {
         form.schema_error.set(None);
         form.schema_selected.set(Vec::new());
         form.schema_edits.set(Vec::new());
+        form.schema_nominal_offsets.set(BTreeMap::new());
         form.first_schema_camera.set(None);
         form.first_schema_text.set(String::new());
         form.first_schema_error.set(None);
@@ -1182,6 +1209,7 @@ fn clear_camera(form: Form, for_schema: bool) {
         form.schema_error.set(None);
         form.schema_selected.set(Vec::new());
         form.schema_edits.set(Vec::new());
+        form.schema_nominal_offsets.set(BTreeMap::new());
     } else {
         form.mapping_camera.set(None);
         form.mapping_schema.set(None);
@@ -1202,6 +1230,7 @@ fn load_first_schema(form: Form, id: BodyId) {
     form.schema_error.set(None);
     form.schema_selected.set(Vec::new());
     form.schema_edits.set(Vec::new());
+    form.schema_nominal_offsets.set(BTreeMap::new());
     form.first_schema_camera.set(Some(id));
     form.first_schema_text.set(String::new());
     form.first_schema_error.set(None);
@@ -1913,6 +1942,11 @@ fn SchemaFields(form: Form, cameras: Vec<looklab_publish::BodySummary>) -> impl 
             {move || form.schema_page.get().map(|page| {
                 let schema = looklab_schema::validate_control_schema(&page.schema).ok();
                 let epochs = schema.as_ref().map(|schema| schema.epochs.iter().map(|epoch| (epoch.id, epoch.firmware.from.to_string(), epoch.firmware.to.to_string())).collect::<Vec<_>>()).unwrap_or_default();
+                let modes = schema.as_ref().map(|schema| {
+                    schema.epochs.iter().flat_map(|epoch| epoch.exposure_modes.iter())
+                        .map(|mode| (mode.key.clone(), mode.nominal_offset_ev.ev()))
+                        .collect::<BTreeMap<_, _>>()
+                }).unwrap_or_default();
                 let controls = schema.as_ref().and_then(|schema| schema.epochs.iter().find(|epoch| epoch.id == form.schema_epoch.get())).map(|epoch| epoch.controls.clone()).unwrap_or_default();
                 let controls_for_editors = controls.clone();
                 let selected_controls = Signal::derive(move || {
@@ -1924,6 +1958,33 @@ fn SchemaFields(form: Form, cameras: Vec<looklab_publish::BodySummary>) -> impl 
                         .collect::<Vec<_>>()
                 });
                 view! {
+                    {(!modes.is_empty()).then(|| view! {
+                        <crate::ui::Disclosure summary="Nominal exposure offsets (EV)".to_owned()>
+                            <p class="muted">"The nominal offset is the expected physical exposure difference for an exposure mode, not a camera menu setting. Each change applies to every firmware range that declares that mode. Leave a field empty to keep the published value; enter 0 to explicitly declare zero."</p>
+                            {modes.into_iter().map(|(key, current)| {
+                                let read_key = key.clone();
+                                let id = format!("nominal-offset-{key}");
+                                view! {
+                                    <div class="field-row">
+                                        <label for=id.clone()>{format!("{key} (current {current:+} EV)")}</label>
+                                        <input id=id inputmode="decimal" placeholder="Unchanged"
+                                            prop:value=move || form.schema_nominal_offsets.get().get(&read_key).cloned().unwrap_or_default()
+                                            on:input=move |event| {
+                                                form.manual.set(None);
+                                                let value = event_target_value(&event);
+                                                form.schema_nominal_offsets.update(|offsets| {
+                                                    if value.trim().is_empty() {
+                                                        offsets.remove(&key);
+                                                    } else {
+                                                        offsets.insert(key.clone(), value);
+                                                    }
+                                                });
+                                            } />
+                                    </div>
+                                }
+                            }).collect_view()}
+                        </crate::ui::Disclosure>
+                    })}
                     <label for="schema-epoch">"Firmware range"</label>
                     <select id="schema-epoch" on:change=move |event| {
                         form.manual.set(None);
@@ -2023,6 +2084,15 @@ fn SchemaFields(form: Form, cameras: Vec<looklab_publish::BodySummary>) -> impl 
                         }>"Add control"</button>
                     </crate::ui::Disclosure>
                     <h3>"Changes to submit"</h3>
+                    {move || form.schema_nominal_offsets.get().into_iter().map(|(key, text)| view! {
+                        <div class="field-row">
+                            <span>{format!("Nominal exposure offset · {key}: {text} EV")}</span>
+                            <button type="button" on:click=move |_| {
+                                form.manual.set(None);
+                                form.schema_nominal_offsets.update(|offsets| { offsets.remove(&key); });
+                            }>"Remove"</button>
+                        </div>
+                    }).collect_view()}
                     {move || form.schema_edits.get().into_iter().enumerate().map(|(index, row)| view! {
                         <div class="field-row">
                             <span>{format!("{}: {}", row.label, describe_change(&row.change))}</span>
@@ -2872,7 +2942,9 @@ fn Preview(form: Form) -> impl IntoView {
                 };
                 match validate_proposal(form.kind.get(), &text) {
                     Ok(validated) => {
-                        let summary = proposal_form::menu_summary(form.kind.get(), &validated.summary());
+                        let base = form.schema_page.get();
+                        let summary = proposal_form::menu_summary(form.kind.get(),
+                            &looklab_schema::schema_proposal_summary(&validated, base.as_ref().map(|page| page.schema.as_str()), &text));
                         let details = summary.details.iter().map(|detail| view! { <li>{detail.clone()}</li> }).collect_view();
                         view! {
                             <div class="valid">

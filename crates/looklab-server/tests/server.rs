@@ -6289,6 +6289,31 @@ makernote: { tag: FilmMode, value: 1792 }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_existing_nominal_offset_proposal_retains_its_review_baseline_without_activation() {
+    let mut server = TestServer::start().await;
+    let schema = include_str!("../../../data/bodies/fujifilm-x-t5.yaml")
+        .replace("nominal_offset_ev: 1", "nominal_offset_ev: 1.5");
+    let (status, body) = server
+        .submit_proposal("schema_change", &schema, &[], true)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["view"]["experimental"], false);
+    let id = body["view"]["id"].as_str().unwrap();
+    let details = body["view"]["summary"]["details"].as_array().unwrap();
+    assert!(
+        details
+            .iter()
+            .any(|detail| detail.as_str().unwrap().contains("dr200: +1 EV → +1.5 EV"))
+    );
+    let (status, _, response) = server.get(&format!("/api/proposals/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let review: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(review["summary"], body["view"]["summary"]);
+    assert_eq!(review["status"], "pending");
+    assert!(!server.dir.path().join("community/v1").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_first_schema_needs_a_registered_body_and_then_publishes() {
     let mut server = TestServer::start().await;
     let (status, body) = server.upload_valid(None).await;

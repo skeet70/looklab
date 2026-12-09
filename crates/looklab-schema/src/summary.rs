@@ -47,6 +47,64 @@ impl ProposalSummary {
     }
 }
 
+/// Summarize explicit nominal-offset declarations against the published schema,
+/// when available. Missing declarations have the effective value zero; they
+/// are distinct from a deliberately declared zero.
+pub fn schema_proposal_summary(
+    validated: &ValidatedPayload,
+    base: Option<&str>,
+    proposed: &str,
+) -> ProposalSummary {
+    let mut summary = summarize(validated);
+    if !matches!(validated, ValidatedPayload::SchemaChange(_)) {
+        return summary;
+    }
+    let current = base.and_then(nominal_declarations);
+    let Some(next) = nominal_declarations(proposed) else {
+        return summary;
+    };
+    let mut details = Vec::new();
+    for ((epoch, key), value) in next {
+        let prior = current
+            .as_ref()
+            .and_then(|modes| modes.get(&(epoch, key.clone())));
+        if prior == Some(&value) || (prior.is_none() && value.is_none()) {
+            continue;
+        }
+        let describe = |value: Option<f64>| match value {
+            Some(ev) => format!("{ev:+} EV"),
+            None => "implicit 0 EV".to_owned(),
+        };
+        let change = match prior {
+            Some(old) => format!("{} → {}", describe(*old), describe(value)),
+            None => format!("proposed {}", describe(value)),
+        };
+        details.push(format!(
+            "Nominal exposure offset · firmware range {epoch} · {key}: {change}"
+        ));
+    }
+    details.append(&mut summary.details);
+    summary.details = details;
+    summary
+}
+
+fn nominal_declarations(
+    yaml: &str,
+) -> Option<std::collections::BTreeMap<(u32, String), Option<f64>>> {
+    let document: serde_norway::Value = serde_norway::from_str(yaml).ok()?;
+    let mut offsets = std::collections::BTreeMap::new();
+    for epoch in document.get("epochs")?.as_sequence()? {
+        let id = u32::try_from(epoch.get("id")?.as_u64()?).ok()?;
+        for mode in epoch.get("exposure_modes")?.as_sequence()? {
+            let key = mode.get("key")?.as_str()?.to_owned();
+            let offset = mode
+                .get("nominal_offset_ev")
+                .and_then(serde_norway::Value::as_f64);
+            offsets.insert((id, key), offset);
+        }
+    }
+    Some(offsets)
+}
 pub(crate) fn summarize(payload: &ValidatedPayload) -> ProposalSummary {
     match payload {
         ValidatedPayload::Body(body) => ProposalSummary::with_details(

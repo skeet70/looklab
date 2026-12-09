@@ -741,6 +741,59 @@ pub fn apply_control_changes(
     Ok(updated)
 }
 
+/// Sets one nominal exposure offset in every firmware epoch declaring that mode.
+/// An explicit zero is retained in the YAML rather than omitted.
+///
+/// # Errors
+/// The schema is invalid or a requested mode is not declared.
+pub fn apply_nominal_exposure_offsets(
+    yaml: &str,
+    changes: &BTreeMap<ExposureModeKey, NominalExposureOffset>,
+) -> Result<String, Vec<ValidationError>> {
+    validate_control_schema(yaml)?;
+    let mut document: serde_norway::Value =
+        serde_norway::from_str(yaml).map_err(ValidationError::syntax)?;
+    let mut remaining = changes.keys().collect::<std::collections::BTreeSet<_>>();
+    if let Some(epochs) = document
+        .get_mut("epochs")
+        .and_then(serde_norway::Value::as_sequence_mut)
+    {
+        for epoch in epochs {
+            if let Some(modes) = epoch
+                .get_mut("exposure_modes")
+                .and_then(serde_norway::Value::as_sequence_mut)
+            {
+                for mode in modes {
+                    let Some(key) = mode
+                        .get("key")
+                        .and_then(serde_norway::Value::as_str)
+                        .and_then(|key| ExposureModeKey::new(key).ok())
+                    else {
+                        continue;
+                    };
+                    if let Some(offset) = changes.get(&key) {
+                        remaining.remove(&key);
+                        let value =
+                            serde_norway::to_value(offset.ev()).map_err(ValidationError::syntax)?;
+                        mode["nominal_offset_ev"] = value;
+                    }
+                }
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(vec![ValidationError::new(
+            "exposure_modes",
+            ErrorKind::InvalidValue {
+                expected: "an exposure mode the body declares",
+            },
+        )]);
+    }
+    let updated = serde_norway::to_string(&document).map_err(ValidationError::syntax)?;
+    validate_control_schema(&updated)?;
+    Ok(updated)
+}
+
 /// # Errors
 /// The document does not validate, the epoch is absent, the control is absent
 /// for a set, or the key is already declared for an add.

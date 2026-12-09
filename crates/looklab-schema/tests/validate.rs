@@ -276,6 +276,62 @@ fn an_exposure_mode_has_one_nominal_offset_across_epochs() {
 }
 
 #[test]
+fn nominal_offset_editor_preserves_other_schema_fields_and_explicit_zero() {
+    use looklab_schema::{
+        ExposureModeKey, NominalExposureOffset, ProposalKind, apply_nominal_exposure_offsets,
+        schema_proposal_summary, validate_proposal,
+    };
+    let epoch = "    native_sims: []\n    exposure_modes:\n      - key: dr100\n      - key: dr200\n      - key: dr400\n    controls:\n      - key: highlight_tone\n        type: decimal\n        range: [-2, 4]\n        step: 1/2\n        default: 0\n        look_affecting: true\n        affects: [tone]\n    solve_plan: []\n";
+    let base = format!(
+        "{HEADER}{epoch}  - id: 2\n    firmware: {{ from: \"2.00\", to: \"2.99\" }}\n{epoch}"
+    );
+    let changes = [("dr100", 0.0), ("dr200", 1.0), ("dr400", 2.0)]
+        .into_iter()
+        .map(|(key, ev)| {
+            (
+                ExposureModeKey::new(key).unwrap(),
+                NominalExposureOffset::try_from(ev).unwrap(),
+            )
+        })
+        .collect();
+    let proposed = apply_nominal_exposure_offsets(&base, &changes).unwrap();
+    let validated = validate_proposal(ProposalKind::SchemaChange, &proposed).unwrap();
+    let summary = schema_proposal_summary(&validated, Some(&base), &proposed);
+    assert!(
+        summary
+            .details
+            .iter()
+            .any(|line| line.contains("dr100: implicit 0 EV → +0 EV"))
+    );
+    assert!(
+        summary
+            .details
+            .iter()
+            .any(|line| line.contains("dr200: implicit 0 EV → +1 EV"))
+    );
+    let mut actual: serde_norway::Value = serde_norway::from_str(&proposed).unwrap();
+    for epoch in actual["epochs"].as_sequence_mut().unwrap() {
+        for (mode, ev) in epoch["exposure_modes"]
+            .as_sequence_mut()
+            .unwrap()
+            .iter_mut()
+            .zip([0.0, 1.0, 2.0])
+        {
+            let offset = mode
+                .as_mapping_mut()
+                .unwrap()
+                .remove("nominal_offset_ev")
+                .unwrap();
+            assert_eq!(offset.as_f64(), Some(ev));
+        }
+    }
+    assert_eq!(
+        actual,
+        serde_norway::from_str::<serde_norway::Value>(&base).unwrap()
+    );
+}
+
+#[test]
 fn rejects_inverted_firmware_range() {
     let yaml = "body: test/body\nepochs:\n  - id: 1\n    firmware: { from: \"2.00\", to: \"1.00\" }\n    native_sims: []\n    exposure_modes: []\n    controls: []\n    solve_plan: []\n";
     let errors = validate_control_schema(yaml).unwrap_err();

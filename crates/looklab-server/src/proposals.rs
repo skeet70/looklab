@@ -412,7 +412,36 @@ pub async fn submit(
             "a LUT attachment is only valid for a custom-look proposal".to_owned(),
         ));
     }
-    let summary = validated.summary();
+    let summary = if let ValidatedPayload::SchemaChange(schema) = &validated {
+        // Use the active catalogue, never an unexposed pending snapshot, for
+        // the immutable submission-time review baseline.
+        let bodies = state.bodies.read().await;
+        let base = if bodies.get(&schema.body).is_some() {
+            let version = bodies.current_version().get();
+            if version == 0 {
+                baseline_documents(state)?
+                    .remove(&schema_export_path(&schema.body))
+                    .map(String::from_utf8)
+                    .transpose()
+                    .map_err(|_| ProposalError::Corrupt)?
+            } else {
+                let path = state
+                    .config
+                    .snapshot_dir
+                    .join(format!("v{version}"))
+                    .join(schema_export_path(&schema.body));
+                Some(
+                    std::fs::read_to_string(path)
+                        .map_err(|error| ProposalError::Snapshot(error.to_string()))?,
+                )
+            }
+        } else {
+            None
+        };
+        looklab_schema::schema_proposal_summary(&validated, base.as_deref(), &submission.payload)
+    } else {
+        validated.summary()
+    };
     let evidence: Vec<Evidence> = submission
         .fixtures
         .iter()
@@ -859,16 +888,37 @@ pub async fn detail(
     db: &SqlitePool,
     proposal: &ProposalId,
 ) -> Result<looklab_schema::ProposalDetailView, ProposalError> {
-    let row: Option<(String, String, String, String, i64, String, bool)> = sqlx::query_as(
-        "SELECT type, COALESCE(CASE WHEN publication = 'published' THEN corrected_payload END, payload),
+    #[derive(sqlx::FromRow)]
+    struct DetailRow {
+        kind: String,
+        payload: String,
+        evidence: String,
+        status: String,
+        created_at: i64,
+        human_summary: String,
+        corrected: bool,
+        experimental: bool,
+    }
+    let row: Option<DetailRow> = sqlx::query_as(
+        "SELECT type AS kind, COALESCE(CASE WHEN publication = 'published' THEN corrected_payload END, payload) AS payload,
             evidence, status, created_at, human_summary,
-            EXISTS (SELECT 1 FROM experimental_proposals e WHERE e.proposal_id = proposals.id AND e.active = 1)
+            COALESCE(publication = 'published' AND corrected_payload IS NOT NULL, 0) AS corrected,
+            EXISTS (SELECT 1 FROM experimental_proposals e WHERE e.proposal_id = proposals.id AND e.active = 1) AS experimental
          FROM proposals WHERE id = ?",
     )
     .bind(proposal.as_str())
     .fetch_optional(db)
     .await?;
-    let Some((kind, payload, evidence, status, created_at, human_summary, experimental)) = row
+    let Some(DetailRow {
+        kind,
+        payload,
+        evidence,
+        status,
+        created_at,
+        human_summary,
+        corrected,
+        experimental,
+    }) = row
     else {
         return Err(ProposalError::UnknownProposal);
     };
@@ -877,7 +927,23 @@ pub async fn detail(
         .map_err(|_| ProposalError::Corrupt)?;
     let status = ProposalStatus::parse(&status).ok_or(ProposalError::Corrupt)?;
     let (summary, confirmation) = match validate_proposal(kind, &payload) {
-        Ok(validated) => (validated.summary(), validated.confirmation()),
+        Ok(validated) => {
+            let summary = if kind == ProposalKind::SchemaChange
+                && !corrected
+                && human_summary
+                    .lines()
+                    .any(|line| line.starts_with("Nominal exposure offset · "))
+            {
+                let mut lines = human_summary.lines();
+                ProposalSummary::with_details(
+                    lines.next().unwrap_or_default(),
+                    lines.map(str::to_owned).collect(),
+                )
+            } else {
+                looklab_schema::schema_proposal_summary(&validated, None, &payload)
+            };
+            (summary, validated.confirmation())
+        }
         Err(_) if status == ProposalStatus::Rejected => (
             ProposalSummary::new(human_summary),
             looklab_schema::ProposalConfirmation::Unavailable,
