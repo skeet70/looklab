@@ -2,7 +2,8 @@
 
 use looklab_meta::RawSerial;
 use looklab_prep::{
-    PrepParams, PriorTransform, SamplingSeed, SeedFile, prepare_group_with_decoded_raw,
+    PrepParams, PreparedImage, PriorTransform, SamplingSeed, SeedFile, StreamingGroup,
+    prepare_group_with_decoded_raw,
 };
 use looklab_raw::{DecodedRaw, RawDecoder, RawlerDecoder};
 use looklab_samples::{PriorTransformVersion, encode};
@@ -58,32 +59,78 @@ pub(crate) fn prepare(request: PrepareInput<'_>) -> Result<PrepareResponse, Modu
 
     let mut images = Vec::with_capacity(prepared.len());
     for image in prepared {
-        let alignment = AlignmentSummary {
-            correlation: image.alignment.correlation,
-            residual_px: image.alignment.residual_px,
-        };
-        images.push(PreparedImageView {
-            blob: encode(&image.samples).map_err(ModuleError::prep)?,
-            metadata: (&image.sanitized).into(),
-            dr_priority: image
-                .sanitized
-                .look
-                .as_ref()
-                .and_then(|look| look.dr_priority),
-            removed: image
-                .removed
-                .iter()
-                .map(|field| field.label().to_owned())
-                .collect(),
-            rerender_group: image
-                .samples
-                .header()
-                .rerender_group
-                .map(|group| *group.as_bytes()),
-            alignment,
-        });
+        images.push(prepared_view(image)?);
     }
     Ok(PrepareResponse { images })
+}
+
+pub(crate) fn prepared_view(image: PreparedImage) -> Result<PreparedImageView, ModuleError> {
+    let alignment = AlignmentSummary {
+        correlation: image.alignment.correlation,
+        residual_px: image.alignment.residual_px,
+    };
+    Ok(PreparedImageView {
+        blob: encode(&image.samples).map_err(ModuleError::prep)?,
+        metadata: (&image.sanitized).into(),
+        dr_priority: image
+            .sanitized
+            .look
+            .as_ref()
+            .and_then(|look| look.dr_priority),
+        removed: image
+            .removed
+            .iter()
+            .map(|field| field.label().to_owned())
+            .collect(),
+        rerender_group: image
+            .samples
+            .header()
+            .rerender_group
+            .map(|group| *group.as_bytes()),
+        alignment,
+    })
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BeginPrepareInput<'a> {
+    raw: &'a [u8],
+    first_jpeg: &'a [u8],
+    prior: PriorTransformSpec,
+    seed: [u8; 32],
+    params: PrepParams,
+    pub(crate) members: u32,
+}
+
+pub(crate) fn begin_prepare(request: BeginPrepareInput<'_>) -> Result<StreamingGroup, ModuleError> {
+    if request.members == 0 {
+        return Err(ModuleError::prep("a group needs at least one JPEG"));
+    }
+    let decoded = RawlerDecoder
+        .decode(request.raw)
+        .map_err(ModuleError::prep)?;
+    let prior = prior_transform(&request.prior, &decoded)?;
+    let seed = sampling_seed(request.seed, prior.version())?;
+    StreamingGroup::begin(
+        request.raw,
+        decoded,
+        request.first_jpeg,
+        &prior,
+        seed,
+        &request.params,
+        request.members as usize,
+    )
+    .map_err(ModuleError::prep)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ObserveJpegInput<'a> {
+    pub(crate) jpeg: &'a [u8],
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SampleJpegInput<'a> {
+    pub(crate) index: u32,
+    pub(crate) jpeg: &'a [u8],
 }
 
 fn prior_transform(

@@ -8,8 +8,8 @@ use looklab_meta::{
 };
 use looklab_raw::{DecodedRaw, RawDecoder, RawlerDecoder};
 use looklab_samples::{
-    InputSpace, PrepParamsHash, PrepVersion, PriorTransformVersion, RerenderGroupId, SampleFlags,
-    SampleHeader, SampleSet,
+    InputSpace, OutputSpace, PrepParamsHash, PrepVersion, PriorTransformVersion, RerenderGroupId,
+    SampleFlags, SampleHeader, SampleSet,
 };
 use rand_chacha::rand_core::RngCore;
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use crate::error::PrepError;
 use crate::geom::Point;
 use crate::image::{Image3, LinearPixels, orientation_size, orientation_source};
 use crate::jpeg::{DecodedJpeg, JpegPixels, JpegPlane, decode_jpeg_plane};
-use crate::mask::{MaskOptions, build_mask};
+use crate::mask::{Mask, MaskOptions, build_mask};
 use crate::sample::{PixelSelection, SampleParams, select_pixels};
 use crate::seed::SamplingSeed;
 
@@ -347,21 +347,154 @@ fn prepare_group_images(
     Ok(images)
 }
 
+/// The first pass of a re-render group. Only the shared RAW grid, accumulated
+/// overlap mask and compact member records survive each JPEG observation.
+pub struct StreamingGroup {
+    pending: PendingSelection,
+    raw_sanitized: SanitizedMetadata,
+    raw_removed: RemovedFields,
+    prior: PriorTransform,
+    seed: SamplingSeed,
+    params: PrepParams,
+    members: usize,
+    exposure_hint_ev: f32,
+    fingerprints: Vec<[u8; 32]>,
+}
+
+impl StreamingGroup {
+    /// Align the reference JPEG to the full RAW and release both full frames.
+    pub fn begin(
+        raw_bytes: &[u8],
+        decoded: DecodedRaw,
+        first_jpeg: &[u8],
+        prior: &PriorTransform,
+        seed: SamplingSeed,
+        params: &PrepParams,
+        members: usize,
+    ) -> Result<Self, PrepError> {
+        if members == 0 {
+            return Err(PrepError::NoJpeg);
+        }
+        let metadata = parse(raw_bytes)?;
+        let prepared = prepare_raw(decoded, params)?;
+        let (mut raw_sanitized, raw_removed) = sanitize(&metadata);
+        raw_sanitized.set_as_shot_wb(white_balance(prepared.wb));
+        let exposure_hint_ev = exposure_hint_ev(&metadata);
+        let (first, _) = decode_group_plane(first_jpeg)?;
+        let pending = PendingSelection::begin(prepared, &first, params)?;
+        drop(first);
+        Ok(Self {
+            pending,
+            raw_sanitized,
+            raw_removed,
+            prior: *prior,
+            seed,
+            params: params.clone(),
+            members,
+            exposure_hint_ev,
+            fingerprints: vec![Sha256::digest(first_jpeg).into()],
+        })
+    }
+
+    /// Observe the next JPEG in group order.
+    pub fn observe(&mut self, jpeg: &[u8]) -> Result<(), PrepError> {
+        if self.fingerprints.len() == self.members {
+            return Err(PrepError::GroupMemberCount {
+                expected: self.members,
+                observed: self.fingerprints.len() + 1,
+            });
+        }
+        let (member, _) = decode_group_plane(jpeg)?;
+        self.pending.observe(&member, &self.params)?;
+        drop(member);
+        self.fingerprints.push(Sha256::digest(jpeg).into());
+        Ok(())
+    }
+
+    /// Choose the shared shuffled sample set only after every member has
+    /// contributed to the common overlap mask.
+    pub fn finish(self) -> Result<StreamingSelection, PrepError> {
+        if self.fingerprints.len() != self.members {
+            return Err(PrepError::GroupMemberCount {
+                expected: self.members,
+                observed: self.fingerprints.len(),
+            });
+        }
+        let shared = self.pending.finish(
+            &self.prior,
+            GroupOptions {
+                exposure_hint_ev: self.exposure_hint_ev,
+                members: self.members,
+                chart: None,
+            },
+            self.seed,
+            &self.params,
+        )?;
+        Ok(StreamingSelection {
+            shared,
+            raw_sanitized: self.raw_sanitized,
+            raw_removed: self.raw_removed,
+            fingerprints: self.fingerprints,
+        })
+    }
+}
+
+/// The second pass. Sample one JPEG at a time against the frozen common
+/// selection. Fingerprints bind each read to its observed bytes and remain
+/// private to this module, as do the selected coordinates.
+pub struct StreamingSelection {
+    shared: SelectionState,
+    raw_sanitized: SanitizedMetadata,
+    raw_removed: RemovedFields,
+    fingerprints: Vec<[u8; 32]>,
+}
+
+impl StreamingSelection {
+    pub fn sample(&self, index: usize, jpeg: &[u8]) -> Result<PreparedImage, PrepError> {
+        let expected = self
+            .fingerprints
+            .get(index)
+            .ok_or(PrepError::GroupMemberIndex { index })?;
+        let fingerprint: [u8; 32] = Sha256::digest(jpeg).into();
+        if *expected != fingerprint {
+            return Err(PrepError::GroupMemberChanged { index });
+        }
+        let member = decode_group_jpeg(jpeg)?;
+        let frame = if index == 0 {
+            AlignmentFrame::Raw
+        } else {
+            AlignmentFrame::Downsampled
+        };
+        prepared_image(
+            &self.shared,
+            member.plane,
+            member.rendering,
+            &self.raw_sanitized,
+            &self.raw_removed,
+            &self.shared.alignments[index],
+            frame,
+        )
+    }
+}
+
 struct GroupJpeg {
     plane: JpegPlane,
     rendering: Option<(SanitizedMetadata, RemovedFields)>,
 }
 
 fn decode_group_jpeg(bytes: &[u8]) -> Result<GroupJpeg, PrepError> {
-    let mut plane = decode_jpeg_plane(bytes)?;
-    let mut rendering = None;
-    if let Ok(parsed) = looklab_meta::parse_jpeg(bytes) {
-        if let Some(orientation) = parsed.exif.orientation {
-            plane = plane.orient(orientation);
-        }
-        rendering = Some(sanitize(&parsed));
-    }
+    let (plane, parsed) = decode_group_plane(bytes)?;
+    let rendering = parsed.as_ref().map(sanitize);
     Ok(GroupJpeg { plane, rendering })
+}
+
+fn decode_group_plane(bytes: &[u8]) -> Result<(JpegPlane, Option<ParsedMetadata>), PrepError> {
+    let mut plane = decode_jpeg_plane(bytes)?;
+    let parsed = looklab_meta::parse_jpeg(bytes).ok();
+    if let Some(orientation) = parsed.as_ref().and_then(|parsed| parsed.exif.orientation) {
+        plane = plane.orient(orientation);
+    }
+    Ok((plane, parsed))
 }
 
 fn prepared_image<J: JpegPixels>(
@@ -665,7 +798,8 @@ fn prepare_raw(raw: DecodedRaw, params: &PrepParams) -> Result<PreparedRaw, Prep
 }
 
 struct SelectionState {
-    downsampled: Image3,
+    downsampled_width: u32,
+    downsampled_height: u32,
     selection: PixelSelection,
     in_rgb: Vec<[f32; 3]>,
     scale_x: f64,
@@ -691,118 +825,181 @@ fn prepare_selection<J: JpegPixels + ?Sized>(
     params: &PrepParams,
 ) -> Result<SelectionState, PrepError> {
     let reference = *members.first().ok_or(PrepError::NoJpeg)?;
-    let PreparedRaw {
-        image: raw_image,
-        clipped_flags,
-        wb,
-    } = prepared_raw;
-    let raw_width = raw_image.width;
-    let raw_height = raw_image.height;
-
-    let alignment = align(&raw_image, reference, &params.align)?;
-    let downsampled = GainedRaw {
-        image: &raw_image,
-        alignment: &alignment,
-    }
-    .downsample_area(params.downsample_max_pixels);
-    drop(raw_image);
-    debug_assert_eq!(clipped_flags.len(), downsampled.data.len());
-    let scale_x = f64::from(raw_width) / f64::from(downsampled.width);
-    let scale_y = f64::from(raw_height) / f64::from(downsampled.height);
-    let alignments: Vec<Alignment> = members
-        .iter()
-        .enumerate()
-        .map(|(index, member)| {
-            if index == 0 {
-                Ok(alignment)
-            } else {
-                align_with_pixel_pitch(&downsampled, *member, &params.align, (scale_x, scale_y))
-                    .map_err(|source| PrepError::MemberAlignment {
-                        index: index + 1,
-                        message: source.to_string(),
-                    })
-            }
-        })
-        .collect::<Result<_, _>>()?;
-
-    let mut mask = build_mask(&downsampled, &params.mask);
-    mask.exclude_clipped(&clipped_flags);
-    for (index, (member, member_alignment)) in members.iter().zip(&alignments).enumerate() {
-        let frame = if index == 0 {
-            AlignmentFrame::Raw
-        } else {
-            AlignmentFrame::Downsampled
-        };
-        mask.exclude_outside(&jpeg_overlap(
-            member_alignment,
-            member.width(),
-            member.height(),
-            &downsampled,
-            raw_width,
-            raw_height,
-            frame,
-        ));
+    let mut pending = PendingSelection::begin(prepared_raw, reference, params)?;
+    for member in &members[1..] {
+        pending.observe(*member, params)?;
     }
     if let Some(region) = options.chart {
-        mask.exclude_region(&chart_exclusion(
+        pending.mask.exclude_region(&chart_exclusion(
             region,
+            &pending.alignments[0],
+            reference.width(),
+            reference.height(),
+            &pending.downsampled,
+            pending.raw_width,
+            pending.raw_height,
+        )?);
+    }
+    pending.finish(prior, options, seed, params)
+}
+
+struct PendingSelection {
+    downsampled: Image3,
+    mask: Mask,
+    scale_x: f64,
+    scale_y: f64,
+    raw_width: u32,
+    raw_height: u32,
+    wb: [f64; 3],
+    output_space: OutputSpace,
+    alignments: Vec<Alignment>,
+}
+
+impl PendingSelection {
+    fn begin<J: JpegPixels + ?Sized>(
+        prepared_raw: PreparedRaw,
+        reference: &J,
+        params: &PrepParams,
+    ) -> Result<Self, PrepError> {
+        let PreparedRaw {
+            image: raw_image,
+            clipped_flags,
+            wb,
+        } = prepared_raw;
+        let raw_width = raw_image.width;
+        let raw_height = raw_image.height;
+
+        let alignment = align(&raw_image, reference, &params.align)?;
+        let downsampled = GainedRaw {
+            image: &raw_image,
+            alignment: &alignment,
+        }
+        .downsample_area(params.downsample_max_pixels);
+        drop(raw_image);
+        debug_assert_eq!(clipped_flags.len(), downsampled.data.len());
+        let scale_x = f64::from(raw_width) / f64::from(downsampled.width);
+        let scale_y = f64::from(raw_height) / f64::from(downsampled.height);
+        let mut mask = build_mask(&downsampled, &params.mask);
+        mask.exclude_clipped(&clipped_flags);
+        mask.exclude_outside(&jpeg_overlap(
             &alignment,
             reference.width(),
             reference.height(),
             &downsampled,
             raw_width,
             raw_height,
-        )?);
+            AlignmentFrame::Raw,
+        ));
+        Ok(Self {
+            downsampled,
+            mask,
+            scale_x,
+            scale_y,
+            raw_width,
+            raw_height,
+            wb,
+            output_space: reference.space(),
+            alignments: vec![alignment],
+        })
     }
 
-    let mut rng = seed.rng();
-    let mut group_bytes = [0u8; 16];
-    rng.fill_bytes(&mut group_bytes);
-    let selection = select_pixels(
-        &downsampled,
-        &mask,
-        prior.matrix(),
-        &params.sample,
-        &mut rng,
-    )?;
+    fn observe<J: JpegPixels + ?Sized>(
+        &mut self,
+        member: &J,
+        params: &PrepParams,
+    ) -> Result<(), PrepError> {
+        let alignment = align_with_pixel_pitch(
+            &self.downsampled,
+            member,
+            &params.align,
+            (self.scale_x, self.scale_y),
+        )
+        .map_err(|source| PrepError::MemberAlignment {
+            index: self.alignments.len() + 1,
+            message: source.to_string(),
+        })?;
+        self.mask.exclude_outside(&jpeg_overlap(
+            &alignment,
+            member.width(),
+            member.height(),
+            &self.downsampled,
+            self.raw_width,
+            self.raw_height,
+            AlignmentFrame::Downsampled,
+        ));
+        self.alignments.push(alignment);
+        Ok(())
+    }
 
-    let in_rgb: Vec<[f32; 3]> = selection
-        .indices()
-        .iter()
-        .map(|index| clamp_rgb(downsampled.data[*index]))
-        .collect();
-    let cct_hint_k = if prior.cct_k().is_finite() {
-        prior.cct_k().clamp(0.0, 100_000.0) as f32
-    } else {
-        0.0
-    };
-    let header_base = SampleHeader {
-        n: in_rgb.len() as u32,
-        input_space: InputSpace::CameraRgbWbLinear,
-        output_space: reference.space(),
-        wb_multipliers: wb_multipliers(wb),
-        cct_hint_k,
-        exposure_hint_ev: options.exposure_hint_ev.clamp(
-            -looklab_samples::MAX_EXPOSURE_HINT_EV,
-            looklab_samples::MAX_EXPOSURE_HINT_EV,
-        ),
-        rerender_group: (options.members > 1).then(|| RerenderGroupId::new(group_bytes)),
-        prep_version: PrepVersion::new(PREP_VERSION),
-        prior_transform_version: prior.version(),
-        prep_params_hash: prep_params_hash(params, options.chart)?,
-    };
+    fn finish(
+        self,
+        prior: &PriorTransform,
+        options: GroupOptions<'_>,
+        seed: SamplingSeed,
+        params: &PrepParams,
+    ) -> Result<SelectionState, PrepError> {
+        let Self {
+            downsampled,
+            mask,
+            scale_x,
+            scale_y,
+            raw_width,
+            raw_height,
+            wb,
+            output_space,
+            alignments,
+        } = self;
 
-    Ok(SelectionState {
-        downsampled,
-        selection,
-        in_rgb,
-        scale_x,
-        scale_y,
-        raw_width,
-        raw_height,
-        header_base,
-        alignments,
-    })
+        let mut rng = seed.rng();
+        let mut group_bytes = [0u8; 16];
+        rng.fill_bytes(&mut group_bytes);
+        let selection = select_pixels(
+            &downsampled,
+            &mask,
+            prior.matrix(),
+            &params.sample,
+            &mut rng,
+        )?;
+
+        let in_rgb: Vec<[f32; 3]> = selection
+            .indices()
+            .iter()
+            .map(|index| clamp_rgb(downsampled.data[*index]))
+            .collect();
+        let cct_hint_k = if prior.cct_k().is_finite() {
+            prior.cct_k().clamp(0.0, 100_000.0) as f32
+        } else {
+            0.0
+        };
+        let header_base = SampleHeader {
+            n: in_rgb.len() as u32,
+            input_space: InputSpace::CameraRgbWbLinear,
+            output_space,
+            wb_multipliers: wb_multipliers(wb),
+            cct_hint_k,
+            exposure_hint_ev: options.exposure_hint_ev.clamp(
+                -looklab_samples::MAX_EXPOSURE_HINT_EV,
+                looklab_samples::MAX_EXPOSURE_HINT_EV,
+            ),
+            rerender_group: (options.members > 1).then(|| RerenderGroupId::new(group_bytes)),
+            prep_version: PrepVersion::new(PREP_VERSION),
+            prior_transform_version: prior.version(),
+            prep_params_hash: prep_params_hash(params, options.chart)?,
+        };
+
+        Ok(SelectionState {
+            downsampled_width: downsampled.width,
+            downsampled_height: downsampled.height,
+            selection,
+            in_rgb,
+            scale_x,
+            scale_y,
+            raw_width,
+            raw_height,
+            header_base,
+            alignments,
+        })
+    }
 }
 
 /// Coordinate frame of a member's fitted alignment.
@@ -823,8 +1020,8 @@ fn sample_member<J: JpegPixels>(
     let mut out_rgb = Vec::with_capacity(shared.in_rgb.len());
     let mut flags = Vec::with_capacity(shared.in_rgb.len());
     for &index in shared.selection.indices() {
-        let x = (index % shared.downsampled.width as usize) as f64;
-        let y = (index / shared.downsampled.width as usize) as f64;
+        let x = (index % shared.downsampled_width as usize) as f64;
+        let y = (index / shared.downsampled_width as usize) as f64;
         let (center, footprint, frame_width, frame_height) = match frame {
             AlignmentFrame::Raw => {
                 let x_raw = ((x + 0.5) * shared.scale_x - 0.5)
@@ -841,8 +1038,8 @@ fn sample_member<J: JpegPixels>(
             AlignmentFrame::Downsampled => (
                 (x, y),
                 (1.0, 1.0),
-                shared.downsampled.width,
-                shared.downsampled.height,
+                shared.downsampled_width,
+                shared.downsampled_height,
             ),
         };
         let (rgb, near_clip) = jpeg_footprint(

@@ -158,7 +158,7 @@ self.onmessage = async (event) => {
     if (poisoned || !instance) {
       throw new Error("the prep worker has no usable module instance");
     }
-    const out = call(message.fn, new Uint8Array(message.bytes));
+    const out = call(message.fn, message.bytes instanceof Uint8Array ? message.bytes : new Uint8Array(message.bytes));
     self.postMessage(
       { type: "result", id: message.id, bytes: out, memory: memoryBytes() },
       [out.buffer],

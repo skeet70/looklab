@@ -8,6 +8,53 @@ use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Blob, BlobPropertyBag, File, HtmlAnchorElement, Url};
 
+/// Immutable prepared samples, held outside the WASM linear heap.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PreparedBlob {
+    #[cfg(target_arch = "wasm32")]
+    inner: Blob,
+    #[cfg(not(target_arch = "wasm32"))]
+    inner: std::rc::Rc<Vec<u8>>,
+}
+
+impl PreparedBlob {
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        #[cfg(target_arch = "wasm32")]
+        let inner = {
+            let parts = js_sys::Array::new();
+            parts.push(&Uint8Array::from(bytes.as_slice()));
+            drop(bytes);
+            Blob::new_with_u8_array_sequence(&parts).map_err(|error| format!("{error:?}"))?
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let inner = std::rc::Rc::new(bytes);
+        Ok(Self { inner })
+    }
+
+    pub(crate) async fn bytes(&self) -> Result<Vec<u8>, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let buffer = JsFuture::from(self.inner.array_buffer())
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            Ok(Uint8Array::new(&buffer).to_vec())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Ok(self.inner.as_ref().clone())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.inner.size() as usize
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner.len()
+        }
+    }
+}
+
 /// A selected file, backed by the browser's `File` or a stored draft `Blob`.
 #[derive(Clone)]
 pub struct LocalFile {

@@ -37,6 +37,12 @@ pub enum PrepError {
     ParamsPostcard(#[from] postcard::Error),
     #[error("a re-render group needs at least one JPEG")]
     NoJpeg,
+    #[error("expected {expected} re-render members, observed {observed}")]
+    GroupMemberCount { expected: usize, observed: usize },
+    #[error("re-render member index {index} is out of bounds")]
+    GroupMemberIndex { index: usize },
+    #[error("re-render member {index} changed between observation and sampling")]
+    GroupMemberChanged { index: usize },
     #[error("an aligned sample falls outside the JPEG")]
     SampleOutsideJpeg,
     #[error("the chart region was measured on a different JPEG size")]

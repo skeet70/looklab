@@ -434,7 +434,7 @@ pub(super) async fn drive(
     control: &SendControl,
     mut journal: SendJournal,
     mut draft: Option<String>,
-    payload: impl Fn(BatchId, bool) -> Result<(Vec<Vec<u8>>, Option<Vec<u8>>), String>,
+    payload: impl AsyncFn(BatchId, bool) -> Result<(Vec<Vec<u8>>, Option<Vec<u8>>), String>,
 ) -> Result<bool, String> {
     let mut worker = PrepWorker::spawn()?;
     'sends: while !journal.complete() {
@@ -536,7 +536,7 @@ pub(super) async fn drive(
             if control.paused() {
                 return Ok(false);
             }
-            let (blobs, serial) = payload(batch.id, batch.with_serial)?;
+            let (blobs, serial) = payload(batch.id, batch.with_serial).await?;
             let request = encode_envelope_request(EncodeEnvelopeRequest {
                 version: batch.version,
                 nonce: attempt.nonce,

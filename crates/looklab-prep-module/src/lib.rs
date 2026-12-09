@@ -10,24 +10,27 @@ mod types;
 pub use error::ModuleError;
 pub use looklab_prep::PREP_VERSION;
 pub use types::{
-    AlignmentSummary, BlobSummary, BuildManifestRequest, BuildManifestResponse,
-    BuildSendManifestRequest, BuildSendManifestResponse, EncodeEnvelopeRequest,
-    EncodeEnvelopeResponse, ManifestImageInput, ParseEnvelopeRequest, ParseEnvelopeResponse,
-    PowParamsSpec, PrepareRequest, PrepareResponse, PreparedImageView, PriorTransformSpec,
-    Response, SolvePowRequest, SolvePowResponse, VersionRequest, VersionResponse,
+    AlignmentSummary, BeginPrepareRequest, BlobSummary, BuildManifestRequest,
+    BuildManifestResponse, BuildSendManifestRequest, BuildSendManifestResponse,
+    EncodeEnvelopeRequest, EncodeEnvelopeResponse, FinishPrepareRequest, ManifestImageInput,
+    ObserveJpegRequest, ParseEnvelopeRequest, ParseEnvelopeResponse, PowParamsSpec, PrepareRequest,
+    PrepareResponse, PreparedImageView, PriorTransformSpec, Response, SampleJpegRequest,
+    SolvePowRequest, SolvePowResponse, VersionRequest, VersionResponse,
 };
 
+use looklab_prep::{StreamingGroup, StreamingSelection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Version of the postcard request and response contract behind `ll_call`.
-pub const MODULE_ABI_VERSION: u32 = 4;
+pub const MODULE_ABI_VERSION: u32 = 5;
 
 const BUILD_ID_TABLE: &[u8] = concat!(
     "looklab-prep-module/",
     env!("CARGO_PKG_VERSION"),
     "\0ll_alloc\0ll_free\0ll_call\0",
     "version\0prepare\0build_manifest\0build_send_manifest\0encode_envelope\0solve_pow\0parse_envelope\0",
+    "begin_prepare\0observe_jpeg\0finish_prepare\0sample_jpeg\0",
 )
 .as_bytes();
 
@@ -61,6 +64,10 @@ pub enum Function {
     SolvePow = 5,
     ParseEnvelope = 6,
     BuildSendManifest = 7,
+    BeginPrepare = 8,
+    ObserveJpeg = 9,
+    FinishPrepare = 10,
+    SampleJpeg = 11,
 }
 
 impl Function {
@@ -77,6 +84,10 @@ impl Function {
             5 => Self::SolvePow,
             6 => Self::ParseEnvelope,
             7 => Self::BuildSendManifest,
+            8 => Self::BeginPrepare,
+            9 => Self::ObserveJpeg,
+            10 => Self::FinishPrepare,
+            11 => Self::SampleJpeg,
             _ => return None,
         })
     }
@@ -93,7 +104,11 @@ pub fn version() -> VersionResponse {
 
 /// Runs one function on a postcard request and returns the postcard result.
 pub fn dispatch(fn_id: u32, input: &[u8]) -> Vec<u8> {
-    let result = match Function::from_id(fn_id) {
+    encode_result(dispatch_one_shot(fn_id, input))
+}
+
+fn dispatch_one_shot(fn_id: u32, input: &[u8]) -> Result<Response, ModuleError> {
+    match Function::from_id(fn_id) {
         None => Err(ModuleError::UnknownFunction { fn_id }),
         Some(Function::Version) => request::<VersionRequest>(Function::Version, input)
             .map(|_| Response::Version(version())),
@@ -120,9 +135,145 @@ pub fn dispatch(fn_id: u32, input: &[u8]) -> Vec<u8> {
                     .map(|response| Response::ParseEnvelope(Box::new(response)))
             })
         }
-    };
+        Some(
+            Function::BeginPrepare
+            | Function::ObserveJpeg
+            | Function::FinishPrepare
+            | Function::SampleJpeg,
+        ) => Err(state_error(
+            "streaming preparation requires a stateful dispatcher",
+        )),
+    }
+}
+
+fn encode_result(result: Result<Response, ModuleError>) -> Vec<u8> {
     // A postcard encoding of these fixed structs has no failure mode.
     postcard::to_allocvec(&result).expect("module responses always encode")
+}
+
+// There is at most one state per dispatcher; keeping it inline avoids allocation.
+#[allow(clippy::large_enum_variant)]
+enum PrepareState {
+    Observing {
+        group: StreamingGroup,
+        members: u32,
+        observed: u32,
+    },
+    Sampling {
+        selection: StreamingSelection,
+        members: u32,
+        next: u32,
+    },
+}
+
+/// Per-worker preparation state. Any failed call abandons the active group.
+#[derive(Default)]
+pub struct StatefulDispatcher {
+    active: Option<PrepareState>,
+}
+
+impl StatefulDispatcher {
+    pub fn dispatch(&mut self, fn_id: u32, input: &[u8]) -> Vec<u8> {
+        encode_result(self.call(fn_id, input))
+    }
+
+    fn call(&mut self, fn_id: u32, input: &[u8]) -> Result<Response, ModuleError> {
+        // Take ownership before decoding; malformed requests, errors and interrupted
+        // sequences cannot leave a partially advanced group in the dispatcher.
+        let active = self.active.take();
+        match Function::from_id(fn_id) {
+            Some(Function::BeginPrepare) => {
+                drop(active);
+                let request = request::<ops::BeginPrepareInput<'_>>(Function::BeginPrepare, input)?;
+                let members = request.members;
+                let group = ops::begin_prepare(request)?;
+                self.active = Some(PrepareState::Observing {
+                    group,
+                    members,
+                    observed: 1,
+                });
+                Ok(Response::PrepareStage)
+            }
+            Some(Function::ObserveJpeg) => {
+                let Some(PrepareState::Observing {
+                    mut group,
+                    members,
+                    observed,
+                }) = active
+                else {
+                    return Err(state_error("no group awaiting JPEG observation"));
+                };
+                if observed >= members {
+                    return Err(state_error("all group JPEGs have already been observed"));
+                }
+                let request = request::<ops::ObserveJpegInput<'_>>(Function::ObserveJpeg, input)?;
+                group.observe(request.jpeg).map_err(ModuleError::prep)?;
+                self.active = Some(PrepareState::Observing {
+                    group,
+                    members,
+                    observed: observed + 1,
+                });
+                Ok(Response::PrepareStage)
+            }
+            Some(Function::FinishPrepare) => {
+                let Some(PrepareState::Observing {
+                    group,
+                    members,
+                    observed,
+                }) = active
+                else {
+                    return Err(state_error("no group awaiting selection"));
+                };
+                if observed != members {
+                    return Err(state_error("not all group JPEGs have been observed"));
+                }
+                request::<FinishPrepareRequest>(Function::FinishPrepare, input)?;
+                let selection = group.finish().map_err(ModuleError::prep)?;
+                self.active = Some(PrepareState::Sampling {
+                    selection,
+                    members,
+                    next: 0,
+                });
+                Ok(Response::PrepareStage)
+            }
+            Some(Function::SampleJpeg) => {
+                let Some(PrepareState::Sampling {
+                    selection,
+                    members,
+                    next,
+                }) = active
+                else {
+                    return Err(state_error("no group awaiting JPEG sampling"));
+                };
+                let request = request::<ops::SampleJpegInput<'_>>(Function::SampleJpeg, input)?;
+                if request.index != next {
+                    return Err(state_error("group JPEGs must be sampled in order"));
+                }
+                let image = selection
+                    .sample(next as usize, request.jpeg)
+                    .map_err(ModuleError::prep)?;
+                let view = ops::prepared_view(image)?;
+                if next + 1 < members {
+                    self.active = Some(PrepareState::Sampling {
+                        selection,
+                        members,
+                        next: next + 1,
+                    });
+                }
+                Ok(Response::SampleJpeg(view))
+            }
+            _ => {
+                drop(active);
+                dispatch_one_shot(fn_id, input)
+            }
+        }
+    }
+}
+
+fn state_error(message: &str) -> ModuleError {
+    ModuleError::PrepareState {
+        message: message.to_owned(),
+    }
 }
 
 fn request<'a, T: Deserialize<'a>>(function: Function, input: &'a [u8]) -> Result<T, ModuleError> {

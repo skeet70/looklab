@@ -1578,7 +1578,11 @@ fn InlineVerification(inputs: MatchInputs) -> impl IntoView {
                 let (groups, _, failures) = crate::pages::contribute::run_files(&pairing, &local, crate::worker::default_worker_count()).await?;
                 if groups.is_empty() { return Err(failures.first().map(|failure| failure.message.clone()).unwrap_or_else(|| "Add the original RAW files alongside these JPEGs so their colors can be measured.".into())); }
                 let inputs = inputs.get_value();
-                let request = looklab_wasm::encode_verify_request(&looklab_wasm::VerifyRequestMessage { inputs, observed_blobs: groups.iter().flat_map(|group| group.blobs.iter().cloned()).collect() });
+                let mut observed_blobs = Vec::new();
+                for blob in groups.iter().flat_map(|group| &group.blobs) {
+                    observed_blobs.push(blob.bytes().await?);
+                }
+                let request = looklab_wasm::encode_verify_request(&looklab_wasm::VerifyRequestMessage { inputs, observed_blobs });
                 let worker = MatchWorker::spawn()?;
                 let bytes = worker.run_verify(&request).await.map_err(|failure| failure.0)?;
                 looklab_wasm::decode_verify_reply(&bytes)

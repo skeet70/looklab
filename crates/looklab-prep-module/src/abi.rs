@@ -5,6 +5,14 @@
 
 #[cfg(target_arch = "wasm32")]
 mod exports {
+    use std::cell::RefCell;
+
+    thread_local! {
+        // Each WebAssembly instance owns its own linear memory and dispatcher.
+        static DISPATCHER: RefCell<crate::StatefulDispatcher> =
+            const { RefCell::new(crate::StatefulDispatcher { active: None }) };
+    }
+
     /// # Safety
     /// The returned pair must be passed to `ll_free` with the same `len`.
     #[unsafe(no_mangle)]
@@ -40,7 +48,9 @@ mod exports {
             // SAFETY: the caller allocated in_len bytes at in_ptr and keeps them alive.
             unsafe { core::slice::from_raw_parts(in_ptr as usize as *const u8, in_len as usize) }
         };
-        let boxed = crate::dispatch(fn_id, input).into_boxed_slice();
+        let boxed = DISPATCHER
+            .with(|dispatcher| dispatcher.borrow_mut().dispatch(fn_id, input))
+            .into_boxed_slice();
         let len = u32::try_from(boxed.len()).expect("wasm32 memory is at most 4 GiB");
         let out_ptr = Box::into_raw(boxed) as *mut u8 as u32;
         (u64::from(out_ptr) << 32) | u64::from(len)

@@ -4,8 +4,9 @@ use jpeg_encoder::{ColorType, Encoder};
 use looklab_color::RgbSpace;
 use looklab_prep::{Image3, PrepParams};
 use looklab_prep_module::{
-    Function, ModuleError, PrepareRequest, PreparedImageView, PriorTransformSpec, Response,
-    dispatch,
+    BeginPrepareRequest, FinishPrepareRequest, Function, ModuleError, ObserveJpegRequest,
+    PrepareRequest, PreparedImageView, PriorTransformSpec, Response, SampleJpegRequest,
+    StatefulDispatcher, dispatch,
 };
 use looklab_raw::{DecodedRaw, Orientation, RawDecoder, RawlerDecoder};
 use looklab_samples::{InputSpace, OutputSpace, SampleSet};
@@ -140,6 +141,167 @@ fn prepare_views(raw: Vec<u8>, jpegs: Vec<Vec<u8>>, params: PrepParams) -> Vec<P
         Response::Prepare(response) => response.images,
         other => panic!("unexpected response {other:?}"),
     }
+}
+
+fn stream_call(
+    dispatcher: &mut StatefulDispatcher,
+    function: Function,
+    request: &impl serde::Serialize,
+) -> Result<Response, ModuleError> {
+    let input = postcard::to_allocvec(request).expect("request encodes");
+    let output = dispatcher.dispatch(function.id(), &input);
+    postcard::from_bytes(&output).expect("reply decodes")
+}
+
+fn stage(dispatcher: &mut StatefulDispatcher, function: Function, request: &impl serde::Serialize) {
+    assert_eq!(
+        stream_call(dispatcher, function, request).unwrap(),
+        Response::PrepareStage
+    );
+}
+
+fn begin_request(raw: Vec<u8>, first_jpeg: Vec<u8>, members: u32) -> BeginPrepareRequest {
+    BeginPrepareRequest {
+        raw,
+        first_jpeg,
+        prior: PriorTransformSpec::CameraMatrices { version: 3 },
+        seed: [0x2a; 32],
+        params: PrepParams::default(),
+        members,
+    }
+}
+
+#[test]
+fn streaming_matches_one_shot_for_mixed_cropped_renders() {
+    let raw = dng();
+    let base = raw_image(&RawlerDecoder.decode(&raw).unwrap());
+    let toned = sepia(&base);
+    let margin = toned.height / 12;
+    let width = toned.width as usize;
+    let cropped = Image3::new(
+        toned.width,
+        toned.height - 2 * margin,
+        toned.data[margin as usize * width..(toned.height - margin) as usize * width].to_vec(),
+    )
+    .unwrap();
+    let jpegs = vec![
+        jpeg(&base),
+        priority_jpeg(jpeg(&grey(&base)), 1),
+        priority_jpeg(jpeg(&cropped), 2),
+    ];
+    let expected = prepare_views(raw.clone(), jpegs.clone(), PrepParams::default());
+    let mut dispatcher = StatefulDispatcher::default();
+    stage(
+        &mut dispatcher,
+        Function::BeginPrepare,
+        &begin_request(raw, jpegs[0].clone(), 3),
+    );
+    for jpeg in &jpegs[1..] {
+        stage(
+            &mut dispatcher,
+            Function::ObserveJpeg,
+            &ObserveJpegRequest { jpeg: jpeg.clone() },
+        );
+    }
+    stage(
+        &mut dispatcher,
+        Function::FinishPrepare,
+        &FinishPrepareRequest,
+    );
+    for (index, jpeg) in jpegs.into_iter().enumerate() {
+        let actual = stream_call(
+            &mut dispatcher,
+            Function::SampleJpeg,
+            &SampleJpegRequest {
+                index: index as u32,
+                jpeg,
+            },
+        )
+        .unwrap();
+        let expected = Response::SampleJpeg(expected[index].clone());
+        assert_eq!(
+            postcard::to_allocvec(&actual).unwrap(),
+            postcard::to_allocvec(&expected).unwrap(),
+            "streaming changed member {index}"
+        );
+    }
+    assert!(matches!(
+        stream_call(
+            &mut dispatcher,
+            Function::SampleJpeg,
+            &SampleJpegRequest {
+                index: 3,
+                jpeg: vec![]
+            },
+        ),
+        Err(ModuleError::PrepareState { .. })
+    ));
+}
+
+#[test]
+fn streaming_errors_abandon_the_active_capture() {
+    let raw = dng();
+    let base = raw_image(&RawlerDecoder.decode(&raw).unwrap());
+    let begin = begin_request(raw, jpeg(&base), 2);
+    let observation = ObserveJpegRequest {
+        jpeg: begin.first_jpeg.clone(),
+    };
+    let mut dispatcher = StatefulDispatcher::default();
+    let mut other = StatefulDispatcher::default();
+    stage(&mut dispatcher, Function::BeginPrepare, &begin);
+    assert!(matches!(
+        stream_call(&mut other, Function::ObserveJpeg, &observation),
+        Err(ModuleError::PrepareState { .. })
+    ));
+    assert!(matches!(
+        stream_call(
+            &mut dispatcher,
+            Function::FinishPrepare,
+            &FinishPrepareRequest
+        ),
+        Err(ModuleError::PrepareState { .. })
+    ));
+    assert!(matches!(
+        stream_call(&mut dispatcher, Function::ObserveJpeg, &observation),
+        Err(ModuleError::PrepareState { .. })
+    ));
+    stage(&mut dispatcher, Function::BeginPrepare, &begin);
+    let reply: Result<Response, ModuleError> =
+        postcard::from_bytes(&dispatcher.dispatch(Function::ObserveJpeg.id(), &[])).unwrap();
+    assert!(matches!(reply, Err(ModuleError::Request { .. })));
+    assert!(matches!(
+        stream_call(&mut dispatcher, Function::ObserveJpeg, &observation),
+        Err(ModuleError::PrepareState { .. })
+    ));
+    stage(&mut dispatcher, Function::BeginPrepare, &begin);
+    stage(&mut dispatcher, Function::ObserveJpeg, &observation);
+    stage(
+        &mut dispatcher,
+        Function::FinishPrepare,
+        &FinishPrepareRequest,
+    );
+    assert!(matches!(
+        stream_call(
+            &mut dispatcher,
+            Function::SampleJpeg,
+            &SampleJpegRequest {
+                index: 1,
+                jpeg: observation.jpeg.clone()
+            },
+        ),
+        Err(ModuleError::PrepareState { .. })
+    ));
+    assert!(matches!(
+        stream_call(
+            &mut dispatcher,
+            Function::SampleJpeg,
+            &SampleJpegRequest {
+                index: 0,
+                jpeg: observation.jpeg
+            },
+        ),
+        Err(ModuleError::PrepareState { .. })
+    ));
 }
 
 fn prepare(raw: Vec<u8>, jpegs: Vec<Vec<u8>>) -> Vec<SampleSet> {

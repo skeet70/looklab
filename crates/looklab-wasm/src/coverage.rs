@@ -84,36 +84,65 @@ pub fn inspect_samples<'a>(
     blobs: impl IntoIterator<Item = &'a [u8]>,
     limit: usize,
 ) -> Result<(CoverageMap, Vec<[f32; 3]>), FacadeError> {
-    let mut map = CoverageMap::empty();
-    let mut points = Vec::new();
-    let mut stride = 1_u64;
-    let mut index = 0_u64;
+    let mut inspector = SampleInspector::new(limit);
     for blob in blobs {
+        inspector.add_blob(blob)?;
+    }
+    Ok(inspector.finish())
+}
+
+/// Incremental form of the coverage and display-point inspector.
+pub struct SampleInspector {
+    map: CoverageMap,
+    points: Vec<[f32; 3]>,
+    stride: u64,
+    index: u64,
+    limit: usize,
+}
+
+impl SampleInspector {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            map: CoverageMap::empty(),
+            points: Vec::new(),
+            stride: 1,
+            index: 0,
+            limit,
+        }
+    }
+
+    /// # Errors
+    /// Rejects a sample blob the bounded reader rejects.
+    pub fn add_blob(&mut self, blob: &[u8]) -> Result<(), FacadeError> {
         let set =
             looklab_samples::decode(blob).map_err(|error| FacadeError::Reply(error.to_string()))?;
-        map.add_set(&set);
-        if limit == 0 {
-            continue;
+        self.map.add_set(&set);
+        if self.limit == 0 {
+            return Ok(());
         }
         for rgb in set.out_rgb() {
-            if index.is_multiple_of(stride) {
-                if points.len() == limit {
-                    stride *= 2;
+            if self.index.is_multiple_of(self.stride) {
+                if self.points.len() == self.limit {
+                    self.stride *= 2;
                     let mut keep = true;
-                    points.retain(|_| {
+                    self.points.retain(|_| {
                         let retained = keep;
                         keep = !keep;
                         retained
                     });
                 }
-                if index.is_multiple_of(stride) {
-                    points.push(*rgb);
+                if self.index.is_multiple_of(self.stride) {
+                    self.points.push(*rgb);
                 }
             }
-            index += 1;
+            self.index += 1;
         }
+        Ok(())
     }
-    Ok((map, points))
+
+    pub fn finish(self) -> (CoverageMap, Vec<[f32; 3]>) {
+        (self.map, self.points)
+    }
 }
 
 /// Downsampled output RGB values for the payload inspector canvases.

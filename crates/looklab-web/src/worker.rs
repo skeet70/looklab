@@ -53,15 +53,10 @@ pub enum WorkerFailure {
 impl WorkerFailure {
     pub fn message(&self) -> String {
         match self {
-            Self::Timeout | Self::Trap => {
-                "This file couldn't be decoded (decoder error).".to_owned()
-            }
+            Self::Timeout => "Decoding this file took too long.".to_owned(),
+            Self::Trap => "This file couldn't be decoded (decoder error).".to_owned(),
             Self::Module(message) => message.clone(),
         }
-    }
-
-    fn kills_worker(&self) -> bool {
-        matches!(self, Self::Timeout | Self::Trap)
     }
 }
 
@@ -126,7 +121,7 @@ impl WorkerLink {
     async fn call(
         &self,
         function: u32,
-        bytes: &[u8],
+        bytes: Uint8Array,
         timeout_ms: i32,
     ) -> Result<WorkerReply, WorkerFailure> {
         let promise = Promise::new(&mut |resolve, reject| {
@@ -142,16 +137,17 @@ impl WorkerLink {
                 &JsValue::from_str("fn"),
                 &JsValue::from_f64(f64::from(function)),
             );
-            let _ = Reflect::set(
-                &message,
-                &JsValue::from_str("bytes"),
-                &Uint8Array::from(bytes),
-            );
-            if let Err(error) = self.worker.post_message(&message.into()) {
+            let _ = Reflect::set(&message, &JsValue::from_str("bytes"), &bytes);
+            let transfer = Array::of1(&bytes.buffer());
+            if let Err(error) = self
+                .worker
+                .post_message_with_transfer(&message.into(), &transfer)
+            {
                 self.pending.borrow_mut().take();
                 let _ = reject.call1(&JsValue::NULL, &error);
             }
         });
+        drop(bytes);
 
         let deadline = Deadline::start(timeout_ms);
         let raced = Promise::race(&Array::of2(&promise, &deadline.promise));
@@ -226,10 +222,12 @@ impl PrepWorker {
         function: u32,
         bytes: Vec<u8>,
     ) -> Result<WorkerReply, WorkerFailure> {
+        let request = Uint8Array::from(bytes.as_slice());
+        drop(bytes);
         if !self.verified {
             self.check_version().await?;
         }
-        self.send(function, bytes).await
+        self.send(function, request).await
     }
 
     /// Solves one batch's proof of work. Its expected cost is proportional to the batch's
@@ -244,12 +242,14 @@ impl PrepWorker {
         bytes: Vec<u8>,
         deadline_ms: i32,
     ) -> Result<WorkerReply, WorkerFailure> {
+        let request = Uint8Array::from(bytes.as_slice());
+        drop(bytes);
         if !self.verified {
             self.check_version().await?;
         }
         match self
             .link
-            .call(module_fn_id(ModuleFunction::SolvePow), &bytes, deadline_ms)
+            .call(module_fn_id(ModuleFunction::SolvePow), request, deadline_ms)
             .await
         {
             Ok(reply) => {
@@ -261,12 +261,12 @@ impl PrepWorker {
     }
 
     async fn check_version(&mut self) -> Result<(), WorkerFailure> {
-        let request = version_request();
+        let request = Uint8Array::from(version_request().as_slice());
         let reply = match self
             .link
             .call(
                 module_fn_id(ModuleFunction::Version),
-                &request,
+                request,
                 FILE_TIMEOUT_MS,
             )
             .await
@@ -288,10 +288,25 @@ impl PrepWorker {
         WorkerFailure::Module(MODULE_MISMATCH.to_owned())
     }
 
-    async fn send(&mut self, function: u32, bytes: Vec<u8>) -> Result<WorkerReply, WorkerFailure> {
-        match self.link.call(function, &bytes, FILE_TIMEOUT_MS).await {
+    async fn send(
+        &mut self,
+        function: u32,
+        request: Uint8Array,
+    ) -> Result<WorkerReply, WorkerFailure> {
+        match self.link.call(function, request, FILE_TIMEOUT_MS).await {
             Ok(reply) => {
-                self.files += 1;
+                // Observe and finish calls advance the same capture, not
+                // another file. Count completed JPEG samples for recycling.
+                if ![
+                    ModuleFunction::BeginPrepare,
+                    ModuleFunction::ObserveJpeg,
+                    ModuleFunction::FinishPrepare,
+                ]
+                .into_iter()
+                .any(|stage| module_fn_id(stage) == function)
+                {
+                    self.files += 1;
+                }
                 self.memory = reply.memory;
                 Ok(reply)
             }
@@ -300,10 +315,8 @@ impl PrepWorker {
     }
 
     fn stop(&mut self, failure: WorkerFailure) -> WorkerFailure {
-        if failure.kills_worker() {
-            self.dead = true;
-            self.link.terminate();
-        }
+        self.dead = true;
+        self.link.terminate();
         failure
     }
 
@@ -341,7 +354,7 @@ impl MatchWorker {
     /// Reports a worker that trapped, timed out or answered with an error.
     pub async fn run_match(&self, request: &[u8]) -> Result<Vec<u8>, MatchFailure> {
         self.link
-            .call(WORKER_FN_MATCH, request, FILE_TIMEOUT_MS)
+            .call(WORKER_FN_MATCH, Uint8Array::from(request), FILE_TIMEOUT_MS)
             .await
             .map(|reply| reply.bytes)
             .map_err(|error| MatchFailure(error.message()))
@@ -351,7 +364,7 @@ impl MatchWorker {
     /// Reports a worker that trapped, timed out or answered with an error.
     pub async fn run_verify(&self, request: &[u8]) -> Result<Vec<u8>, MatchFailure> {
         self.link
-            .call(WORKER_FN_VERIFY, request, FILE_TIMEOUT_MS)
+            .call(WORKER_FN_VERIFY, Uint8Array::from(request), FILE_TIMEOUT_MS)
             .await
             .map(|reply| reply.bytes)
             .map_err(|error| MatchFailure(error.message()))
@@ -359,7 +372,7 @@ impl MatchWorker {
 
     pub async fn run_export(&self, request: &[u8]) -> Result<Vec<u8>, MatchFailure> {
         self.link
-            .call(WORKER_FN_EXPORT, request, FILE_TIMEOUT_MS)
+            .call(WORKER_FN_EXPORT, Uint8Array::from(request), FILE_TIMEOUT_MS)
             .await
             .map(|reply| reply.bytes)
             .map_err(|error| MatchFailure(error.message()))
@@ -385,7 +398,11 @@ pub(crate) async fn prepare_scene(
         ("diagnostics", "1"),
     ])?;
     let reply = link
-        .call(SceneOperation::Prepare as u32, png, FILE_TIMEOUT_MS)
+        .call(
+            SceneOperation::Prepare as u32,
+            Uint8Array::from(png),
+            FILE_TIMEOUT_MS,
+        )
         .await
         .map_err(|failure| match failure {
             WorkerFailure::Timeout => "Sample photo preparation timed out.".to_owned(),

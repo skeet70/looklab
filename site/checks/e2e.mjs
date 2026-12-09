@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Browser checks: worker round trip, match/permalink, contribute upload with HAR, page screenshots.
 
-import { copyFile, cp, link, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, cp, link, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,7 +18,7 @@ const USAGE = `usage: node site/checks/e2e.mjs [options]
                                __EGL_VENDOR_LIBRARY_FILENAMES for Mesa's
                                libEGL_mesa, EGL_PLATFORM=surfaceless and
                                MESA_LOADER_DRIVER_OVERRIDE=swrast
-  --flow all|match|contribute|required-fields|dr-priority|all-bw|durable-resume|large-intake|pages|flatness|propose|developers|compare|account|lazy
+  --flow all|match|contribute|required-fields|dr-priority|all-bw|durable-resume|large-intake|stream-prep|pages|flatness|propose|developers|compare|account|lazy
   --origin URL                 stub server origin (default http://localhost:8099)
   --out DIR                    artifact directory (default /tmp/looklab-e2e)
   --state DIR                  stub server state, must match --state (default /tmp/looklab-stub-state)
@@ -1382,6 +1382,126 @@ async function largeIntake() {
     await page.getByRole('button', { name: 'Leave out 1 unresolved batch (1 render)', exact: true }).click();
     check(await process.isEnabled(), 'large-intake: leaving the unresolved render out again enables preparation');
     return { batches: 66, ready: 65 };
+  } finally {
+    await close(session);
+  }
+}
+
+// Real preparation of three captures. The middle capture fails on the
+// second sampling reply, so the already sampled first JPEG must not survive.
+// The last capture must prepare on a fresh worker, without losing the first.
+async function streamPrep() {
+  const session = await open(VIEWPORTS.desktop);
+  const { page, problems } = session;
+  try {
+    await page.addInitScript(() => {
+      const NativeWorker = window.Worker;
+      const calls = [];
+      window.__streamPrepCalls = calls;
+      let workerId = 0;
+      let capture = 0;
+      window.Worker = class extends NativeWorker {
+        constructor(url, options) {
+          super(url, options);
+          this.streamPrep = String(url).includes('/workers/prep-worker.js');
+          this.workerId = ++workerId;
+          this.samples = 0;
+        }
+        postMessage(message, transfer) {
+          if (this.streamPrep && message.type === 'call' && message.fn >= 8 && message.fn <= 11) {
+            if (message.fn === 8) {
+              capture += 1;
+              this.samples = 0;
+            }
+            const entry = {
+              fn: message.fn,
+              worker: this.workerId,
+              length: message.bytes.byteLength,
+              transferred: transfer?.includes(message.bytes.buffer) ?? false,
+            };
+            calls.push(entry);
+            if (message.fn === 11 && ++this.samples === 2 && capture === 2) {
+              // Behave like a worker reporting a poisoned WASM instance.
+              queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
+                data: { type: 'error', message: 'injected decoder trap', trap: true },
+              })));
+              return;
+            }
+          }
+          return super.postMessage(message, transfer);
+        }
+      };
+    });
+    // The same-stem JPEGs with different extensions pair unambiguously even
+    // though these copied fixture RAWs have identical capture timestamps.
+    const rawExtension = options.raw.split('.').at(-1);
+    const variant = await renderWithTag('stream-highlight', 0x1041, 0x0010);
+    const dropped = [];
+    const fixtureDir = `${options.out}/stream-prep-${randomUUID()}`;
+    await mkdir(fixtureDir);
+    for (let capture = 1; capture <= 3; capture += 1) {
+      const stem = `${fixtureDir}/stream-capture-${capture}`;
+      const raw = `${stem}.${rawExtension}`;
+      const first = `${stem}.jpg`;
+      await linkOrCopy(options.raw, raw);
+      await linkOrCopy(options.jpeg, first);
+      dropped.push(raw, first);
+      if (capture < 3) {
+        const other = `${stem}.jpeg`;
+        await linkOrCopy(variant, other);
+        dropped.push(other);
+      }
+    }
+    await page.goto(`${options.origin}/contribute`);
+    await page.getByRole('heading', { name: 'Help build looks', exact: true }).waitFor();
+    await page.locator('.drop-zone button:not(:disabled)').filter({ hasText: 'Choose files' }).waitFor();
+    await page.setInputFiles('.drop-zone input[type=file]:not([webkitdirectory])', dropped);
+    await page.getByRole('heading', { name: '3 pairs found', exact: true }).waitFor({ timeout: 120_000 });
+    await page.getByText('Processing options', { exact: true }).click();
+    await page.locator('#workers').selectOption('1');
+    await page.evaluate(() => {
+      const progress = [];
+      window.__streamPrepProgress = progress;
+      const record = () => {
+        for (const status of document.querySelectorAll('main [role="status"]')) {
+          const text = status.textContent.trim();
+          if (text && progress.at(-1) !== text) progress.push(text);
+        }
+      };
+      new MutationObserver(record).observe(document.querySelector('main'), {
+        subtree: true, childList: true, characterData: true,
+      });
+      record();
+    });
+    await page.getByRole('button', { name: 'Process locally', exact: true }).click();
+    await page.getByRole('heading', { name: /Review what/ }).waitFor({ timeout: 900_000 });
+    const summary = await page.locator('.payload-summary').textContent();
+    const progress = await page.evaluate(() => window.__streamPrepProgress);
+    check(progress.some(text => /sampling JPEG 2 of 2/.test(text)), 'stream-prep: visible within-group progress');
+    check(summary.includes('3 colour renders'), `stream-prep: intact first and last captures, no partially prepared middle capture (${summary})`);
+    const excluded = page.getByRole('region', { name: 'Excluded files' });
+    const failedCapture = excluded.locator('summary').filter({ hasText: /All JPEGs paired with this RAW were left out/ });
+    await failedCapture.waitFor();
+    await failedCapture.click();
+    await excluded.getByText('stream-capture-2.raf', { exact: true }).waitFor();
+    const trace = await page.evaluate(() => window.__streamPrepCalls);
+    check(trace.map(entry => entry.fn).join(',') === '8,9,10,11,11,8,9,10,11,11,8,10,11',
+      `stream-prep: all captures use ordered two-pass stages (${trace.map(entry => entry.fn)})`);
+    check(trace.every(entry => entry.transferred), 'stream-prep: each request transfers its backing buffer');
+    check(trace[10].worker !== trace[9].worker, 'stream-prep: poisoned worker is not reused');
+    const jpegLimit = Math.max((await stat(options.jpeg)).size, (await stat(variant)).size);
+    check(trace.filter(entry => entry.fn === 9 || entry.fn === 11).every(entry => entry.length <= jpegLimit + 128),
+      'stream-prep: observe and sample calls contain only one JPEG');
+    const rawLimit = (await stat(options.raw)).size;
+    check(trace.filter(entry => entry.fn === 8).every(entry => entry.length <= rawLimit + jpegLimit + 4096),
+      'stream-prep: begin contains one RAW and one JPEG');
+    await page.getByRole('button', { name: 'Continue to send', exact: true }).waitFor();
+    await page.waitForFunction(() => ![...document.querySelectorAll('button')].find(button => button.textContent === 'Continue to send')?.disabled);
+    await page.reload();
+    await page.getByRole('heading', { name: /Review what/ }).waitFor({ timeout: 120_000 });
+    check((await page.locator('.payload-summary').textContent()).includes('3 colour renders'), 'stream-prep: completed captures survive draft restore');
+    check(problems.length === 0, `stream-prep: no page errors (${problems.join('; ')})`);
+    return { calls: trace.length, prepared_renders: 3 };
   } finally {
     await close(session);
   }
@@ -3021,6 +3141,9 @@ if (options.flow === 'durable-resume') {
 }
 if (options.flow === 'large-intake') {
   result.large_intake = await largeIntake();
+}
+if (options.flow === 'stream-prep') {
+  result.stream_prep = await streamPrep();
 }
 if (options.flow === 'required-fields') {
   result.required_fields = await requiredFields();

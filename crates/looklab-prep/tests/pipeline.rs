@@ -3,8 +3,9 @@
 use jpeg_encoder::{ColorType, Encoder};
 use looklab_color::spaces::RgbSpace;
 use looklab_prep::{
-    DecodedJpeg, Image3, LocalImageKey, PREP_VERSION, PrepParams, PriorTransform, SamplingSeed,
-    SeedFile, prepare_decoded, prepare_pair, prepare_pair_decoded,
+    DecodedJpeg, Image3, LocalImageKey, PREP_VERSION, PrepError, PrepParams, PriorTransform,
+    SamplingSeed, SeedFile, StreamingGroup, prepare_decoded, prepare_group_with_decoded_raw,
+    prepare_pair, prepare_pair_decoded,
 };
 use looklab_raw::{DecodedRaw, Orientation, RawDecoder, RawlerDecoder};
 use looklab_samples::{
@@ -427,6 +428,123 @@ fn jpeg_bytes_from(image: &Image3, quality: u8) -> Vec<u8> {
     bytes
 }
 
+// A little-endian TIFF IFD with EXIF ColorSpace, suitable both as the metadata
+// of an injected RAW decode and as the JPEG's EXIF payload.
+fn color_space_tiff(space: u16) -> Vec<u8> {
+    let mut bytes = b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x01\xa0\x03\x00\x01\x00\x00\x00".to_vec();
+    bytes.extend_from_slice(&space.to_le_bytes());
+    bytes.extend_from_slice(&[0; 6]);
+    bytes
+}
+
+fn jpeg_with_color_space(image: &Image3, space: u16) -> Vec<u8> {
+    let jpeg = jpeg_bytes_from(image, 95);
+    let tiff = color_space_tiff(space);
+    let mut bytes = vec![0xff, 0xd8, 0xff, 0xe1];
+    bytes.extend_from_slice(&(tiff.len() as u16 + 8).to_be_bytes());
+    bytes.extend_from_slice(b"Exif\0\0");
+    bytes.extend_from_slice(&tiff);
+    bytes.extend_from_slice(&jpeg[2..]);
+    bytes
+}
+
+#[test]
+fn streaming_group_matches_encoded_samples_for_different_crops_and_spaces() {
+    let raw_bytes = color_space_tiff(1);
+    let raw = raw_from(&scene(), [2.0, 1.0, 1.5]);
+    let first = jpeg_with_color_space(&scene(), 1);
+    let second = jpeg_with_color_space(&scaled(&cropped_scene(), 0.7), 2);
+    let third = jpeg_bytes_from(&narrow_cropped_scene(), 95);
+    let members = [first.as_slice(), second.as_slice(), third.as_slice()];
+    let params = PrepParams {
+        downsample_max_pixels: 2_000,
+        ..params()
+    };
+    let seed = fixed_seed(0x42);
+    let expected =
+        prepare_group_with_decoded_raw(&raw_bytes, raw.clone(), &members, &prior(), seed, &params)
+            .expect("one-shot group");
+    let mut group = StreamingGroup::begin(&raw_bytes, raw, members[0], &prior(), seed, &params, 3)
+        .expect("reference");
+    for jpeg in &members[1..] {
+        group.observe(jpeg).expect("observe member");
+    }
+    let selection = group.finish().expect("select shared pixels");
+    for (index, jpeg) in members.iter().enumerate() {
+        let actual = selection.sample(index, jpeg).expect("sample member");
+        assert_eq!(
+            encode(&actual.samples).expect("encode streamed samples"),
+            encode(&expected[index].samples).expect("encode one-shot samples")
+        );
+        assert_eq!(actual, expected[index]);
+        assert_eq!(actual.samples.in_rgb(), expected[0].samples.in_rgb());
+        assert_eq!(actual.samples.density_w(), expected[0].samples.density_w());
+        assert_eq!(
+            actual.samples.header().rerender_group,
+            expected[0].samples.header().rerender_group
+        );
+        assert!(actual.samples.header().rerender_group.is_some());
+    }
+    assert_eq!(expected[0].samples.header().output_space, OutputSpace::Srgb);
+    assert_eq!(
+        expected[1].samples.header().output_space,
+        OutputSpace::AdobeRgb
+    );
+    assert_ne!(expected[0].samples.out_rgb(), expected[1].samples.out_rgb());
+}
+
+#[test]
+fn streaming_group_rejects_wrong_member_count_index_and_changed_bytes() {
+    let raw_bytes = color_space_tiff(1);
+    let first = jpeg_bytes_from(&scene(), 95);
+    let second = jpeg_bytes_from(&scaled(&scene(), 0.7), 95);
+    let begin = |members| {
+        StreamingGroup::begin(
+            &raw_bytes,
+            raw_from(&scene(), [2.0, 1.0, 1.5]),
+            &first,
+            &prior(),
+            fixed_seed(0x43),
+            &params(),
+            members,
+        )
+    };
+    assert!(matches!(begin(0), Err(PrepError::NoJpeg)));
+    assert!(matches!(
+        begin(2).expect("reference").finish(),
+        Err(PrepError::GroupMemberCount {
+            expected: 2,
+            observed: 1
+        })
+    ));
+    let mut group = begin(2).expect("reference");
+    group.observe(&second).expect("second member");
+    assert!(matches!(
+        group.observe(&first),
+        Err(PrepError::GroupMemberCount {
+            expected: 2,
+            observed: 3
+        })
+    ));
+    let selection = group.finish().expect("complete observation");
+    assert!(matches!(
+        selection.sample(2, &first),
+        Err(PrepError::GroupMemberIndex { index: 2 })
+    ));
+    assert!(matches!(
+        selection.sample(0, &second),
+        Err(PrepError::GroupMemberChanged { index: 0 })
+    ));
+    assert!(matches!(
+        selection.sample(1, &first),
+        Err(PrepError::GroupMemberChanged { index: 1 })
+    ));
+    selection.sample(0, &first).expect("original reference");
+    selection
+        .sample(1, &second)
+        .expect("original second member");
+}
+
 fn meta_orientation(orientation: Orientation) -> looklab_meta::Orientation {
     match orientation {
         Orientation::Normal => looklab_meta::Orientation::Normal,
@@ -724,4 +842,24 @@ fn prepares_the_x_s10_fixture_with_a_rendered_jpeg() {
     assert_eq!(prepared.sanitized.make.as_deref(), Some("FUJIFILM"));
     assert!(prepared.sanitized.as_shot_wb.is_some());
     all_samples_in_limits(&prepared.samples);
+
+    let streamed = StreamingGroup::begin(
+        &raw_bytes,
+        decoded,
+        &jpeg_bytes,
+        &dng_prior,
+        fixed_seed(0x10),
+        &params(),
+        1,
+    )
+    .expect("streaming reference")
+    .finish()
+    .expect("single member selection")
+    .sample(0, &jpeg_bytes)
+    .expect("streaming sample");
+    assert_eq!(
+        encode(&streamed.samples).expect("encode streamed fixture samples"),
+        encode(&prepared.samples).expect("encode one-shot fixture samples")
+    );
+    assert_eq!(streamed, prepared);
 }

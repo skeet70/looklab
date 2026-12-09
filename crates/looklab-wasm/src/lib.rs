@@ -50,12 +50,14 @@ pub use prefill::{
     prefill_settings_parsed,
 };
 pub use prep::{
-    ControlSetting, GroupSettings, IntentChoice, PrepSummary, build_manifest_request,
-    build_send_manifest_request, check_module_version, decode_build_manifest_reply,
-    decode_build_send_manifest_reply, decode_encode_reply, decode_parse_reply, decode_pow_reply,
-    decode_prepare_reply, encode_envelope_request, module_fn_id, parse_envelope_request,
-    prepare_request, serial_ascii, serial_ascii_for_file, serial_ascii_from_metadata,
-    solve_pow_request, version_request,
+    ControlSetting, GroupSettings, IntentChoice, ModuleFunction, PrepSummary,
+    begin_prepare_request, build_manifest_request, build_send_manifest_request,
+    check_module_version, decode_build_manifest_reply, decode_build_send_manifest_reply,
+    decode_encode_reply, decode_parse_reply, decode_pow_reply, decode_prepare_reply,
+    decode_prepare_stage_reply, decode_sample_jpeg_reply, encode_envelope_request,
+    finish_prepare_request, module_fn_id, observe_jpeg_request, parse_envelope_request,
+    prepare_request, sample_jpeg_request, serial_ascii, serial_ascii_for_file,
+    serial_ascii_from_metadata, solve_pow_request, version_request,
 };
 pub use proposal::{
     ProposalSubmission, lut_proposal_request_bytes, proposal_request_bytes, proposal_signing_bytes,

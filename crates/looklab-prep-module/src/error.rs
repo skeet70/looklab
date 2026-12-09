@@ -31,6 +31,8 @@ pub enum ModuleError {
     BlobCount { count: usize, images: usize },
     #[error("proof-of-work has {found} solutions, expected {expected}")]
     PowCount { found: usize, expected: usize },
+    #[error("invalid streaming preparation state: {message}")]
+    PrepareState { message: String },
 }
 
 impl ModuleError {

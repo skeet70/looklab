@@ -15,8 +15,9 @@ use clap::{Args, ValueEnum};
 use looklab_meta::{DrPriorityEvidence, ParsedMetadata, RawSerial};
 use looklab_prep::{LocalImageKey, PrepParams, RawFormat, SeedFile};
 use looklab_prep_module::{
-    BuildManifestRequest, BuildManifestResponse, Function, ManifestImageInput, ModuleError,
-    PrepareRequest, PrepareResponse, PriorTransformSpec, Response, VersionResponse,
+    BeginPrepareRequest, BuildManifestRequest, BuildManifestResponse, FinishPrepareRequest,
+    Function, ManifestImageInput, ModuleError, ObserveJpegRequest, PrepareRequest, PrepareResponse,
+    PriorTransformSpec, Response, SampleJpegRequest, VersionResponse,
 };
 use looklab_schema::{
     BodyId as SchemaBodyId, CapabilityKey, ConfirmationScope as SchemaConfirmationScope,
@@ -573,7 +574,13 @@ fn verify(args: &VerifyPayloadArgs) -> Result<Findings> {
 
     let snapshot = manifest_snapshot_version(&hars, &origin, &mut findings);
     let reproduced = match &seeds {
-        Some(seeds) if has_uploads => reproduce(&groups, seeds, &module, &mut findings),
+        Some(seeds) if has_uploads => reproduce(
+            &groups,
+            seeds,
+            &module,
+            version.module_abi_version >= 5,
+            &mut findings,
+        ),
         _ => Vec::new(),
     };
     let card_firmware = args
@@ -3457,6 +3464,7 @@ fn reproduce(
     groups: &[Group],
     seeds: &SeedFile,
     module: &ModuleHost,
+    streaming: bool,
     findings: &mut Findings,
 ) -> Vec<ReproducedImage> {
     let version = seeds.prior_transform_version().get();
@@ -3472,19 +3480,11 @@ fn reproduce(
             findings.fail(format!("the seed file has no entry for {}", group.raw.name));
             continue;
         };
-        let jpegs: Vec<Vec<u8>> = group.jpegs.iter().map(|file| file.bytes.clone()).collect();
-        if jpegs.is_empty() {
+        if group.jpegs.is_empty() {
             findings.note("  no render to prepare");
             continue;
         }
-        let request = PrepareRequest {
-            raw: group.raw.bytes.clone(),
-            jpegs,
-            prior: PriorTransformSpec::CameraMatrices { version },
-            seed: *seed.as_bytes(),
-            params: PrepParams::default(),
-        };
-        match module.prepare(&request) {
+        match module.prepare(group, version, *seed.as_bytes(), streaming) {
             Ok(response) => {
                 findings.note(format!("  prepared {} image(s)", response.images.len()));
                 for image in response.images {
@@ -3680,6 +3680,14 @@ struct ModuleHost {
     module: Module,
 }
 
+struct ModuleInstance {
+    store: Store<()>,
+    memory: wasmtime::Memory,
+    alloc: wasmtime::TypedFunc<u32, u32>,
+    free: wasmtime::TypedFunc<(u32, u32), ()>,
+    call: wasmtime::TypedFunc<(u32, u32, u32), u64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 enum ModuleFailure {
     #[error("the prep module trapped")]
@@ -3717,15 +3725,80 @@ impl ModuleHost {
         }
     }
 
-    fn prepare(&self, request: &PrepareRequest) -> Result<PrepareResponse, ModuleFailure> {
-        let input = postcard::to_allocvec(request)
-            .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
-        match self.invoke(Function::Prepare, &input)? {
-            Response::Prepare(response) => Ok(response),
-            other => Err(ModuleFailure::Protocol(format!(
-                "the module answered a prepare request with {other:?}"
-            ))),
+    fn prepare(
+        &self,
+        group: &Group,
+        prior_version: u32,
+        seed: [u8; 32],
+        streaming: bool,
+    ) -> Result<PrepareResponse, ModuleFailure> {
+        let mut instance = self.instance()?;
+        let prior = PriorTransformSpec::CameraMatrices {
+            version: prior_version,
+        };
+        let params = PrepParams::default();
+        if !streaming {
+            let response = instance.request(
+                Function::Prepare,
+                PrepareRequest {
+                    raw: group.raw.read_bytes()?,
+                    jpegs: group
+                        .jpegs
+                        .iter()
+                        .map(InputFile::read_bytes)
+                        .collect::<Result<_, _>>()?,
+                    prior,
+                    seed,
+                    params,
+                },
+            )?;
+            return match response {
+                Response::Prepare(response) => Ok(response),
+                _ => Err(ModuleFailure::Protocol(
+                    "unexpected reply to Prepare".to_owned(),
+                )),
+            };
         }
+        let members = u32::try_from(group.jpegs.len())
+            .map_err(|_| ModuleFailure::Protocol("too many JPEGs".to_owned()))?;
+        instance.stage(
+            Function::BeginPrepare,
+            BeginPrepareRequest {
+                raw: group.raw.read_bytes()?,
+                first_jpeg: group.jpegs[0].read_bytes()?,
+                prior,
+                seed,
+                params,
+                members,
+            },
+        )?;
+        for jpeg in &group.jpegs[1..] {
+            instance.stage(
+                Function::ObserveJpeg,
+                ObserveJpegRequest {
+                    jpeg: jpeg.read_bytes()?,
+                },
+            )?;
+        }
+        instance.stage(Function::FinishPrepare, FinishPrepareRequest)?;
+        let mut images = Vec::with_capacity(group.jpegs.len());
+        for (index, jpeg) in group.jpegs.iter().enumerate() {
+            match instance.request(
+                Function::SampleJpeg,
+                SampleJpegRequest {
+                    index: index as u32,
+                    jpeg: jpeg.read_bytes()?,
+                },
+            )? {
+                Response::SampleJpeg(image) => images.push(image),
+                _ => {
+                    return Err(ModuleFailure::Protocol(
+                        "unexpected reply to SampleJpeg".to_owned(),
+                    ));
+                }
+            }
+        }
+        Ok(PrepareResponse { images })
     }
 
     fn build_manifest(
@@ -3742,8 +3815,12 @@ impl ModuleHost {
         }
     }
 
-    /// A fresh instance per file (docs/06 §5).
     fn invoke(&self, function: Function, input: &[u8]) -> Result<Response, ModuleFailure> {
+        self.instance()?.invoke(function, input)
+    }
+
+    /// A fresh instance per complete re-render group (or standalone operation).
+    fn instance(&self) -> Result<ModuleInstance, ModuleFailure> {
         let mut store = Store::new(&self.engine, ());
         let instance = Instance::new(&mut store, &self.module, &[]).map_err(wasm_failure)?;
         let memory = instance.get_memory(&mut store, "memory").ok_or_else(|| {
@@ -3758,24 +3835,66 @@ impl ModuleHost {
         let call = instance
             .get_typed_func::<(u32, u32, u32), u64>(&mut store, "ll_call")
             .map_err(wasm_failure)?;
+        Ok(ModuleInstance {
+            store,
+            memory,
+            alloc,
+            free,
+            call,
+        })
+    }
+}
 
+impl ModuleInstance {
+    fn request<T: serde::Serialize>(
+        &mut self,
+        function: Function,
+        request: T,
+    ) -> Result<Response, ModuleFailure> {
+        let input = postcard::to_allocvec(&request)
+            .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
+        drop(request);
+        self.invoke(function, &input)
+    }
+
+    fn stage<T: serde::Serialize>(
+        &mut self,
+        function: Function,
+        request: T,
+    ) -> Result<(), ModuleFailure> {
+        match self.request(function, request)? {
+            Response::PrepareStage => Ok(()),
+            _ => Err(ModuleFailure::Protocol(format!(
+                "unexpected reply to {function:?}"
+            ))),
+        }
+    }
+
+    fn invoke(&mut self, function: Function, input: &[u8]) -> Result<Response, ModuleFailure> {
         let len = u32::try_from(input.len())
             .map_err(|_| ModuleFailure::Protocol("the request exceeds 4 GiB".to_owned()))?;
-        let in_ptr = alloc.call(&mut store, len).map_err(wasm_failure)?;
-        memory
-            .write(&mut store, in_ptr as usize, input)
-            .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
-        let packed = call
-            .call(&mut store, (function.id(), in_ptr, len))
+        let in_ptr = self
+            .alloc
+            .call(&mut self.store, len)
             .map_err(wasm_failure)?;
-        free.call(&mut store, (in_ptr, len)).map_err(wasm_failure)?;
+        self.memory
+            .write(&mut self.store, in_ptr as usize, input)
+            .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
+        let packed = self
+            .call
+            .call(&mut self.store, (function.id(), in_ptr, len))
+            .map_err(wasm_failure)?;
+        self.free
+            .call(&mut self.store, (in_ptr, len))
+            .map_err(wasm_failure)?;
         let out_ptr = (packed >> 32) as u32;
         let out_len = (packed & u64::from(u32::MAX)) as u32;
         let mut output = vec![0u8; out_len as usize];
-        memory
-            .read(&store, out_ptr as usize, &mut output)
+        self.memory
+            .read(&self.store, out_ptr as usize, &mut output)
             .map_err(|error| ModuleFailure::Protocol(error.to_string()))?;
-        free.call(&mut store, (out_ptr, out_len))
+        self.free
+            .call(&mut self.store, (out_ptr, out_len))
             .map_err(wasm_failure)?;
 
         let (result, rest) = postcard::take_from_bytes::<Result<Response, ModuleError>>(&output)
@@ -3803,7 +3922,7 @@ impl Group {
 
 struct InputFile {
     name: String,
-    bytes: Vec<u8>,
+    path: PathBuf,
     parsed: Option<ParsedMetadata>,
 }
 
@@ -3813,8 +3932,14 @@ impl InputFile {
         let parsed = looklab_meta::parse(&bytes).ok();
         Ok(Self {
             name: file_name(path),
-            bytes,
+            path: path.to_path_buf(),
             parsed,
+        })
+    }
+
+    fn read_bytes(&self) -> Result<Vec<u8>, ModuleFailure> {
+        std::fs::read(&self.path).map_err(|error| {
+            ModuleFailure::Protocol(format!("reading {}: {error}", self.path.display()))
         })
     }
 

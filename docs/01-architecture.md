@@ -123,16 +123,16 @@ Nothing in the core depends on `server`/`web`. Core crates (everything except `s
 | Frontend | `leptos` | `dioxus` acceptable |
 | Plots | SVG from `looklab-report`; 3D cloud via WebGL/`wgpu` | |
 
-**WASM threading:** shared-memory WASM threads need nightly Rust plus `build-std`, so v1 uses **N single-threaded workers**. Each worker processes one file at a time. No COOP/COEP headers are needed.
+**WASM threading:** shared-memory WASM threads need nightly Rust plus `build-std`, so v1 uses **N single-threaded workers**. Each worker processes one re-render group at a time, reading individual files as needed. No COOP/COEP headers are needed.
 
-**Memory budget:** each worker stays ≤ 1 GB *(tentative)*: half-size CFA decode, bounded alignment grids and downsampling after the fitted radial gain. The full reduced RAW stays live until gain correction; averaging before that correction changes sample bytes. The module borrows RAW and JPEG bytes from its ABI request, and releases rawler's source copy before CFA reduction. Alignment reads the area-averaged scoring JPEG lazily rather than allocating another reduced RGB image. The RAW is decoded and aligned once per group; group members are decoded one at a time and sampled through oriented RGB8 codes, so one member's pixels are live. N is sized from a **total** budget, not the thread count:
+**Memory budget:** each worker targets ≤ 1 GB *(tentative)*: half-size CFA decode, bounded alignment grids and downsampling after the fitted radial gain. The full reduced RAW stays live until gain correction; averaging before that correction changes sample bytes. The module borrows input bytes from each bounded ABI request and releases rawler's source copy before CFA reduction. Alignment reads the area-averaged scoring JPEG lazily. The RAW and first rendering determine the reference alignment. Subsequent renders are decoded individually to intersect their valid footprints; once all are seen, the module chooses and shuffles the shared sample set. It rereads each JPEG to sample it with its own alignment, keeping at most one decoded rendering live. Prepared sample blobs are held through browser-local handles, not an aggregate WASM byte buffer. N is sized from a **total** budget, not the thread count:
 ```
 total_budget = navigator.deviceMemory ? min(2 GB, deviceMemory / 4) : 1 GB
 N = clamp(floor(total_budget / 1 GB), 1, 2)
 ```
 `navigator.deviceMemory` never reports more than 8 GB, so **N ≤ 2**. It's missing in some browsers, so the fallback is conservative (N = 1). Users can raise N in settings to **at most 4** (and at most `hardwareConcurrency − 1`), with a warning about memory.
 
-**Worker recycling:** WASM linear memory never shrinks, so freeing buffers doesn't return memory to the browser. **Before starting each file**, terminate and respawn the worker if `memory.buffer.byteLength` has passed ~75% of its budget, or after every K = 20 files *(tentative)*, whichever comes first. Checking only after the budget is crossed would let a file run over it. See [09 P5.1](09-roadmap.md).
+**Worker recycling:** freeing buffers in WASM does not shrink linear memory. Recycle only between complete capture groups (never between their alignment and sampling passes) when memory has passed ~75% of the worker budget, or the operation-count limit is reached. Failed groups discard their partial state. See [09 P5.1](09-roadmap.md).
 
 ## Data flow (contribution)
 

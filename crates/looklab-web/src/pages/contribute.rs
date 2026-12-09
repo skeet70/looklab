@@ -11,12 +11,13 @@ use looklab_upload::{
     CardDeclaration, ContributionKind, DEFAULT_MAX_BATCHES, DEFAULT_MAX_IMAGES, FirmwareId,
     FirmwareVersion, MonochromeAuthorization, RenderClass, RenderTag, SettingSource,
 };
-use looklab_wasm::coverage::{CoverageMap, inspect_samples};
+use looklab_wasm::coverage::{CoverageMap, SampleInspector};
 use looklab_wasm::prep::ModuleFunction;
 use looklab_wasm::{
     CardCheckError, ControlSetting, GroupSettings, IntentChoice, ManualConfirmationEnvelope,
-    PairingPlan, PrepSummary, PreparedImageView, check_card, decode_prepare_reply,
-    inspect_metadata, module_fn_id, prefill_settings_parsed, prepare_request,
+    PairingPlan, PrepSummary, PreparedImageView, begin_prepare_request, check_card,
+    decode_prepare_stage_reply, decode_sample_jpeg_reply, finish_prepare_request, inspect_metadata,
+    module_fn_id, observe_jpeg_request, prefill_settings_parsed, sample_jpeg_request,
     serial_ascii_from_metadata,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,8 +34,8 @@ use super::contribution_send::{self, ApprovedBatch, SendControl, SendJournal};
 use super::manual_confirm::ManualConfirmationPanel;
 use crate::data;
 use crate::files::{
-    ConsentGuard, ContributionDraftStore, DraftFile, LocalFile, download, draft_file_entries,
-    read_draft_file, scan_metadata, selected_files,
+    ConsentGuard, ContributionDraftStore, DraftFile, LocalFile, PreparedBlob, download,
+    draft_file_entries, read_draft_file, scan_metadata, selected_files,
 };
 use crate::ui::{Dialog, Disclosure, DropZone, StepIndex, Stepper, WizardStep};
 use crate::worker::{PrepWorker, default_worker_count, max_worker_count};
@@ -1028,9 +1029,9 @@ struct ContributionDraft {
 }
 
 /// Legacy drafts kept every sample blob as a JSON integer array.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct LegacyPreparedDraft {
-    groups: Vec<DraftPreparedGroup>,
+    groups: Vec<StoredPreparedGroup>,
     seeds: Vec<SeedRow>,
     failures: Vec<FailureRow>,
 }
@@ -1107,7 +1108,48 @@ impl From<LegacyBinaryGroup> for DraftPreparedGroup {
     }
 }
 
+/// Convert each historical group as it is decoded, even for the old JSON
+/// snapshot. Only the original JSON string and one group's decoded bytes
+/// need to occupy the linear heap during that migration.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "DraftPreparedGroup")]
+struct StoredPreparedGroup {
+    raw: String,
+    renders: Vec<RenderFile>,
+    images: Vec<PrepSummary>,
+    blobs: Vec<PreparedBlob>,
+    bytes_in: u64,
+    millis: f64,
+    memory: u64,
+}
+
+impl TryFrom<DraftPreparedGroup> for StoredPreparedGroup {
+    type Error = String;
+
+    fn try_from(group: DraftPreparedGroup) -> Result<Self, Self::Error> {
+        let images = looklab_wasm::prep::summarize(&group.images);
+        let blobs = group
+            .images
+            .into_iter()
+            .map(|image| PreparedBlob::from_bytes(image.blob))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            raw: group.raw,
+            renders: group.renders,
+            images,
+            blobs,
+            bytes_in: group.bytes_in,
+            millis: group.millis,
+            memory: group.memory,
+        })
+    }
+}
+
 fn restore_prepared_group(group: DraftPreparedGroup, routing: &BatchSet) -> Option<ProcessedGroup> {
+    route_prepared_group(group.try_into().ok()?, routing)
+}
+
+fn route_prepared_group(group: StoredPreparedGroup, routing: &BatchSet) -> Option<ProcessedGroup> {
     let batch = routing.batch_of(group.renders.first()?)?;
     let owner = routing.get(batch)?;
     if group.renders.len() != group.images.len()
@@ -1128,8 +1170,8 @@ fn restore_prepared_group(group: DraftPreparedGroup, routing: &BatchSet) -> Opti
         batch,
         raw: group.raw,
         renders: group.renders,
-        images: looklab_wasm::prep::summarize(&group.images),
-        blobs: group.images.into_iter().map(|image| image.blob).collect(),
+        images: group.images,
+        blobs: group.blobs,
         bytes_in: group.bytes_in,
         millis: group.millis,
         memory: group.memory,
@@ -1141,7 +1183,7 @@ fn restore_legacy_prepared(text: &str, routing: &BatchSet) -> Option<RestoredPre
     let groups = legacy
         .groups
         .into_iter()
-        .map(|group| restore_prepared_group(group, routing))
+        .map(|group| route_prepared_group(group, routing))
         .collect::<Option<Vec<_>>>()?;
     Some(RestoredPrepared {
         groups,
@@ -1154,7 +1196,7 @@ fn restore_legacy_prepared(text: &str, routing: &BatchSet) -> Option<RestoredPre
 /// the complete snapshot available, together with its exact batch settings.
 async fn save_prepared(
     store: StoredValue<ContributionDraftStore, LocalStorage>,
-    processed: RwSignal<Vec<ProcessedGroup>>,
+    processed: RwSignal<Vec<ProcessedGroup>, LocalStorage>,
     seeds: RwSignal<Vec<SeedRow>>,
     failures: RwSignal<Vec<FailureRow>>,
     draft: &ContributionDraft,
@@ -1169,19 +1211,17 @@ async fn save_prepared(
         .await
         .map_err(|error| format!("{error:?}"))?;
     for index in 0..group_count {
-        let bytes = processed
-            .with_untracked(|groups| {
-                let group = &groups[index as usize];
-                postcard::to_allocvec(&DraftPreparedGroup {
-                    raw: group.raw.clone(),
-                    renders: group.renders.clone(),
-                    images: prepared_images(std::slice::from_ref(group)),
-                    bytes_in: group.bytes_in,
-                    millis: group.millis,
-                    memory: group.memory,
-                })
-            })
-            .map_err(|error| error.to_string())?;
+        let group = processed.with_untracked(|groups| groups[index as usize].clone());
+        let images = prepared_images(std::iter::once(&group)).await?;
+        let bytes = postcard::to_allocvec(&DraftPreparedGroup {
+            raw: group.raw,
+            renders: group.renders,
+            images,
+            bytes_in: group.bytes_in,
+            millis: group.millis,
+            memory: group.memory,
+        })
+        .map_err(|error| error.to_string())?;
         let pending = store.with_value(|store| {
             store.put_prepared_group(index, &js_sys::Uint8Array::from(bytes.as_slice()))
         });
@@ -1604,7 +1644,7 @@ pub(crate) struct ProcessedGroup {
     pub(crate) renders: Vec<RenderFile>,
     pub(crate) batch: BatchId,
     pub(crate) images: Vec<PrepSummary>,
-    pub(crate) blobs: Vec<Vec<u8>>,
+    pub(crate) blobs: Vec<PreparedBlob>,
     pub(crate) bytes_in: u64,
     pub(crate) millis: f64,
     pub(crate) memory: u64,
@@ -1979,7 +2019,7 @@ pub fn ContributePage() -> impl IntoView {
     let snapshot_version = RwSignal::new(0_u64);
     let prefill_ledger = StoredValue::new_local(PrefillLedger::default());
     let worker_count = RwSignal::new(default_worker_count());
-    let processed = RwSignal::new(Vec::<ProcessedGroup>::new());
+    let processed = RwSignal::new_local(Vec::<ProcessedGroup>::new());
     let prepared_saved = RwSignal::new(false);
     let preparation_ready =
         move || furthest.get().0 >= 3 && processed.with(|groups| !groups.is_empty());
@@ -1991,6 +2031,7 @@ pub fn ContributePage() -> impl IntoView {
     let coverage = RwSignal::new(None::<CoverageMap>);
     let points = RwSignal::new(Vec::<[f32; 3]>::new());
     let preparation_progress = RwSignal::new((0_usize, 0_usize));
+    let preparation_detail = RwSignal::new(String::new());
     let failures = RwSignal::new(Vec::<FailureRow>::new());
     let journal_error = RwSignal::new(false);
     let sent_summary = RwSignal::new(None::<SentSummary>);
@@ -2324,7 +2365,7 @@ pub fn ContributePage() -> impl IntoView {
                 }
                 let prepared = read_prepared(draft_store, &routing, true).await;
                 if let Ok(Some(prepared)) = prepared {
-                    let (map, display_points) = inspect_processed(&prepared.groups);
+                    let (map, display_points) = inspect_processed(&prepared.groups).await;
                     if map.is_some() && !prepared.groups.is_empty() {
                         prepared_saved.set(true);
                         coverage.set(map);
@@ -2455,7 +2496,7 @@ pub fn ContributePage() -> impl IntoView {
                 merge_failure_rows(&mut restored_failures, render_exclusions);
                 merge_failure_rows(&mut restored_failures, plan_exclusions);
                 if !groups.is_empty() {
-                    let (map, display_points) = inspect_processed(&groups);
+                    let (map, display_points) = inspect_processed(&groups).await;
                     if map.is_some() {
                         prepared_saved.set(true);
                         coverage.set(map);
@@ -2681,6 +2722,7 @@ pub fn ContributePage() -> impl IntoView {
         coverage.set(Some(CoverageMap::empty()));
         points.set(Vec::new());
         preparation_progress.set((0, pairing.groups.len()));
+        preparation_detail.set(String::new());
         furthest.set(StepIndex(2));
         current.set(StepIndex(2));
         message.set(Some(
@@ -2690,30 +2732,35 @@ pub fn ContributePage() -> impl IntoView {
             // Remove an earlier finished header before generating replacement samples.
             let pending = draft_store.with_value(ContributionDraftStore::begin_prepared);
             if wasm_bindgen_futures::JsFuture::from(pending).await.is_err() {
+                if busy.try_get_untracked().is_none() {
+                    return;
+                }
                 draft_unavailable.set(true);
             }
-            let progress = move |groups: &[ProcessedGroup]| {
-                if !groups.is_empty() {
-                    coverage.update(|map| {
-                        if let Some(current) = map
-                            && groups
-                                .iter()
-                                .flat_map(|group| &group.blobs)
-                                .any(|blob| current.add_blob(blob).is_err())
-                        {
-                            *map = None;
-                        }
-                    });
+            let progress = move |detail: Option<&str>| {
+                if busy.try_get_untracked().is_none() {
+                    return false;
                 }
-                preparation_progress.update(|(done, _)| *done += 1);
+                if let Some(detail) = detail {
+                    preparation_detail.set(detail.to_owned());
+                } else {
+                    preparation_progress.update(|(done, _)| *done += 1);
+                }
+                true
             };
             let result =
                 run_files_progress(&pairing, &batches, &files, count, Some(&progress)).await;
+            if busy.try_get_untracked().is_none() {
+                return;
+            }
             match result {
                 Ok((groups, seed_rows, failure_rows)) => {
                     let mut all_failures = excluded_rows.clone();
                     all_failures.extend(failure_rows);
-                    let (map, display_points) = inspect_processed(&groups);
+                    let (map, display_points) = inspect_processed(&groups).await;
+                    if busy.try_get_untracked().is_none() {
+                        return;
+                    }
                     coverage.set(map);
                     points.set(display_points);
                     processed.set(groups);
@@ -2735,6 +2782,9 @@ pub fn ContributePage() -> impl IntoView {
                         };
                         let saved =
                             save_prepared(draft_store, processed, seeds, failures, &draft).await;
+                        if busy.try_get_untracked().is_none() {
+                            return;
+                        }
                         prepared_saved.set(saved.is_ok());
                         if saved.is_err() {
                             draft_unavailable.set(true);
@@ -2845,7 +2895,8 @@ pub fn ContributePage() -> impl IntoView {
                         let mut active = BTreeSet::new();
                         for group in set.groups().iter().filter(|group| group.is_sent()) {
                             if pause_requested.try_get_untracked().unwrap_or(true) { return Ok(false); }
-                            let images = processed.with_untracked(|groups| prepared_images_of(groups, group.id));
+                            let groups = processed.with_untracked(|groups| groups.iter().filter(|prepared| prepared.batch == group.id).cloned().collect::<Vec<_>>());
+                            let images = prepared_images(&groups).await?;
                             if images.is_empty() { continue; }
                             let settings = group_settings_for(group, &images, version, catalog.as_ref())
                                 .map_err(|error| format!("Batch {}: {error}", group.id.0))?;
@@ -2869,13 +2920,17 @@ pub fn ContributePage() -> impl IntoView {
                 contribution_send::drive(
                     &session, &store, &SendControl { journal, message, pause: pause_requested, reload: reload_required },
                     approved, start_draft,
-                    move |id, with_serial| {
+                    async move |id, with_serial| {
                         let serial = if with_serial {
                             Some(batch_serial(id).ok_or_else(|| "An original camera serial authorized in this draft is no longer available. No changed batch was sent.".to_owned())?)
                         } else { None };
                         let blobs = processed.with_untracked(|groups| groups.iter().filter(|group| group.batch == id).flat_map(|group| group.blobs.iter().cloned()).collect::<Vec<_>>());
                         if blobs.is_empty() { return Err("The approved prepared samples are no longer available. Nothing else was sent.".to_owned()); }
-                        Ok((blobs, serial))
+                        let mut bytes = Vec::with_capacity(blobs.len());
+                        for blob in blobs {
+                            bytes.push(blob.bytes().await?);
+                        }
+                        Ok((bytes, serial))
                     },
                 ).await
             }.await;
@@ -3232,6 +3287,7 @@ pub fn ContributePage() -> impl IntoView {
                     <option value=count.to_string() selected=count == worker_count.get_untracked()>{count}</option>
                 }).collect_view()}
             </select>
+            <p class="muted">"Large captures may be processed one at a time to limit memory use. More parallel tasks use more memory."</p>
             </Disclosure>
             <button class="button-primary" on:click=process
                 disabled=move || busy.get() || required_blocked.get() || batches.with(BatchSet::sendable_count) == 0
@@ -3339,6 +3395,7 @@ pub fn ContributePage() -> impl IntoView {
                     view! {
                         <p role="status">{format!("Processing photo {} of {total}", (done + 1).min(total))}</p>
                         <progress aria-label="Processing photos" value=done.to_string() max=total.to_string()></progress>
+                        <p role="status">{move || preparation_detail.get()}</p>
                         <p>"Extracting samples locally. Your photos stay on this device."</p>
                     }.into_any()
                 } else if preparation_ready() {
@@ -4296,17 +4353,19 @@ fn SamplesImage(points: RwSignal<Vec<[f32; 3]>>) -> impl IntoView {
 
 /// Keep the exact sample count and histogram, without retaining an unbounded
 /// array of display points or decoding all sample blobs at once.
-fn inspect_processed(groups: &[ProcessedGroup]) -> (Option<CoverageMap>, Vec<[f32; 3]>) {
+async fn inspect_processed(groups: &[ProcessedGroup]) -> (Option<CoverageMap>, Vec<[f32; 3]>) {
     const DISPLAY_POINT_LIMIT: usize = 32_768;
-    match inspect_samples(
-        groups
-            .iter()
-            .flat_map(|group| group.blobs.iter().map(Vec::as_slice)),
-        DISPLAY_POINT_LIMIT,
-    ) {
-        Ok((map, points)) => (Some(map), points),
-        Err(_) => (None, Vec::new()),
+    let mut inspector = SampleInspector::new(DISPLAY_POINT_LIMIT);
+    for blob in groups.iter().flat_map(|group| &group.blobs) {
+        let Ok(bytes) = blob.bytes().await else {
+            return (None, Vec::new());
+        };
+        if inspector.add_blob(&bytes).is_err() {
+            return (None, Vec::new());
+        }
     }
+    let (map, points) = inspector.finish();
+    (Some(map), points)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4963,29 +5022,26 @@ fn group_settings(draft: DraftGroup<'_>) -> Result<GroupSettings, String> {
     })
 }
 
-fn prepared_images<'a>(
+async fn prepared_images<'a>(
     groups: impl IntoIterator<Item = &'a ProcessedGroup>,
-) -> Vec<PreparedImageView> {
+) -> Result<Vec<PreparedImageView>, String> {
     let mut images = Vec::new();
     for group in groups {
-        for (index, summary) in group.images.iter().enumerate() {
-            if let Some(blob) = group.blobs.get(index) {
-                images.push(PreparedImageView {
-                    blob: blob.clone(),
-                    metadata: summary.metadata.clone(),
-                    removed: summary.removed.clone(),
-                    rerender_group: summary.rerender_group,
-                    alignment: summary.alignment,
-                    dr_priority: summary.dr_priority,
-                });
-            }
+        if group.images.len() != group.blobs.len() {
+            return Err("Some prepared samples are missing.".to_owned());
+        }
+        for (summary, blob) in group.images.iter().zip(&group.blobs) {
+            images.push(PreparedImageView {
+                blob: blob.bytes().await?,
+                metadata: summary.metadata.clone(),
+                removed: summary.removed.clone(),
+                rerender_group: summary.rerender_group,
+                alignment: summary.alignment,
+                dr_priority: summary.dr_priority,
+            });
         }
     }
-    images
-}
-
-fn prepared_images_of(groups: &[ProcessedGroup], batch: BatchId) -> Vec<PreparedImageView> {
-    prepared_images(groups.iter().filter(|group| group.batch == batch))
+    Ok(images)
 }
 
 fn group_settings_for(
@@ -5218,108 +5274,155 @@ async fn prepare_pair(
     jpegs: &[RenderFile],
     files: &[LocalFile],
     batches: &BatchSet,
+    progress: Option<OnPrepared<'_>>,
 ) -> PairOutcome {
-    let failed = |name: String, message: &str| {
-        PairOutcome::Failed(FailureRow {
-            name,
-            message: message.to_owned(),
-            kind: FailureKind::Other,
-        })
-    };
-    let Some(raw) = find_file(files, &pair.raw) else {
-        return failed(pair.raw.clone(), "the file is no longer available");
-    };
-    let raw_size = raw.size();
-    let raw_bytes = match raw.bytes().await {
-        Ok(bytes) => bytes,
-        Err(error) => return failed(pair.raw.clone(), &error),
-    };
-    let mut jpeg_bytes = Vec::with_capacity(jpegs.len());
-    let mut jpeg_sizes = Vec::with_capacity(jpegs.len());
-    for name in jpegs {
-        let Some(file) = find_file(files, name.as_str()) else {
-            return failed(name.as_str().to_owned(), "the file is no longer available");
-        };
-        jpeg_sizes.push(file.size());
-        match file.bytes().await {
-            Ok(bytes) => jpeg_bytes.push(bytes),
-            Err(error) => return failed(name.as_str().to_owned(), &error),
+    let report = |detail: String| {
+        if progress.is_none_or(|progress| progress(Some(&detail))) {
+            Ok(())
+        } else {
+            Err("Preparation stopped.".to_owned())
         }
-    }
-    if jpeg_bytes.is_empty() {
-        return failed(pair.raw.clone(), "no JPEG is paired with this RAW");
-    }
-    let mut seed = [0u8; 32];
-    let Some(crypto) = web_sys::window().and_then(|window| window.crypto().ok()) else {
-        return failed(pair.raw.clone(), "crypto.getRandomValues is unavailable");
     };
-    if crypto.get_random_values_with_u8_array(&mut seed).is_err() {
-        return failed(pair.raw.clone(), "crypto.getRandomValues failed");
+    let result: Result<(Vec<ProcessedGroup>, [u8; 32]), String> = async {
+        let start = performance_now();
+        let raw = find_file(files, &pair.raw)
+            .ok_or_else(|| "the RAW is no longer available".to_owned())?;
+        let renders = jpegs
+            .iter()
+            .map(|render| {
+                let file = find_file(files, render.as_str()).ok_or_else(|| {
+                    format!("{}: the JPEG is no longer available", render.as_str())
+                })?;
+                let batch = batches.batch_of(render).ok_or_else(|| {
+                    format!("{}: the JPEG has no confirmed batch", render.as_str())
+                })?;
+                Ok((file, batch))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let total = renders.len();
+        let Some((first, _)) = renders.first() else {
+            return Err("no JPEG is paired with this RAW".to_owned());
+        };
+        let mut seed = [0u8; 32];
+        let crypto = web_sys::window()
+            .and_then(|window| window.crypto().ok())
+            .ok_or_else(|| "crypto.getRandomValues is unavailable".to_owned())?;
+        crypto
+            .get_random_values_with_u8_array(&mut seed)
+            .map_err(|_| "crypto.getRandomValues failed".to_owned())?;
+        report(format!(
+            "{}: reading RAW and checking JPEG 1 of {total}",
+            pair.raw
+        ))?;
+        let raw_bytes = raw.bytes().await?;
+        let first_bytes = first.bytes().await?;
+        let reply = worker
+            .call(
+                module_fn_id(ModuleFunction::BeginPrepare),
+                begin_prepare_request(raw_bytes, first_bytes, PRIOR_VERSION, seed, total as u32),
+            )
+            .await
+            .map_err(|error| error.message())?;
+        decode_prepare_stage_reply(&reply.bytes).map_err(|error| error.to_string())?;
+        for (index, (file, _)) in renders.iter().enumerate().skip(1) {
+            report(format!(
+                "{}: checking JPEG {} of {total}",
+                pair.raw,
+                index + 1
+            ))?;
+            let reply = worker
+                .call(
+                    module_fn_id(ModuleFunction::ObserveJpeg),
+                    observe_jpeg_request(file.bytes().await?),
+                )
+                .await
+                .map_err(|error| format!("{}: {}", file.name(), error.message()))?;
+            decode_prepare_stage_reply(&reply.bytes)
+                .map_err(|error| format!("{}: {error}", file.name()))?;
+        }
+        report(format!("{}: selecting shared samples", pair.raw))?;
+        let reply = worker
+            .call(
+                module_fn_id(ModuleFunction::FinishPrepare),
+                finish_prepare_request(),
+            )
+            .await
+            .map_err(|error| error.message())?;
+        decode_prepare_stage_reply(&reply.bytes).map_err(|error| error.to_string())?;
+
+        let mut groups: Vec<ProcessedGroup> = Vec::new();
+        let mut slots: HashMap<BatchId, usize> = HashMap::new();
+        for (index, (render, (file, batch))) in jpegs.iter().zip(renders).enumerate() {
+            report(format!(
+                "{}: sampling JPEG {} of {total}",
+                pair.raw,
+                index + 1
+            ))?;
+            let reply = worker
+                .call(
+                    module_fn_id(ModuleFunction::SampleJpeg),
+                    sample_jpeg_request(index as u32, file.bytes().await?),
+                )
+                .await
+                .map_err(|error| format!("{}: {}", file.name(), error.message()))?;
+            let image = decode_sample_jpeg_reply(&reply.bytes)
+                .map_err(|error| format!("{}: {error}", file.name()))?;
+            let blob = PreparedBlob::from_bytes(image.blob)?;
+            let slot = *slots.entry(batch).or_insert_with(|| {
+                let first = groups.is_empty();
+                let slot = groups.len();
+                groups.push(ProcessedGroup {
+                    raw: pair.raw.clone(),
+                    renders: Vec::new(),
+                    batch,
+                    images: Vec::new(),
+                    blobs: Vec::new(),
+                    bytes_in: if first { raw.size() } else { 0 },
+                    millis: 0.0,
+                    memory: 0,
+                });
+                slot
+            });
+            let group = &mut groups[slot];
+            group.renders.push(render.clone());
+            group.bytes_in += file.size();
+            group.images.push(PrepSummary {
+                blob_len: blob.len(),
+                metadata: image.metadata,
+                removed: image.removed,
+                rerender_group: image.rerender_group,
+                alignment: image.alignment,
+                dr_priority: image.dr_priority,
+            });
+            group.blobs.push(blob);
+        }
+        if let Some(first) = groups.first_mut() {
+            first.millis = performance_now() - start;
+        }
+        for group in &mut groups {
+            group.memory = worker.memory();
+        }
+        Ok((groups, seed))
     }
-    let request = prepare_request(raw_bytes, jpeg_bytes, PRIOR_VERSION, seed);
-    let start = performance_now();
-    let reply = worker
-        .call(module_fn_id(ModuleFunction::Prepare), request)
-        .await;
-    let millis = performance_now() - start;
-    match reply {
-        Ok(reply) => match decode_prepare_reply(&reply.bytes) {
-            Ok(response) => {
-                if response.images.len() != jpegs.len() {
-                    return failed(
-                        pair.raw.clone(),
-                        "the prepared renders do not match the JPEGs",
-                    );
-                }
-                let mut groups: Vec<ProcessedGroup> = Vec::new();
-                let mut slots: HashMap<BatchId, usize> = HashMap::new();
-                for (index, (render, image)) in jpegs.iter().zip(response.images).enumerate() {
-                    let Some(batch) = batches.batch_of(render) else {
-                        return failed(
-                            render.as_str().to_owned(),
-                            "the JPEG has no confirmed batch",
-                        );
-                    };
-                    let slot = *slots.entry(batch).or_insert_with(|| {
-                        let first = groups.is_empty();
-                        let slot = groups.len();
-                        groups.push(ProcessedGroup {
-                            raw: pair.raw.clone(),
-                            renders: Vec::new(),
-                            batch,
-                            images: Vec::new(),
-                            blobs: Vec::new(),
-                            bytes_in: if first { raw_size } else { 0 },
-                            millis: if first { millis } else { 0.0 },
-                            memory: reply.memory,
-                        });
-                        slot
-                    });
-                    let group = &mut groups[slot];
-                    group.renders.push(render.clone());
-                    group.bytes_in += jpeg_sizes[index];
-                    group.images.push(PrepSummary {
-                        blob_len: image.blob.len(),
-                        metadata: image.metadata,
-                        removed: image.removed,
-                        rerender_group: image.rerender_group,
-                        alignment: image.alignment,
-                        dr_priority: image.dr_priority,
-                    });
-                    group.blobs.push(image.blob);
-                }
-                PairOutcome::Prepared {
-                    groups,
-                    seed: SeedRow {
-                        name: pair.raw.clone(),
-                        seed,
-                    },
-                }
-            }
-            Err(error) => failed(pair.raw.clone(), &error.to_string()),
+    .await;
+    match result {
+        Ok((groups, seed)) => PairOutcome::Prepared {
+            groups,
+            seed: SeedRow {
+                name: pair.raw.clone(),
+                seed,
+            },
         },
-        Err(error) => failed(pair.raw.clone(), &error.message()),
+        Err(error) => pair_failed(pair, error),
     }
+}
+
+fn pair_failed(pair: &looklab_wasm::PairGroup, message: String) -> PairOutcome {
+    PairOutcome::Failed(FailureRow {
+        name: pair.raw.clone(),
+        message: format!("All JPEGs paired with this RAW were left out: {message}"),
+        kind: FailureKind::Other,
+    })
 }
 
 fn lane_indices(count: usize, lanes: usize) -> Vec<Vec<usize>> {
@@ -5383,7 +5486,8 @@ fn validate_batch_sims(batches: &BatchSet, catalog: Option<&GroupCatalog>) -> Re
     Ok(())
 }
 
-type OnPrepared<'a> = &'a dyn Fn(&[ProcessedGroup]);
+/// A stage message, or `None` when a capture has finished (including failures).
+type OnPrepared<'a> = &'a dyn Fn(Option<&str>) -> bool;
 
 async fn run_files_progress(
     pairing: &PairingPlan,
@@ -5395,10 +5499,22 @@ async fn run_files_progress(
     if pairing.groups.is_empty() {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
-    let lanes = lane_indices(
-        pairing.groups.len(),
-        usize::try_from(count.max(1)).unwrap_or(1),
-    );
+    // A large rerender drop can have much more resident decoder state than its
+    // compressed RAW suggests; don't run another capture beside it.
+    let large_capture = pairing.groups.iter().any(|pair| {
+        std::iter::once(&pair.raw)
+            .chain(&pair.jpegs)
+            .filter_map(|name| find_file(files, name))
+            .map(LocalFile::size)
+            .sum::<u64>()
+            > looklab_wasm::WORKER_BUDGET_BYTES
+    });
+    let count = if large_capture {
+        1
+    } else {
+        count.clamp(1, max_worker_count())
+    };
+    let lanes = lane_indices(pairing.groups.len(), count as usize);
     let monochrome: HashSet<String> = batches
         .groups()
         .iter()
@@ -5417,35 +5533,43 @@ async fn run_files_progress(
     for indices in lanes {
         let excluded = &excluded;
         futures.push(Box::pin(async move {
-            let mut worker = PrepWorker::spawn()?;
+            let mut worker: Option<PrepWorker> = None;
             let mut outcomes = Vec::with_capacity(indices.len());
             for index in indices {
-                if worker.should_recycle() {
-                    worker.terminate();
-                    worker = PrepWorker::spawn()?;
+                if worker.as_ref().is_some_and(PrepWorker::should_recycle) {
+                    worker = None;
                 }
                 let pair = &pairing.groups[index];
                 let (usable, refusals) = split_renders(pairing, pair, excluded);
                 let outcome = if usable.is_empty() {
                     PairOutcome::Skipped
                 } else {
-                    prepare_pair(&mut worker, pair, &usable, files, batches).await
-                };
-                if let Some(progress) = progress {
-                    match &outcome {
-                        PairOutcome::Prepared { groups, .. } => progress(groups),
-                        PairOutcome::Failed(_) | PairOutcome::Skipped => progress(&[]),
+                    match worker.take().map_or_else(PrepWorker::spawn, Ok) {
+                        Ok(mut active) => {
+                            let outcome =
+                                prepare_pair(&mut active, pair, &usable, files, batches, progress)
+                                    .await;
+                            // A failed read or module reply may leave selection
+                            // state live. Never reuse that instance.
+                            if !matches!(&outcome, PairOutcome::Failed(_)) {
+                                worker = Some(active);
+                            }
+                            outcome
+                        }
+                        Err(error) => pair_failed(pair, error),
                     }
+                };
+                if progress.is_some_and(|progress| !progress(None)) {
+                    break;
                 }
                 outcomes.push((index, outcome, refusals));
             }
-            worker.terminate();
-            Ok(outcomes)
+            outcomes
         }));
     }
     let mut outcomes = Vec::new();
     for lane in join_all(futures).await {
-        outcomes.extend(lane?);
+        outcomes.extend(lane);
     }
     outcomes.sort_by_key(|(index, ..)| *index);
     let mut groups = Vec::new();
@@ -5471,7 +5595,7 @@ async fn run_files_progress(
 }
 
 type Lane<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-type PairOutcomes = Result<Vec<(usize, PairOutcome, Vec<FailureRow>)>, String>;
+type PairOutcomes = Vec<(usize, PairOutcome, Vec<FailureRow>)>;
 
 struct JoinAll<'a, T> {
     futures: Vec<Lane<'a, T>>,
@@ -5862,8 +5986,19 @@ mod tests {
         assert_eq!(restored.groups, vec![binary.clone()]);
         assert_eq!(restored.seeds, seeds);
         assert_eq!(restored.failures, failures);
-        let images = prepared_images(&[binary]);
+        let handle = binary.blobs[0].clone();
+        assert_eq!(handle.len(), image.blob.len());
+        let mut readback = block_on(handle.bytes()).unwrap();
+        readback[0] ^= 255;
+        assert_ne!(readback, image.blob);
+        assert_eq!(block_on(handle.bytes()).unwrap(), image.blob);
+        let images = block_on(prepared_images(&[binary])).unwrap();
         assert_eq!(images, vec![image.clone()]);
+        let resaved = DraftPreparedGroup {
+            images: images.clone(),
+            ..group
+        };
+        assert_eq!(postcard::to_allocvec(&resaved).unwrap(), bytes);
         assert_eq!(
             images[0].metadata.focal_length_mm.unwrap().to_bits(),
             image.metadata.focal_length_mm.unwrap().to_bits()
@@ -5905,7 +6040,7 @@ mod tests {
         let bytes = postcard::to_allocvec(&group).unwrap();
         let restored =
             restore_prepared_group(postcard::from_bytes(&bytes).unwrap(), &routing).unwrap();
-        assert_eq!(prepared_images(&[restored]), vec![image]);
+        assert_eq!(block_on(prepared_images(&[restored])).unwrap(), vec![image]);
         read.dr_priority = None;
         let ordinary = BatchSet::from_readings(&[read]);
         assert!(restore_prepared_group(postcard::from_bytes(&bytes).unwrap(), &ordinary).is_none());

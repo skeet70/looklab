@@ -4,11 +4,11 @@
 use looklab_meta::RawSerial;
 use looklab_prep::PrepParams;
 use looklab_prep_module::{
-    BuildManifestRequest, BuildManifestResponse, BuildSendManifestRequest,
-    BuildSendManifestResponse, EncodeEnvelopeRequest, EncodeEnvelopeResponse, Function,
-    ManifestImageInput, ModuleError, ParseEnvelopeRequest, ParseEnvelopeResponse, PowParamsSpec,
-    PrepareRequest, PrepareResponse, PreparedImageView, PriorTransformSpec, Response,
-    SolvePowRequest, SolvePowResponse,
+    BeginPrepareRequest, BuildManifestRequest, BuildManifestResponse, BuildSendManifestRequest,
+    BuildSendManifestResponse, EncodeEnvelopeRequest, EncodeEnvelopeResponse, FinishPrepareRequest,
+    Function, ManifestImageInput, ModuleError, ObserveJpegRequest, ParseEnvelopeRequest,
+    ParseEnvelopeResponse, PowParamsSpec, PrepareRequest, PrepareResponse, PreparedImageView,
+    PriorTransformSpec, Response, SampleJpegRequest, SolvePowRequest, SolvePowResponse,
 };
 use looklab_upload::{
     BlobKind, BodyId, CardDeclaration, Challenge, CommunitySnapshotVersion, ContributionKind,
@@ -110,6 +110,10 @@ pub enum ModuleFunction {
     EncodeEnvelope,
     SolvePow,
     ParseEnvelope,
+    BeginPrepare,
+    ObserveJpeg,
+    FinishPrepare,
+    SampleJpeg,
 }
 
 impl ModuleFunction {
@@ -122,6 +126,10 @@ impl ModuleFunction {
             Self::EncodeEnvelope => Function::EncodeEnvelope,
             Self::SolvePow => Function::SolvePow,
             Self::ParseEnvelope => Function::ParseEnvelope,
+            Self::BeginPrepare => Function::BeginPrepare,
+            Self::ObserveJpeg => Function::ObserveJpeg,
+            Self::FinishPrepare => Function::FinishPrepare,
+            Self::SampleJpeg => Function::SampleJpeg,
         }
     }
 }
@@ -168,6 +176,39 @@ pub fn prepare_request(
         params: PrepParams::default(),
     };
     postcard::to_allocvec(&request).expect("prepare request is encodable")
+}
+
+pub fn begin_prepare_request(
+    raw: Vec<u8>,
+    first_jpeg: Vec<u8>,
+    prior_version: u32,
+    seed: [u8; 32],
+    members: u32,
+) -> Vec<u8> {
+    postcard::to_allocvec(&BeginPrepareRequest {
+        raw,
+        first_jpeg,
+        prior: PriorTransformSpec::CameraMatrices {
+            version: prior_version,
+        },
+        seed,
+        params: PrepParams::default(),
+        members,
+    })
+    .expect("begin prepare request is encodable")
+}
+
+pub fn observe_jpeg_request(jpeg: Vec<u8>) -> Vec<u8> {
+    postcard::to_allocvec(&ObserveJpegRequest { jpeg }).expect("observe JPEG request is encodable")
+}
+
+pub fn finish_prepare_request() -> Vec<u8> {
+    postcard::to_allocvec(&FinishPrepareRequest).expect("finish prepare request is encodable")
+}
+
+pub fn sample_jpeg_request(index: u32, jpeg: Vec<u8>) -> Vec<u8> {
+    postcard::to_allocvec(&SampleJpegRequest { index, jpeg })
+        .expect("sample JPEG request is encodable")
 }
 
 /// Builds the manifest for the images the module prepared in this batch.
@@ -285,6 +326,26 @@ pub fn decode_prepare_reply(bytes: &[u8]) -> Result<PrepareResponse, FacadeError
     }
 }
 
+pub fn decode_prepare_stage_reply(bytes: &[u8]) -> Result<(), FacadeError> {
+    match decode_reply(bytes)? {
+        Response::PrepareStage => Ok(()),
+        other => Err(FacadeError::Reply(format!(
+            "prepare stage reply came back as {}",
+            response_name(&other)
+        ))),
+    }
+}
+
+pub fn decode_sample_jpeg_reply(bytes: &[u8]) -> Result<PreparedImageView, FacadeError> {
+    match decode_reply(bytes)? {
+        Response::SampleJpeg(image) => Ok(image),
+        other => Err(FacadeError::Reply(format!(
+            "sample JPEG reply came back as {}",
+            response_name(&other)
+        ))),
+    }
+}
+
 pub fn decode_build_manifest_reply(bytes: &[u8]) -> Result<BuildManifestResponse, FacadeError> {
     match decode_reply(bytes)? {
         Response::BuildManifest(response) => Ok(response),
@@ -346,6 +407,8 @@ fn response_name(response: &Response) -> &'static str {
         Response::EncodeEnvelope(_) => "envelope",
         Response::SolvePow(_) => "pow",
         Response::ParseEnvelope(_) => "parse",
+        Response::PrepareStage => "prepare stage",
+        Response::SampleJpeg(_) => "sample JPEG",
     }
 }
 

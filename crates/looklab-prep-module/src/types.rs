@@ -33,6 +33,30 @@ pub struct PrepareRequest {
     pub params: PrepParams,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BeginPrepareRequest {
+    pub raw: Vec<u8>,
+    pub first_jpeg: Vec<u8>,
+    pub prior: PriorTransformSpec,
+    pub seed: [u8; 32],
+    pub params: PrepParams,
+    pub members: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObserveJpegRequest {
+    pub jpeg: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishPrepareRequest;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SampleJpegRequest {
+    pub index: u32,
+    pub jpeg: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AlignmentSummary {
     pub correlation: f64,
@@ -195,6 +219,8 @@ impl VersionResponse {
     }
 }
 
+// Retain the direct postcard image payload and avoid boxing one response per JPEG.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Response {
     Version(VersionResponse),
@@ -204,4 +230,6 @@ pub enum Response {
     EncodeEnvelope(EncodeEnvelopeResponse),
     SolvePow(SolvePowResponse),
     ParseEnvelope(Box<ParseEnvelopeResponse>),
+    PrepareStage,
+    SampleJpeg(PreparedImageView),
 }
