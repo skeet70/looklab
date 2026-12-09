@@ -938,8 +938,8 @@ mod tests {
         assert_eq!(epoch.firmware.to.as_str(), "1.31");
         assert_eq!(epoch.native_sims.len(), 20);
         for (key, min, max, step) in [
-            ("highlight_tone", "-2", "4", "1"),
-            ("shadow_tone", "-2", "4", "1"),
+            ("highlight_tone", "-2", "4", "1/2"),
+            ("shadow_tone", "-2", "4", "1/2"),
             ("color", "-4", "4", "1"),
             ("exposure_compensation", "-5", "5", "1/3"),
             ("wb_shift_r", "-9", "9", "1"),
