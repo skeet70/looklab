@@ -107,7 +107,16 @@ jobs:
       - name: Test
         env:
           CARGO_PROFILE_TEST_OPT_LEVEL: "3"
-        run: nix develop -c cargo test --workspace --features looklab-fit/synth --no-fail-fast
+        run: |
+          set -o pipefail
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          status=0
+          nix develop -c cargo test --workspace --features looklab-fit/synth --no-fail-fast 2>&1 | tee "$log" || status=$?
+          if [ "$status" -ne 0 ]; then
+            python3 tools/ci_failures.py < "$log"
+          fi
+          exit "$status"
       - name: Community data snapshots
         run: |
           if compgen -G "data/community/v*" > /dev/null; then
