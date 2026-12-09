@@ -664,8 +664,8 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        for index in 0..64 {
-            journal.batches[index].receipt = Some(format!("id-{index}"));
+        for (index, batch) in journal.batches[..64].iter_mut().enumerate() {
+            batch.receipt = Some(format!("id-{index}"));
         }
         assert_eq!(journal.next_members().0, vec![64]);
         assert_eq!(journal.photo_counts(), (128, 130));
