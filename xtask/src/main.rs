@@ -63,11 +63,14 @@ fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
         Some("float-methods") => float_methods(),
         Some("spdx") => spdx(),
-        Some("bitid") => bitid(),
+        Some("bitid") => bitid(false),
+        Some("bitid-lower-shoulder") => bitid(true),
         Some("wasm-core") => wasm_core(),
         Some("prep-module") => prep_module(),
         Some(other) => bail!("unknown xtask subcommand {other:?}"),
-        None => bail!("usage: cargo xtask <float-methods|spdx|bitid|wasm-core|prep-module>"),
+        None => bail!(
+            "usage: cargo xtask <float-methods|spdx|bitid|bitid-lower-shoulder|wasm-core|prep-module>"
+        ),
     }
 }
 
@@ -305,9 +308,9 @@ struct BitidExample {
     stem: String,
 }
 
-fn bitid() -> Result<()> {
+fn bitid(lower_shoulder: bool) -> Result<()> {
     let root = workspace_root()?;
-    let examples = discover_bitid_examples(&root)?;
+    let examples = discover_bitid_examples(&root, lower_shoulder)?;
     if examples.is_empty() {
         println!("bitid: no crates/*/examples/bitid*.rs found; nothing to compare");
         return Ok(());
@@ -431,7 +434,7 @@ fn bitid() -> Result<()> {
     Ok(())
 }
 
-fn discover_bitid_examples(root: &Path) -> Result<Vec<BitidExample>> {
+fn discover_bitid_examples(root: &Path, lower_shoulder: bool) -> Result<Vec<BitidExample>> {
     let mut examples = Vec::new();
     let crates = root.join("crates");
     if !crates.is_dir() {
@@ -459,7 +462,15 @@ fn discover_bitid_examples(root: &Path) -> Result<Vec<BitidExample>> {
                 file.extension().and_then(|extension| extension.to_str()),
                 file.file_stem().and_then(|stem| stem.to_str()),
             ) {
-                (Some("rs"), Some(stem)) if stem.starts_with("bitid") => stem.to_string(),
+                (Some("rs"), Some(stem))
+                    if if lower_shoulder {
+                        stem == "study_lower_shoulder"
+                    } else {
+                        stem.starts_with("bitid")
+                    } =>
+                {
+                    stem.to_string()
+                }
                 _ => continue,
             };
             examples.push(BitidExample {

@@ -10,6 +10,7 @@ pub mod dependency;
 mod deriv;
 pub mod domain_penalty;
 pub mod error;
+pub mod experimental_render;
 pub mod file;
 pub mod look;
 pub mod output;
