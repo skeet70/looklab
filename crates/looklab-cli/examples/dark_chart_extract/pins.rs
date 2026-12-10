@@ -36,6 +36,7 @@ pub struct Pins {
     reference_wb: Option<String>,
     realization_id: String,
     family: String,
+    family_id: String,
     source: String,
     composition: &'static str,
     label: Option<String>,
@@ -165,6 +166,10 @@ impl Pins {
             designated: gauge["designated"].as_str().map(str::to_owned),
             reference_wb: reference_wb(&gauge),
             realization_id: field("realization")?,
+            family_id: sim["family_version"]["family"]
+                .as_str()
+                .unwrap_or(SIM)
+                .to_owned(),
             family: format!(
                 "{} v{}",
                 sim["family_version"]["family"].as_str().unwrap_or(SIM),
@@ -221,6 +226,7 @@ impl Pins {
             designated: gauge["designated"].as_str().map(str::to_owned),
             reference_wb: reference_wb(&gauge),
             realization_id: id.to_owned(),
+            family_id: revision["family"].as_str().unwrap_or(SIM).to_owned(),
             family: format!(
                 "{} v{}",
                 revision["family"].as_str().unwrap_or(SIM),
@@ -265,6 +271,11 @@ impl Pins {
 
     pub fn k(&self) -> f64 {
         self.realization.clip_k
+    }
+
+    /// The realization's film-simulation family id, such as `classic-chrome`.
+    pub fn family_id(&self) -> &str {
+        &self.family_id
     }
 
     pub fn describe(&self) -> Value {

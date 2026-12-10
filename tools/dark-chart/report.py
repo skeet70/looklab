@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Dark-chart readout report: sections A-E and the stage verdict.
+"""Dark-chart readout report: sections A-E, the stage verdict, then section F.
 
 Reads the `looklab-dark-chart-readout/1` JSON written by the `dark_chart_extract`
 example of looklab-cli and writes a markdown report. The comparisons and verdict
 rules are the architect's dark-chart rulings of 2026-12-10 (owner report). Section E
 reuses `bounds` and `rectangle` from the code-likelihood reference study and has no
-decision rule.
+decision rule. Section F scores in-camera re-renders of the 0 EV RAF through the film
+simulations; it is written after the verdict and the verdict never reads it.
 
 Usage: nix develop .#golden -c python3 tools/dark-chart/report.py readout.json report.md
 """
@@ -13,6 +14,7 @@ import base64
 import importlib.util
 import json
 import math
+from fractions import Fraction
 import sys
 from pathlib import Path
 
@@ -45,6 +47,42 @@ D_CHROMATIC_CAVEAT = (
     "its published uncertainty declares undetermined; the renderer and upstream terms are ruled out. "
     "Read D's neutral rows only. A, B and C do not use D."
 )
+F_CAVEAT = (
+    "Colour test of a capture outside every fitted Look's evidence (true of a new shoot; a contributed capture "
+    "is in-sample). Classes come from the RAW, never the JPEG. Patches where the camera wrote a channel at 0 "
+    "are listed apart and left out of every mean and count: there the observation only says the channel is at "
+    "or below 0, so a predictor that goes lower is not wrong. Patches are the unit; comparisons are paired by "
+    "patch."
+)
+F_LIMITS = (
+    "Limits: one capture and one body; the nine renders of one RAW are not nine independent observations. "
+    "The thresholds are conventions fixed in advance (architect, 2026-12-10), not significance levels."
+)
+# A non-neutral patch is saturated when its RAW input chroma (CAM16-UCS M′ at Y = 0.18) is at least the
+# lowest of the six ColorChecker saturated patches (green) on the X-T4 studio RAF of 2020-05-06 through
+# X-T4 body state 7 (saturated colour study, 2026-12-10).
+SATURATED_MIN_INPUT_CHROMA = 19.7747
+# Simulations that desaturate: reported, outside Q2.
+DESATURATING = ("eterna-bleach-bypass",)
+# Q1 "layers generalize": F beats T on at least Q1_PATCH_SHARE of saturated patch-renders and has the lower
+# saturated mean in at least Q1_RENDERS of the nine renders; "do not generalize" below Q1_FAIL_SHARE of
+# patch-renders. Render counts are absolute, so a partial set of renders cannot reach a reading with fewer.
+Q1_PATCH_SHARE = Fraction(2, 3)
+Q1_RENDERS = 6
+Q1_FAIL_SHARE = Fraction(1, 2)
+# Q2 "P matches the fitted Look": P's saturated mean at most F's in at least this many of the eight
+# non-desaturating renders.
+Q2_RENDERS = 6
+# In-sample figures on the X-T4 studio RAF, which every fitted Look has seen, with these classes and
+# revisions (saturated colour study, 2026-12-10): Q1 (F beats T, saturated patch-renders), Q2 (renders
+# with P ≤ F) and saturated mean ΔE (F, P) per render.
+IN_SAMPLE_Q1 = (93, 95)
+IN_SAMPLE_Q2 = (3, 8)
+IN_SAMPLE_SATURATED = {
+    "provia": (7.04, 6.78), "astia": (6.40, 5.30), "classic-chrome": (5.63, 7.54),
+    "classic-negative": (8.78, 9.66), "eterna": (3.32, 5.20), "eterna-bleach-bypass": (5.35, 14.37),
+    "pro-neg-hi": (5.13, 5.17), "pro-neg-std": (4.07, 5.23), "velvia": (12.86, 9.31),
+}
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 
 
@@ -670,6 +708,140 @@ class Report:
             advice.append("the near-black ladder is incomplete; see the failed conditions above")
         return advice
 
+    def colour_class(self, patch):
+        if patch["id"] in self.neutral:
+            return "neutral"
+        chroma = patch.get("input_chroma")
+        return "saturated" if chroma is not None and chroma >= SATURATED_MIN_INPUT_CHROMA else "chromatic"
+
+    def section_f(self):
+        self.out("## F. Colour scoring of the 0 EV re-renders (descriptive; the verdict above does not read it)")
+        colour = self.data.get("colour_renders") or {}
+        if not colour.get("available"):
+            self.out("Unavailable: " + (colour.get("reason") or "no re-renders in the readout") + ".")
+            self.out()
+            return
+        self.out(F_CAVEAT)
+        self.out()
+        definitions = colour["definitions"]
+        for key in ("F", "T", "P", "P_sensitivity", "delta_e", "input_chroma"):
+            self.out(f"- {key}: {definitions[key]}.")
+        self.out(f"- Classes: neutral by the RAW-ratio rule above; otherwise saturated when the input chroma is at "
+                 f"least {SATURATED_MIN_INPUT_CHROMA} (the lowest of the six ColorChecker saturated patches on the "
+                 "in-sample X-T4 studio RAF), else chromatic.")
+        self.out()
+        rows = []
+        for render in colour["renders"]:
+            failed = [f"{s['name']} = {s['observed']} (expected {s['expected']})" for s in render["settings"]
+                      if s["name"] != "image generation" and s["ok"] is not True]
+            rows.append([render["family"], render["pins"].get("realization") or "–", render.get("firmware") or "–",
+                         "yes" if render["scored"] else "**no**", render.get("reason") or "", "; ".join(failed)])
+        self.out(table(["Render", "Realization", "Firmware", "Scored", "Reason", "Failed checks"], rows))
+        self.out()
+        scored = [r for r in colour["renders"] if r["scored"]]
+        if not scored:
+            self.out("No render could be scored.")
+            self.out()
+            return
+        self.out(table(["Patch", "Input chroma M′", "Class"],
+                       [[p["id"], fmt(p.get("input_chroma")), self.colour_class(p)] for p in scored[0]["patches"]]))
+        self.out()
+
+        def de(patches, key):
+            return float(np.mean([p[key]["de"] for p in patches])) if patches else None
+
+        def four(patches):
+            return [de(patches, key) for key in ("F", "T", "P", "P_sensitivity")]
+
+        def beats(patches, a, b):
+            return sum(p[a]["de"] < p[b]["de"] for p in patches)
+
+        def clean(render, cls):
+            return [p for p in render["patches"] if not p["zero_channels"] and self.colour_class(p) == cls]
+
+        rows, zero_rows = [], []
+        for render in scored:
+            family = render["family"]
+            saturated, chromatic = clean(render, "saturated"), clean(render, "chromatic")
+            margin = de(saturated, "P") - de(saturated, "F") if saturated else None
+            reference = IN_SAMPLE_SATURATED.get(family)
+            rows.append([family, len(saturated), fmt(four(saturated)), f"{beats(saturated, 'F', 'T')}/{len(saturated)}",
+                         f"{fmt(margin)} ({fmt(reference[1] - reference[0]) if reference else '–'})",
+                         len(chromatic), fmt(four(chromatic)), f"{beats(chromatic, 'F', 'T')}/{len(chromatic)}",
+                         fmt(four(clean(render, "neutral"))[:3])])
+            for patch in render["patches"]:
+                for c in patch["zero_channels"]:
+                    zero_rows.append([family, patch["id"], "RGB"[c], fmt(patch["observed"], 0)] + [
+                        f"{patch[key]['codes'][c]:.0f} ({patch[key]['preclip'][c]:+.4f}), ΔE {patch[key]['de']:.2f}"
+                        for key in ("F", "T", "P")])
+        self.out("Mean ΔE F / T / P / P sRGB per render. \"F beats T\" counts patches where F's ΔE is lower. "
+                 "P − F is the saturated margin here, with the in-sample margin in brackets (printed only: the two "
+                 "captures differ in chart, patches and light).")
+        self.out()
+        self.out(table(["Render", "Saturated n", "Saturated F / T / P / P sRGB", "F beats T", "P − F (in-sample)",
+                        "Chromatic n", "Chromatic F / T / P / P sRGB", "F beats T", "Neutrals F / T / P"], rows))
+        self.out()
+        if zero_rows:
+            self.out("Camera-zero channels, outside every mean and count (code, pre-clip linear sRGB in brackets; "
+                     "negative means below the floor):")
+            self.out()
+            self.out(table(["Render", "Patch", "Channel", "Observed", "F", "T", "P"], zero_rows))
+            self.out()
+
+        pooled = [p for r in scored for p in clean(r, "saturated")]
+        with_saturated = [r for r in scored if clean(r, "saturated")]
+        if not pooled:
+            self.out("**No reading:** no saturated patch without a camera-zero channel in any scored render.")
+            self.out()
+            self.out(F_LIMITS)
+            self.out()
+            return
+        q1_wins = beats(pooled, "F", "T")
+        q1_renders = sum(de(clean(r, "saturated"), "F") < de(clean(r, "saturated"), "T") for r in with_saturated)
+        if q1_wins >= Q1_PATCH_SHARE * len(pooled) and q1_renders >= Q1_RENDERS:
+            q1 = "generalize"
+        elif q1_wins < Q1_FAIL_SHARE * len(pooled):
+            q1 = "do not generalize"
+        else:
+            q1 = "inconclusive"
+        self.out(f"**Q1, do the colour layers generalize (F against T):** F beats T on {q1_wins} of {len(pooled)} "
+                 f"saturated patch-renders (in-sample {IN_SAMPLE_Q1[0]} of {IN_SAMPLE_Q1[1]}) and has the lower "
+                 f"saturated mean in {q1_renders} of {len(with_saturated)} renders. Rule: generalize at "
+                 f"≥ {Q1_PATCH_SHARE} of patch-renders and ≥ {Q1_RENDERS} of nine renders; do not generalize below "
+                 f"{Q1_FAIL_SHARE} of patch-renders. **Layers {q1}.**")
+        self.out()
+        eligible = [r for r in with_saturated if r["family"] not in DESATURATING]
+
+        def q2_count(key):
+            return sum(de(clean(r, "saturated"), key) <= de(clean(r, "saturated"), "F") for r in eligible)
+
+        q2 = q2_count("P")
+        q2_matches = q2 >= Q2_RENDERS
+        excluded = [f"{r['family']} (P {fmt(de(clean(r, 'saturated'), 'P'))}, F {fmt(de(clean(r, 'saturated'), 'F'))})"
+                    for r in with_saturated if r["family"] in DESATURATING]
+        self.out(f"**Q2, is a per-channel base as good as the fitted layers (P against F):** P's saturated mean is at "
+                 f"most F's in {q2} of {len(eligible)} non-desaturating renders (in-sample {IN_SAMPLE_Q2[0]} of "
+                 f"{IN_SAMPLE_Q2[1]}; P in linear sRGB, sensitivity only: {q2_count('P_sensitivity')}). Rule: P matches "
+                 f"at ≥ {Q2_RENDERS} of eight renders. **P {'matches' if q2_matches else 'does not match'} the fitted "
+                 "Look out of sample.**" + (f" Reported, outside Q2: {'; '.join(excluded)}." if excluded else ""))
+        self.out()
+        if q1 == "generalize" and not q2_matches:
+            reading = "the current forward law stands; P stays a diagnostic for the specific misses."
+        elif q1 == "generalize":
+            reading = "a per-channel base operator is worth a prototype."
+        elif q1 == "do not generalize":
+            p_wins = beats(pooled, "P", "T")
+            closer = "P (per-channel tone)" if de(pooled, "P") < de(pooled, "T") else "T (tone and tint)"
+            reading = (f"the prior centre matters on unseen colours. On the same saturated patch-renders P beats T on "
+                       f"{p_wins} of {len(pooled)}, mean ΔE P {fmt(de(pooled, 'P'))} against T {fmt(de(pooled, 'T'))}: "
+                       f"the closer centre is {closer}.")
+        else:
+            reading = "none; Q1 is inconclusive."
+        self.out(f"**Reading:** {reading}")
+        self.out()
+        self.out(F_LIMITS)
+        self.out()
+
     def run(self):
         self.out("# Dark-chart readout")
         self.out()
@@ -682,6 +854,12 @@ class Report:
         self.section_d()
         self.section_e()
         verdict = self.verdict()
+        self.out()
+        try:
+            self.section_f()
+        except (KeyError, TypeError, ValueError, IndexError) as error:
+            self.out(f"Section F could not be read ({type(error).__name__}: {error}); the verdict above does not "
+                     "depend on it.")
         return "\n".join(self.lines) + "\n", verdict
 
 

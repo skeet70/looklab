@@ -9,8 +9,12 @@
 //! tile size and rawler's active area. Settings come from `exiftool` (EXIF and the Fujifilm
 //! makernote), never from the checklist.
 //!
+//! Section F scores in-camera re-renders of the 0 EV RAF, one JPEG per film simulation, against
+//! three predictors (`colour.rs`); the RENDERS file lists `{"renders": [{"jpeg", "pins"}]}` with
+//! paths relative to it. The shadow verdict does not read section F.
+//!
 //! Usage: `cargo run -p looklab-cli --example dark_chart_extract -- PATCHES.json OUT.json
-//! [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run]]`
+//! [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run]] [--renders RENDERS.json]`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +37,7 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
+mod colour;
 mod pins;
 
 const SCHEMA: &str = "looklab-dark-chart-readout/1";
@@ -57,6 +62,17 @@ struct FrameSpec {
     jpeg: PathBuf,
 }
 
+#[derive(Deserialize)]
+struct RenderFile {
+    renders: Vec<RenderSpec>,
+}
+
+#[derive(Deserialize)]
+struct RenderSpec {
+    jpeg: PathBuf,
+    pins: PathBuf,
+}
+
 #[derive(Deserialize, Clone)]
 struct PatchSpec {
     id: String,
@@ -70,6 +86,7 @@ struct Args {
     overlay: Option<PathBuf>,
     pins: Option<PathBuf>,
     foreign_pins_dry_run: bool,
+    renders: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -77,12 +94,18 @@ fn parse_args() -> Result<Args> {
     let mut overlay = None;
     let mut pins = None;
     let mut foreign_pins_dry_run = false;
+    let mut renders = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--overlay" => overlay = Some(PathBuf::from(args.next().context("--overlay PATH")?)),
             "--pins" => pins = Some(PathBuf::from(args.next().context("--pins BUNDLE_DIR")?)),
             "--foreign-pins-dry-run" => foreign_pins_dry_run = true,
+            "--renders" => {
+                renders = Some(PathBuf::from(
+                    args.next().context("--renders RENDERS.json")?,
+                ));
+            }
             _ => positional.push(PathBuf::from(arg)),
         }
     }
@@ -90,7 +113,7 @@ fn parse_args() -> Result<Args> {
         .try_into()
         .map_err(|_| {
             anyhow!(
-                "usage: dark_chart_extract PATCHES.json OUT.json [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run]]"
+                "usage: dark_chart_extract PATCHES.json OUT.json [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run]] [--renders RENDERS.json]"
             )
         })?;
     Ok(Args {
@@ -99,6 +122,7 @@ fn parse_args() -> Result<Args> {
         overlay,
         pins,
         foreign_pins_dry_run,
+        renders,
     })
 }
 
@@ -855,6 +879,224 @@ fn settings(
     rows
 }
 
+/// Section F checks of one re-render against the 0 EV JPEG: the same capture and development,
+/// with only the film simulation changed to the realization's family.
+fn render_settings(
+    jpeg: &BTreeMap<String, Value>,
+    reference: &BTreeMap<String, Value>,
+    family: &str,
+    detected_space: &str,
+    size: (u32, u32),
+    reference_size: (u32, u32),
+    firmware: Option<&str>,
+) -> Vec<Value> {
+    let differing = |keys: &[&str]| -> String {
+        let keys: Vec<&str> = keys
+            .iter()
+            .copied()
+            .filter(|k| jpeg.get(*k) != reference.get(*k))
+            .collect();
+        if keys.is_empty() {
+            "identical".to_owned()
+        } else {
+            format!("differs: {}", keys.join(", "))
+        }
+    };
+    vec![
+        row(
+            "film simulation",
+            family,
+            text(jpeg, "FujiFilm:FilmMode"),
+            |s| colour::film_mode_matches(family, s),
+        ),
+        row(
+            "same capture as the 0 EV frame (date and time, shutter, aperture, ISO, focal length)",
+            "identical",
+            Some(differing(&[
+                "ExifIFD:DateTimeOriginal",
+                "ExifIFD:ExposureTime",
+                "ExifIFD:FNumber",
+                "ExifIFD:ISO",
+                "ExifIFD:FocalLength",
+            ])),
+            |s| s == "identical",
+        ),
+        row(
+            "development as the 0 EV JPEG apart from the film simulation",
+            "identical",
+            Some(differing(&[
+                "FujiFilm:WhiteBalance",
+                "FujiFilm:WhiteBalanceFineTune",
+                "FujiFilm:DynamicRangeSetting",
+                "FujiFilm:DevelopmentDynamicRange",
+                "FujiFilm:DRangePriority",
+                "FujiFilm:HighlightTone",
+                "FujiFilm:ShadowTone",
+                "FujiFilm:Saturation",
+                "FujiFilm:Sharpness",
+                "FujiFilm:NoiseReduction",
+                "FujiFilm:Clarity",
+                "FujiFilm:ColorChromeEffect",
+                "FujiFilm:ColorChromeFXBlue",
+                "FujiFilm:GrainEffectRoughness",
+                "FujiFilm:SmoothSkinEffect",
+                "ExifIFD:ColorSpace",
+            ])),
+            |s| s == "identical",
+        ),
+        row(
+            "JPEG size",
+            &format!("{}x{} (the 0 EV JPEG)", reference_size.0, reference_size.1),
+            Some(format!("{}x{}", size.0, size.1)),
+            |_| size == reference_size,
+        ),
+        row(
+            "colour space (decoded)",
+            "sRGB",
+            Some(detected_space.to_owned()),
+            |s| s == "sRGB",
+        ),
+        row(
+            "converter firmware",
+            "recorded",
+            firmware.map(str::to_owned),
+            |_| true,
+        ),
+        json!({"name": "image generation", "expected": "recorded", "observed": text(jpeg, "FujiFilm:ImageGeneration"), "ok": Value::Null}),
+    ]
+}
+
+/// The JPEG converter's firmware from IFD0 Software, else the RAF's capture firmware.
+fn converter_firmware(
+    jpeg: &BTreeMap<String, Value>,
+    raw: Option<&BTreeMap<String, Value>>,
+) -> Option<String> {
+    text(jpeg, "IFD0:Software")
+        .and_then(|s| s.rsplit_once("Ver").map(|(_, v)| v.trim().to_owned()))
+        .or_else(|| {
+            text(raw?, "RAF:FirmwareVersion").map(|v| {
+                if v.len() == 4 && v.bytes().all(|b| b.is_ascii_digit()) {
+                    format!("{}.{}", v[..2].trim_start_matches('0'), &v[2..])
+                } else {
+                    v
+                }
+            })
+        })
+}
+
+/// The 0 EV frame's measurements that section F reuses for every re-render.
+struct Frame0<'a> {
+    patches: Vec<(String, String, [u32; 4])>,
+    cameras: &'a BTreeMap<String, [f64; 3]>,
+    exif: &'a BTreeMap<String, Value>,
+    camera_model: &'a str,
+    jpeg_size: (u32, u32),
+}
+
+fn score_renders(path: &Path, frame0: &Frame0<'_>) -> Result<Value> {
+    let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let spec: RenderFile = serde_json::from_slice(&std::fs::read(path)?)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let mut renders = Vec::new();
+    for render in &spec.renders {
+        let (jpeg_path, bytes) = read(&base, &render.jpeg)?;
+        let mut pins = pins::Pins::load(&base.join(&render.pins))?;
+        pins.check_body(frame0.camera_model, false)?;
+        let codes = Codes::decode(&bytes)?;
+        let jpeg = decode_jpeg(&bytes).map_err(|e| anyhow!("{e}"))?;
+        let space = jpeg_space(jpeg.space);
+        let space_name = match jpeg.space {
+            OutputSpace::Srgb => "sRGB",
+            OutputSpace::AdobeRgb => "Adobe RGB",
+        };
+        let tags = exif(&jpeg_path)?;
+        let firmware = converter_firmware(&tags, None);
+        let family = pins.family_id().to_owned();
+        let settings = render_settings(
+            &tags,
+            frame0.exif,
+            &family,
+            space_name,
+            (codes.width, codes.height),
+            frame0.jpeg_size,
+            firmware.as_deref(),
+        );
+        let settings_ok = settings
+            .iter()
+            .filter(|r| r["name"] != "image generation")
+            .all(|r| r["ok"] == json!(true));
+        let wb = text(&tags, "FujiFilm:WhiteBalance");
+        let dr = text(&tags, "FujiFilm:DevelopmentDynamicRange");
+        let context = pins::FrameContext {
+            camera_model: frame0.camera_model,
+            wb_mode: wb.as_deref(),
+            dr_percent: dr.as_deref(),
+            firmware: firmware.as_deref(),
+        };
+        let mut failure = None;
+        let mut patches = Vec::new();
+        if (codes.width, codes.height) == frame0.jpeg_size {
+            let mut predictors: Option<colour::Predictors> = None;
+            for (id, kind, inner) in &frame0.patches {
+                let Some(camera) = frame0.cameras.get(id) else {
+                    continue;
+                };
+                let composed = match pins.compose(*camera, &context) {
+                    Ok(composed) if composed.chroma_available => composed,
+                    Ok(composed) => {
+                        failure = Some(format!(
+                            "no pinned body WB offset for class {} on {}",
+                            composed.wb_class.as_deref().unwrap_or("unknown"),
+                            composed.frame_body
+                        ));
+                        break;
+                    }
+                    Err(reason) => {
+                        failure = Some(reason);
+                        break;
+                    }
+                };
+                let predictors =
+                    predictors.get_or_insert_with(|| colour::Predictors::new(&composed.look));
+                let stats = jpeg_stats(&codes.triplets(*inner), space);
+                let median: Vec<f64> = stats["median"]
+                    .as_array()
+                    .context("JPEG median")?
+                    .iter()
+                    .filter_map(Value::as_f64)
+                    .collect();
+                let observed = [median[0], median[1], median[2]];
+                let mut scored = predictors.score(composed.xyz, observed);
+                scored["id"] = json!(id);
+                scored["kind"] = json!(kind);
+                scored["observed"] = json!(observed);
+                scored["zero_channels"] =
+                    json!((0..3).filter(|&c| observed[c] < 0.5).collect::<Vec<_>>());
+                patches.push(scored);
+            }
+        } else {
+            failure = Some("JPEG size differs from the 0 EV JPEG".to_owned());
+        }
+        let reason = match (&failure, settings_ok) {
+            (Some(reason), _) => Some(reason.clone()),
+            (None, false) => Some("settings differ from the 0 EV capture; see the rows".to_owned()),
+            (None, true) => None,
+        };
+        renders.push(json!({
+            "family": family,
+            "jpeg": jpeg_path.display().to_string(),
+            "jpeg_sha256": sha256(&bytes),
+            "firmware": firmware,
+            "settings": settings,
+            "pins": pins.describe(),
+            "scored": reason.is_none(),
+            "reason": reason,
+            "patches": if failure.is_none() { json!(patches) } else { json!([]) },
+        }));
+    }
+    Ok(json!({"available": true, "definitions": colour::definitions(), "renders": renders}))
+}
+
 /// Green plane of the reduced demosaic in sensor order.
 fn green(raw: &DecodedRaw) -> Vec<f64> {
     raw.rgb.chunks(3).map(|p| f64::from(p[1])).collect()
@@ -1067,6 +1309,7 @@ fn main() -> Result<()> {
     };
 
     let mut frames_out = Vec::new();
+    let mut frame0_cameras: BTreeMap<String, [f64; 3]> = BTreeMap::new();
     let mut greens: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut mid_signal = None;
     let order = ["0", "-4", "-5.5", "-7", "cap"];
@@ -1115,18 +1358,7 @@ fn main() -> Result<()> {
         let exif_raw = exif(&raw_path)?;
         let (tables, subsampling, icc) = jpeg_markers(&jpeg_bytes);
         let (black_planes, white_level) = cfa.plane_levels();
-        // The JPEG's converter firmware renders the look; an in-camera re-render can differ from the RAF's capture firmware.
-        let firmware = text(&exif_jpeg, "IFD0:Software")
-            .and_then(|s| s.rsplit_once("Ver").map(|(_, v)| v.trim().to_owned()))
-            .or_else(|| {
-                text(&exif_raw, "RAF:FirmwareVersion").map(|v| {
-                    if v.len() == 4 && v.bytes().all(|b| b.is_ascii_digit()) {
-                        format!("{}.{}", v[..2].trim_start_matches('0'), &v[2..])
-                    } else {
-                        v
-                    }
-                })
-            });
+        let firmware = converter_firmware(&exif_jpeg, Some(&exif_raw));
         let context_wb = text(&exif_jpeg, "FujiFilm:WhiteBalance");
         let context_dr = text(&exif_jpeg, "FujiFilm:DevelopmentDynamicRange");
         let context = pins::FrameContext {
@@ -1234,6 +1466,9 @@ fn main() -> Result<()> {
                 camera[c] =
                     mean / (white_level - black_planes[plane]) * decoded.as_shot_wb[c] * g.gain;
             }
+            if frame.label == "0" {
+                frame0_cameras.insert(g.spec.id.clone(), camera);
+            }
             let xyz = camera_to_xyz.map(|m| m.mul_vec(camera));
             let signal_y = xyz.map(|v| v[LUMA_Y]);
             if frame.label == "0" && g.spec.id == spec.mid_grey {
@@ -1301,6 +1536,23 @@ fn main() -> Result<()> {
             "patches": patches_out,
         }));
     }
+    let colour_renders = match &args.renders {
+        None => json!({"available": false, "reason": "no --renders given"}),
+        Some(path) => score_renders(
+            path,
+            &Frame0 {
+                patches: geometry
+                    .iter()
+                    .filter(|g| g.status == "ok")
+                    .map(|g| (g.spec.id.clone(), g.spec.kind.clone(), g.inner))
+                    .collect(),
+                cameras: &frame0_cameras,
+                exif: &exif0,
+                camera_model: &camera_model,
+                jpeg_size: mapping.jpeg_size,
+            },
+        )?,
+    };
 
     let pins_json = match &pins {
         Some(pins) => pins.describe(),
@@ -1325,6 +1577,7 @@ fn main() -> Result<()> {
         "floor": {"k_pinned": k_pinned, "code_at_k_pinned": k_pinned.map(floor),
                   "k_reference": 0.005, "code_at_k_reference": floor(0.005)},
         "frames": frames_out,
+        "colour_renders": colour_renders,
     });
     if let Some(parent) = args.out.parent() {
         std::fs::create_dir_all(parent)?;
