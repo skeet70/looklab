@@ -73,6 +73,9 @@ Q1_FAIL_SHARE = Fraction(1, 2)
 # Q2 "P matches the fitted Look": P's saturated mean at most F's in at least this many of the eight
 # non-desaturating renders.
 Q2_RENDERS = 6
+# Q1 and Q2 read inconclusive for the whole section when any scored render has fewer saturated patches
+# than this after camera-zero exclusions; the class threshold is not lowered to fill it.
+MIN_SATURATED_PER_RENDER = 6
 # In-sample figures on the X-T4 studio RAF, which every fitted Look has seen, with these classes and
 # revisions (saturated colour study, 2026-12-10): Q1 (F beats T, saturated patch-renders), Q2 (renders
 # with P ≤ F) and saturated mean ΔE (F, P) per render.
@@ -796,9 +799,15 @@ class Report:
             self.out(F_LIMITS)
             self.out()
             return
+        thin = [f"{r['family']} {len(clean(r, 'saturated'))}" for r in scored
+                if len(clean(r, "saturated")) < MIN_SATURATED_PER_RENDER]
+        too_few = (f"inconclusive: too few saturated patches (fewer than {MIN_SATURATED_PER_RENDER} in "
+                   f"{', '.join(thin)})") if thin else None
         q1_wins = beats(pooled, "F", "T")
         q1_renders = sum(de(clean(r, "saturated"), "F") < de(clean(r, "saturated"), "T") for r in with_saturated)
-        if q1_wins >= Q1_PATCH_SHARE * len(pooled) and q1_renders >= Q1_RENDERS:
+        if too_few:
+            q1 = too_few
+        elif q1_wins >= Q1_PATCH_SHARE * len(pooled) and q1_renders >= Q1_RENDERS:
             q1 = "generalize"
         elif q1_wins < Q1_FAIL_SHARE * len(pooled):
             q1 = "do not generalize"
@@ -822,10 +831,14 @@ class Report:
         self.out(f"**Q2, is a per-channel base as good as the fitted layers (P against F):** P's saturated mean is at "
                  f"most F's in {q2} of {len(eligible)} non-desaturating renders (in-sample {IN_SAMPLE_Q2[0]} of "
                  f"{IN_SAMPLE_Q2[1]}; P in linear sRGB, sensitivity only: {q2_count('P_sensitivity')}). Rule: P matches "
-                 f"at ≥ {Q2_RENDERS} of eight renders. **P {'matches' if q2_matches else 'does not match'} the fitted "
-                 "Look out of sample.**" + (f" Reported, outside Q2: {'; '.join(excluded)}." if excluded else ""))
+                 f"at ≥ {Q2_RENDERS} of eight renders. **"
+                 + (f"Q2 {too_few}" if too_few else f"P {'matches' if q2_matches else 'does not match'} the fitted "
+                    "Look out of sample") + ".**"
+                 + (f" Reported, outside Q2: {'; '.join(excluded)}." if excluded else ""))
         self.out()
-        if q1 == "generalize" and not q2_matches:
+        if too_few:
+            reading = f"none; {too_few}."
+        elif q1 == "generalize" and not q2_matches:
             reading = "the current forward law stands; P stays a diagnostic for the specific misses."
         elif q1 == "generalize":
             reading = "a per-channel base operator is worth a prototype."
