@@ -39,6 +39,12 @@ V2_CAVEAT = (
     "V2 caveat: the Look's deep-shadow tone was fitted under V1 with the lower wall, "
     "so a V2 miss here does not test V2."
 )
+D_CHROMATIC_CAVEAT = (
+    "Chromatic rows are not interpretable: on the X-T4 studio pair, saturated chart patches miss by up to "
+    "82 codes in one channel while neutrals sit within a few codes. The miss comes from the Look, in colours "
+    "its published uncertainty declares undetermined; the renderer and upstream terms are ruled out. "
+    "Read D's neutral rows only. A, B and C do not use D."
+)
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 
 
@@ -453,12 +459,16 @@ class Report:
             return
         self.out(f"Pins: body {pins['body']}, realization {pins['realization']}, Look {pins['look']}, "
                  f"k = {fmt(pins.get('k'), 4)}, source {pins['source']}.")
+        if pins.get("composition"):
+            self.out(f"Composition: {pins['composition']}. This is not a full as-shipped realization.")
         if pins.get("reason"):
             self.out(f"**{pins['reason']}**")
         for name, digest in sorted((pins.get("hashes") or {}).items()):
             self.out(f"- `{name}` sha256 `{digest}`")
         self.out()
         self.out(V2_CAVEAT)
+        self.out()
+        self.out(f"**{D_CHROMATIC_CAVEAT}**")
         self.out()
         rows = []
         for label in FRAMES:
@@ -473,8 +483,9 @@ class Report:
                     continue
                 observed = np.array(patch["jpeg"]["median"], float)
                 if pred.get("chroma_available", True):
+                    scope = "RGB" if self.is_neutral(patch) else "chromatic: not interpretable (see above)"
                     rows.append([label, patch["id"], fmt(observed, 0), fmt(pred["error_v1"], 2),
-                                 fmt(pred["error_v2"], 2), "RGB"])
+                                 fmt(pred["error_v2"], 2), scope])
                 else:
                     obs_l = lightness_code(observed, space)
                     rows.append([label, patch["id"], fmt(obs_l, 1),

@@ -37,6 +37,7 @@ pub struct Pins {
     realization_id: String,
     family: String,
     source: String,
+    composition: &'static str,
     label: Option<String>,
     hashes: BTreeMap<String, String>,
     foreign: Option<String>,
@@ -169,6 +170,7 @@ impl Pins {
                 sim["family_version"]["family"].as_str().unwrap_or(SIM),
                 sim["family_version"]["version"]
             ),
+            composition: "control response at schema-default settings, exact-firmware offset, body exposure-mode and WB-class offsets",
             source: format!(
                 "published match bundle {} (control settings: schema defaults)",
                 dir.display()
@@ -224,6 +226,7 @@ impl Pins {
                 revision["family"].as_str().unwrap_or(SIM),
                 revision["family_version"]
             ),
+            composition: "no control response, exact-firmware offset, body exposure-mode and WB-class offsets",
             source: format!(
                 "{} ({})",
                 dir.display(),
@@ -279,25 +282,24 @@ impl Pins {
             "look": self.family,
             "k": self.k(),
             "source": self.source,
+            "composition": self.composition,
             "hashes": self.hashes,
         })
     }
 
-    /// `camera` is white-balanced, white-normalised, gain-corrected linear camera RGB.
-    pub fn predict(
+    /// The realized Look and scene XYZ for one patch; `camera` is white-balanced,
+    /// white-normalised, gain-corrected linear camera RGB.
+    pub fn compose(
         &self,
         camera: [f64; 3],
         frame: &FrameContext<'_>,
-        space: RgbSpace,
-        observed: &[f64],
-    ) -> Value {
-        let unavailable = |reason: String| json!({"available": false, "reason": reason, "chroma_available": false});
+    ) -> std::result::Result<Composed, String> {
         let frame_body = body_of(frame.camera_model);
         let Some(version) = frame
             .firmware
             .and_then(|v| v.parse::<FirmwareVersion>().ok())
         else {
-            return unavailable("frame firmware version not recorded".to_owned());
+            return Err("frame firmware version not recorded".to_owned());
         };
         // An exact firmware entry is required; an unlisted version does not inherit another's offset.
         let Some(firmware) = self
@@ -312,7 +314,7 @@ impl Pins {
                 .iter()
                 .map(|entry| entry.firmware.version.to_string())
                 .collect();
-            return unavailable(format!(
+            return Err(format!(
                 "no firmware offset for {version} in the realization (listed: {})",
                 listed.join(", ")
             ));
@@ -320,15 +322,13 @@ impl Pins {
         let mut look =
             looklab_fit::firmware_look(&self.base_look, [firmware.t_shift, firmware.log_g_shift]);
         look.clip.k = self.realization.clip_k;
-        let mut realization = match realize(
+        let mut realization = realize(
             &look,
             self.crm.as_ref(),
             &self.settings,
             ExposureInput::CapturedRaw,
-        ) {
-            Ok(realization) => realization,
-            Err(error) => return unavailable(format!("realization: {error}")),
-        };
+        )
+        .map_err(|error| format!("realization: {error}"))?;
         let key = frame.wb_mode.map(|mode| {
             mode.split(|c: char| !c.is_ascii_alphanumeric())
                 .collect::<String>()
@@ -341,7 +341,6 @@ impl Pins {
         let reference = key.is_some()
             && key == self.reference_wb
             && self.designated.as_deref() == Some(frame_body.as_str());
-        let chroma_available = fitted.is_some() || reference;
         if let Some(offset) = fitted {
             realization.wb_gain[0] *= libm::exp(offset.r);
             realization.wb_gain[2] *= libm::exp(offset.b);
@@ -361,9 +360,41 @@ impl Pins {
             camera[1] * realization.wb_gain[1] * gain,
             camera[2] * realization.wb_gain[2] * gain,
         ]));
+        Ok(Composed {
+            look: realization.look,
+            xyz,
+            exposure_ev: realization.exposure_ev,
+            wb_gain: realization.wb_gain,
+            chroma_available: fitted.is_some() || reference,
+            wb_class: key,
+            firmware: version.to_string(),
+            frame_body,
+        })
+    }
+
+    /// `camera` is white-balanced, white-normalised, gain-corrected linear camera RGB.
+    pub fn predict(
+        &self,
+        camera: [f64; 3],
+        frame: &FrameContext<'_>,
+        space: RgbSpace,
+        observed: &[f64],
+    ) -> Value {
+        let unavailable = |reason: String| json!({"available": false, "reason": reason, "chroma_available": false});
+        let composed = match self.compose(camera, frame) {
+            Ok(composed) => composed,
+            Err(reason) => return unavailable(reason),
+        };
+        let Composed {
+            look,
+            xyz,
+            chroma_available,
+            ..
+        } = &composed;
+        let (look, xyz, chroma_available) = (look, *xyz, *chroma_available);
         let mut rendered = Vec::new();
         for law in [ExperimentalLaw::TanhSoftV1, ExperimentalLaw::LowerC2V2] {
-            match law.render_look(&realization.look, xyz, space, realization.look.clip.k) {
+            match law.render_look(look, xyz, space, look.clip.k) {
                 Ok(pixel) => rendered.push(pixel),
                 Err(violation) => {
                     return unavailable(format!("{law:?} domain violation: {violation:?}"));
@@ -392,24 +423,36 @@ impl Pins {
             .collect();
         if !chroma_available {
             reasons.push(format!(
-                "no pinned body WB offset for class {} on {frame_body}; lightness only",
-                key.as_deref().unwrap_or("unknown")
+                "no pinned body WB offset for class {} on {}; lightness only",
+                composed.wb_class.as_deref().unwrap_or("unknown"),
+                composed.frame_body
             ));
         }
         json!({
             "available": true,
             "reason": if reasons.is_empty() { Value::Null } else { json!(reasons.join("; ")) },
             "chroma_available": chroma_available,
-            "wb_class": key,
-            "firmware": version.to_string(),
-            "exposure_ev": realization.exposure_ev,
-            "wb_gain": realization.wb_gain,
+            "wb_class": composed.wb_class,
+            "firmware": composed.firmware,
+            "exposure_ev": composed.exposure_ev,
+            "wb_gain": composed.wb_gain,
             "v1": {"encoded": encoded(0), "code": rendered[0].code8},
             "v2": {"encoded": encoded(1), "code": rendered[1].code8},
             "error_v1": error(0),
             "error_v2": error(1),
         })
     }
+}
+
+pub struct Composed {
+    pub look: Look,
+    pub xyz: Xyz,
+    pub exposure_ev: f64,
+    pub wb_gain: [f64; 3],
+    pub chroma_available: bool,
+    pub wb_class: Option<String>,
+    pub firmware: String,
+    pub frame_body: String,
 }
 
 fn reference_wb(gauge: &Value) -> Option<String> {
