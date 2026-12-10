@@ -1115,13 +1115,18 @@ fn main() -> Result<()> {
         let exif_raw = exif(&raw_path)?;
         let (tables, subsampling, icc) = jpeg_markers(&jpeg_bytes);
         let (black_planes, white_level) = cfa.plane_levels();
-        let firmware = text(&exif_raw, "RAF:FirmwareVersion").map(|v| {
-            if v.len() == 4 && v.bytes().all(|b| b.is_ascii_digit()) {
-                format!("{}.{}", v[..2].trim_start_matches('0'), &v[2..])
-            } else {
-                v
-            }
-        });
+        // The JPEG's converter firmware renders the look; an in-camera re-render can differ from the RAF's capture firmware.
+        let firmware = text(&exif_jpeg, "IFD0:Software")
+            .and_then(|s| s.rsplit_once("Ver").map(|(_, v)| v.trim().to_owned()))
+            .or_else(|| {
+                text(&exif_raw, "RAF:FirmwareVersion").map(|v| {
+                    if v.len() == 4 && v.bytes().all(|b| b.is_ascii_digit()) {
+                        format!("{}.{}", v[..2].trim_start_matches('0'), &v[2..])
+                    } else {
+                        v
+                    }
+                })
+            });
         let context_wb = text(&exif_jpeg, "FujiFilm:WhiteBalance");
         let context_dr = text(&exif_jpeg, "FujiFilm:DevelopmentDynamicRange");
         let context = pins::FrameContext {
