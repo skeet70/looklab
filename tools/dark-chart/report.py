@@ -3,7 +3,7 @@
 
 Reads the `looklab-dark-chart-readout/1` JSON written by the `dark_chart_extract`
 example of looklab-cli and writes a markdown report. The comparisons and verdict
-rules are the architect's dark-chart ruling of 2026-12-10 (owner report). Section E
+rules are the architect's dark-chart rulings of 2026-12-10 (owner report). Section E
 reuses `bounds` and `rectangle` from the code-likelihood reference study and has no
 decision rule.
 
@@ -20,7 +20,11 @@ import numpy as np
 from scipy.optimize import minimize
 
 SCHEMA = "looklab-dark-chart-readout/1"
-FRAMES = ("0", "-4", "-7", "cap")
+FRAMES = ("0", "-4", "-5.5", "-7", "cap")
+LIT = ("0", "-4", "-5.5", "-7")
+DARK = ("-4", "-5.5", "-7")
+# A chart-neutral patch counts as neutral when its white-balanced RAW r/g and b/g are within this of 1.
+NEUTRAL_RATIO_TOLERANCE = 0.05
 REFERENCE = (
     Path(__file__).resolve().parents[2]
     / "target/triage/next-release/black-contract/code-likelihood/reference.py"
@@ -75,6 +79,8 @@ def load(path):
             raise ReadoutError(f"unknown frame label {label!r}")
     if len(set(labels)) != len(labels):
         raise ReadoutError("duplicate frame labels")
+    if "0" not in labels:
+        raise ReadoutError("the 0 EV frame is required")
     for frame in data["frames"]:
         for key in ("settings", "jpeg_file", "raw_file", "patches", "registration"):
             if key not in frame:
@@ -132,15 +138,19 @@ def s_sigma(patch):
     return g["se"] / g["mean"] / math.log(2)
 
 
-def signal_tolerance(a, b):
-    """EV window for "the same RAW signal": 1/6 EV or twice the combined s uncertainty."""
-    if a["sigma"] is None or b["sigma"] is None:
-        return 1 / 6
-    return max(1 / 6, 2 * math.hypot(a["sigma"], b["sigma"]))
-
-
-def same_signal(a, b):
-    return abs(a["s"] - b["s"]) <= signal_tolerance(a, b)
+def interpolate(curve, s, channel):
+    """Code, local slope and larger bracketing σ_s of a frame's code-vs-s curve at s; None outside its range."""
+    points = sorted(curve, key=lambda r: r["s"])
+    if not points or s < points[0]["s"] or s > points[-1]["s"]:
+        return None
+    for a, b in zip(points, points[1:] + points[-1:]):
+        if a["s"] <= s <= b["s"]:
+            width = b["s"] - a["s"]
+            slope = (b["median"][channel] - a["median"][channel]) / width if width > 0 else 0.0
+            code = a["median"][channel] + slope * (s - a["s"])
+            sigma = max(a["sigma"] or 0.0, b["sigma"] or 0.0)
+            return code, slope, sigma
+    return None
 
 
 class Report:
@@ -149,9 +159,23 @@ class Report:
         self.frames = {frame["label"]: frame for frame in data["frames"]}
         self.lines = []
         self.findings = {}
+        self.neutral = set()
 
     def out(self, text=""):
         self.lines.append(text)
+
+    def is_neutral(self, patch):
+        return patch["id"] in self.neutral
+
+    def frame_rows(self, label):
+        """Neutral patches of a lit frame with their RAW-relative exposure s."""
+        frame = self.frames.get(label)
+        if frame is None:
+            return []
+        return [dict(frame=label, id=p["id"], s=p["raw"]["s_ev"], sigma=s_sigma(p),
+                     median=p["jpeg"]["median"], zero=p["jpeg"]["zero_fraction"],
+                     signal=p["raw"]["signal_y"], positive=raw_positive(p))
+                for p in ok_patches(frame) if self.is_neutral(p) and p["raw"].get("s_ev") is not None]
 
     def settings(self):
         self.out("## Settings and encoding")
@@ -189,11 +213,29 @@ class Report:
             self.out(table(["Setting", "Expected", "Observed", "Check"], rows))
             self.out()
         self.findings["settings_wrong"] = failures
-        self.findings["settings_unverified"] = unverified
         if failures:
             self.out("**Settings that differ from the checklist:** " + "; ".join(failures))
         if unverified:
             self.out("Not recorded in the files (unverified): " + "; ".join(unverified))
+        self.out()
+
+    def neutrality(self):
+        self.out("## Patch neutrality")
+        self.out(f"Neutral = chart-neutral and white-balanced RAW r/g, b/g within ±{NEUTRAL_RATIO_TOLERANCE} of 1 "
+                 "in the 0 EV frame. The JPEG is not used.")
+        self.out()
+        rows = []
+        for patch in ok_patches(self.frames["0"]):
+            ratio = patch["raw"].get("wb_ratio")
+            raw_neutral = ratio is not None and all(abs(r - 1) <= NEUTRAL_RATIO_TOLERANCE for r in ratio)
+            neutral = patch["kind"] == "neutral" and raw_neutral
+            if neutral:
+                self.neutral.add(patch["id"])
+            note = ""
+            if patch["kind"] == "neutral" and not raw_neutral:
+                note = "chart-neutral, RAW ratio off: treated as chromatic"
+            rows.append([patch["id"], patch["kind"], fmt(ratio, 3), "yes" if neutral else "no", note])
+        self.out(table(["Patch", "Chart", "RAW r/g / b/g", "Neutral", "Note"], rows))
         self.out()
 
     def registration(self):
@@ -248,7 +290,7 @@ class Report:
         total = hist.sum(axis=1)
         zero = hist[:, 0] / total
         median = [int(np.searchsorted(np.cumsum(h), t / 2.0)) for h, t in zip(hist, total)]
-        plane_rows, within = [], True
+        plane_rows, dark = [], True
         for name in planes(patches[0]):
             n = sum(p["raw"]["planes"][name]["count"] for p in patches)
             mean = sum(p["raw"]["planes"][name]["mean"] * p["raw"]["planes"][name]["count"] for p in patches) / n
@@ -260,7 +302,7 @@ class Report:
             )
             se = math.sqrt(ss / n / n)
             inside = abs(mean) <= 3 * se
-            within &= inside
+            dark &= inside
             plane_rows.append([name, n, fmt(mean, 3), fmt(se, 3), "yes" if inside else "**no**"])
         self.out(f"Pooled over {len(patches)} patches, {int(total[0])} JPEG pixels.")
         self.out()
@@ -269,64 +311,87 @@ class Report:
         self.out()
         self.out(table(["Plane", "Sites", "Black-subtracted mean DN", "SE", "Within 3 SE of 0"], plane_rows))
         self.out()
-        self.findings["cap"] = dict(zero=zero.tolist(), median=median, raw_within_3se=within)
+        worst_zero = min(((p["jpeg"]["zero_fraction"][c], p["id"], "RGB"[c], p["jpeg"]["median"][c])
+                          for p in patches for c in range(3)))
+        worst_raw = max(((abs(v["mean"]) / v["se"] if v["se"] > 0 else math.inf, p["id"], name, v["mean"], v["se"])
+                         for p in patches for name, v in planes(p).items()))
+        self.out(f"Worst single patch and channel: {worst_zero[1]} {worst_zero[2]}, zero fraction {worst_zero[0]:.4f}, "
+                 f"median {worst_zero[3]:.0f}. Worst RAW plane: {worst_raw[1]} {worst_raw[2]}, "
+                 f"mean {worst_raw[3]:.3f} ± {worst_raw[4]:.3f} DN ({worst_raw[0]:.1f} SE).")
+        self.out()
+        self.findings["cap"] = dict(zero=zero.tolist(), median=median, raw_dark=dark)
 
     def section_b(self):
         self.out("## B. Measured neutral transfer")
-        rows = []
-        for label in ("0", "-4", "-7"):
-            frame = self.frames.get(label)
-            if frame is None:
-                continue
-            for patch in ok_patches(frame):
-                if patch["kind"] != "neutral" or patch["raw"].get("s_ev") is None:
-                    continue
-                rows.append(dict(frame=label, id=patch["id"], s=patch["raw"]["s_ev"], sigma=s_sigma(patch),
-                                 median=patch["jpeg"]["median"], zero=patch["jpeg"]["zero_fraction"],
-                                 code=neutral_code(patch), signal=patch["raw"]["signal_y"]))
+        rows = [r for label in LIT for r in self.frame_rows(label)]
         rows.sort(key=lambda r: r["s"])
-        self.out(table(["s (EV)", "Frame", "Patch", "Median R/G/B", "Zero fraction R/G/B"],
-                       [[fmt(r["s"], 2), r["frame"], r["id"], fmt(r["median"], 0), fmt(r["zero"], 3)] for r in rows]))
+        self.out(table(["s (EV)", "σ_s", "Frame", "Patch", "Median R/G/B", "Zero fraction R/G/B"],
+                       [[fmt(r["s"], 2), fmt(r["sigma"], 3), r["frame"], r["id"], fmt(r["median"], 0),
+                         fmt(r["zero"], 3)] for r in rows]))
         self.out()
-        # Rows at the same RAW signal belong to the cross-frame consistency test below, not to monotonicity.
+        # Monotone within each frame; frame-to-frame differences are the consistency test below.
         violations = []
-        for c, name in enumerate("RGB"):
-            for i, a in enumerate(rows):
-                for b in rows[i + 1:]:
-                    if b["median"][c] < a["median"][c] and not same_signal(a, b):
-                        violations.append(f"{name}: {a['frame']}/{a['id']} s={a['s']:.2f} code {a['median'][c]:.0f} > "
-                                          f"{b['frame']}/{b['id']} s={b['s']:.2f} code {b['median'][c]:.0f}")
+        for label in LIT:
+            curve = sorted(self.frame_rows(label), key=lambda r: r["s"])
+            for c, name in enumerate("RGB"):
+                for a, b in zip(curve, curve[1:]):
+                    if b["median"][c] < a["median"][c]:
+                        violations.append(f"{label} {name}: {a['id']} s={a['s']:.2f} code {a['median'][c]:.0f} > "
+                                          f"{b['id']} s={b['s']:.2f} code {b['median'][c]:.0f}")
         monotone = not violations
-        self.out("Monotone in s (every channel): " + ("yes." if monotone else "**no**: " + "; ".join(violations)))
-        # Plateau: the darkest run with one positive median per channel spanning at least 1 EV.
+        self.out("Monotone in s within each frame (every channel): "
+                 + ("yes." if monotone else "**no**: " + "; ".join(violations)))
+        # Plateau: the darkest positive-signal patches hold one positive code while their RAW signal
+        # differs by more than three combined standard errors of s.
         plateau = []
-        positive = [r for r in rows if r["signal"] is not None and r["signal"] > 0]
+        positive = [r for r in rows if r["positive"]]
         for c, name in enumerate("RGB"):
             run = []
             for r in positive:
                 if run and r["median"][c] != run[0]["median"][c]:
                     break
                 run.append(r)
-            if len(run) >= 2 and run[0]["median"][c] >= 1 and run[-1]["s"] - run[0]["s"] >= 1.0:
-                plateau.append(f"{name} holds code {run[0]['median'][c]:.0f} from s={run[0]['s']:.2f} to "
-                               f"s={run[-1]['s']:.2f} over {len(run)} patches")
+            if len(run) >= 2 and run[0]["median"][c] >= 1:
+                spread = run[-1]["s"] - run[0]["s"]
+                resolution = 3 * math.hypot(run[0]["sigma"] or 0.0, run[-1]["sigma"] or 0.0)
+                if spread > resolution:
+                    plateau.append(f"{name} holds code {run[0]['median'][c]:.0f} from s={run[0]['s']:.2f} to "
+                                   f"s={run[-1]['s']:.2f} over {len(run)} patches (resolution {resolution:.3f} EV)")
         self.out("Positive plateau while RAW signal falls: " + ("**yes**: " + "; ".join(plateau) if plateau else "no."))
-        pairs = []
-        for a in (r for r in rows if r["frame"] == "-4"):
-            for b in (r for r in rows if r["frame"] == "-7"):
-                if same_signal(a, b):
-                    diff = [bm - am for am, bm in zip(a["median"], b["median"])]
-                    pairs.append(dict(a=a, b=b, tol=signal_tolerance(a, b), diff=diff))
-        if pairs:
-            self.out()
-            self.out(table(["−4 patch", "s", "−7 patch", "s", "Tolerance EV", "Code difference (−7 minus −4) R/G/B"],
-                           [[p["a"]["id"], fmt(p["a"]["s"]), p["b"]["id"], fmt(p["b"]["s"]), fmt(p["tol"]),
-                             fmt(p["diff"], 0)] for p in pairs]))
-        else:
-            self.out("No −4/−7 neutral pair lands at the same RAW signal; cross-frame consistency is not testable.")
-        worst = max((abs(d) for p in pairs for d in p["diff"]), default=None)
         self.out()
-        self.findings["b"] = dict(rows=rows, monotone=monotone, plateau=plateau, pairs=len(pairs), worst_pair=worst)
+        # Consistency: each patch of one dark frame against another dark frame's curve at the same s,
+        # inside that curve's range, allowing 1 code + |local slope|·σ_s.
+        comparisons = []
+        for a_label in DARK:
+            curve = self.frame_rows(a_label)
+            if len(curve) < 2:
+                continue
+            for b_label in DARK:
+                if b_label == a_label:
+                    continue
+                for b in self.frame_rows(b_label):
+                    channels = []
+                    for c in range(3):
+                        hit = interpolate(curve, b["s"], c)
+                        if hit is None:
+                            break
+                        code, slope, sigma = hit
+                        tolerance = 1 + abs(slope) * math.hypot(sigma, b["sigma"] or 0.0)
+                        channels.append((b["median"][c] - code, tolerance))
+                    if len(channels) == 3:
+                        comparisons.append(dict(curve=a_label, frame=b_label, id=b["id"], s=b["s"], channels=channels))
+        if comparisons:
+            self.out(table(["Patch", "Frame", "s", "Curve of frame", "Difference R/G/B (codes)", "Tolerance R/G/B", "Agrees"],
+                           [[r["id"], r["frame"], fmt(r["s"]), r["curve"], fmt([d for d, _ in r["channels"]]),
+                             fmt([t for _, t in r["channels"]]),
+                             "yes" if all(abs(d) <= t for d, t in r["channels"]) else "**no**"] for r in comparisons]))
+        else:
+            self.out("No patch of one dark frame falls inside another dark frame's s range: cross-frame consistency "
+                     "is untested. One intermediate frame at about −5.5 EV closes the gap.")
+        disagree = [r for r in comparisons if any(abs(d) > t for d, t in r["channels"])]
+        self.out()
+        self.findings["b"] = dict(monotone=monotone, plateau=plateau, comparisons=len(comparisons),
+                                  disagree=disagree)
 
     def section_c(self):
         self.out("## C. V1 feasibility (no fit)")
@@ -339,40 +404,44 @@ class Report:
         for _, k, code in floors:
             if abs(v1_floor_code(k) - code) > 1e-6:
                 raise ReadoutError(f"floor at k={k}: readout {code}, recomputed {v1_floor_code(k)}")
-        self.out("V1's neutral floor is 255·encode(k·(1 − tanh 1)): " +
+        self.out("V1's floor is 255·encode(k·(1 − tanh 1)): " +
                  ", ".join(f"{name}: code {code:.2f}" for name, _, code in floors) + ".")
-        self.out("The floor binds neutral patches only; a chromatic channel can take a negative pre-clip value and fall below it under V1.")
+        self.out("A valid positive-lightness V1 prediction has at least one channel above that floor, so a patch with "
+                 "positive RAW signal (mean/SE > 5 on every plane, each with its own site count) and all three channel "
+                 "medians below it is V1-infeasible. One or two channels below the floor is not a violation.")
         self.out()
         flagged = {name: [] for name, _, _ in floors}
         rows = []
-        for label in ("0", "-4", "-7"):
+        for label in LIT:
             frame = self.frames.get(label)
             if frame is None:
                 continue
             for patch in ok_patches(frame):
                 positive = raw_positive(patch)
-                ratios = "/".join(f"{p['mean'] / p['se']:.1f}({p['count']})" if p["se"] > 0 else "–"
-                                  for p in planes(patch).values())
+                ratios = "/".join(f"{v['mean'] / v['se']:.1f}({v['count']})" if v["se"] > 0 else "–"
+                                  for v in planes(patch).values())
+                medians = patch["jpeg"]["median"]
                 marks = []
                 for name, _, code in floors:
-                    below = [c for c, m in zip("RGB", patch["jpeg"]["median"]) if m < code]
-                    if patch["kind"] == "neutral" and positive and below:
-                        flagged[name].append(dict(frame=label, id=patch["id"], below=below,
-                                                  gap=code - min(patch["jpeg"]["median"])))
-                        marks.append(f"below {name} in {''.join(below)}")
-                if patch["kind"] == "neutral" or marks:
-                    rows.append([label, patch["id"], patch["kind"], ratios, fmt(patch["jpeg"]["median"], 0),
-                                 "yes" if positive else "no", "; ".join(marks) or "–"])
+                    if positive and all(m < code for m in medians):
+                        flagged[name].append(dict(frame=label, id=patch["id"], neutral=self.is_neutral(patch),
+                                                  gap=code - max(medians)))
+                        marks.append(f"all channels below {name}")
+                if marks or min(medians) < floors[-1][2]:
+                    rows.append([label, patch["id"], "neutral" if self.is_neutral(patch) else "chromatic", ratios,
+                                 fmt(medians, 0), "yes" if positive else "no", "; ".join(marks) or "–"])
         self.out(table(["Frame", "Patch", "Kind", "RAW mean/SE per plane (sites)", "Median R/G/B",
                         "RAW positive", "V1-infeasible"], rows))
         self.out()
-        primary = floors[0][0]
-        infeasible = flagged[primary]
-        self.out(f"V1-infeasible neutral patches at {primary}: {len(infeasible)}" +
-                 (" (" + ", ".join(f"{f['frame']}/{f['id']} {f['gap']:.2f} codes below" for f in infeasible) + ")"
-                  if infeasible else "") + ".")
+        for name, _, code in floors:
+            hits = flagged[name]
+            neutral = sum(1 for f in hits if f["neutral"])
+            self.out(f"V1-infeasible at {name}: {neutral} neutral, {len(hits) - neutral} chromatic" +
+                     (" (" + ", ".join(f"{f['frame']}/{f['id']} {f['gap']:.2f} codes below" for f in hits) + ")"
+                      if hits else "") + ".")
         self.out()
-        self.findings["c"] = dict(primary=primary, infeasible=infeasible,
+        infeasible = flagged[floors[0][0]]
+        self.findings["c"] = dict(primary=floors[0][0], infeasible=infeasible,
                                   near_floor=bool(infeasible) and all(f["gap"] <= 1.0 for f in infeasible))
 
     def section_d(self):
@@ -392,7 +461,7 @@ class Report:
         self.out(V2_CAVEAT)
         self.out()
         rows = []
-        for label in ("0", "-4", "-7", "cap"):
+        for label in FRAMES:
             frame = self.frames.get(label)
             if frame is None:
                 continue
@@ -430,8 +499,8 @@ class Report:
         spec = importlib.util.spec_from_file_location("code_likelihood_reference", REFERENCE)
         reference = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(reference)
-        train = e_inputs(self.frames.get("-4"))
-        test = e_inputs(self.frames.get("-7"))
+        train = e_inputs(self.frames.get("-4"), self.is_neutral)
+        test = e_inputs(self.frames.get("-7"), self.is_neutral)
         if not train or not test:
             self.out("Unavailable: needs −4 and −7 frames with at least one patch whose channel median is ≤ 8 "
                      f"(−4: {len(train)} patches, −7: {len(test)} patches).")
@@ -472,34 +541,32 @@ class Report:
     def verdict(self):
         self.out("## Usability")
         conditions = []
-        frame0 = self.frames.get("0")
+        frame0 = self.frames["0"]
         settings_ok = not self.findings["settings_wrong"]
         conditions.append(("Settings and encoding verified from the files (no recorded value wrong)", settings_ok))
-        unclipped = frame0 is not None and all(
-            p["raw"]["saturation_fraction"] == 0 and max(p["jpeg"]["median"]) < 255 for p in ok_patches(frame0))
+        unclipped = all(p["raw"]["saturation_fraction"] == 0 and max(p["jpeg"]["median"]) < 255
+                        for p in ok_patches(frame0))
         conditions.append(("0 EV frame unclipped (RAW saturation 0, no channel median 255)", unclipped))
-        dark = [p for label in ("-4", "-7") if label in self.frames for p in ok_patches(self.frames[label])]
-        frame_of = {id(p): label for label in ("-4", "-7") if label in self.frames
-                    for p in ok_patches(self.frames[label])}
-        neutral = [p for p in dark if p["kind"] == "neutral"]
+        dark = [p for label in DARK if label in self.frames for p in ok_patches(self.frames[label])]
+        neutral = [p for p in dark if self.is_neutral(p)]
         black = [p for p in neutral if zero_min(p) >= 0.95]
         low = [p for p in neutral if 1 <= neutral_code(p) <= 8]
         mid = [p for p in neutral if 9 <= neutral_code(p) <= 30]
         conditions.append((f"≥ 1 neutral patch with zero fraction ≥ 0.95 ({len(black)})", len(black) >= 1))
         conditions.append((f"≥ 2 neutral patches with median 1–8 ({len(low)})", len(low) >= 2))
         conditions.append((f"≥ 1 neutral patch with median 9–30 ({len(mid)})", len(mid) >= 1))
-        # Cross-frame code differences at the same RAW signal are B's consistency test; this is per frame.
+        ladder = {id(p) for p in black + low + mid}
         monotone = True
-        for label in ("-4", "-7"):
-            ladder = [dict(s=p["raw"]["s_ev"], code=neutral_code(p)) for p in black + low + mid
-                      if frame_of[id(p)] == label]
-            if any(r["s"] is None for r in ladder):
+        for label in DARK:
+            curve = [dict(s=p["raw"]["s_ev"], code=neutral_code(p))
+                     for p in ok_patches(self.frames[label]) if id(p) in ladder] if label in self.frames else []
+            if any(r["s"] is None for r in curve):
                 monotone = False
                 continue
-            ladder.sort(key=lambda r: r["s"])
-            monotone &= all(a["code"] <= b["code"] for a, b in zip(ladder, ladder[1:]))
+            curve.sort(key=lambda r: r["s"])
+            monotone &= all(a["code"] <= b["code"] for a, b in zip(curve, curve[1:]))
         conditions.append(("RAW signal monotone across those patches within each frame", monotone))
-        chroma = [p for p in dark if p["kind"] == "chromatic" and 1 <= sum(m == 0 for m in p["jpeg"]["median"]) <= 2
+        chroma = [p for p in dark if not self.is_neutral(p) and 1 <= sum(m == 0 for m in p["jpeg"]["median"]) <= 2
                   and max(p["jpeg"]["median"]) >= 2]
         conditions.append((f"≥ 1 chromatic patch with one or two channel medians 0 and another ≥ 2 ({len(chroma)})",
                            len(chroma) >= 1))
@@ -515,9 +582,13 @@ class Report:
             return "reshoot"
         cap = self.findings.get("cap")
         b, c = self.findings["b"], self.findings["c"]
+        if cap is not None and max(cap["median"]) >= 1 and not cap["raw_dark"]:
+            self.out(f"**Reshoot the cap frame:** its JPEG median {cap['median']} is above code 0 and its RAW saw light "
+                     "(black-subtracted mean not within 3 SE of zero on every plane): a light leak, not a camera floor.")
+            return "reshoot"
         reasons_fail = []
         if cap is not None and max(cap["median"]) >= 1:
-            reasons_fail.append(f"cap frame median code {cap['median']} is ≥ 1 in a channel")
+            reasons_fail.append(f"cap frame median code {cap['median']} is ≥ 1 in a channel with a dark RAW")
         if b["plateau"]:
             reasons_fail.append("B plateaus at a positive code while RAW signal falls: " + "; ".join(b["plateau"]))
         # A camera with an output floor never meets the zero-fraction ladder condition, so the Fail
@@ -533,30 +604,36 @@ class Report:
             for advice in self.reshoot_advice():
                 self.out(f"- {advice}")
             return "reshoot"
+        if b["comparisons"] == 0:
+            self.out("**Add one frame:** cross-frame consistency is untested because no dark frame overlaps another "
+                     "in RAW signal. Shoot one intermediate frame at about −5.5 EV (same settings, shutter only); "
+                     "the readout uses it when present.")
+            return "add-frame"
         needs = []
-        if b["pairs"] == 0:
-            needs.append("no −4/−7 overlap at the same RAW signal, so cross-frame consistency is untested")
-        elif b["worst_pair"] > 1:
-            needs.append(f"cross-frame overlap in B disagrees by {b['worst_pair']:.0f} codes (> 1)")
+        if b["disagree"]:
+            worst = max(abs(d) - t for r in b["disagree"] for d, t in r["channels"])
+            needs.append(f"cross-frame overlap in B disagrees beyond 1 code + slope·σ_s ({len(b['disagree'])} "
+                         f"comparisons, worst excess {worst:.2f} codes)")
         if c["near_floor"]:
             needs.append("all V1-infeasible patches sit within 1 code of the floor")
-        if cap is not None and not cap["raw_within_3se"]:
+        if cap is not None and not cap["raw_dark"]:
             needs.append("RAW black-subtracted means at the cap frame are not within 3 SE of zero")
         if not b["monotone"]:
-            needs.append("B is not monotone")
-        if cap is None:
-            needs.append("cap frame missing, so the zero-light conditions are untested")
+            needs.append("B is not monotone within a frame")
         if needs:
             self.out("**Needs the twelve-frame set.** " + "; ".join(needs) +
                      ". A single capture cannot separate the renderer from capture variation.")
             return "twelve"
+        if cap is None:
+            self.out("**No verdict:** the cap frame is missing, so the zero-light conditions are untested.")
+            return "none"
         if not all(z >= 0.95 for z in cap["zero"]):
             self.out("**No verdict:** the cap frame is below 95% code 0 in a channel "
                      f"({fmt(cap['zero'], 3)}) with median 0; Pass requires ≥ 95%.")
             return "none"
         if not c["infeasible"]:
-            self.out("**No V1 rejection:** usable, black-preserving at the cap frame, but no positive-signal neutral "
-                     "patch sits below the V1 floor; V1's lower shoulder is not rejected by these frames.")
+            self.out("**No V1 rejection:** usable and black-preserving at the cap frame, but no positive-signal patch "
+                     "has all three channels below the V1 floor; V1's lower shoulder is not rejected by these frames.")
             return "none"
         self.out("**Pass.** V1's lower shoulder is rejected as a mean law on this camera, black-preserving output is "
                  "consistent with it, and B is the measured curve any replacement must reproduce. This does not adopt V2. "
@@ -570,7 +647,7 @@ class Report:
             if frame is None:
                 advice.append(f"frame {label} is missing: shoot it")
                 continue
-            neutral = [p for p in ok_patches(frame) if p["kind"] == "neutral"]
+            neutral = [p for p in ok_patches(frame) if self.is_neutral(p)]
             if neutral and all(zero_min(p) >= 0.95 for p in neutral):
                 advice.append(f"frame {label}: every neutral patch is black; reshoot it 1–2 stops brighter")
             elif neutral and all(neutral_code(p) > 8 for p in neutral):
@@ -586,6 +663,7 @@ class Report:
         self.out("# Dark-chart readout")
         self.out()
         self.settings()
+        self.neutrality()
         self.registration()
         self.section_a()
         self.section_b()
@@ -601,12 +679,12 @@ def lightness_code(codes, space):
     return float(255.0 * encode(float(LUMA @ linear), space))
 
 
-def e_inputs(frame):
+def e_inputs(frame, is_neutral):
     """Patches with any channel median <= 8, plus two neutral mid-tone controls (median 100-160)."""
     if frame is None:
         return []
     chosen = [p for p in ok_patches(frame) if min(p["jpeg"]["median"]) <= 8]
-    controls = [p for p in ok_patches(frame) if p["kind"] == "neutral" and p not in chosen
+    controls = [p for p in ok_patches(frame) if is_neutral(p) and p not in chosen
                 and 100 <= neutral_code(p) <= 160][:2]
     out = []
     for patch in chosen + controls:

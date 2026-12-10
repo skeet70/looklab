@@ -2,11 +2,14 @@
 """Synthetic `looklab-dark-chart-readout/1` files for exercising report.py.
 
 Scenarios (expected verdict):
-  pass        camera maps black to code 0, V1 floor at k = 0.03 above the dark ladder (pass)
-  floor       camera output floor near code 2 (fail)
-  disagree    -7 frame codes 2 above the -4 frame at the same RAW signal (twelve)
-  bright      -4 and -7 frames 3 stops too bright, nothing near black (reshoot)
+  pass          camera maps black to code 0, V1 floor at k = 0.03 above the dark ladder (pass)
+  floor         camera output floor near code 2, dark cap RAW (fail)
+  disagree      -7 frame codes 2 above the -4 frame at the same RAW signal (twelve)
+  bright        -4 and -7 frames 3 stops too bright, nothing near black (reshoot)
   registration  -4 frame registration miss (reshoot)
+  leak          light reaches the cap frame's RAW and JPEG (reshoot)
+  narrow        chart spans under 3 stops, -4 and -7 never overlap (add-frame)
+  narrow-mid    the narrow chart with a -5.5 EV frame (pass)
 
 Usage: python3 tools/dark-chart/synthetic_readout.py OUT_DIR
 """
@@ -19,8 +22,10 @@ from pathlib import Path
 import numpy as np
 
 NEUTRALS = {"N1": 0.9, "N2": 0.36, "N4": 0.19, "N5": 0.1125, "N6": 0.045, "N7": 0.031}
+NARROW = {"N2": 0.36, "N3": 0.25, "N4": 0.19, "N5": 0.13, "N6": 0.09, "N7": 0.05}
 CHROMATIC = {"C1": (0.45, 0.05, 0.04), "C2": (0.08, 0.30, 0.07), "C3": (0.05, 0.06, 0.35), "C4": (0.60, 0.50, 0.05)}
-EV = {"0": 0, "-4": -4, "-7": -7, "cap": None}
+EV = {"0": 0, "-4": -4, "-5.5": -5.5, "-7": -7, "cap": None}
+LEAK = 0.0008
 SIDE = 75
 SITES = {"R": 8 / 36, "G": 20 / 36, "B": 8 / 36}
 DN_AT_ONE = 16000.0
@@ -124,16 +129,21 @@ def raw_stats(rng, linear):
 
 def build(scenario, seed):
     rng = np.random.default_rng(seed)
-    patches = {name: ("neutral", (v, v, v)) for name, v in NEUTRALS.items()}
+    neutrals = NARROW if scenario.startswith("narrow") else NEUTRALS
+    patches = {name: ("neutral", (v, v, v)) for name, v in neutrals.items()}
     patches.update({name: ("chromatic", rgb) for name, rgb in CHROMATIC.items()})
     mid_signal = None
     frames = []
     for label, ev in EV.items():
+        if label == "-5.5" and scenario != "narrow-mid":
+            continue
         shift = 3 if scenario == "bright" and label in ("-4", "-7") else 0
         gain = 0.0 if ev is None else 2.0 ** (ev + shift)
         out_patches = []
         for index, (name, (kind, rgb)) in enumerate(patches.items()):
             linear = np.array(rgb) * gain
+            if scenario == "leak" and label == "cap":
+                linear = np.full(3, LEAK)
             codes = np.array([camera(scenario, x, label) for x in linear])
             px = pixels(rng, codes)
             planes = raw_stats(rng, linear)
@@ -146,7 +156,8 @@ def build(scenario, seed):
         frames.append((label, out_patches))
     readout_frames = []
     for label, out_patches in frames:
-        registration = {"against": {"0": None, "-4": "0", "-7": "-4", "cap": "-7"}[label],
+        against = {"0": None, "-4": "0", "-5.5": "-4", "-7": "-5.5" if scenario == "narrow-mid" else "-4", "cap": "-7"}
+        registration = {"against": against[label],
                         "shift_px": [0.0, 0.0], "correlation": 0.99, "method": "synthetic", "ok": True}
         if label == "0":
             registration.update(correlation=None, ok=None, note="reference frame")
@@ -171,6 +182,9 @@ def build(scenario, seed):
                         "scene_linear": p["measured"].tolist(), "scene_linear_space": "synthetic linear sRGB",
                         "signal_y": p["signal"],
                         "s_ev": math.log2(p["signal"] / mid_signal) if positive_signal else None,
+                        "camera_wb": p["measured"].tolist(),
+                        "wb_ratio": [p["measured"][0] / p["measured"][1], p["measured"][2] / p["measured"][1]]
+                        if p["measured"][1] > 0 else None,
                         "mapping_margin_px": 18.0, "mapping_residual_px": 0.6},
                 "prediction": {"available": True, "reason": None if chroma else "synthetic: no pinned WB offset",
                                "chroma_available": chroma,
@@ -179,7 +193,7 @@ def build(scenario, seed):
                                "error_v1": (np.array(v1_enc) - stats["median"]).tolist(),
                                "error_v2": (np.array(v2_enc) - stats["median"]).tolist()},
             })
-        shutter = {"0": 2.0, "-4": 0.125, "-7": 1 / 64, "cap": 1 / 64}[label]
+        shutter = {"0": 2.0, "-4": 0.125, "-5.5": 2.0 / 2 ** 5.5, "-7": 1 / 64, "cap": 1 / 64}[label]
         readout_frames.append({
             "label": label,
             "files": {"raw": f"synthetic-{label}.RAF", "jpeg": f"synthetic-{label}.JPG",
@@ -214,7 +228,8 @@ def main(argv):
         return 2
     out = Path(argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    for seed, scenario in enumerate(("pass", "floor", "disagree", "bright", "registration")):
+    scenarios = ("pass", "floor", "disagree", "bright", "registration", "leak", "narrow", "narrow-mid")
+    for seed, scenario in enumerate(scenarios):
         (out / f"{scenario}.json").write_text(json.dumps(build(scenario, 1000 + seed)))
     return 0
 

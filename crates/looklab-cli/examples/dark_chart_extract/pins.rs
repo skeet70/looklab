@@ -1,38 +1,53 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Section D pins: one published match bundle (`data/bundles/<make>/<model>/<epoch>/<id>/`),
-//! its Provia realization, body calibration and gauge, evaluated with the renderer-study laws
-//! of `looklab_model::experimental_render` on the realization's pre-clip Look.
+//! Section D pins, evaluated with the renderer-study laws of
+//! `looklab_model::experimental_render` on the realization's pre-clip Look.
+//!
+//! Two sources: a published match bundle directory (`manifest.json`, `artifacts.json` and the
+//! artifacts it lists), or an immutable realization revision exported with `revision.json`
+//! naming its realization params, Look, body params and gauge by SHA-256. The composition is
+//! `MatchModel::realize_captured` and `xyz_from_camera` (docs/02 §2): the realization's Look with
+//! its firmware offset and clip width, the control response at schema-default settings when the
+//! realization has one, and the body's exposure-mode and WB-class offsets.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use looklab_color::{Mat3, RgbSpace, Xyz};
-use looklab_match::{MatchModel, Plan};
-use looklab_model::LookDocument;
+use looklab_match::Plan;
 use looklab_model::experimental_render::ExperimentalLaw;
-use looklab_model::realization::{Settings, decode_crm};
-use looklab_schema::{
-    ControlSchema, MatchParams, MatchRealizationParams, OutputEncoding, WbModeKey,
+use looklab_model::realization::{
+    ControlResponseModel, ExposureInput, Settings, decode_crm, realize,
 };
+use looklab_model::{Look, LookDocument};
+use looklab_schema::{FirmwareVersion, MatchParams, MatchRealizationParams};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const SIM: &str = "provia";
 
 pub struct Pins {
-    schema: ControlSchema,
-    model: MatchModel,
-    params: MatchParams,
+    base_look: Look,
+    crm: Option<ControlResponseModel>,
     settings: Settings,
+    params: MatchParams,
+    realization: MatchRealizationParams,
     designated: Option<String>,
     reference_wb: Option<String>,
     realization_id: String,
     family: String,
-    k: f64,
-    bundle: PathBuf,
+    source: String,
+    label: Option<String>,
     hashes: BTreeMap<String, String>,
     foreign: Option<String>,
+}
+
+/// Per-frame inputs that select offsets.
+pub struct FrameContext<'a> {
+    pub camera_model: &'a str,
+    pub wb_mode: Option<&'a str>,
+    pub dr_percent: Option<&'a str>,
+    pub firmware: Option<&'a str>,
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -42,31 +57,60 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
+struct Reader<'a> {
+    dir: &'a Path,
+    hashes: BTreeMap<String, String>,
+}
+
+impl Reader<'_> {
+    fn read(&mut self, name: &str) -> Result<Vec<u8>> {
+        let bytes =
+            std::fs::read(self.dir.join(name)).with_context(|| format!("pins: reading {name}"))?;
+        self.hashes.insert(name.to_owned(), sha256(&bytes));
+        Ok(bytes)
+    }
+
+    /// Reads an artifact stored under its own SHA-256 and checks the content against the name.
+    fn read_addressed(&mut self, digest: &str) -> Result<Vec<u8>> {
+        let bytes = self.read(digest)?;
+        ensure!(
+            sha256(&bytes) == digest,
+            "pins: {digest} content does not match its name"
+        );
+        Ok(bytes)
+    }
+}
+
 impl Pins {
     pub fn load(dir: &Path) -> Result<Self> {
-        let mut hashes = BTreeMap::new();
-        let mut read = |name: &str| -> Result<Vec<u8>> {
-            let bytes =
-                std::fs::read(dir.join(name)).with_context(|| format!("pins: reading {name}"))?;
-            hashes.insert(name.to_owned(), sha256(&bytes));
-            Ok(bytes)
+        if dir.join("revision.json").is_file() {
+            Self::load_revision(dir)
+        } else {
+            Self::load_bundle(dir)
+        }
+    }
+
+    fn load_bundle(dir: &Path) -> Result<Self> {
+        let mut reader = Reader {
+            dir,
+            hashes: BTreeMap::new(),
         };
-        let manifest: Value = serde_json::from_slice(&read("manifest.json")?)?;
-        let artifacts: Vec<Value> = serde_json::from_slice(&read("artifacts.json")?)?;
+        let manifest: Value = serde_json::from_slice(&reader.read("manifest.json")?)?;
+        let artifacts: Vec<Value> = serde_json::from_slice(&reader.read("artifacts.json")?)?;
         let sim = manifest["sims"]
             .as_array()
             .and_then(|sims| sims.iter().find(|s| s["native_sim"] == SIM))
             .with_context(|| format!("pins: the bundle has no {SIM} realization"))?
             .clone();
-        let name = |key: &str| -> Result<String> {
+        let field = |key: &str| -> Result<String> {
             sim[key]
                 .as_str()
                 .map(str::to_owned)
                 .with_context(|| format!("pins: {SIM} entry lacks {key}"))
         };
         // A manifest entry names an artifact by SHA-256; artifacts.json maps it to the stored file name.
-        let artifact = |key: &str| -> Result<String> {
-            let digest = name(key)?;
+        let file = |key: &str| -> Result<String> {
+            let digest = field(key)?;
             artifacts
                 .iter()
                 .find(|a| a["sha256"] == digest.as_str() || a["name"] == digest.as_str())
@@ -74,28 +118,28 @@ impl Pins {
                 .map(str::to_owned)
                 .with_context(|| format!("pins: artifacts.json lists no {key} {digest}"))
         };
-        let schema_yaml = String::from_utf8(read("body.yaml")?)?;
+        let schema_yaml = String::from_utf8(reader.read("body.yaml")?)?;
         let schema = looklab_schema::validate_control_schema(&schema_yaml)
             .map_err(|errors| anyhow!("pins: body.yaml: {errors:?}"))?;
-        let params: MatchParams = serde_json::from_slice(&read(&artifact("body_params")?)?)?;
+        let params: MatchParams = serde_json::from_slice(&reader.read(&file("body_params")?)?)?;
         params
             .validate(&schema.body)
             .map_err(|e| anyhow!("pins: body params: {e}"))?;
         let realization: MatchRealizationParams =
-            serde_json::from_slice(&read(&artifact("realization_params")?)?)?;
+            serde_json::from_slice(&reader.read(&file("realization_params")?)?)?;
         realization
             .validate()
             .map_err(|e| anyhow!("pins: realization params: {e}"))?;
-        let base = LookDocument::decode(&read(&artifact("base_artifact")?)?)
+        let base = LookDocument::decode(&reader.read(&file("base_artifact")?)?)
             .map_err(|e| anyhow!("pins: base Look: {e}"))?;
-        let crm = decode_crm(&read(&artifact("control_response")?)?)
+        let crm = decode_crm(&reader.read(&file("control_response")?)?)
             .map_err(|e| anyhow!("pins: control response: {e}"))?;
-        let gauge: Value = serde_json::from_slice(&read("gauge.json")?)?;
-        for (file, digest) in &hashes {
-            if let Some(entry) = artifacts.iter().find(|a| a["name"] == file.as_str()) {
+        let gauge: Value = serde_json::from_slice(&reader.read("gauge.json")?)?;
+        for (name, digest) in &reader.hashes {
+            if let Some(entry) = artifacts.iter().find(|a| a["name"] == name.as_str()) {
                 ensure!(
                     entry["sha256"] == digest.as_str(),
-                    "pins: {file} does not match artifacts.json"
+                    "pins: {name} does not match artifacts.json"
                 );
             }
         }
@@ -103,71 +147,111 @@ impl Pins {
             .as_u64()
             .or_else(|| manifest["epoch"].as_str().and_then(|s| s.parse().ok()))
             .context("pins: manifest epoch")?;
-        let epoch_id = u32::try_from(epoch_id)?;
         let epoch = schema
             .epochs
             .iter()
-            .find(|e| e.id == epoch_id)
+            .find(|e| u64::from(e.id) == epoch_id)
             .context("pins: epoch missing from body.yaml")?;
         let settings = Plan::from_epoch(epoch)
             .map_err(|e| anyhow!("pins: control plan: {e}"))?
             .default;
-        let k = realization.clip_k;
-        let model = MatchModel::new(
-            &schema,
-            base.layers
-                .clone()
-                .context("pins: base Look has no layers")?,
-            crm,
-            Mat3(params.transform.camera_to_xyz),
-            None,
-            params.transform.version,
-            realization.version,
-            OutputEncoding::Srgb,
-        )
-        .map_err(|e| anyhow!("pins: match model: {e}"))?
-        .with_params(params.clone())
-        .map_err(|e| anyhow!("pins: body params: {e}"))?
-        .with_realization(realization.clone());
-        let reference_wb = gauge["wb_mode"]
-            .as_u64()
-            .and_then(|id| gauge["inventory"]["wb"][id.to_string()].as_str())
-            .map(str::to_owned);
         Ok(Self {
-            model,
-            params,
+            base_look: base.layers.context("pins: base Look has no layers")?,
+            crm: Some(crm),
             settings,
+            params,
+            realization,
             designated: gauge["designated"].as_str().map(str::to_owned),
-            reference_wb,
-            realization_id: name("realization")?,
+            reference_wb: reference_wb(&gauge),
+            realization_id: field("realization")?,
             family: format!(
                 "{} v{}",
                 sim["family_version"]["family"].as_str().unwrap_or(SIM),
                 sim["family_version"]["version"]
             ),
-            k,
-            bundle: dir.to_path_buf(),
-            hashes,
-            schema,
+            source: format!(
+                "published match bundle {} (control settings: schema defaults)",
+                dir.display()
+            ),
+            label: None,
+            hashes: reader.hashes,
+            foreign: None,
+        })
+    }
+
+    fn load_revision(dir: &Path) -> Result<Self> {
+        let mut reader = Reader {
+            dir,
+            hashes: BTreeMap::new(),
+        };
+        let revision: Value = serde_json::from_slice(&reader.read("revision.json")?)?;
+        let digest = |key: &str| -> Result<String> {
+            revision["artifacts"][key]
+                .as_str()
+                .map(str::to_owned)
+                .with_context(|| format!("pins: revision.json lacks artifacts.{key}"))
+        };
+        let params: MatchParams =
+            serde_json::from_slice(&reader.read_addressed(&digest("body_params")?)?)?;
+        params
+            .validate(&params.body)
+            .map_err(|e| anyhow!("pins: body params: {e}"))?;
+        let realization: MatchRealizationParams =
+            serde_json::from_slice(&reader.read_addressed(&digest("realization_params")?)?)?;
+        realization
+            .validate_native()
+            .map_err(|e| anyhow!("pins: realization params: {e}"))?;
+        let base = LookDocument::decode(&reader.read_addressed(&digest("look")?)?)
+            .map_err(|e| anyhow!("pins: Look: {e}"))?;
+        let gauge: Value = serde_json::from_slice(&reader.read_addressed(&digest("gauge")?)?)?;
+        let id = revision["revision"].as_str().context("pins: revision id")?;
+        ensure!(
+            realization.control_response_version == 0,
+            "pins: revision {id} names control response version {}, which this export does not carry",
+            realization.control_response_version
+        );
+        Ok(Self {
+            base_look: base.layers.context("pins: Look has no layers")?,
+            crm: None,
+            settings: Settings::new(),
+            params,
+            realization,
+            designated: gauge["designated"].as_str().map(str::to_owned),
+            reference_wb: reference_wb(&gauge),
+            realization_id: id.to_owned(),
+            family: format!(
+                "{} v{}",
+                revision["family"].as_str().unwrap_or(SIM),
+                revision["family_version"]
+            ),
+            source: format!(
+                "{} ({})",
+                dir.display(),
+                revision["selection"]
+                    .as_str()
+                    .unwrap_or("selection not recorded")
+            ),
+            label: Some("immutable revision, no published bundle".to_owned()),
+            hashes: reader.hashes,
             foreign: None,
         })
     }
 
     /// Refuses pins for another body unless this is a declared pipeline dry run.
     pub fn check_body(&mut self, camera_model: &str, dry_run: bool) -> Result<()> {
-        let frames = format!("fujifilm/{}", camera_model.to_ascii_lowercase());
-        if frames == self.schema.body.as_str() {
+        let frames = body_of(camera_model);
+        if frames == self.params.body.as_str() {
             return Ok(());
         }
         if !dry_run {
             bail!(
                 "pins are for {}, the frames are from {frames}",
-                self.schema.body.as_str()
+                self.params.body.as_str()
             );
         }
         self.foreign = Some(format!(
             "pipeline dry run: {} pins applied to {frames} frames; the numbers test nothing",
-            self.schema.body.as_str()
+            self.params.body.as_str()
         ));
         Ok(())
     }
@@ -177,18 +261,24 @@ impl Pins {
     }
 
     pub fn k(&self) -> f64 {
-        self.k
+        self.realization.clip_k
     }
 
     pub fn describe(&self) -> Value {
+        let reason: Vec<&str> = self
+            .label
+            .iter()
+            .chain(self.foreign.iter())
+            .map(String::as_str)
+            .collect();
         json!({
             "available": true,
-            "reason": self.foreign,
-            "body": self.schema.body.as_str(),
+            "reason": if reason.is_empty() { Value::Null } else { json!(reason.join("; ")) },
+            "body": self.params.body.as_str(),
             "realization": self.realization_id,
             "look": self.family,
-            "k": self.k,
-            "source": format!("published match bundle {} (control settings: schema defaults; firmware: the realization's single entry)", self.bundle.display()),
+            "k": self.k(),
+            "source": self.source,
             "hashes": self.hashes,
         })
     }
@@ -197,41 +287,86 @@ impl Pins {
     pub fn predict(
         &self,
         camera: [f64; 3],
-        wb_mode: Option<&str>,
-        camera_model: &str,
+        frame: &FrameContext<'_>,
         space: RgbSpace,
         observed: &[f64],
     ) -> Value {
-        let key = wb_mode.map(|mode| {
+        let unavailable = |reason: String| json!({"available": false, "reason": reason, "chroma_available": false});
+        let frame_body = body_of(frame.camera_model);
+        let Some(version) = frame
+            .firmware
+            .and_then(|v| v.parse::<FirmwareVersion>().ok())
+        else {
+            return unavailable("frame firmware version not recorded".to_owned());
+        };
+        // An exact firmware entry is required; an unlisted version does not inherit another's offset.
+        let Some(firmware) = self
+            .realization
+            .firmware
+            .iter()
+            .find(|entry| entry.firmware.version == version)
+        else {
+            let listed: Vec<String> = self
+                .realization
+                .firmware
+                .iter()
+                .map(|entry| entry.firmware.version.to_string())
+                .collect();
+            return unavailable(format!(
+                "no firmware offset for {version} in the realization (listed: {})",
+                listed.join(", ")
+            ));
+        };
+        let mut look =
+            looklab_fit::firmware_look(&self.base_look, [firmware.t_shift, firmware.log_g_shift]);
+        look.clip.k = self.realization.clip_k;
+        let mut realization = match realize(
+            &look,
+            self.crm.as_ref(),
+            &self.settings,
+            ExposureInput::CapturedRaw,
+        ) {
+            Ok(realization) => realization,
+            Err(error) => return unavailable(format!("realization: {error}")),
+        };
+        let key = frame.wb_mode.map(|mode| {
             mode.split(|c: char| !c.is_ascii_alphanumeric())
                 .collect::<String>()
         });
-        let frame_body = format!("fujifilm/{}", camera_model.to_ascii_lowercase());
-        let fitted = key.as_deref().is_some_and(|key| {
-            self.params
-                .wb
-                .iter()
-                .any(|offset| offset.mode.as_str() == key)
-        });
+        let fitted = self
+            .params
+            .wb
+            .iter()
+            .find(|offset| key.as_deref() == Some(offset.mode.as_str()));
         let reference = key.is_some()
             && key == self.reference_wb
             && self.designated.as_deref() == Some(frame_body.as_str());
-        let chroma_available = fitted || reference;
-        let wb_key = key.as_deref().and_then(|key| WbModeKey::new(key).ok());
-        let model = self.model.clone().with_modes(wb_key, None);
-        let realization = match model.realize_captured(&self.settings) {
-            Ok(realization) => realization,
-            Err(error) => {
-                return json!({"available": false, "reason": format!("realization: {error}"), "chroma_available": false});
-            }
-        };
-        let xyz: Xyz = model.xyz_from_camera(&realization, camera);
+        let chroma_available = fitted.is_some() || reference;
+        if let Some(offset) = fitted {
+            realization.wb_gain[0] *= libm::exp(offset.r);
+            realization.wb_gain[2] *= libm::exp(offset.b);
+        }
+        let dr_mode = frame.dr_percent.map(|percent| format!("dr{percent}"));
+        let exposure_offset: f64 = self
+            .params
+            .exposure
+            .iter()
+            .filter(|entry| dr_mode.as_deref() == Some(entry.mode.as_str()))
+            .map(|entry| entry.offset)
+            .sum();
+        realization.exposure_ev += exposure_offset;
+        let gain = libm::exp2(realization.exposure_ev);
+        let xyz = Xyz::from_array(self.camera_to_xyz().mul_vec([
+            camera[0] * realization.wb_gain[0] * gain,
+            camera[1] * realization.wb_gain[1] * gain,
+            camera[2] * realization.wb_gain[2] * gain,
+        ]));
         let mut rendered = Vec::new();
         for law in [ExperimentalLaw::TanhSoftV1, ExperimentalLaw::LowerC2V2] {
             match law.render_look(&realization.look, xyz, space, realization.look.clip.k) {
                 Ok(pixel) => rendered.push(pixel),
                 Err(violation) => {
-                    return json!({"available": false, "reason": format!("{law:?} domain violation: {violation:?}"), "chroma_available": false});
+                    return unavailable(format!("{law:?} domain violation: {violation:?}"));
                 }
             }
         }
@@ -249,10 +384,12 @@ impl Pins {
                 Value::Null
             }
         };
-        let mut reasons = Vec::new();
-        if let Some(foreign) = &self.foreign {
-            reasons.push(foreign.clone());
-        }
+        let mut reasons: Vec<String> = self
+            .label
+            .iter()
+            .chain(self.foreign.iter())
+            .cloned()
+            .collect();
         if !chroma_available {
             reasons.push(format!(
                 "no pinned body WB offset for class {} on {frame_body}; lightness only",
@@ -264,6 +401,7 @@ impl Pins {
             "reason": if reasons.is_empty() { Value::Null } else { json!(reasons.join("; ")) },
             "chroma_available": chroma_available,
             "wb_class": key,
+            "firmware": version.to_string(),
             "exposure_ev": realization.exposure_ev,
             "wb_gain": realization.wb_gain,
             "v1": {"encoded": encoded(0), "code": rendered[0].code8},
@@ -272,4 +410,15 @@ impl Pins {
             "error_v2": error(1),
         })
     }
+}
+
+fn reference_wb(gauge: &Value) -> Option<String> {
+    gauge["wb_mode"]
+        .as_u64()
+        .and_then(|id| gauge["inventory"]["wb"][id.to_string()].as_str())
+        .map(str::to_owned)
+}
+
+fn body_of(camera_model: &str) -> String {
+    format!("fujifilm/{}", camera_model.to_ascii_lowercase())
 }

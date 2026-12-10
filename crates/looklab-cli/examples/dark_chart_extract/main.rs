@@ -962,7 +962,6 @@ fn main() -> Result<()> {
     if let Some(pins) = &mut pins {
         pins.check_body(&camera_model, args.foreign_pins_dry_run)?;
     }
-    let wb_mode = text(&exif0, "FujiFilm:WhiteBalance");
 
     struct Geometry {
         spec: PatchSpec,
@@ -1070,7 +1069,7 @@ fn main() -> Result<()> {
     let mut frames_out = Vec::new();
     let mut greens: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut mid_signal = None;
-    let order = ["0", "-4", "-7", "cap"];
+    let order = ["0", "-4", "-5.5", "-7", "cap"];
     let mut frames: Vec<&FrameSpec> = spec.frames.iter().collect();
     frames.sort_by_key(|f| {
         order
@@ -1116,10 +1115,27 @@ fn main() -> Result<()> {
         let exif_raw = exif(&raw_path)?;
         let (tables, subsampling, icc) = jpeg_markers(&jpeg_bytes);
         let (black_planes, white_level) = cfa.plane_levels();
+        let firmware = text(&exif_raw, "RAF:FirmwareVersion").map(|v| {
+            if v.len() == 4 && v.bytes().all(|b| b.is_ascii_digit()) {
+                format!("{}.{}", v[..2].trim_start_matches('0'), &v[2..])
+            } else {
+                v
+            }
+        });
+        let context_wb = text(&exif_jpeg, "FujiFilm:WhiteBalance");
+        let context_dr = text(&exif_jpeg, "FujiFilm:DevelopmentDynamicRange");
+        let context = pins::FrameContext {
+            camera_model: &camera_model,
+            wb_mode: context_wb.as_deref(),
+            dr_percent: context_dr.as_deref(),
+            firmware: firmware.as_deref(),
+        };
 
         let g = green(&decoded);
         let against = match frame.label.as_str() {
             "-4" => Some("0"),
+            "-5.5" => Some("-4"),
+            "-7" if greens.contains_key("-5.5") => Some("-5.5"),
             "-7" => Some("-4"),
             "cap" => Some("-7"),
             _ => None,
@@ -1231,9 +1247,7 @@ fn main() -> Result<()> {
                 None => {
                     json!({"available": false, "reason": "no --pins given", "chroma_available": false})
                 }
-                Some(pins) => {
-                    pins.predict(camera, wb_mode.as_deref(), &camera_model, space, &observed)
-                }
+                Some(pins) => pins.predict(camera, &context, space, &observed),
             };
             patches_out.push(json!({
                 "id": g.spec.id, "kind": g.spec.kind, "status": g.status,
@@ -1241,6 +1255,8 @@ fn main() -> Result<()> {
                 "raw": {"planes": planes, "saturation_fraction": stats.saturation_fraction,
                         "scene_linear": scene_linear, "scene_linear_space": scene_space,
                         "signal_y": signal_y, "s_ev": Value::Null,
+                        "camera_wb": camera,
+                        "wb_ratio": [camera[0] / camera[1], camera[2] / camera[1]],
                         "mapping_margin_px": g.margin, "mapping_residual_px": residual_cfa,
                         "cfa_box": [sites.x0, sites.y0, sites.x1, sites.y1]},
                 "prediction": prediction,
