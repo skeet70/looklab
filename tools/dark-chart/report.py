@@ -1,0 +1,685 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Dark-chart readout report: sections A-E and the stage verdict.
+
+Reads the `looklab-dark-chart-readout/1` JSON written by the `dark_chart_extract`
+example of looklab-cli and writes a markdown report. The comparisons and verdict
+rules are the architect's dark-chart ruling of 2026-12-10 (owner report). Section E
+reuses `bounds` and `rectangle` from the code-likelihood reference study and has no
+decision rule.
+
+Usage: nix develop .#golden -c python3 tools/dark-chart/report.py readout.json report.md
+"""
+import base64
+import importlib.util
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+from scipy.optimize import minimize
+
+SCHEMA = "looklab-dark-chart-readout/1"
+FRAMES = ("0", "-4", "-7", "cap")
+REFERENCE = (
+    Path(__file__).resolve().parents[2]
+    / "target/triage/next-release/black-contract/code-likelihood/reference.py"
+)
+E_LIMITATION = (
+    "Pixels in a patch are spatially correlated (demosaic, NR, 8x8 blocks) and their "
+    "scatter is processed sensor noise plus rendering, not JPEG-given-its-RAW scatter. "
+    "This section exercises the pipeline and sizes the twelve-frame set; it has no "
+    "decision rule."
+)
+V2_CAVEAT = (
+    "V2 caveat: the Look's deep-shadow tone was fitted under V1 with the lower wall, "
+    "so a V2 miss here does not test V2."
+)
+LUMA = np.array([0.2126, 0.7152, 0.0722])
+
+
+class ReadoutError(Exception):
+    pass
+
+
+# sRGB (IEC 61966-2-1) and Adobe RGB (1998) transfer functions on [0, 1].
+def decode(x, space):
+    x = np.clip(np.asarray(x, dtype=float), 0.0, 1.0)
+    if space.lower().startswith("adobe"):
+        return x ** (563.0 / 256.0)
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+
+
+def encode(y, space):
+    y = np.clip(np.asarray(y, dtype=float), 0.0, 1.0)
+    if space.lower().startswith("adobe"):
+        return y ** (256.0 / 563.0)
+    return np.where(y <= 0.0031308, 12.92 * y, 1.055 * y ** (1 / 2.4) - 0.055)
+
+
+def v1_floor_code(k):
+    """255 * encode(k * (1 - tanh 1)): V1's output at zero pre-clip signal (docs/02 §3.4)."""
+    return float(255.0 * encode(k * (1.0 - math.tanh(1.0)), "sRGB"))
+
+
+def load(path):
+    data = json.loads(Path(path).read_text())
+    if data.get("schema") != SCHEMA:
+        raise ReadoutError(f"schema {data.get('schema')!r}, expected {SCHEMA!r}")
+    for key in ("frames", "pins", "floor", "mid_grey"):
+        if key not in data:
+            raise ReadoutError(f"missing top-level field {key!r}")
+    labels = [frame["label"] for frame in data["frames"]]
+    for label in labels:
+        if label not in FRAMES:
+            raise ReadoutError(f"unknown frame label {label!r}")
+    if len(set(labels)) != len(labels):
+        raise ReadoutError("duplicate frame labels")
+    for frame in data["frames"]:
+        for key in ("settings", "jpeg_file", "raw_file", "patches", "registration"):
+            if key not in frame:
+                raise ReadoutError(f"frame {frame['label']}: missing {key!r}")
+        for patch in frame["patches"]:
+            for key in ("id", "kind", "status", "pixels", "jpeg", "raw", "prediction"):
+                if key not in patch:
+                    raise ReadoutError(f"frame {frame['label']} patch {patch.get('id')}: missing {key!r}")
+    return data
+
+
+def table(header, rows):
+    out = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    out += ["| " + " | ".join(str(cell) for cell in row) + " |" for row in rows]
+    return "\n".join(out)
+
+
+def fmt(x, digits=2):
+    if x is None:
+        return "–"
+    if isinstance(x, (list, tuple, np.ndarray)):
+        return "/".join(fmt(v, digits) for v in x)
+    if isinstance(x, bool):
+        return "yes" if x else "no"
+    if isinstance(x, (int, np.integer)):
+        return str(int(x))
+    return f"{x:.{digits}f}"
+
+
+def ok_patches(frame):
+    return [p for p in frame["patches"] if p["status"] == "ok"]
+
+
+def planes(patch):
+    return patch["raw"]["planes"]
+
+
+def raw_positive(patch):
+    return all(p["se"] > 0 and p["mean"] / p["se"] > 5 for p in planes(patch).values())
+
+
+def neutral_code(patch):
+    return float(np.median(patch["jpeg"]["median"]))
+
+
+def zero_min(patch):
+    return min(patch["jpeg"]["zero_fraction"])
+
+
+def s_sigma(patch):
+    """EV uncertainty of s from the G plane's relative standard error."""
+    g = planes(patch).get("G") or planes(patch).get("G1")
+    if not g or g["mean"] <= 0:
+        return None
+    return g["se"] / g["mean"] / math.log(2)
+
+
+def signal_tolerance(a, b):
+    """EV window for "the same RAW signal": 1/6 EV or twice the combined s uncertainty."""
+    if a["sigma"] is None or b["sigma"] is None:
+        return 1 / 6
+    return max(1 / 6, 2 * math.hypot(a["sigma"], b["sigma"]))
+
+
+def same_signal(a, b):
+    return abs(a["s"] - b["s"]) <= signal_tolerance(a, b)
+
+
+class Report:
+    def __init__(self, data):
+        self.data = data
+        self.frames = {frame["label"]: frame for frame in data["frames"]}
+        self.lines = []
+        self.findings = {}
+
+    def out(self, text=""):
+        self.lines.append(text)
+
+    def settings(self):
+        self.out("## Settings and encoding")
+        failures, unverified = [], []
+        for label in FRAMES:
+            frame = self.frames.get(label)
+            if frame is None:
+                self.out(f"- Frame {label}: missing.")
+                continue
+            rows = []
+            for row in frame["settings"]:
+                state = {True: "ok", False: "**WRONG**", None: "not recorded"}[row["ok"]]
+                rows.append([row["name"], row["expected"], row["observed"] or "–", state])
+                if row["ok"] is False:
+                    failures.append(f"{label}: {row['name']} = {row['observed']} (expected {row['expected']})")
+                elif row["ok"] is None:
+                    unverified.append(f"{label}: {row['name']}")
+            jf = frame["jpeg_file"]
+            self.out(f"### Frame {label}")
+            self.out(
+                f"JPEG {jf['width']}×{jf['height']}, colour space {jf['color_space']} "
+                f"(from {jf['color_space_source']}), subsampling {jf['subsampling']}, "
+                f"{len(jf['quant_tables'])} quantization tables (first DC/AC: "
+                f"{', '.join(str(t[0]) + '/' + str(t[1]) for t in jf['quant_tables'])}). "
+                f"RAW {frame['raw_file']['cfa']}, black {fmt(frame['raw_file']['black_level'], 1)} "
+                f"({frame['raw_file']['black_source']}), white {fmt(frame['raw_file']['white_level'], 0)}, "
+                f"compression {frame['raw_file'].get('compression') or 'not recorded'}."
+            )
+            exposure = frame.get("exposure", {})
+            self.out(
+                f"Exposure: shutter {fmt(exposure.get('shutter_s'), 5)} s, "
+                f"f/{fmt(exposure.get('aperture'), 1)}, ISO {fmt(exposure.get('iso'), 0)}."
+            )
+            self.out()
+            self.out(table(["Setting", "Expected", "Observed", "Check"], rows))
+            self.out()
+        self.findings["settings_wrong"] = failures
+        self.findings["settings_unverified"] = unverified
+        if failures:
+            self.out("**Settings that differ from the checklist:** " + "; ".join(failures))
+        if unverified:
+            self.out("Not recorded in the files (unverified): " + "; ".join(unverified))
+        self.out()
+
+    def registration(self):
+        self.out("## Registration")
+        misses = []
+        rows = []
+        for label in FRAMES:
+            frame = self.frames.get(label)
+            if frame is None:
+                continue
+            reg = frame["registration"]
+            state = {True: "ok", False: "**MISS**", None: "not checkable"}[reg.get("ok")]
+            rows.append([label, reg.get("against") or "–", fmt(reg.get("shift_px")), fmt(reg.get("correlation"), 3),
+                         reg.get("method", "–"), state, reg.get("note") or ""])
+            if reg.get("ok") is False:
+                misses.append(f"frame {label} against {reg.get('against')}")
+        self.out(table(["Frame", "Against", "Shift px", "Correlation", "Method", "Check", "Note"], rows))
+        self.out()
+        margin_rows = []
+        for label in FRAMES:
+            frame = self.frames.get(label)
+            if frame is None:
+                continue
+            for patch in frame["patches"]:
+                raw = patch["raw"]
+                margin, residual = raw.get("mapping_margin_px"), raw.get("mapping_residual_px")
+                bad = margin is not None and residual is not None and residual > margin
+                if bad:
+                    misses.append(f"frame {label} patch {patch['id']}: residual {residual:.1f} px > margin {margin:.1f} px")
+                if label == "0":
+                    margin_rows.append([patch["id"], patch["status"], fmt(margin, 1), fmt(residual, 2),
+                                        "**MISS**" if bad else "ok"])
+        self.out("Mapping margins (0 EV rectangles, reused for every frame):")
+        self.out()
+        self.out(table(["Patch", "Status", "Margin px", "Residual px", "Check"], margin_rows))
+        self.out()
+        self.findings["registration_misses"] = misses
+        if misses:
+            self.out("**Registration miss:** " + "; ".join(misses) + ". This is a reshoot, not a result.")
+            self.out()
+
+    def section_a(self):
+        self.out("## A. Zero light (cap frame)")
+        frame = self.frames.get("cap")
+        if frame is None or not ok_patches(frame):
+            self.out("Cap frame missing: A, the cap part of Pass and the cap Fail test are unavailable.")
+            self.findings["cap"] = None
+            self.out()
+            return
+        patches = ok_patches(frame)
+        hist = np.sum([np.array(p["jpeg"]["hist"]) for p in patches], axis=0)
+        total = hist.sum(axis=1)
+        zero = hist[:, 0] / total
+        median = [int(np.searchsorted(np.cumsum(h), t / 2.0)) for h, t in zip(hist, total)]
+        plane_rows, within = [], True
+        for name in planes(patches[0]):
+            n = sum(p["raw"]["planes"][name]["count"] for p in patches)
+            mean = sum(p["raw"]["planes"][name]["mean"] * p["raw"]["planes"][name]["count"] for p in patches) / n
+            # Pooled variance about the pooled mean, from per-patch means and variances.
+            ss = sum(
+                p["raw"]["planes"][name]["count"]
+                * (p["raw"]["planes"][name]["var"] + (p["raw"]["planes"][name]["mean"] - mean) ** 2)
+                for p in patches
+            )
+            se = math.sqrt(ss / n / n)
+            inside = abs(mean) <= 3 * se
+            within &= inside
+            plane_rows.append([name, n, fmt(mean, 3), fmt(se, 3), "yes" if inside else "**no**"])
+        self.out(f"Pooled over {len(patches)} patches, {int(total[0])} JPEG pixels.")
+        self.out()
+        self.out(table(["Channel", "Zero fraction", "Median code"],
+                       [[c, fmt(z, 4), m] for c, z, m in zip("RGB", zero, median)]))
+        self.out()
+        self.out(table(["Plane", "Sites", "Black-subtracted mean DN", "SE", "Within 3 SE of 0"], plane_rows))
+        self.out()
+        self.findings["cap"] = dict(zero=zero.tolist(), median=median, raw_within_3se=within)
+
+    def section_b(self):
+        self.out("## B. Measured neutral transfer")
+        rows = []
+        for label in ("0", "-4", "-7"):
+            frame = self.frames.get(label)
+            if frame is None:
+                continue
+            for patch in ok_patches(frame):
+                if patch["kind"] != "neutral" or patch["raw"].get("s_ev") is None:
+                    continue
+                rows.append(dict(frame=label, id=patch["id"], s=patch["raw"]["s_ev"], sigma=s_sigma(patch),
+                                 median=patch["jpeg"]["median"], zero=patch["jpeg"]["zero_fraction"],
+                                 code=neutral_code(patch), signal=patch["raw"]["signal_y"]))
+        rows.sort(key=lambda r: r["s"])
+        self.out(table(["s (EV)", "Frame", "Patch", "Median R/G/B", "Zero fraction R/G/B"],
+                       [[fmt(r["s"], 2), r["frame"], r["id"], fmt(r["median"], 0), fmt(r["zero"], 3)] for r in rows]))
+        self.out()
+        # Rows at the same RAW signal belong to the cross-frame consistency test below, not to monotonicity.
+        violations = []
+        for c, name in enumerate("RGB"):
+            for i, a in enumerate(rows):
+                for b in rows[i + 1:]:
+                    if b["median"][c] < a["median"][c] and not same_signal(a, b):
+                        violations.append(f"{name}: {a['frame']}/{a['id']} s={a['s']:.2f} code {a['median'][c]:.0f} > "
+                                          f"{b['frame']}/{b['id']} s={b['s']:.2f} code {b['median'][c]:.0f}")
+        monotone = not violations
+        self.out("Monotone in s (every channel): " + ("yes." if monotone else "**no**: " + "; ".join(violations)))
+        # Plateau: the darkest run with one positive median per channel spanning at least 1 EV.
+        plateau = []
+        positive = [r for r in rows if r["signal"] is not None and r["signal"] > 0]
+        for c, name in enumerate("RGB"):
+            run = []
+            for r in positive:
+                if run and r["median"][c] != run[0]["median"][c]:
+                    break
+                run.append(r)
+            if len(run) >= 2 and run[0]["median"][c] >= 1 and run[-1]["s"] - run[0]["s"] >= 1.0:
+                plateau.append(f"{name} holds code {run[0]['median'][c]:.0f} from s={run[0]['s']:.2f} to "
+                               f"s={run[-1]['s']:.2f} over {len(run)} patches")
+        self.out("Positive plateau while RAW signal falls: " + ("**yes**: " + "; ".join(plateau) if plateau else "no."))
+        pairs = []
+        for a in (r for r in rows if r["frame"] == "-4"):
+            for b in (r for r in rows if r["frame"] == "-7"):
+                if same_signal(a, b):
+                    diff = [bm - am for am, bm in zip(a["median"], b["median"])]
+                    pairs.append(dict(a=a, b=b, tol=signal_tolerance(a, b), diff=diff))
+        if pairs:
+            self.out()
+            self.out(table(["−4 patch", "s", "−7 patch", "s", "Tolerance EV", "Code difference (−7 minus −4) R/G/B"],
+                           [[p["a"]["id"], fmt(p["a"]["s"]), p["b"]["id"], fmt(p["b"]["s"]), fmt(p["tol"]),
+                             fmt(p["diff"], 0)] for p in pairs]))
+        else:
+            self.out("No −4/−7 neutral pair lands at the same RAW signal; cross-frame consistency is not testable.")
+        worst = max((abs(d) for p in pairs for d in p["diff"]), default=None)
+        self.out()
+        self.findings["b"] = dict(rows=rows, monotone=monotone, plateau=plateau, pairs=len(pairs), worst_pair=worst)
+
+    def section_c(self):
+        self.out("## C. V1 feasibility (no fit)")
+        floor = self.data["floor"]
+        floors = [("k = 0.005", floor["k_reference"], floor["code_at_k_reference"])]
+        if floor.get("k_pinned") is not None:
+            floors.insert(0, (f"pinned k = {floor['k_pinned']:.4g}", floor["k_pinned"], floor["code_at_k_pinned"]))
+        else:
+            self.out("Pinned k unavailable: " + (self.data["pins"].get("reason") or "no pins") + ".")
+        for _, k, code in floors:
+            if abs(v1_floor_code(k) - code) > 1e-6:
+                raise ReadoutError(f"floor at k={k}: readout {code}, recomputed {v1_floor_code(k)}")
+        self.out("V1's neutral floor is 255·encode(k·(1 − tanh 1)): " +
+                 ", ".join(f"{name}: code {code:.2f}" for name, _, code in floors) + ".")
+        self.out("The floor binds neutral patches only; a chromatic channel can take a negative pre-clip value and fall below it under V1.")
+        self.out()
+        flagged = {name: [] for name, _, _ in floors}
+        rows = []
+        for label in ("0", "-4", "-7"):
+            frame = self.frames.get(label)
+            if frame is None:
+                continue
+            for patch in ok_patches(frame):
+                positive = raw_positive(patch)
+                ratios = "/".join(f"{p['mean'] / p['se']:.1f}({p['count']})" if p["se"] > 0 else "–"
+                                  for p in planes(patch).values())
+                marks = []
+                for name, _, code in floors:
+                    below = [c for c, m in zip("RGB", patch["jpeg"]["median"]) if m < code]
+                    if patch["kind"] == "neutral" and positive and below:
+                        flagged[name].append(dict(frame=label, id=patch["id"], below=below,
+                                                  gap=code - min(patch["jpeg"]["median"])))
+                        marks.append(f"below {name} in {''.join(below)}")
+                if patch["kind"] == "neutral" or marks:
+                    rows.append([label, patch["id"], patch["kind"], ratios, fmt(patch["jpeg"]["median"], 0),
+                                 "yes" if positive else "no", "; ".join(marks) or "–"])
+        self.out(table(["Frame", "Patch", "Kind", "RAW mean/SE per plane (sites)", "Median R/G/B",
+                        "RAW positive", "V1-infeasible"], rows))
+        self.out()
+        primary = floors[0][0]
+        infeasible = flagged[primary]
+        self.out(f"V1-infeasible neutral patches at {primary}: {len(infeasible)}" +
+                 (" (" + ", ".join(f"{f['frame']}/{f['id']} {f['gap']:.2f} codes below" for f in infeasible) + ")"
+                  if infeasible else "") + ".")
+        self.out()
+        self.findings["c"] = dict(primary=primary, infeasible=infeasible,
+                                  near_floor=bool(infeasible) and all(f["gap"] <= 1.0 for f in infeasible))
+
+    def section_d(self):
+        self.out("## D. Unaided prediction at the pins")
+        pins = self.data["pins"]
+        if not pins.get("available"):
+            self.out("Unavailable: " + (pins.get("reason") or "no pins") + ".")
+            self.out()
+            return
+        self.out(f"Pins: body {pins['body']}, realization {pins['realization']}, Look {pins['look']}, "
+                 f"k = {fmt(pins.get('k'), 4)}, source {pins['source']}.")
+        if pins.get("reason"):
+            self.out(f"**{pins['reason']}**")
+        for name, digest in sorted((pins.get("hashes") or {}).items()):
+            self.out(f"- `{name}` sha256 `{digest}`")
+        self.out()
+        self.out(V2_CAVEAT)
+        self.out()
+        rows = []
+        for label in ("0", "-4", "-7", "cap"):
+            frame = self.frames.get(label)
+            if frame is None:
+                continue
+            space = frame["jpeg_file"]["color_space"]
+            for patch in ok_patches(frame):
+                pred = patch["prediction"]
+                if not pred.get("available"):
+                    rows.append([label, patch["id"], "–", "–", "–", pred.get("reason") or "unavailable"])
+                    continue
+                observed = np.array(patch["jpeg"]["median"], float)
+                if pred.get("chroma_available", True):
+                    rows.append([label, patch["id"], fmt(observed, 0), fmt(pred["error_v1"], 2),
+                                 fmt(pred["error_v2"], 2), "RGB"])
+                else:
+                    obs_l = lightness_code(observed, space)
+                    rows.append([label, patch["id"], fmt(obs_l, 1),
+                                 fmt(lightness_code(np.array(pred["v1"]["encoded"]), space) - obs_l, 2),
+                                 fmt(lightness_code(np.array(pred["v2"]["encoded"]), space) - obs_l, 2),
+                                 "lightness only: " + (pred.get("reason") or "no pinned WB offset")])
+        self.out(table(["Frame", "Patch", "Observed median", "V1 error (codes)", "V2 error (codes, see caveat)", "Scope"],
+                       rows))
+        self.out()
+        self.out("Lightness-only rows compare 255·encode(Σ w·decode(code/255)) with Rec. 709 weights w, "
+                 "for prediction and observation alike.")
+        self.out()
+
+    def section_e(self):
+        self.out("## E. Encoded-RGB Gaussian vs fixed ν = 4 Student-t (descriptive only)")
+        self.out(E_LIMITATION)
+        self.out()
+        if not REFERENCE.is_file():
+            self.out(f"Unavailable: reference study code not found at `{REFERENCE}`.")
+            self.out()
+            return
+        spec = importlib.util.spec_from_file_location("code_likelihood_reference", REFERENCE)
+        reference = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reference)
+        train = e_inputs(self.frames.get("-4"))
+        test = e_inputs(self.frames.get("-7"))
+        if not train or not test:
+            self.out("Unavailable: needs −4 and −7 frames with at least one patch whose channel median is ≤ 8 "
+                     f"(−4: {len(train)} patches, −7: {len(test)} patches).")
+            self.out()
+            return
+        self.out("Fit on −4: " + ", ".join(p["id"] for p in train) + ". Scored on −7: " +
+                 ", ".join(p["id"] for p in test) + ".")
+        self.out()
+        results = {}
+        for model, nu in (("encoded_normal", 0), ("encoded_t4", 4)):
+            theta, mus, nll = fit_shared(reference, model, nu, train)
+            scored = []
+            for patch in test:
+                mu, patch_nll = fit_location(reference, model, nu, theta, patch)
+                black, partial = zero_masses(reference, model, nu, theta, mu)
+                scored.append(dict(id=patch["id"], n=patch["n"], logscore=-patch_nll, mu=mu,
+                                   predicted_black=black, predicted_partial=partial))
+            results[model] = dict(theta=theta, train_nll=nll, scored=scored)
+        rows = []
+        for a, b in zip(results["encoded_normal"]["scored"], results["encoded_t4"]["scored"]):
+            patch = next(p for p in test if p["id"] == a["id"])
+            rows.append([a["id"], a["n"], fmt(a["logscore"], 1), fmt(b["logscore"], 1),
+                         fmt(b["logscore"] - a["logscore"], 2),
+                         fmt(patch["all_zero"], 4), fmt(a["predicted_black"], 4), fmt(b["predicted_black"], 4),
+                         fmt(patch["partial_zero"], 4), fmt(a["predicted_partial"], 4), fmt(b["predicted_partial"], 4)])
+        self.out(table(["−7 patch", "Pixels", "Log-score normal", "Log-score t4", "t4 minus normal",
+                        "All-zero obs", "pred normal", "pred t4", "Partial-zero obs", "pred normal", "pred t4"], rows))
+        self.out()
+        for model, result in results.items():
+            d = np.exp(result["theta"][:3])
+            self.out(f"{model}: per-channel scale {fmt(d, 3)} codes, correlation parameters "
+                     f"{fmt(np.tanh(result['theta'][3:6]), 3)}, −4 training NLL per pixel {result['train_nll']:.4f}.")
+        favour = sum(1 for r in rows if float(r[4]) > 0)
+        self.out()
+        self.out(f"Patches with the higher log-score under t4: {favour} of {len(rows)}. No decision follows from this.")
+        self.out()
+
+    def verdict(self):
+        self.out("## Usability")
+        conditions = []
+        frame0 = self.frames.get("0")
+        settings_ok = not self.findings["settings_wrong"]
+        conditions.append(("Settings and encoding verified from the files (no recorded value wrong)", settings_ok))
+        unclipped = frame0 is not None and all(
+            p["raw"]["saturation_fraction"] == 0 and max(p["jpeg"]["median"]) < 255 for p in ok_patches(frame0))
+        conditions.append(("0 EV frame unclipped (RAW saturation 0, no channel median 255)", unclipped))
+        dark = [p for label in ("-4", "-7") if label in self.frames for p in ok_patches(self.frames[label])]
+        frame_of = {id(p): label for label in ("-4", "-7") if label in self.frames
+                    for p in ok_patches(self.frames[label])}
+        neutral = [p for p in dark if p["kind"] == "neutral"]
+        black = [p for p in neutral if zero_min(p) >= 0.95]
+        low = [p for p in neutral if 1 <= neutral_code(p) <= 8]
+        mid = [p for p in neutral if 9 <= neutral_code(p) <= 30]
+        conditions.append((f"≥ 1 neutral patch with zero fraction ≥ 0.95 ({len(black)})", len(black) >= 1))
+        conditions.append((f"≥ 2 neutral patches with median 1–8 ({len(low)})", len(low) >= 2))
+        conditions.append((f"≥ 1 neutral patch with median 9–30 ({len(mid)})", len(mid) >= 1))
+        # Cross-frame code differences at the same RAW signal are B's consistency test; this is per frame.
+        monotone = True
+        for label in ("-4", "-7"):
+            ladder = [dict(s=p["raw"]["s_ev"], code=neutral_code(p)) for p in black + low + mid
+                      if frame_of[id(p)] == label]
+            if any(r["s"] is None for r in ladder):
+                monotone = False
+                continue
+            ladder.sort(key=lambda r: r["s"])
+            monotone &= all(a["code"] <= b["code"] for a, b in zip(ladder, ladder[1:]))
+        conditions.append(("RAW signal monotone across those patches within each frame", monotone))
+        chroma = [p for p in dark if p["kind"] == "chromatic" and 1 <= sum(m == 0 for m in p["jpeg"]["median"]) <= 2
+                  and max(p["jpeg"]["median"]) >= 2]
+        conditions.append((f"≥ 1 chromatic patch with one or two channel medians 0 and another ≥ 2 ({len(chroma)})",
+                           len(chroma) >= 1))
+        registered = not self.findings["registration_misses"]
+        conditions.append(("Frame registration and mapping margins hold", registered))
+        for text, held in conditions:
+            self.out(f"- {'held' if held else '**failed**'}: {text}")
+        self.out()
+        usable = all(held for _, held in conditions)
+        self.out("## Verdict")
+        if not registered:
+            self.out("**Reshoot: registration miss.** " + "; ".join(self.findings["registration_misses"]) + ".")
+            return "reshoot"
+        cap = self.findings.get("cap")
+        b, c = self.findings["b"], self.findings["c"]
+        reasons_fail = []
+        if cap is not None and max(cap["median"]) >= 1:
+            reasons_fail.append(f"cap frame median code {cap['median']} is ≥ 1 in a channel")
+        if b["plateau"]:
+            reasons_fail.append("B plateaus at a positive code while RAW signal falls: " + "; ".join(b["plateau"]))
+        # A camera with an output floor never meets the zero-fraction ladder condition, so the Fail
+        # evidence is read once settings, the 0 EV frame and registration hold.
+        if reasons_fail and settings_ok and unclipped:
+            self.out("**Fail (of the black-preserving premise).** " + "; ".join(reasons_fail) +
+                     ". The camera has an output floor; c(0) = 0 is wrong for it and the design goes back to the "
+                     "camera-floor alternative." +
+                     ("" if usable else " The near-black ladder conditions above are not required for this outcome."))
+            return "fail"
+        if not usable:
+            self.out("**Reshoot (acquisition miss, not a stage result).**")
+            for advice in self.reshoot_advice():
+                self.out(f"- {advice}")
+            return "reshoot"
+        needs = []
+        if b["pairs"] == 0:
+            needs.append("no −4/−7 overlap at the same RAW signal, so cross-frame consistency is untested")
+        elif b["worst_pair"] > 1:
+            needs.append(f"cross-frame overlap in B disagrees by {b['worst_pair']:.0f} codes (> 1)")
+        if c["near_floor"]:
+            needs.append("all V1-infeasible patches sit within 1 code of the floor")
+        if cap is not None and not cap["raw_within_3se"]:
+            needs.append("RAW black-subtracted means at the cap frame are not within 3 SE of zero")
+        if not b["monotone"]:
+            needs.append("B is not monotone")
+        if cap is None:
+            needs.append("cap frame missing, so the zero-light conditions are untested")
+        if needs:
+            self.out("**Needs the twelve-frame set.** " + "; ".join(needs) +
+                     ". A single capture cannot separate the renderer from capture variation.")
+            return "twelve"
+        if not all(z >= 0.95 for z in cap["zero"]):
+            self.out("**No verdict:** the cap frame is below 95% code 0 in a channel "
+                     f"({fmt(cap['zero'], 3)}) with median 0; Pass requires ≥ 95%.")
+            return "none"
+        if not c["infeasible"]:
+            self.out("**No V1 rejection:** usable, black-preserving at the cap frame, but no positive-signal neutral "
+                     "patch sits below the V1 floor; V1's lower shoulder is not rejected by these frames.")
+            return "none"
+        self.out("**Pass.** V1's lower shoulder is rejected as a mean law on this camera, black-preserving output is "
+                 "consistent with it, and B is the measured curve any replacement must reproduce. This does not adopt V2. "
+                 "Any statement about the noise law still needs the twelve-frame set.")
+        return "pass"
+
+    def reshoot_advice(self):
+        advice = []
+        for label in ("-4", "-7"):
+            frame = self.frames.get(label)
+            if frame is None:
+                advice.append(f"frame {label} is missing: shoot it")
+                continue
+            neutral = [p for p in ok_patches(frame) if p["kind"] == "neutral"]
+            if neutral and all(zero_min(p) >= 0.95 for p in neutral):
+                advice.append(f"frame {label}: every neutral patch is black; reshoot it 1–2 stops brighter")
+            elif neutral and all(neutral_code(p) > 8 for p in neutral):
+                advice.append(f"frame {label}: nothing near black (darkest neutral code "
+                              f"{min(neutral_code(p) for p in neutral):.0f}); reshoot it darker")
+        if self.findings["settings_wrong"]:
+            advice.append("fix the settings listed above and reshoot the affected frames")
+        if not advice:
+            advice.append("the near-black ladder is incomplete; see the failed conditions above")
+        return advice
+
+    def run(self):
+        self.out("# Dark-chart readout")
+        self.out()
+        self.settings()
+        self.registration()
+        self.section_a()
+        self.section_b()
+        self.section_c()
+        self.section_d()
+        self.section_e()
+        verdict = self.verdict()
+        return "\n".join(self.lines) + "\n", verdict
+
+
+def lightness_code(codes, space):
+    linear = decode(np.asarray(codes, float) / 255.0, space)
+    return float(255.0 * encode(float(LUMA @ linear), space))
+
+
+def e_inputs(frame):
+    """Patches with any channel median <= 8, plus two neutral mid-tone controls (median 100-160)."""
+    if frame is None:
+        return []
+    chosen = [p for p in ok_patches(frame) if min(p["jpeg"]["median"]) <= 8]
+    controls = [p for p in ok_patches(frame) if p["kind"] == "neutral" and p not in chosen
+                and 100 <= neutral_code(p) <= 160][:2]
+    out = []
+    for patch in chosen + controls:
+        pixels = np.frombuffer(base64.b64decode(patch["jpeg"]["triplets_b64"]), dtype=np.uint8).reshape(-1, 3)
+        codes, counts = np.unique(pixels.astype(int), axis=0, return_counts=True)
+        black = (pixels == 0).sum(axis=1)
+        out.append(dict(id=patch["id"], codes=codes, counts=counts, n=len(pixels),
+                        start=pixels.mean(axis=0), all_zero=float(np.mean(black == 3)),
+                        partial_zero=float(np.mean((black > 0) & (black < 3)))))
+    return out
+
+
+def patch_nll(reference, model, nu, theta, mu, patch, q=10):
+    lo, hi = reference.bounds(patch["codes"], np.broadcast_to(mu, patch["codes"].shape), "sRGB", model)
+    d, R = reference.shape(theta, patch["codes"])
+    p = reference.rectangle(lo, hi, d, R, nu, q)
+    if not np.all(p > 0):
+        return 1e90
+    return -float(np.dot(patch["counts"], np.log(p)))
+
+
+def fit_shared(reference, model, nu, patches):
+    """Shared per-channel scale and correlation, free location per patch; NLL per pixel."""
+    n = sum(p["n"] for p in patches)
+    x0 = np.r_[np.zeros(6), np.concatenate([p["start"] for p in patches])]
+
+    def objective(x):
+        theta = x[:6]
+        return sum(patch_nll(reference, model, nu, theta, x[6 + 3 * i:9 + 3 * i], p)
+                   for i, p in enumerate(patches)) / n
+
+    limits = [(-5, 3)] * 3 + [(-1.5, 1.5)] * 3 + [(-60, 300)] * (3 * len(patches))
+    opt = minimize(objective, x0, jac="3-point", method="L-BFGS-B", bounds=limits,
+                   options={"ftol": 2e-7, "gtol": 2e-5, "maxiter": 200})
+    return opt.x[:6], [opt.x[6 + 3 * i:9 + 3 * i] for i in range(len(patches))], float(opt.fun)
+
+
+def fit_location(reference, model, nu, theta, patch):
+    opt = minimize(lambda mu: patch_nll(reference, model, nu, theta, mu, patch, q=24), patch["start"],
+                   jac="3-point", method="L-BFGS-B", bounds=[(-60, 300)] * 3,
+                   options={"ftol": 1e-9, "gtol": 1e-6, "maxiter": 200})
+    return opt.x, float(opt.fun)
+
+
+def zero_masses(reference, model, nu, theta, mu):
+    """Predicted all-zero and partial-zero mass at location mu, as in reference.frequencies."""
+    mean = np.asarray(mu, float)[None, :]
+    d, R = reference.shape(theta, mean)
+    threshold = reference.bounds(np.zeros_like(mean), mean, "sRGB", model)[1]
+    mass = []
+    for mask in range(8):
+        black = np.array([(mask >> i) & 1 for i in range(3)], bool)
+        lo = np.where(black, -np.inf, threshold)
+        hi = np.where(black, threshold, np.inf)
+        mass.append(float(reference.rectangle(lo, hi, d, R, nu, 36)[0]))
+    return mass[7], sum(mass[1:7])
+
+
+def main(argv):
+    if len(argv) != 3:
+        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
+        return 2
+    try:
+        text, verdict = Report(load(argv[1])).run()
+    except ReadoutError as error:
+        print(f"readout error: {error}", file=sys.stderr)
+        return 1
+    Path(argv[2]).parent.mkdir(parents=True, exist_ok=True)
+    Path(argv[2]).write_text(text)
+    print(text)
+    print(f"verdict: {verdict}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

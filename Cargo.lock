@@ -3062,6 +3062,7 @@ dependencies = [
  "ciborium",
  "clap",
  "jpeg-encoder",
+ "libm",
  "looklab-body",
  "looklab-color",
  "looklab-export",
@@ -3083,7 +3084,9 @@ dependencies = [
  "looklab-wasm",
  "looklab-worker",
  "p256",
+ "png",
  "postcard",
+ "rawler",
  "same-file",
  "serde",
  "serde_json",
@@ -3095,6 +3098,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "wasmtime",
+ "zune-jpeg",
 ]
 
 [[package]]
