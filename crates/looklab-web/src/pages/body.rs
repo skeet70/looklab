@@ -75,6 +75,7 @@ pub fn BodyDetail() -> impl IntoView {
 fn ManualOnlyView(manual: ManualPage) -> impl IntoView {
     let make = manual.make.clone();
     let model = manual.model.clone();
+    crate::ui::name_page(&format!("{make} {model}"));
     view! {
         <h1>{format!("{make} {model}")}</h1>
         <p class="lede">"This camera has documented guidance from its official manual. Contributions require a published camera control schema."</p>
@@ -141,6 +142,7 @@ fn BodyDetailView(body: BodyPage, manual: Option<ManualPage>) -> impl IntoView {
         });
     }
 
+    crate::ui::name_page(&format!("{} {}", body.make, body.model));
     view! {
         <h1>{format!("{} {}", body.make, body.model)}</h1>
         <p class="lede">"Its built-in looks, the evidence behind them, and settings to get one on your camera."</p>

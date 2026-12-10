@@ -345,6 +345,7 @@ fn LookPageView(page: LookPage) -> impl IntoView {
     let card_slug = page.slug.to_string();
     let superseded_by = page.superseded_by.clone();
 
+    ui::name_page(&page.name);
     view! {
         <article class="look">
             <header class="look-header"><h1>{page.name.clone()}</h1>
@@ -353,19 +354,14 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                     let tags = character.split_once(": ").map(|(_, phrases)| phrases.trim_end_matches('.').replace(", and ", ", ").replace(" and ", ", ").split(", ").take(4).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
                     view! {
                         <ui::Badge status=loaded.manifest.status/>
-                        <span class="muted">{data::selection_scope_label(version_scope.get())}</span>
-                        {(version_scope.get() == looklab_publish::SelectionScope::Experimental).then(|| view! {
-                            <crate::pages::ExperimentalEvidence detail=evidence.get()/>
-                        })}
-                        {version_blockers.get().into_iter().map(|blocker| view! { <p class="notice">{blocker}</p> }).collect_view()}
-                        {loaded.manifest.provenance.cross_body_agreement_unassessed.as_ref().map(|limitation| view! {
-                            <p class="notice">{format!("{} at publication: {} common supported probes. Across {} probes, the descriptive disagreement of the diagnostic Looks at reference clip k=0.005 after shared-calibration exposure alignment was {:.2} median and {:.2} p95 ΔE.",
-                                looklab_schema::Limitation::CrossBodyAgreementUnassessed.as_str(),
-                                limitation.common_supported_probes,
-                                limitation.compared_probes,
-                                limitation.median_de(),
-                                limitation.p95_de())}</p>
-                        })}
+                        {if version_scope.get() == looklab_publish::SelectionScope::Experimental {
+                            view! { <crate::pages::ExperimentalEvidence detail=evidence.get()/> }.into_any()
+                        } else {
+                            view! {
+                                <span class="muted">{data::selection_scope_label(version_scope.get())}</span>
+                                {version_blockers.get().into_iter().map(|blocker| view! { <p class="notice">{blocker}</p> }).collect_view()}
+                            }.into_any()
+                        }}
                         <p class="lede">{character}</p>
                         <ul class="character-tags">{tags.into_iter().map(|tag|view! { <li>{tag}</li> }).collect_view()}</ul>
                     }.into_any()
@@ -486,10 +482,21 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                                 data::plain_base_label(declared),
                             ))
                         });
+                        let cross_body = loaded.manifest.provenance.cross_body_agreement_unassessed.as_ref().map(|limitation| format!(
+                            "Cross-body agreement was unassessed at publication: {} common supported probes. Across {} probes, the descriptive disagreement of the diagnostic Looks at reference clip k=0.005 after shared-calibration exposure alignment was {:.2} median and {:.2} p95 ΔE.",
+                            limitation.common_supported_probes,
+                            limitation.compared_probes,
+                            limitation.median_de(),
+                            limitation.p95_de(),
+                        ));
                         view! {
                             <h2>"How we know"</h2>
                             {approximation.map(|note| view! { <p class="notice" role="note">{note}</p> })}
                             <p>{evidence}</p>
+                            {cross_body.map(|detail| view! {
+                                <p>"Whether different cameras render this look the same way was not checked when this version was published."</p>
+                                <ui::Disclosure summary="Technical details".to_owned()><p>{detail}</p></ui::Disclosure>
+                            })}
                         }.into_any()
                     }
                 }, _ => ().into_any()

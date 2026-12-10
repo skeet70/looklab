@@ -107,8 +107,8 @@ pub fn BodiesPage() -> impl IntoView {
                         let published = items.iter().filter(|item| entry.looks.contains(&item.slug)).cloned().collect::<Vec<_>>();
                         let published_count = published.len();
                         let strip = published.into_iter().take(2).map(|item| match &scene {
-                            Some(scene) => view! { <ui::LookCard item scene=scene.clone()/> }.into_any(),
-                            None => view! { <ui::LookCard item/> }.into_any(),
+                            Some(scene) => view! { <ui::LookCard item scene=scene.clone() compact=true/> }.into_any(),
+                            None => view! { <ui::LookCard item compact=true/> }.into_any(),
                         }).collect_view();
                         let manual = entry.manual.as_ref().map(|manual| view! {
                             <p><span class="badge">"From official documentation · owner checks per control"</span></p>
@@ -122,14 +122,14 @@ pub fn BodiesPage() -> impl IntoView {
                         });
                         view! {
                             <article class="camera-card">
-                                {(published_count > 0).then(|| view! {
-                                    <div class="camera-look-strip">{strip}</div>
-                                })}
                                 <h2>
                                     <a href=crate::base::site_url(&format!("/cameras/{}", entry.id))>
                                         {format!("{} {}", entry.make, entry.model)}
                                     </a>
                                 </h2>
+                                {(published_count > 0).then(|| view! {
+                                    <div class="camera-look-strip">{strip}</div>
+                                })}
                                 <p>{if published_count == 0 {
                                     "No measured looks published yet".to_owned()
                                 } else {

@@ -35,6 +35,17 @@ pub fn App() -> impl IntoView {
 fn Shell() -> impl IntoView {
     let location = use_location();
     let chrome = move || !base::page_path(&location.pathname.get()).starts_with("/pattern/");
+    let page_name = RwSignal::new(None::<(String, String)>);
+    provide_context(ui::PageName(page_name));
+    Effect::new(move |_| {
+        let path = base::page_path(&location.pathname.get());
+        let named = page_name.with(|name| {
+            name.as_ref()
+                .filter(|(at, _)| *at == path)
+                .map(|(_, title)| title.clone())
+        });
+        ui::set_page_title(named.as_deref().or_else(|| route_title(&path)));
+    });
     let preview = !base::server_available();
     let notice = RwSignal::new(preview);
     let menu = RwSignal::new(false);
@@ -139,6 +150,35 @@ fn Shell() -> impl IntoView {
             </nav>
         </footer>
     }
+}
+
+/// The tab title for a route; pages with a loaded name replace the generic one.
+fn route_title(path: &str) -> Option<&'static str> {
+    let segments = path.trim_matches('/').split('/').collect::<Vec<_>>();
+    Some(match segments.as_slice() {
+        [""] => return None,
+        ["looks"] => "Looks",
+        ["looks", _] => "Look",
+        ["compare"] => "Compare looks",
+        ["match", ..] => "Get the look",
+        ["cameras"] => "Cameras",
+        ["cameras", ..] => "Camera",
+        ["contribute"] => "Help build looks",
+        ["contribute", "wanted"] => "Wanted shots",
+        ["me"] => "Your contributions",
+        ["help", "passkeys"] => "Signing in",
+        ["pattern", _] => "Phone pattern",
+        ["community"] => "Community",
+        ["community", "log"] => "Public audit log",
+        ["community", "propose"] => "Propose a change",
+        ["proposals", _] => "Proposal",
+        ["review"] => "Review",
+        ["developers"] => "For developers",
+        ["developers", "pipelines"] => "Editing-app pipelines",
+        ["about", "how-it-works"] => "How it works",
+        ["about", "privacy"] => "Privacy",
+        _ => "Page not found",
+    })
 }
 
 #[component]

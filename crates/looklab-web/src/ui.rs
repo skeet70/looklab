@@ -24,6 +24,24 @@ pub(crate) async fn paint_browser() {
     let _ = wasm_bindgen_futures::JsFuture::from(paint_frame()).await;
 }
 
+/// A page's loaded name, keyed by the path it was loaded for.
+#[derive(Clone, Copy)]
+pub(crate) struct PageName(pub(crate) RwSignal<Option<(String, String)>>);
+
+/// Uses `name` in the browser tab title while the current path stays open.
+pub(crate) fn name_page(name: &str) {
+    if let Some(PageName(signal)) = use_context::<PageName>() {
+        let path = crate::base::page_path(&window().location().pathname().unwrap_or_default());
+        signal.set(Some((path, name.to_owned())));
+    }
+}
+
+/// Sets the browser tab title; `None` leaves only the site name.
+pub(crate) fn set_page_title(page: Option<&str>) {
+    document()
+        .set_title(&page.map_or_else(|| "looklab".to_owned(), |page| format!("{page} · looklab")));
+}
+
 pub fn camera_kind_label(kind: looklab_publish::BodyKind) -> &'static str {
     match kind {
         looklab_publish::BodyKind::Camera => "Camera",

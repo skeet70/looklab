@@ -12,7 +12,7 @@ button:disabled { background: var(--notice); color: var(--muted); border-color: 
 .button-primary { background: var(--accent); color: var(--accent-ink); }
 .button-primary:disabled { background: var(--notice); color: var(--muted); border-color: var(--line); }
 input[type=search], textarea { width: min(34rem, 100%); }
-label { display: block; font-weight: 600; margin-block: .8rem .3rem; }
+label, .field-label { display: block; font-weight: 600; margin-block: .8rem .3rem; }
 label:has(> input[type=checkbox]), label:has(> input[type=radio]) { display: flex; align-items: center; gap: .45rem; }
 input[type=checkbox], input[type=radio] { flex: 0 0 auto; width: auto; padding: 0; border: 0; border-radius: 0; background: transparent; }
 main { width: min(var(--shell-max), 100%); margin-inline: auto; padding: var(--shell-gutter); flex: 1; min-width: 0; }

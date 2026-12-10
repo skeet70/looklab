@@ -66,9 +66,23 @@ pub fn Landing() -> impl IntoView {
 #[component]
 fn HomeChoices(index: SiteIndex, scene: Arc<PreparedScene>) -> impl IntoView {
     let items = RwSignal::new(cards(&index, None));
-    let camera = RwSignal::new(index.bodies.first().map(|camera| camera.id.clone()));
+    let camera = RwSignal::new(None::<looklab_schema::BodyId>);
     let initial_items = items.get_untracked();
-    let look = RwSignal::new(initial_items.first().map(|item| item.slug.clone()));
+    let look = RwSignal::new(None::<looklab_model::file::Slug>);
+    let look_names = initial_items
+        .iter()
+        .map(|item| (item.slug.clone(), item.name.clone()))
+        .collect::<Vec<_>>();
+    let look_label = Signal::derive(move || {
+        look.get()
+            .and_then(|slug| {
+                look_names
+                    .iter()
+                    .find(|(id, _)| *id == slug)
+                    .map(|(_, name)| name.clone())
+            })
+            .unwrap_or_else(|| "Choose a look".to_owned())
+    });
     let show_reference_labels = index.reference_preview.is_some();
     let initial_right = if index.reference_preview.is_some() {
         initial_items.first()
@@ -182,8 +196,18 @@ fn HomeChoices(index: SiteIndex, scene: Arc<PreparedScene>) -> impl IntoView {
         </section>
         <section class="home-picker"><h2>"Choose your camera and a look"</h2><div class="home-picker-grid">
             <ui::CameraPicker cameras=index.bodies selected=camera label="What do you shoot?".to_owned()/>
-            <div><h3>"Which look?"</h3><ui::LookPicker items=picker_items scene=picker_scene on_select=Callback::new(move |item: ui::LookCardItem| look.set(Some(item.slug))) label="Choose a look".to_owned()/></div>
-            <a class="button" href=move || crate::base::site_url(&format!("/match?camera={}&look={}", camera.get().map(|id| id.to_string()).unwrap_or_default(), look.get().map(|slug| slug.to_string()).unwrap_or_default()))>"Continue →"</a>
+            <div><p class="field-label">"Which look?"</p><ui::LookPicker items=picker_items scene=picker_scene on_select=Callback::new(move |item: ui::LookCardItem| look.set(Some(item.slug))) label=look_label/></div>
+            <a class="button" href=move || {
+                let query = [
+                    camera.get().map(|id| format!("camera={id}")),
+                    look.get().map(|slug| format!("look={slug}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("&");
+                crate::base::site_url(&if query.is_empty() { "/match".to_owned() } else { format!("/match?{query}") })
+            }>"Continue →"</a>
         </div></section>
         <section>
             <div class="section-heading">

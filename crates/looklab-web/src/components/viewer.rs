@@ -444,11 +444,13 @@ pub struct LookCardItem {
 }
 
 /// A look's thumbnail, rendered when visible, with its origin and publication status.
+/// A compact card shows only the thumbnail and name.
 #[component]
 pub fn LookCard(
     item: LookCardItem,
     #[prop(optional)] scene: Option<Arc<PreparedScene>>,
     #[prop(optional)] on_select: Option<Callback<LookCardItem>>,
+    #[prop(optional)] compact: bool,
 ) -> impl IntoView {
     let has_scene = scene.is_some();
     let root = NodeRef::<Div>::new();
@@ -507,6 +509,7 @@ pub fn LookCard(
     let name = item.name.clone();
     let origin = item.origin.label();
     let character = item.character.clone();
+    let experimental = item.scope == looklab_publish::SelectionScope::Experimental && !compact;
     let select = item.clone();
     view! {
         <div node_ref=root class="look-card">
@@ -526,14 +529,18 @@ pub fn LookCard(
                     </div>
                 })}
                 <strong>{name}</strong>
-                <span>{origin}</span>
-                <super::Badge status=item.status/>
-                <span class="muted">{crate::data::selection_scope_label(item.scope)}</span>
-                {item.blockers.first().map(|blocker| view! { <span class="muted">{blocker.clone()}</span> })}
-                <span>{character}</span>
-                <span class="muted">"Simulated"</span>
+                {(!compact).then(|| view! {
+                    <span>{origin}</span>
+                    <super::Badge status=item.status/>
+                    {(!experimental).then(|| view! {
+                        <span class="muted">{crate::data::selection_scope_label(item.scope)}</span>
+                        {item.blockers.first().map(|blocker| view! { <span class="muted">{blocker.clone()}</span> })}
+                    })}
+                    <span>{character}</span>
+                    <span class="muted">"Simulated"</span>
+                })}
             </button>
-            {(item.scope == looklab_publish::SelectionScope::Experimental).then(|| view! {
+            {experimental.then(|| view! {
                 <crate::pages::ExperimentalEvidence detail=item.evidence.clone()/>
             })}
             {move || error.get().map(|message| view! { <p role="alert">{message}</p> })}
@@ -547,7 +554,7 @@ pub fn LookPicker(
     items: Vec<LookCardItem>,
     #[prop(optional_no_strip, into)] scene: Option<Arc<PreparedScene>>,
     on_select: Callback<LookCardItem>,
-    #[prop(optional)] label: Option<String>,
+    #[prop(optional, into)] label: Option<Signal<String>>,
 ) -> impl IntoView {
     let open = RwSignal::new(false);
     let query = RwSignal::new(String::new());
@@ -575,7 +582,7 @@ pub fn LookPicker(
             }
         }>
             <button node_ref=trigger type="button" aria-haspopup="dialog" aria-expanded=move || open.get().to_string()
-                on:click=move |_| open.update(|value| *value = !*value)>{label.unwrap_or_else(|| "Choose a look".to_owned())}</button>
+                on:click=move |_| open.update(|value| *value = !*value)>{move || label.map_or_else(|| "Choose a look".to_owned(), |label| label.get())}</button>
             <div class="look-picker-popover" role="dialog" aria-label="Choose a look" hidden=move || !open.get()
                 style="position:absolute;z-index:10;inset-inline-start:0;width:min(42rem,calc(100vw - 3rem));padding:1rem;background:var(--panel);color:var(--ink);border:1px solid var(--line)">
                 <label>"Search looks"

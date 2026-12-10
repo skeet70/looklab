@@ -557,7 +557,6 @@ enum LiveEventKind {
 
 #[derive(serde::Deserialize)]
 struct LivePayload {
-    event: LiveEventKind,
     actor: Option<looklab_publish::CredentialRef>,
     subject: Option<looklab_publish::CredentialRef>,
     proposal: Option<looklab_publish::ProposalRef>,
@@ -685,6 +684,9 @@ impl LiveDecisionField {
 struct LiveEntry {
     seq: i64,
     ts: i64,
+    /// The row's event kind; some payloads, such as engine evidence requests, omit `event`.
+    #[serde(rename = "type")]
+    kind: LiveEventKind,
     payload: LivePayload,
 }
 
@@ -888,8 +890,9 @@ async fn load_activity() -> Result<Vec<ActivityItem>, String> {
         }
         let page: LivePage = response.json().await.map_err(|error| error.to_string())?;
         items.extend(page.entries.into_iter().map(|entry| {
+            let kind = entry.kind;
             let payload = entry.payload;
-            let detail = match payload.event {
+            let detail = match kind {
                 LiveEventKind::ManualConfirmation
                 | LiveEventKind::ManualConfirmationPromotion
                 | LiveEventKind::ManualConfirmationWithdrawal
@@ -934,7 +937,7 @@ async fn load_activity() -> Result<Vec<ActivityItem>, String> {
                 .look
                 .map(|look| look.to_string())
                 .unwrap_or_else(|| "A look".to_owned());
-            let (sentence, category) = match payload.event {
+            let (sentence, category) = match kind {
                 LiveEventKind::GrantCreated => (
                     format!("{actor} granted a community role to {subject}."),
                     ActivityFilter::Grants,

@@ -127,10 +127,20 @@ pub async fn fetch_index() -> Result<SiteIndex, String> {
             "site index does not match the advertised root: expected {expected}, got {actual}"
         ));
     }
-    let index: SiteIndex =
+    let mut index: SiteIndex =
         serde_json::from_slice(&bytes).map_err(|error| format!("/data/index.json: {error}"))?;
+    for look in &mut index.looks {
+        family_display_name(look.kind, look.slug.as_str(), &mut look.name);
+    }
     SITE_INDEX.with(|cache| *cache.borrow_mut() = Some(index.clone()));
     Ok(index)
+}
+
+/// Published native family names are their slugs; show the camera menu name instead.
+fn family_display_name(kind: looklab_model::LookKind, slug: &str, name: &mut String) {
+    if kind == looklab_model::LookKind::NativeFamily && name == slug {
+        *name = menu_name(&slug.replace('-', "_"));
+    }
 }
 
 #[derive(Deserialize)]
@@ -255,7 +265,10 @@ async fn manual_from(
 }
 
 pub async fn look(slug: &str) -> Result<LookPage, String> {
-    get_json(&publication_url(&format!("/data/looks/{slug}.json"))).await
+    let mut page: LookPage =
+        get_json(&publication_url(&format!("/data/looks/{slug}.json"))).await?;
+    family_display_name(page.kind, page.slug.as_str(), &mut page.name);
+    Ok(page)
 }
 
 pub async fn proposal(id: &ProposalRef) -> Result<looklab_schema::ProposalDetailView, String> {
@@ -1300,7 +1313,11 @@ pub async fn bundle_qualification(
 
 /// A film simulation key in menu words.
 pub(crate) fn sim_name(sim: &looklab_schema::SimKey) -> String {
-    match sim.as_str() {
+    menu_name(sim.as_str())
+}
+
+fn menu_name(key: &str) -> String {
+    match key {
         "provia" => "PROVIA / Standard".into(),
         "velvia" => "Velvia / Vivid".into(),
         "astia" => "ASTIA / Soft".into(),
@@ -1310,6 +1327,8 @@ pub(crate) fn sim_name(sim: &looklab_schema::SimKey) -> String {
         "pro_neg_std" => "PRO Neg. Std".into(),
         "eterna" => "ETERNA / Cinema".into(),
         "eterna_bleach_bypass" => "ETERNA Bleach Bypass".into(),
+        "nostalgic_neg" => "Nostalgic Neg.".into(),
+        "reala_ace" => "REALA ACE".into(),
         "acros" => "ACROS".into(),
         "acros_ye" => "ACROS + Ye Filter".into(),
         "acros_r" => "ACROS + R Filter".into(),

@@ -7,7 +7,7 @@
 .look-chips button { border-radius: 2rem; }
 .look-chips button[aria-pressed=true] { outline: 2px solid currentColor; outline-offset: 2px; }
 .home-picker { padding: 1.5rem; border: 1px solid var(--line); border-radius: 1rem; margin-bottom: 3rem; }
-.home-picker-grid { display: grid; grid-template-columns: 1fr 1fr auto; gap: 1.5rem; align-items: center; }
+.home-picker-grid { display: grid; grid-template-columns: 1fr 1fr auto; gap: 1.5rem; align-items: end; }
 .home-picker-grid > * { min-width: 0; }
 .section-heading { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; }
 .home-help { display: flex; justify-content: space-between; gap: 2rem; align-items: center; margin-block: 3rem; padding: 2rem; background: var(--panel); border-radius: 1rem; }
