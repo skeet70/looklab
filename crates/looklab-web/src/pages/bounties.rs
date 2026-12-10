@@ -795,32 +795,6 @@ pub(crate) fn origin(
     }
 }
 
-/// The experimental label, the missing evidence a published request names, and
-/// the wanted-shots call to action.
-#[component]
-pub(crate) fn ExperimentalEvidence(
-    #[prop(optional_no_strip)] detail: Option<String>,
-) -> impl IntoView {
-    let (line, action) = match detail {
-        Some(detail) => (
-            format!("Experimental: {detail}"),
-            Some("More independent photos, from different scenes, help check this look."),
-        ),
-        None => (
-            "Experimental: no checked result covers these settings yet.".to_owned(),
-            None,
-        ),
-    };
-    view! {
-        <p class="notice" role="note">
-            {line}
-            " "
-            <a href=crate::base::site_url("/contribute/wanted")>"Help with a few more shots →"</a>
-        </p>
-        {action.map(|action| view! { <p class="muted">{action}</p> })}
-    }
-}
-
 #[component]
 fn EvidenceRequestCard(
     need: RequestNeed,

@@ -1050,10 +1050,7 @@ fn MatchResult(
     view! {
         <section class="match-result">
             <h2>{move || heading.get()}</h2>
-            <p class="muted">{data::selection_scope_label(scope)}</p>
-            {move || (scope == looklab_publish::SelectionScope::Experimental).then(|| view! {
-                <crate::pages::ExperimentalEvidence detail=evidence.get()/>
-            })}
+            {move || view! { <ui::StatusMarks scope evidence=evidence.get() labelled=true/> }}
             <p class="muted">{format!("Scoring metric: {}.", reply.card.metric.identity())}</p>
             {excluded.map(|note| view! { <p class="muted">{note}</p> })}
             {blockers.into_iter().map(|blocker| view! { <p class="notice">{blocker}</p> }).collect_view()}

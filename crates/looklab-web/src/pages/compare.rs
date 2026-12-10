@@ -741,6 +741,7 @@ fn ComparisonView(ready: CompareReady) -> impl IntoView {
             <div class="compare-look-chip">
                 <ui::PreviewCanvas lut=Signal::stored(Some(Arc::clone(&ready.a_lut))) scene=Signal::stored(Arc::clone(&ready.thumbnail)) label=format!("Simulated: {}", ready.a_label) style=Signal::stored("width:4rem;height:3rem;object-fit:cover".to_owned())/>
                 <ui::LookPicker items=items.clone() scene=Arc::clone(&ready.thumbnail) label=format!("A · {}", ready.a_label) on_select=Callback::new(move |item: ui::LookCardItem| change.run((CompareField::LookA, item.slug.to_string())))/>
+                <ui::StatusMarks scope=ready.a_scope blockers=ready.a_blockers evidence=ready.a_evidence.clone()/>
             </div>
             <button type="button" class="compare-swap" aria-label="Swap looks" on:click=move |_| {
                 let url = web_sys::Url::new(&window().location().href().unwrap_or_default()).expect("current URL");
@@ -750,22 +751,11 @@ fn ComparisonView(ready: CompareReady) -> impl IntoView {
             <div class="compare-look-chip">
                 <ui::PreviewCanvas lut=Signal::stored(Some(Arc::clone(&ready.b_lut))) scene=Signal::stored(Arc::clone(&ready.thumbnail)) label=format!("Simulated: {}", ready.b_label) style=Signal::stored("width:4rem;height:3rem;object-fit:cover".to_owned())/>
                 <ui::LookPicker items scene=Arc::clone(&ready.thumbnail) label=format!("B · {}", ready.b_label) on_select=Callback::new(move |item: ui::LookCardItem| change.run((CompareField::LookB, item.slug.to_string())))/>
+                <ui::StatusMarks scope=ready.b_scope blockers=ready.b_blockers evidence=ready.b_evidence.clone()/>
             </div>
         </div>
         <ui::Viewer lut_a=Signal::stored(Arc::clone(&ready.a_lut)) lut_b=Signal::stored(ready.b_lut) scene=Signal::derive(move || scene.get()) label_a=ready.a_label.clone() label_b=ready.b_label.clone() mode on_mode_change=mode_change/>
         {move || scene_error.get().map(|error| view! { <p class="error" role="alert">{format!("The full-size photo could not load. Showing the smaller preview. {error}")}</p> })}
-        <section class="compare-scope" aria-label="Comparison scope">
-            <p class="muted">{format!("A · {}: {}", ready.a_label, data::selection_scope_label(ready.a_scope))}</p>
-            {ready.a_blockers.into_iter().map(|blocker| view! { <p class="notice">{blocker}</p> }).collect_view()}
-            {(ready.a_scope == SelectionScope::Experimental).then(|| view! {
-                <crate::pages::ExperimentalEvidence detail=ready.a_evidence.clone()/>
-            })}
-            <p class="muted">{format!("B · {}: {}", ready.b_label, data::selection_scope_label(ready.b_scope))}</p>
-            {ready.b_blockers.into_iter().map(|blocker| view! { <p class="notice">{blocker}</p> }).collect_view()}
-            {(ready.b_scope == SelectionScope::Experimental).then(|| view! {
-                <crate::pages::ExperimentalEvidence detail=ready.b_evidence.clone()/>
-            })}
-        </section>
         {move || match comparison.get() {
             Load::Ready(ComparisonOutcome::Compared(comparison)) => view! { <ComparisonSummary comparison a_name=summary_a.clone() b_name=summary_b.clone()/> }.into_any(),
             Load::Ready(ComparisonOutcome::SourcePreview(note)) => view! { <p class="notice" role="note">{note}</p> }.into_any(),

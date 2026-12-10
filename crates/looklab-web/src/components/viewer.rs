@@ -316,6 +316,7 @@ pub fn Viewer(
     #[prop(optional)] difference: DifferenceSupport,
     #[prop(optional)] on_mode_change: Option<Callback<ViewerMode>>,
     #[prop(default = true)] controls: bool,
+    #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
     let selected_mode = RwSignal::new(if lut_b.is_some() {
         mode
@@ -398,6 +399,7 @@ pub fn Viewer(
                     {lut_b.map(|lut_b| view! {
                         <DifferenceCanvas lut_a lut_b scene visible=Signal::derive(move || selected_mode.get() == ViewerMode::Difference)/>
                     })}
+                    {children.map(|children| children())}
                 </div>
             </div>
             <div hidden=move || selected_mode.get() != ViewerMode::Toggle>
@@ -509,7 +511,6 @@ pub fn LookCard(
     let name = item.name.clone();
     let origin = item.origin.label();
     let character = item.character.clone();
-    let experimental = item.scope == looklab_publish::SelectionScope::Experimental && !compact;
     let select = item.clone();
     view! {
         <div node_ref=root class="look-card">
@@ -522,7 +523,7 @@ pub fn LookCard(
                     }
                 }>
                 {scene.map(|scene| view! {
-                    <div style="background:rgb(119,119,119);min-height:5rem">
+                    <div class="look-card-thumb" style="background:rgb(119,119,119);min-height:5rem">
                         <PreviewCanvas lut=Signal::derive(move || if visible.get() { lut.get() } else { None })
                             scene=Signal::stored(scene) label=format!("Simulated: {name}")
                             style=Signal::stored("display:block;width:100%;height:auto".to_owned()) first_photo=true/>
@@ -532,17 +533,11 @@ pub fn LookCard(
                 {(!compact).then(|| view! {
                     <span>{origin}</span>
                     <super::Badge status=item.status/>
-                    {(!experimental).then(|| view! {
-                        <span class="muted">{crate::data::selection_scope_label(item.scope)}</span>
-                        {item.blockers.first().map(|blocker| view! { <span class="muted">{blocker.clone()}</span> })}
-                    })}
                     <span>{character}</span>
                     <span class="muted">"Simulated"</span>
                 })}
             </button>
-            {experimental.then(|| view! {
-                <crate::pages::ExperimentalEvidence detail=item.evidence.clone()/>
-            })}
+            <super::StatusMarks scope=item.scope blockers=item.blockers.clone() evidence=item.evidence.clone() overlay=has_scene/>
             {move || error.get().map(|message| view! { <p role="alert">{message}</p> })}
         </div>
     }

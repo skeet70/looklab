@@ -207,13 +207,11 @@ fn BodyDetailView(body: BodyPage, manual: Option<ManualPage>) -> impl IntoView {
             view! { <p class="muted">"No native realization is published for this camera yet."</p> }.into_any()
         } else {
             view! {
-                <ul>
+                <ul class="camera-realizations">
                     {body.native_looks.iter().map(|card| view! {
                         <li>
-                            <strong>{format!("{} / {}", card.look.as_str(), card.sim_key.as_str())}</strong>
-                            " - "
-                            {data::selection_scope_label(card.scope)}
-                            {card.blockers.iter().map(|blocker| view! { <span class="muted"> {blocker.clone()}</span> }).collect_view()}
+                            <span>{data::sim_name(&card.sim_key)}</span>
+                            <ui::StatusMarks scope=card.scope blockers=card.blockers.clone()/>
                         </li>
                     }).collect_view()}
                 </ul>

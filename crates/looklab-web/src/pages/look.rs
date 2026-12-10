@@ -354,14 +354,6 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                     let tags = character.split_once(": ").map(|(_, phrases)| phrases.trim_end_matches('.').replace(", and ", ", ").replace(" and ", ", ").split(", ").take(4).map(str::to_owned).collect::<Vec<_>>()).unwrap_or_default();
                     view! {
                         <ui::Badge status=loaded.manifest.status/>
-                        {if version_scope.get() == looklab_publish::SelectionScope::Experimental {
-                            view! { <crate::pages::ExperimentalEvidence detail=evidence.get()/> }.into_any()
-                        } else {
-                            view! {
-                                <span class="muted">{data::selection_scope_label(version_scope.get())}</span>
-                                {version_blockers.get().into_iter().map(|blocker| view! { <p class="notice">{blocker}</p> }).collect_view()}
-                            }.into_any()
-                        }}
                         <p class="lede">{character}</p>
                         <ul class="character-tags">{tags.into_iter().map(|tag|view! { <li>{tag}</li> }).collect_view()}</ul>
                     }.into_any()
@@ -439,7 +431,13 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                     (Load::Ready(loaded), Load::Ready(scene)) => {
                         let label = look_name.clone();
                         let displayed = Signal::derive(move || full_scene.get().unwrap_or_else(|| Arc::clone(&scene)));
-                        view! { <ui::Viewer lut_a=Signal::stored(loaded.lut.clone()) scene=displayed label_a=label/> }.into_any()
+                        view! {
+                            <ui::Viewer lut_a=Signal::stored(loaded.lut.clone()) scene=displayed label_a=label>
+                                {move || view! {
+                                    <ui::StatusMarks scope=version_scope.get() blockers=version_blockers.get() evidence=evidence.get() labelled=true overlay=true/>
+                                }}
+                            </ui::Viewer>
+                        }.into_any()
                     }
                     (Load::Failed(error), _) => ui::failure(&error).into_any(),
                     (_, Load::Failed(error)) => ui::failure(&error).into_any(),
@@ -467,7 +465,7 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                         let images = loaded.manifest.provenance.bodies.iter().map(|body| u64::from(body.images)).sum::<u64>();
                         let contributors = loaded.manifest.provenance.bodies.iter().map(|body| u64::from(body.credentials)).sum::<u64>();
                         let cameras = loaded.manifest.provenance.bodies.len();
-                        let evidence = format!(
+                        let basis = format!(
                             "Based on {images} {} from {contributors} {} on {cameras} {}.",
                             if images == 1 { "photo" } else { "photos" },
                             if contributors == 1 { "contributor" } else { "contributors" },
@@ -492,7 +490,14 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                         view! {
                             <h2>"How we know"</h2>
                             {approximation.map(|note| view! { <p class="notice" role="note">{note}</p> })}
-                            <p>{evidence}</p>
+                            <p>{basis}</p>
+                            {move || (version_scope.get() == looklab_publish::SelectionScope::Experimental).then(|| view! {
+                                <p>
+                                    {format!("This look is experimental: {}", evidence.get().unwrap_or_else(|| "no checked result covers these settings yet.".to_owned()))}
+                                    " "
+                                    <a href=crate::base::site_url("/contribute/wanted")>"Help with a few more shots →"</a>
+                                </p>
+                            })}
                             {cross_body.map(|detail| view! {
                                 <p>"Whether different cameras render this look the same way was not checked when this version was published."</p>
                                 <ui::Disclosure summary="Technical details".to_owned()><p>{detail}</p></ui::Disclosure>

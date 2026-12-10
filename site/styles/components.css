@@ -14,9 +14,20 @@
 .look-picker, .camera-picker { position: relative; min-width: 0; }
 .look-picker-popover { z-index: 5; padding: 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); max-height: 32rem; overflow-y: auto; }
 .look-picker-gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 1rem; }
-.look-card { display: flex; flex-direction: column; overflow: hidden; padding: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
-.look-card > .notice { margin: 0 1rem 1rem; padding: .6rem .75rem; font-size: var(--text-small); }
-.look-card > p.muted { margin: 0 1rem 1rem; font-size: var(--text-small); }
+.look-card { position: relative; display: flex; flex-direction: column; padding: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.look-card-thumb { overflow: hidden; border-radius: calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0 0; }
+.look-card > .status-marks:not(.overlay) { margin: 0 1rem 1rem; }
+.status-marks { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; }
+.status-marks.overlay { position: absolute; top: .5rem; right: .5rem; z-index: 3; }
+.status-mark { position: relative; display: inline-flex; }
+.status-mark > button, .status-mark > a { display: inline-flex; align-items: center; gap: .3rem; padding: .3rem; border: 1px solid rgb(255 255 255 / 60%); border-radius: 99px; background: rgb(24 24 24 / 80%); color: #ffffff; font-size: var(--text-small); font-weight: 600; line-height: 1; text-decoration: none; }
+.status-mark > button:hover, .status-mark > a:hover { background: rgb(0 0 0 / 90%); color: #ffffff; }
+.status-marks.labelled .status-mark > button, .status-marks.labelled .status-mark > a { padding: .3rem .6rem .3rem .45rem; }
+.status-icon { flex: none; width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.status-tip { display: none; position: absolute; top: calc(100% + .4rem); left: 0; z-index: 30; width: max-content; max-width: min(18rem, 80vw); padding: .55rem .7rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--panel); color: var(--ink); font-size: var(--text-small); font-weight: 400; line-height: 1.4; text-align: left; box-shadow: 0 .3rem .9rem rgb(0 0 0 / 20%); }
+.status-marks.overlay .status-tip { left: auto; right: 0; }
+.status-mark:hover > .status-tip, .status-mark:focus-within > .status-tip { display: block; }
+.camera-realizations li { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-block: .35rem; }
 .look-card h3 { margin-block: .5rem; }
 .look-card canvas { display: block; width: 100%; height: auto; }
 .dialog, dialog { width: min(32rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); overflow-y: auto; padding: 1.5rem; border: 1px solid var(--line); border-radius: var(--radius); color: var(--ink); background: var(--panel); }
@@ -56,7 +67,7 @@ summary { cursor: pointer; font-weight: 600; }
 .viewer-controls button[aria-pressed=true], .viewer-surround button[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--ink); background: var(--notice); }
 .viewer [role=slider] { outline-offset: 0; }
 .viewer [role=slider]::after { content: '↔'; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: .4rem .65rem; border: 2px solid #222222; box-shadow: 0 0 0 2px #ffffff; border-radius: 99px; background: #ffffff; color: #202020; }
-.look-card > button { display: flex; flex: 1 0 auto; flex-direction: column; gap: .5rem; padding: 0 0 1rem; width: 100%; border: 0; text-align: left; font-weight: 400; }
+.look-card > button { display: flex; flex: 1 0 auto; flex-direction: column; gap: .5rem; padding: 0 0 1rem; width: 100%; border: 0; border-radius: inherit; text-align: left; font-weight: 400; }
 .look-card > button > div { width: 100%; }
 .look-card > button > strong, .look-card > button > span { margin-inline: 1rem; }
 .camera-picker { min-width: 0; }

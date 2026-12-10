@@ -236,11 +236,8 @@ pub fn LooksPage() -> impl IntoView {
                 let gallery_scene = scene.clone();
                 view! {
                     {(availability == CatalogAvailability::ExperimentalOnly).then(|| view! {
-                        <ui::Notice
-                            kind=ui::NoticeKind::Warning
-                            message="These looks are experimental early estimates. Their calculations finished, but no part has been checked against independent photos yet. The numbers on these pages are not a measured rating.".to_owned()
-                        />
-                        <p class="field-row">
+                        <p class="muted">
+                            "Every look here is an experimental early estimate, not yet checked against independent photos. "
                             <a href=crate::base::site_url("/contribute/wanted")>"Help with a few more shots →"</a>
                         </p>
                     })}
