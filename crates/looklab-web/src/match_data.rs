@@ -246,13 +246,11 @@ async fn inputs_for_bundle(
                 .to_owned(),
         );
         SelectionScope::Experimental
-    } else if *firmware_unmeasured {
-        blockers.push(UNMEASURED_FIRMWARE.to_owned());
-        SelectionScope::Experimental
     } else {
         *mode
     };
     let firmware_range = epoch_range(body_page, *epoch)?;
+    let mut unchecked_firmware = Vec::new();
 
     if !version_page.applicability.is_current() {
         blockers.push(format!(
@@ -369,6 +367,36 @@ async fn inputs_for_bundle(
             ));
             continue;
         }
+        // A version the table does not fit has no checked result; a qualified request falls
+        // back to the explicit experimental path with the reason (docs/04 §2).
+        let unmeasured = match firmware.as_ref() {
+            Some(requested) => realization
+                .serve_firmware(requested, &firmware_range)
+                .is_ok_and(|served| {
+                    served.composition == looklab_schema::FirmwareComposition::Unmeasured
+                }),
+            None => *firmware_unmeasured,
+        };
+        if unmeasured {
+            if effective_mode == SelectionScope::Qualified {
+                unchecked_firmware.push(format!(
+                    "{} was checked on firmware {}; your version has not been checked.",
+                    data::sim_name(&sim.native_sim),
+                    realization
+                        .firmware_reference()
+                        .map_or("its measured versions", |reference| reference
+                            .version
+                            .as_str())
+                ));
+                continue;
+            }
+            if !blockers
+                .iter()
+                .any(|blocker| blocker == UNMEASURED_FIRMWARE)
+            {
+                blockers.push(UNMEASURED_FIRMWARE.to_owned());
+            }
+        }
         let (scope, summary) = data::bundle_qualification(index, page, sim, selection).await?;
         if scope == SelectionScope::Unassessed && effective_mode == SelectionScope::Qualified {
             blockers.push(format!(
@@ -422,6 +450,13 @@ async fn inputs_for_bundle(
         }
         ranked.push((sim, summary, realization, realization_bytes));
     }
+    if ranked.is_empty() && !unchecked_firmware.is_empty() {
+        return Err(format!(
+            "{} An experimental match uses the model measured on that firmware.",
+            unchecked_firmware.join(" ")
+        ));
+    }
+    blockers.extend(unchecked_firmware);
     if ranked.is_empty() {
         return Err(no_usable_realization(&blockers));
     }

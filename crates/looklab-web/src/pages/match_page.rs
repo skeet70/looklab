@@ -1920,6 +1920,9 @@ fn firmware_note(serving: Option<&looklab_wasm::dto::FirmwareServingDto>) -> Opt
 
 fn firmware_detail(serving: &looklab_wasm::dto::FirmwareServingDto) -> String {
     let state = match serving.composition {
+        looklab_schema::FirmwareComposition::Reference if serving.reference.is_none() => {
+            "firmware state not recorded for this model"
+        }
         looklab_schema::FirmwareComposition::Reference => "reference firmware",
         looklab_schema::FirmwareComposition::Fitted => "fitted on photos from this firmware",
         looklab_schema::FirmwareComposition::Unmeasured => "reference composition, not measured",
