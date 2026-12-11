@@ -250,6 +250,51 @@ pub fn Closeness(estimate: ClosenessEstimate, additional_detail: String) -> impl
     }
 }
 
+/// The colour word contributors read for an input-hue sector.
+pub fn colour_word(sector: looklab_publish::HueSector) -> &'static str {
+    use looklab_publish::HueSector;
+    match sector {
+        HueSector::Reds => "reds",
+        HueSector::Oranges => "oranges",
+        HueSector::Yellows => "yellows",
+        HueSector::Greens => "greens",
+        HueSector::Teals => "teals",
+        HueSector::Blues => "blues",
+        HueSector::Purples => "purples",
+        HueSector::Pinks => "pinks",
+    }
+}
+
+/// The colour request for a Look's published wanted colours, or none when it names none.
+pub fn wanted_colour_sentence(colours: &[looklab_publish::HueSector]) -> Option<String> {
+    match colours {
+        [] => None,
+        [only] => Some(format!(
+            "We're looking for shots with heavy {}.",
+            colour_word(*only)
+        )),
+        [first, second, ..] => Some(format!(
+            "We're looking for shots with heavy {} and {}.",
+            colour_word(*first),
+            colour_word(*second)
+        )),
+    }
+}
+
+/// The line under every colour request.
+pub const WANTED_COLOUR_HELP: &str = "Anything vividly coloured works, and a colour chart counts.";
+
+/// A Look's colour request and its helper line.
+#[component]
+pub fn WantedColours(colours: Vec<looklab_publish::HueSector>) -> impl IntoView {
+    wanted_colour_sentence(&colours).map(|sentence| {
+        view! {
+            <p class="wanted-colours">{sentence}</p>
+            <p class="muted">{WANTED_COLOUR_HELP}</p>
+        }
+    })
+}
+
 #[cfg(test)]
 mod closeness_tests {
     use super::*;
@@ -263,6 +308,20 @@ mod closeness_tests {
         assert_eq!(
             details,
             "Median 1.46; p95 2.19 ΔE (CAM16-UCS). Overall match uncertainty has not been measured."
+        );
+    }
+
+    #[test]
+    fn a_colour_request_names_at_most_two_colours_in_plain_words() {
+        use looklab_publish::HueSector;
+        assert_eq!(wanted_colour_sentence(&[]), None);
+        assert_eq!(
+            wanted_colour_sentence(&[HueSector::Teals]).as_deref(),
+            Some("We're looking for shots with heavy teals.")
+        );
+        assert_eq!(
+            wanted_colour_sentence(&[HueSector::Reds, HueSector::Blues]).as_deref(),
+            Some("We're looking for shots with heavy reds and blues.")
         );
     }
 

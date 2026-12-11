@@ -500,6 +500,7 @@ fn community_look(dir: &Path, spec: CommunityLookSpec<'_>) -> Result<LookPage, B
             changelog,
             weak_spots: Vec::new(),
             notice,
+            wanted_colours: Vec::new(),
         },
     )?;
     version.matchable = document.is_matchable();
@@ -672,6 +673,7 @@ fn synthetic_looks(bodies: &[BodyPage]) -> Result<Vec<LookPage>, Box<dyn Error>>
                     bounty: Some("bounty-1".to_owned()),
                 }],
                 notice,
+                wanted_colours: Vec::new(),
             },
         )?;
         looks.push(LookPage {

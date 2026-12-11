@@ -20,6 +20,7 @@ mod scene;
 mod scene_sources;
 mod site;
 mod source_lut;
+mod wanted_colours;
 
 pub use audit::{
     AuditEntry, AuditEvent, AuditLog, ContributionRef, CredentialEvidenceAction, CredentialRef,
@@ -91,6 +92,10 @@ pub use site::{
 pub use source_lut::{
     PreviewBaseline, SOURCE_CUBE_ARTIFACT, SOURCE_LUT_ARTIFACT, SOURCE_LUT_FORMAT, SourceLutFormat,
     SourceLutPreview, SourceLutPreviewContext, VersionLookShape, look_shape, look_shape_names,
+};
+pub use wanted_colours::{
+    HUE_SECTOR_BOUNDS, HueSector, MISSING_SECTOR_SHARE, VIVID_INPUT_CHROMA,
+    WANTED_COLOUR_DENSITY_FLOOR, WANTED_COLOUR_STOPS, wanted_colours,
 };
 
 #[derive(Debug, thiserror::Error)]

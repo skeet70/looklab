@@ -54,8 +54,41 @@ struct WantedShots {
     bounties: Vec<Bounty>,
     requests: Vec<EvidenceRequestWire>,
     settings_mapping_requests: Vec<data::SettingsMappingRequest>,
+    colour_requests: Vec<ColourRequest>,
     index: Arc<SiteIndex>,
     bodies: Arc<Vec<looklab_publish::BodyPage>>,
+}
+
+/// A published Look's colour request with no evidence-request card to carry it.
+#[derive(Clone, Debug, PartialEq)]
+struct ColourRequest {
+    look: String,
+    colours: Vec<looklab_publish::HueSector>,
+}
+
+/// Colour requests of the published Looks that no evidence request names; a Look with an
+/// evidence-request card shows its colours there.
+fn colour_requests(
+    index: &SiteIndex,
+    bodies: &[BodyPage],
+    requests: &[EvidenceRequestWire],
+) -> Vec<ColourRequest> {
+    let carried: HashSet<&Slug> = requests
+        .iter()
+        .filter_map(|request| data::evidence_look(index, bodies, request))
+        .collect();
+    index
+        .looks
+        .iter()
+        .filter(|look| !carried.contains(&look.slug))
+        .filter_map(|look| {
+            let colours = data::look_wanted_colours(index, &look.slug);
+            (!colours.is_empty()).then(|| ColourRequest {
+                look: look.name.clone(),
+                colours,
+            })
+        })
+        .collect()
 }
 
 /// One evidence need after folding per-camera and shared-family requests.
@@ -686,10 +719,12 @@ pub(super) fn WantedCards(
                         _ => missing.push(realization.body.clone()),
                     }
                 }
+                let colour_requests = colour_requests(&index, &bodies, &wanted.evidence_requests);
                 Ok::<_, String>(WantedShots {
                     bounties,
                     requests: wanted.evidence_requests,
                     settings_mapping_requests: wanted.settings_mapping_requests,
+                    colour_requests,
                     index,
                     bodies: Arc::new(bodies),
                 })
@@ -711,7 +746,8 @@ pub(super) fn WantedCards(
             Load::Ready(wanted)
                 if wanted.bounties.is_empty()
                     && wanted.requests.is_empty()
-                    && wanted.settings_mapping_requests.is_empty() =>
+                    && wanted.settings_mapping_requests.is_empty()
+                    && wanted.colour_requests.is_empty() =>
             {
                 view! {
                     <ui::EmptyState
@@ -732,6 +768,7 @@ pub(super) fn WantedCards(
                     index,
                     bodies,
                     settings_mapping_requests,
+                    colour_requests,
                     ..
                 } = wanted;
                 view! {
@@ -750,6 +787,9 @@ pub(super) fn WantedCards(
                         }).collect_view()}
                         {needs.into_iter().take(limit).map(|need| view! {
                             <EvidenceRequestCard need index=index.clone() bodies=bodies.clone() show_action=show_actions/>
+                        }).collect_view()}
+                        {colour_requests.into_iter().take(limit).map(|request| view! {
+                            <ColourRequestCard request show_action=show_actions/>
                         }).collect_view()}
                     </div>
                 }
@@ -811,6 +851,9 @@ fn EvidenceRequestCard(
         .map(|firmware| format!("Applies to {cameras}. {firmware}"))
         .unwrap_or_else(|| format!("Applies to {cameras}."));
     let detail = request.detail.clone();
+    let colours = data::evidence_look(&index, &bodies, &request)
+        .map(|look| data::look_wanted_colours(&index, look))
+        .unwrap_or_default();
     let observed = request.observed_groups;
     let report = request.report().copied();
     let kind = request.kind.as_str();
@@ -832,6 +875,7 @@ fn EvidenceRequestCard(
             <h2>{title}</h2>
             <p>{context}</p>
             <p>{detail}</p>
+            <ui::WantedColours colours/>
             {observed.map(|groups| view! {
                 <p class="muted">{observed_groups_line(groups)}</p>
             })}
@@ -847,6 +891,20 @@ fn EvidenceRequestCard(
                     <p>{format!("Subject: {subject}")}</p>
                 }).collect_view()}
             </ui::Disclosure>
+        </article>
+    }
+}
+
+#[component]
+fn ColourRequestCard(request: ColourRequest, show_action: bool) -> impl IntoView {
+    view! {
+        <article class="wanted-card">
+            <p class="help-meta">"5 to 10 minutes · From the published look"</p>
+            <h2>{format!("Colours for {}", request.look)}</h2>
+            <ui::WantedColours colours=request.colours/>
+            {show_action.then(|| view! {
+                <a href=crate::base::site_url("/contribute")>"Add your photos →"</a>
+            })}
         </article>
     }
 }
@@ -914,6 +972,7 @@ mod tests {
             approximated: false,
             applicability: looklab_schema::Applicability::Current,
             eligibility_status: None,
+            wanted_colours: Vec::new(),
             card: None,
             manifest: looklab_publish::SitePath::new("data/looks/provia/1.0.0/manifest.json")
                 .expect("manifest path"),
@@ -1017,6 +1076,28 @@ mod tests {
             crate::data::missing_captures(&wanted, &index, "classic-chrome"),
             None
         );
+    }
+
+    #[test]
+    fn a_colour_request_gets_its_own_card_only_when_no_evidence_request_carries_it() {
+        let mut index = index(true);
+        index.looks[0].versions[0].wanted_colours = vec![
+            looklab_publish::HueSector::Reds,
+            looklab_publish::HueSector::Blues,
+        ];
+        assert_eq!(
+            colour_requests(&index, &[], &[]),
+            vec![ColourRequest {
+                look: "Look".to_owned(),
+                colours: vec![
+                    looklab_publish::HueSector::Reds,
+                    looklab_publish::HueSector::Blues
+                ],
+            }]
+        );
+        assert_eq!(colour_requests(&index, &[], &[request()]), Vec::new());
+        index.looks[0].visibility = LookVisibility::TestFixture;
+        assert_eq!(colour_requests(&index, &[], &[]), Vec::new());
     }
 
     fn body_page() -> looklab_publish::BodyPage {

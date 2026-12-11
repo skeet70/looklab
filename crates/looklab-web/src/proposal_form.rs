@@ -1112,6 +1112,7 @@ epochs:
                 approximated: false,
                 applicability,
                 eligibility_status: None,
+                wanted_colours: Vec::new(),
                 card: None,
                 manifest: SitePath::new("looks/test/1.0.0/manifest.json").expect("manifest"),
                 manifest_sha256: ArtifactHash::of(b"manifest"),

@@ -345,6 +345,21 @@ pub fn evidence_look<'a>(
     }
 }
 
+/// The colour request of a public Look's latest published version (docs/05 §8.1).
+pub fn look_wanted_colours(
+    index: &SiteIndex,
+    look: &looklab_model::file::Slug,
+) -> Vec<looklab_publish::HueSector> {
+    index
+        .looks
+        .iter()
+        .filter(|candidate| candidate.visibility == looklab_publish::LookVisibility::Public)
+        .find(|candidate| &candidate.slug == look)
+        .and_then(looklab_publish::LookSummary::latest)
+        .map(|version| version.wanted_colours.clone())
+        .unwrap_or_default()
+}
+
 /// Whether the Look an evidence request names has a published version.
 pub fn evidence_look_published(
     index: &SiteIndex,

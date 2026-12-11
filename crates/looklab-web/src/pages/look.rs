@@ -17,6 +17,7 @@ struct VersionDetails {
     version: String,
     changelog: Vec<String>,
     weak_spots: Vec<WeakSpot>,
+    wanted_colours: Vec<looklab_publish::HueSector>,
     notice: Option<String>,
     canonical: bool,
     applicability: looklab_schema::Applicability,
@@ -28,6 +29,7 @@ impl Default for VersionDetails {
             version: String::new(),
             changelog: Vec::new(),
             weak_spots: Vec::new(),
+            wanted_colours: Vec::new(),
             notice: None,
             canonical: false,
             applicability: looklab_schema::Applicability::Unassessed,
@@ -41,6 +43,7 @@ impl VersionDetails {
             version: version.version().to_string(),
             changelog: version.notes.changelog.clone(),
             weak_spots: version.notes.weak_spots.clone(),
+            wanted_colours: version.notes.wanted_colours.clone(),
             notice: version.notes.notice.clone(),
             canonical: version.canonical,
             applicability: version.applicability.clone(),
@@ -606,6 +609,10 @@ fn LookPageView(page: LookPage) -> impl IntoView {
                         <a href=crate::base::site_url("/contribute/wanted")>"See wanted shots →"</a>
                     </p>
                 }).collect_view()}
+                {(!details.wanted_colours.is_empty()).then(|| view! {
+                    <ui::WantedColours colours=details.wanted_colours.clone()/>
+                    <p><a href=crate::base::site_url("/contribute/wanted")>"See wanted shots →"</a></p>
+                })}
             })}
             <super::recipes::RecipeSection look=page.slug.clone()/>
             </div>

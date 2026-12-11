@@ -107,6 +107,9 @@ pub struct VersionNotes {
     pub weak_spots: Vec<WeakSpot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    /// The colours the version's published density lacks, from [`crate::wanted_colours`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wanted_colours: Vec<crate::HueSector>,
 }
 
 impl LookVersionPage {
@@ -158,7 +161,7 @@ impl LookVersionPage {
         &self.manifest.artifacts
     }
 
-    /// Derives the version's matchable, approximation and support state from its
+    /// Derives the version's matchable, approximation, support and wanted-colour state from its
     /// published document.
     ///
     /// A layered native-family target whose published support mask supports no
@@ -166,6 +169,7 @@ impl LookVersionPage {
     /// the missing independent check, and offers a card marked experimental.
     pub fn apply_document(&mut self, document: &LookDocument) {
         self.matchable = document.is_matchable();
+        self.notes.wanted_colours = crate::wanted_colours(document);
         self.approximated = document
             .file
             .definition
@@ -300,6 +304,8 @@ pub struct VersionSummary {
     pub applicability: Applicability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligibility_status: Option<looklab_schema::TargetEligibilityStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wanted_colours: Vec<crate::HueSector>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<ArtifactEntry>,
     pub manifest: SitePath,
@@ -819,6 +825,7 @@ fn site_index(site: &SiteData, entries: SiteEntries) -> Result<SiteIndex, Publis
                         support: version.support,
                         applicability: version.applicability.clone(),
                         eligibility_status: version.eligibility_status,
+                        wanted_colours: version.notes.wanted_colours.clone(),
                         card: version
                             .artifacts()
                             .iter()
@@ -1134,6 +1141,7 @@ mod tests {
                 changelog: vec!["initial".to_owned()],
                 weak_spots: Vec::new(),
                 notice: None,
+                wanted_colours: Vec::new(),
             },
         )
         .expect("version");
