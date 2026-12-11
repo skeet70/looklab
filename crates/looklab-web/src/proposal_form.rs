@@ -25,6 +25,7 @@ pub fn kind_label(kind: looklab_schema::ProposalKind) -> &'static str {
         ProposalKind::LutLook => "Add a custom look",
         ProposalKind::InterfaceProfile => "Add an editing-app pipeline",
         ProposalKind::EpochSplit => "Separate firmware versions",
+        ProposalKind::EpochRange => "Extend a firmware range",
         ProposalKind::LookSplit => "Separate looks",
         ProposalKind::GateOverride => "Review a release exception",
     }
@@ -46,6 +47,9 @@ pub fn menu_summary(
             .headline
             .replace("software interface profile", "editing-app pipeline"),
         ProposalKind::EpochSplit => summary.headline.replace("new epoch", "new firmware range"),
+        ProposalKind::EpochRange => summary
+            .headline
+            .replace("firmware range", "recorded firmware range"),
         _ => summary.headline.clone(),
     };
     let details = if kind == ProposalKind::SchemaChange {

@@ -1341,6 +1341,9 @@ pub struct ContributionFeed {
     pub sim_key: Option<SimKey>,
     pub new_camera: bool,
     pub body_rejected: bool,
+    /// The firmware lies outside every recorded range and an open range update covers it
+    /// (docs/07).
+    pub firmware_provisional: bool,
     pub waiting: Option<ContributionWait>,
     pub images: Vec<ImageFeed>,
     #[serde(default)]
@@ -1406,6 +1409,7 @@ struct FeedRow {
     intent: String,
     target_look_id: Option<String>,
     sim_key: String,
+    firmware_version: String,
     new_camera: bool,
     body_rejected: bool,
     missing_transform: bool,
@@ -1418,6 +1422,36 @@ struct FeedRow {
     pending_priority: bool,
 }
 
+/// `(body, firmware version)` pairs an open `epoch_range` proposal covers (docs/03, epoch map).
+async fn open_provisional_firmware(
+    db: &SqlitePool,
+) -> Result<std::collections::BTreeSet<(String, String)>, sqlx::Error> {
+    let open: Vec<(String, String)> = sqlx::query_as(
+        "SELECT payload, evidence FROM proposals
+         WHERE type = 'epoch_range' AND status IN ('pending', 'needs_info')",
+    )
+    .fetch_all(db)
+    .await?;
+    let corrupt = || sqlx::Error::Protocol("an epoch range proposal is invalid".to_owned());
+    let mut covered = std::collections::BTreeSet::new();
+    for (payload, evidence) in open {
+        let Ok(looklab_schema::ValidatedPayload::EpochRange(range)) =
+            looklab_schema::validate_proposal(looklab_schema::ProposalKind::EpochRange, &payload)
+        else {
+            return Err(corrupt());
+        };
+        let versions: crate::admin::ProvisionalVersions =
+            serde_json::from_str(&evidence).map_err(|_| corrupt())?;
+        covered.extend(
+            versions
+                .provisional_versions
+                .iter()
+                .map(|version| (range.body.as_str().to_owned(), version.as_str().to_owned())),
+        );
+    }
+    Ok(covered)
+}
+
 pub async fn status_feed(
     db: &SqlitePool,
     credential_id: &CredentialId,
@@ -1425,7 +1459,7 @@ pub async fn status_feed(
     let rows: Vec<FeedRow> = sqlx::query_as(
         "SELECT c.id AS contribution_id, c.status AS contribution_status,
                 c.render_class, c.deferred_until, c.created_at, c.send_nonce,
-                c.body_id, c.intent, c.target_look_id, c.sim_key,
+                c.body_id, c.intent, c.target_look_id, c.sim_key, c.firmware_version,
                 EXISTS (SELECT 1 FROM body_first_uploads f WHERE f.contribution_id = c.id)
                     AS new_camera,
                 COALESCE(p.status = 'rejected', 0) AS body_rejected,
@@ -1455,7 +1489,7 @@ pub async fn status_feed(
     .bind(credential_id.as_str())
     .fetch_all(db)
     .await?;
-
+    let provisional = open_provisional_firmware(db).await?;
     let mut contributions: Vec<ContributionFeed> = Vec::new();
     for row in rows {
         let id = ContributionId::try_from(row.contribution_id)
@@ -1480,7 +1514,7 @@ pub async fn status_feed(
                     render_class,
                     deferred_until: row.deferred_until,
                     created_at: row.created_at,
-                    body_id: BodyId::try_from(row.body_id).map_err(|_| {
+                    body_id: BodyId::try_from(row.body_id.clone()).map_err(|_| {
                         sqlx::Error::Protocol("contribution body id is invalid".to_owned())
                     })?,
                     intent: IntentKind::from_db(&row.intent).ok_or_else(|| {
@@ -1496,6 +1530,10 @@ pub async fn status_feed(
                     sim_key: feedback_sim(row.sim_key)?,
                     new_camera: row.new_camera,
                     body_rejected: row.body_rejected,
+                    firmware_provisional: provisional.contains(&(
+                        row.body_id.clone(),
+                        row.firmware_version.clone(),
+                    )),
                     waiting: if row.pending_priority
                         && status == ContributionStatus::Quarantined
                         && row.deferred_until.is_some()

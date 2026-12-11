@@ -653,8 +653,11 @@ fn computed_payload(form: &Form) -> Result<String, String> {
                 .map_err(|errors| join_errors(&errors))?;
             Ok(text)
         }
-        ProposalKind::EpochSplit | ProposalKind::LookSplit | ProposalKind::GateOverride => {
-            Err("This proposal kind comes from a worker or a moderator.".to_owned())
+        ProposalKind::EpochSplit
+        | ProposalKind::EpochRange
+        | ProposalKind::LookSplit
+        | ProposalKind::GateOverride => {
+            Err("This proposal kind comes from the server, a worker or a moderator.".to_owned())
         }
     }
 }

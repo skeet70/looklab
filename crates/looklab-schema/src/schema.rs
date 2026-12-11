@@ -38,20 +38,105 @@ impl ControlSchema {
         self.epochs.iter().all(|epoch| epoch.native_sims.is_empty())
     }
 
-    /// An unknown firmware version takes the nearest lower epoch's range.
-    pub fn epoch_for(&self, firmware: &str) -> Option<&Epoch> {
-        let version: FirmwareVersion = firmware.parse().ok()?;
-        if let Some(epoch) = self
-            .epochs
+    /// The epoch a firmware version uses (docs/03, epoch map): the epoch whose declared range
+    /// contains it; otherwise, provisionally, the nearest lower epoch, or the first epoch for a
+    /// version below every range. `None` only for an unparseable version or a schema without
+    /// epochs.
+    pub fn resolve_firmware(&self, firmware: &str) -> Option<EpochResolution<'_>> {
+        self.resolve_version(&firmware.parse().ok()?)
+    }
+
+    /// [`Self::resolve_firmware`] for a parsed version.
+    pub fn resolve_version(&self, version: &FirmwareVersion) -> Option<EpochResolution<'_>> {
+        place(&self.epochs, |epoch| &epoch.firmware, version)
+            .map(|(epoch, placement)| EpochResolution { epoch, placement })
+    }
+
+    /// Every epoch's declared firmware range, for consumers that hold no schema.
+    pub fn epoch_ranges(&self) -> EpochRanges {
+        EpochRanges(
+            self.epochs
+                .iter()
+                .map(|epoch| (epoch.id, epoch.firmware.clone()))
+                .collect(),
+        )
+    }
+}
+
+/// The placement law shared by [`ControlSchema::resolve_version`] and [`EpochRanges::resolve`].
+fn place<'a, T>(
+    epochs: &'a [T],
+    range: impl Fn(&T) -> &FirmwareRange,
+    version: &FirmwareVersion,
+) -> Option<(&'a T, FirmwarePlacement)> {
+    if let Some(epoch) = epochs.iter().find(|epoch| range(epoch).contains(version)) {
+        return Some((epoch, FirmwarePlacement::InRange));
+    }
+    if let Some(epoch) = epochs
+        .iter()
+        .filter(|epoch| range(epoch).to < *version)
+        .max_by(|left, right| range(left).to.cmp(&range(right).to))
+    {
+        let placement = if epochs.iter().all(|other| range(other).to < *version) {
+            FirmwarePlacement::Above
+        } else {
+            FirmwarePlacement::Gap
+        };
+        return Some((epoch, placement));
+    }
+    epochs
+        .iter()
+        .min_by(|left, right| range(left).from.cmp(&range(right).from))
+        .map(|epoch| (epoch, FirmwarePlacement::Below))
+}
+
+/// A body's epoch ids with their declared firmware ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochRanges(Vec<(u32, FirmwareRange)>);
+
+impl EpochRanges {
+    pub fn new(ranges: Vec<(u32, FirmwareRange)>) -> Self {
+        Self(ranges)
+    }
+
+    /// The epoch id `version` resolves to, by the law of [`ControlSchema::resolve_version`].
+    pub fn resolve(&self, version: &FirmwareVersion) -> Option<(u32, FirmwarePlacement)> {
+        place(&self.0, |(_, range)| range, version).map(|((id, _), placement)| (*id, placement))
+    }
+
+    /// One epoch's declared range.
+    pub fn range(&self, epoch: u32) -> Option<&FirmwareRange> {
+        self.0
             .iter()
-            .find(|epoch| epoch.firmware.from <= version && version <= epoch.firmware.to)
-        {
-            return Some(epoch);
-        }
-        self.epochs
-            .iter()
-            .filter(|epoch| epoch.firmware.to < version)
-            .max_by(|left, right| left.firmware.to.cmp(&right.firmware.to))
+            .find(|(id, _)| *id == epoch)
+            .map(|(_, range)| range)
+    }
+}
+
+/// Where a firmware version sits relative to the declared epoch ranges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirmwarePlacement {
+    /// Inside the resolved epoch's declared range.
+    InRange,
+    /// Above every declared range; resolved to the top epoch.
+    Above,
+    /// Between two declared ranges; resolved to the nearest lower epoch.
+    Gap,
+    /// Below every declared range; resolved to the first epoch.
+    Below,
+}
+
+/// A firmware version's epoch and how it got there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochResolution<'a> {
+    pub epoch: &'a Epoch,
+    pub placement: FirmwarePlacement,
+}
+
+impl EpochResolution<'_> {
+    /// Whether the version lies outside the resolved epoch's declared range.
+    pub fn is_provisional(&self) -> bool {
+        self.placement != FirmwarePlacement::InRange
     }
 }
 
@@ -553,6 +638,147 @@ pub fn remove_sim_mapping(
                 sim.get("key").and_then(serde_norway::Value::as_str) != Some(key.as_str())
             });
         }
+    }
+    let updated = serde_norway::to_string(&document).map_err(ValidationError::syntax)?;
+    validate_control_schema(&updated)?;
+    Ok(updated)
+}
+
+#[derive(serde::Serialize)]
+struct RangeDocument<'a> {
+    from: &'a FirmwareVersion,
+    to: &'a FirmwareVersion,
+}
+
+/// Rewrites one epoch's declared firmware range to `range` for an approved `EpochRange`
+/// proposal (docs/03, epoch map), then re-validates the document.
+///
+/// # Errors
+/// The document does not validate, the epoch is absent, `range` does not contain the epoch's
+/// declared range, or the result overlaps another epoch.
+pub fn apply_epoch_range(
+    yaml: &str,
+    epoch: u32,
+    range: &FirmwareRange,
+) -> Result<String, Vec<ValidationError>> {
+    let schema = validate_control_schema(yaml)?;
+    let invalid = |path: &str, expected: &'static str| {
+        vec![ValidationError::new(
+            path,
+            ErrorKind::InvalidValue { expected },
+        )]
+    };
+    let index = schema
+        .epochs
+        .iter()
+        .position(|candidate| candidate.id == epoch)
+        .ok_or_else(|| invalid("epoch", "an epoch the body's control schema declares"))?;
+    let current = &schema.epochs[index].firmware;
+    if !(range.contains(&current.from) && range.contains(&current.to)) {
+        return Err(invalid(
+            "firmware_from",
+            "a range containing the epoch's declared range",
+        ));
+    }
+    let mut document: serde_norway::Value =
+        serde_norway::from_str(yaml).map_err(ValidationError::syntax)?;
+    let firmware = document
+        .get_mut("epochs")
+        .and_then(|epochs| epochs.get_mut(index))
+        .and_then(|epoch| epoch.get_mut("firmware"))
+        .ok_or_else(|| invalid("firmware", "the epoch's firmware range"))?;
+    *firmware = serde_norway::to_value(RangeDocument {
+        from: &range.from,
+        to: &range.to,
+    })
+    .map_err(ValidationError::syntax)?;
+    let updated = serde_norway::to_string(&document).map_err(ValidationError::syntax)?;
+    validate_control_schema(&updated)?;
+    Ok(updated)
+}
+
+/// Splits provisionally placed versions off an epoch for a rejected `EpochRange` proposal
+/// (docs/03, epoch map): the versions below the epoch's declared range become one new epoch and
+/// those above it another, each a copy of the epoch with the next free id and a range spanning
+/// exactly that side's versions. Versions inside the declared range are not provisional and are
+/// ignored.
+///
+/// # Errors
+/// The document does not validate, the epoch is absent, no version lies outside its range, or
+/// the result overlaps another epoch.
+pub fn split_provisional_versions(
+    yaml: &str,
+    epoch: u32,
+    versions: &[FirmwareVersion],
+) -> Result<String, Vec<ValidationError>> {
+    let schema = validate_control_schema(yaml)?;
+    let invalid = |path: &str, expected: &'static str| {
+        vec![ValidationError::new(
+            path,
+            ErrorKind::InvalidValue { expected },
+        )]
+    };
+    let index = schema
+        .epochs
+        .iter()
+        .position(|candidate| candidate.id == epoch)
+        .ok_or_else(|| invalid("epoch", "an epoch the body's control schema declares"))?;
+    let current = &schema.epochs[index].firmware;
+    let span = |side: Vec<&FirmwareVersion>| {
+        Some((
+            side.iter().copied().min()?.clone(),
+            side.iter().copied().max()?.clone(),
+        ))
+    };
+    let sides = [
+        span(
+            versions
+                .iter()
+                .filter(|version| **version < current.from)
+                .collect(),
+        ),
+        span(
+            versions
+                .iter()
+                .filter(|version| **version > current.to)
+                .collect(),
+        ),
+    ];
+    if sides.iter().all(Option::is_none) {
+        return Err(invalid(
+            "versions",
+            "a version outside the epoch's declared range",
+        ));
+    }
+    let mut document: serde_norway::Value =
+        serde_norway::from_str(yaml).map_err(ValidationError::syntax)?;
+    let epochs = document
+        .get_mut("epochs")
+        .and_then(serde_norway::Value::as_sequence_mut)
+        .ok_or_else(|| invalid("epochs", "the schema's list of epochs"))?;
+    let template = epochs[index].clone();
+    let mut next = schema
+        .epochs
+        .iter()
+        .map(|epoch| epoch.id)
+        .max()
+        .unwrap_or(0);
+    for (from, to) in sides.into_iter().flatten() {
+        next += 1;
+        let mut copy = template.clone();
+        let entry = copy
+            .as_mapping_mut()
+            .ok_or_else(|| invalid("epochs", "an epoch mapping"))?;
+        entry.insert("id".into(), next.into());
+        entry.insert(
+            "firmware".into(),
+            serde_norway::to_value(RangeDocument {
+                from: &from,
+                to: &to,
+            })
+            .map_err(ValidationError::syntax)?,
+        );
+        epochs.push(copy);
     }
     let updated = serde_norway::to_string(&document).map_err(ValidationError::syntax)?;
     validate_control_schema(&updated)?;

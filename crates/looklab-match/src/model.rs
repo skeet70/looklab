@@ -8,8 +8,8 @@ use looklab_model::realization::{
 };
 use looklab_model::{Look, LookInput};
 use looklab_schema::{
-    ControlKey, ControlSchema, FirmwareComposition, FirmwareId, FirmwareRange, MatchParams,
-    MatchRealizationParams, OutputEncoding, ServedFirmware, SimKey, WbModeKey,
+    ControlKey, ControlSchema, EpochRanges, FirmwareComposition, FirmwareId, FirmwareRange,
+    MatchParams, MatchRealizationParams, OutputEncoding, ServedFirmware, SimKey, WbModeKey,
 };
 
 use crate::covariance::{ControlCovariance, CovarianceGroup, SparseDelta};
@@ -40,6 +40,8 @@ pub struct MatchModel {
     pub firmware_unmeasured: bool,
     /// The epoch's declared firmware range.
     pub(crate) firmware_range: FirmwareRange,
+    /// Every epoch's declared range, which places a version outside them all.
+    pub(crate) epoch_ranges: EpochRanges,
 }
 
 impl MatchModel {
@@ -96,6 +98,7 @@ impl MatchModel {
             firmware: None,
             firmware_unmeasured: false,
             firmware_range: epoch.firmware.clone(),
+            epoch_ranges: schema.epoch_ranges(),
         })
     }
 
@@ -200,8 +203,8 @@ impl MatchModel {
     /// or no version was requested.
     ///
     /// # Errors
-    /// A version outside the epoch's declared range or of another body, or a measured version
-    /// requested as unmeasured.
+    /// A version that resolves to another epoch or to none, a version of another body, or a
+    /// measured version requested as unmeasured.
     pub fn served_firmware(&self) -> Result<Option<ServedFirmware>> {
         let Some(realization) = &self.realization else {
             return Ok(None);
@@ -209,7 +212,7 @@ impl MatchModel {
         match &self.firmware {
             Some(firmware) => {
                 let served = realization
-                    .serve_firmware(firmware, &self.firmware_range)
+                    .serve_firmware(firmware, &self.epoch_ranges)
                     .map_err(|error| MatchError::Schema(error.to_owned()))?;
                 if self.firmware_unmeasured && served.composition != FirmwareComposition::Unmeasured
                 {
@@ -510,6 +513,7 @@ impl MatchModel {
             firmware: self.firmware.clone(),
             firmware_unmeasured: self.firmware_unmeasured,
             firmware_range: self.firmware_range.clone(),
+            epoch_ranges: self.epoch_ranges.clone(),
         }
     }
 
@@ -540,6 +544,7 @@ impl MatchModel {
             firmware: self.firmware.clone(),
             firmware_unmeasured: self.firmware_unmeasured,
             firmware_range: self.firmware_range.clone(),
+            epoch_ranges: self.epoch_ranges.clone(),
         })
     }
 

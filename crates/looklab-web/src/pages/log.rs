@@ -115,6 +115,22 @@ pub(super) fn event_sentence(event: &AuditEvent) -> String {
             "{moderator} {}: {reason}",
             credential_evidence_summary(subject, *action)
         ),
+        AuditEvent::FirmwareReferenceChange {
+            camera,
+            epoch,
+            sim,
+            previous,
+            reference,
+            moderated,
+            reason,
+        } => format!(
+            "{} the reference firmware of {camera} {sim} (firmware range {epoch}) from {previous} to {reference}: {reason}",
+            if *moderated {
+                "A moderator changed"
+            } else {
+                "Withdrawn or rejected photos changed"
+            }
+        ),
         AuditEvent::Split { kind, detail } => format!(
             "{} separated: {detail}",
             match kind {
@@ -794,6 +810,21 @@ async fn load_activity() -> Result<Vec<ActivityItem>, String> {
                     AuditEvent::Split { detail, .. } => (
                         "Camera data was separated for review.".to_owned(),
                         detail.clone(),
+                        None,
+                        ActivityFilter::All,
+                    ),
+                    AuditEvent::FirmwareReferenceChange {
+                        camera,
+                        sim,
+                        previous,
+                        reference,
+                        reason,
+                        ..
+                    } => (
+                        format!(
+                            "The reference firmware of {camera} {sim} changed from {previous} to {reference}."
+                        ),
+                        reason.clone(),
                         None,
                         ActivityFilter::All,
                     ),

@@ -2,9 +2,10 @@
 //! Validation tests for the shipped data files and each schema rule.
 
 use looklab_schema::{
-    ControlDefault, ErrorKind, FirmwareVersion, Makernote, MakernoteValue, MappingStatus,
-    NativeSim, Rational, ScalarValue, Tolerated, apply_sim_mapping, validate_body,
-    validate_control_schema, validate_interface_profile,
+    ControlDefault, ErrorKind, FirmwarePlacement, FirmwareRange, FirmwareVersion, Makernote,
+    MakernoteValue, MappingStatus, NativeSim, Rational, ScalarValue, Tolerated, apply_epoch_range,
+    apply_sim_mapping, split_provisional_versions, validate_body, validate_control_schema,
+    validate_interface_profile,
 };
 
 const HEADER: &str =
@@ -351,6 +352,91 @@ fn rejects_overlapping_firmware_ranges() {
             .iter()
             .any(|error| error.kind == ErrorKind::FirmwareRangeOverlap)
     );
+}
+
+const TWO_EPOCHS: &str = "body: test/body\nepochs:\n  - id: 1\n    firmware: { from: \"1.00\", to: \"1.99\" }\n    native_sims: []\n    exposure_modes: []\n    controls: []\n    solve_plan: []\n  - id: 2\n    firmware: { from: \"3.00\", to: \"3.99\" }\n    native_sims: []\n    exposure_modes: []\n    controls: []\n    solve_plan: []\n";
+
+fn placement(yaml: &str, firmware: &str) -> Option<(u32, FirmwarePlacement)> {
+    validate_control_schema(yaml)
+        .unwrap()
+        .resolve_firmware(firmware)
+        .map(|resolved| (resolved.epoch.id, resolved.placement))
+}
+
+#[test]
+fn firmware_resolves_to_its_epoch_or_provisionally_to_the_nearest() {
+    assert_eq!(
+        placement(TWO_EPOCHS, "1.50"),
+        Some((1, FirmwarePlacement::InRange))
+    );
+    assert_eq!(
+        placement(TWO_EPOCHS, "3.99"),
+        Some((2, FirmwarePlacement::InRange))
+    );
+    assert_eq!(
+        placement(TWO_EPOCHS, "2.50"),
+        Some((1, FirmwarePlacement::Gap))
+    );
+    assert_eq!(
+        placement(TWO_EPOCHS, "4.10"),
+        Some((2, FirmwarePlacement::Above))
+    );
+    assert_eq!(
+        placement(TWO_EPOCHS, "0.90"),
+        Some((1, FirmwarePlacement::Below))
+    );
+    assert_eq!(placement(TWO_EPOCHS, "not a version"), None);
+}
+
+#[test]
+fn an_epoch_range_extends_or_splits_off_its_provisional_versions() {
+    let range = |from: &str, to: &str| FirmwareRange {
+        from: from.parse().unwrap(),
+        to: to.parse().unwrap(),
+    };
+    let version = |text: &str| text.parse::<FirmwareVersion>().unwrap();
+    let extended = apply_epoch_range(TWO_EPOCHS, 1, &range("0.90", "2.50")).unwrap();
+    assert_eq!(
+        placement(&extended, "0.90"),
+        Some((1, FirmwarePlacement::InRange))
+    );
+    assert_eq!(
+        placement(&extended, "2.50"),
+        Some((1, FirmwarePlacement::InRange))
+    );
+    // An extension keeps the declared range and never reaches another epoch.
+    assert!(apply_epoch_range(TWO_EPOCHS, 1, &range("1.10", "2.50")).is_err());
+    assert!(apply_epoch_range(TWO_EPOCHS, 1, &range("1.00", "3.10")).is_err());
+
+    let split = split_provisional_versions(
+        TWO_EPOCHS,
+        1,
+        &[
+            version("0.90"),
+            version("2.10"),
+            version("2.50"),
+            version("1.50"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(validate_control_schema(&split).unwrap().epochs.len(), 4);
+    assert_eq!(
+        placement(&split, "0.90"),
+        Some((3, FirmwarePlacement::InRange))
+    );
+    assert_eq!(
+        placement(&split, "2.10"),
+        Some((4, FirmwarePlacement::InRange))
+    );
+    assert_eq!(
+        placement(&split, "2.50"),
+        Some((4, FirmwarePlacement::InRange))
+    );
+    assert_eq!(
+        placement(&split, "1.50"),
+        Some((1, FirmwarePlacement::InRange))
+    );
+    assert!(split_provisional_versions(TWO_EPOCHS, 1, &[version("1.50")]).is_err());
 }
 
 #[test]

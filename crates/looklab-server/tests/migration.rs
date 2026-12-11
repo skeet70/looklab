@@ -564,3 +564,182 @@ async fn operator_actor_migration_keeps_existing_rows() {
         .expect("references");
     assert_eq!(referenced, 1);
 }
+
+/// Migration 0064 rebuilds the append-only firmware reference history: every existing row keeps
+/// its content, a lost reference gains the previous row's version, and the table stays
+/// append-only.
+#[tokio::test]
+async fn firmware_reference_history_rebuild_keeps_every_row() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("memory database");
+    let migrations = sqlx::migrate!("./migrations");
+    for migration in migrations
+        .iter()
+        .filter(|migration| migration.version <= 63)
+    {
+        sqlx::raw_sql(&migration.sql)
+            .execute(&pool)
+            .await
+            .expect("earlier migration");
+    }
+    sqlx::query(
+        "INSERT INTO model_subjects (key, kind, body, epoch, native_sim, created_at)
+         VALUES ('body_realization:fujifilm/x-t5/1/provia', 'body_realization',
+                 'fujifilm/x-t5', 1, 'provia', 0),
+                ('body_realization:fujifilm/x-m1/1/provia', 'body_realization',
+                 'fujifilm/x-m1', 1, 'provia', 0)",
+    )
+    .execute(&pool)
+    .await
+    .expect("subjects");
+    sqlx::query(
+        "INSERT INTO model_firmware_reference_history
+         (subject_key, firmware_version, native_captures, recorded_at, reason)
+         VALUES ('body_realization:fujifilm/x-t5/1/provia', '1.00', 4, 1, 'initial_fit'),
+                ('body_realization:fujifilm/x-m1/1/provia', '1.10', 2, 2, 'initial_fit'),
+                ('body_realization:fujifilm/x-t5/1/provia', '2.00', 8, 3, 'reference_lost')",
+    )
+    .execute(&pool)
+    .await
+    .expect("history");
+    let content = "SELECT COUNT(*), group_concat(row, ';') FROM (
+        SELECT id || '|' || subject_key || '|' || firmware_version || '|' || native_captures
+               || '|' || recorded_at || '|' || reason AS row
+        FROM model_firmware_reference_history ORDER BY id)";
+    let before: (i64, String) = sqlx::query_as(content).fetch_one(&pool).await.unwrap();
+    let rebuild = migrations
+        .iter()
+        .find(|migration| migration.version == 64)
+        .expect("migration 64");
+    sqlx::raw_sql(&rebuild.sql)
+        .execute(&pool)
+        .await
+        .expect("rebuild");
+    let after: (i64, String) = sqlx::query_as(content).fetch_one(&pool).await.unwrap();
+    assert_eq!((before.0, after.0), (3, 3));
+    assert_eq!(
+        <sha2::Sha256 as sha2::Digest>::digest(before.1.as_bytes()),
+        <sha2::Sha256 as sha2::Digest>::digest(after.1.as_bytes())
+    );
+    let previous: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT previous_version FROM model_firmware_reference_history ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(previous, vec![None, None, Some("1.00".to_owned())]);
+    assert!(
+        sqlx::query("UPDATE model_firmware_reference_history SET native_captures = 9")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM model_firmware_reference_history")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}
+
+/// Migration 0065 rebuilds `proposals` for the `epoch_range` kind and `system` origin: every row
+/// keeps its content, the child tables still reference it, and the new values are accepted.
+#[tokio::test]
+async fn proposals_rebuild_keeps_every_row_and_child_reference() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("memory database");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&pool)
+        .await
+        .expect("foreign keys");
+    let migrations = sqlx::migrate!("./migrations");
+    for migration in migrations
+        .iter()
+        .filter(|migration| migration.version <= 64)
+    {
+        sqlx::raw_sql(&migration.sql)
+            .execute(&pool)
+            .await
+            .expect("earlier migration");
+    }
+    sqlx::query(
+        "INSERT INTO credentials (id, credential_id, webauthn_credential, created_at)
+         VALUES ('proposer', x'01', '{}', 0)",
+    )
+    .execute(&pool)
+    .await
+    .expect("credential");
+    sqlx::query(
+        "INSERT INTO proposals
+         (id, credential_id, origin, type, payload, human_summary, evidence, status, created_at,
+          publication, published_version, published_hash, corrected_payload)
+         VALUES ('by-credential', 'proposer', 'credential', 'mapping', 'p', 's', '[]', 'approved',
+                 1, 'published', 3, 'hash', 'corrected'),
+                ('by-worker', NULL, 'worker', 'epoch_split', 'q', 't', '{}', 'pending', 2,
+                 NULL, NULL, NULL, NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("proposals");
+    sqlx::query(
+        "INSERT INTO moderation_decisions
+         (id, proposal_id, moderator_credential, decision, reason, decided_at)
+         VALUES ('decision', 'by-credential', 'cli', 'approve', 'ok', 3)",
+    )
+    .execute(&pool)
+    .await
+    .expect("decision");
+    let content = "SELECT COUNT(*), group_concat(row, ';') FROM (
+        SELECT id || '|' || IFNULL(credential_id, '') || '|' || origin || '|' || type || '|'
+               || payload || '|' || human_summary || '|' || evidence || '|' || status || '|'
+               || created_at || '|' || IFNULL(publication, '') || '|'
+               || IFNULL(published_version, '') || '|' || IFNULL(published_hash, '') || '|'
+               || IFNULL(corrected_payload, '') AS row
+        FROM proposals ORDER BY id)";
+    let before: (i64, String) = sqlx::query_as(content).fetch_one(&pool).await.unwrap();
+    let rebuild = migrations
+        .iter()
+        .find(|migration| migration.version == 65)
+        .expect("migration 65");
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(&rebuild.sql)
+        .execute(&mut *tx)
+        .await
+        .expect("rebuild");
+    tx.commit().await.expect("deferred foreign keys resolve");
+    let after: (i64, String) = sqlx::query_as(content).fetch_one(&pool).await.unwrap();
+    assert_eq!((before.0, after.0), (2, 2));
+    assert_eq!(
+        <sha2::Sha256 as sha2::Digest>::digest(before.1.as_bytes()),
+        <sha2::Sha256 as sha2::Digest>::digest(after.1.as_bytes())
+    );
+    let orphans: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(orphans.is_empty(), "{orphans:?}");
+    sqlx::query(
+        "INSERT INTO proposals (id, origin, type, payload, human_summary, status, created_at)
+         VALUES ('by-system', 'system', 'epoch_range', 'r', 'u', 'pending', 4)",
+    )
+    .execute(&pool)
+    .await
+    .expect("a system range proposal");
+    assert!(
+        sqlx::query(
+            "INSERT INTO moderation_decisions
+             (id, proposal_id, moderator_credential, decision, reason, decided_at)
+             VALUES ('orphan', 'missing', 'cli', 'approve', 'ok', 5)",
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "the child table still references proposals"
+    );
+}

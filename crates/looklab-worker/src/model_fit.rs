@@ -4413,34 +4413,14 @@ async fn fit_pinned(
             };
             validate_local_training_membership(&input.bodies[0].realizations[0])?;
             let mut eligibility = looklab_fit::eligible_local_firmware(&input, &preflight_options)?;
-            // Reserve or temporarily unusable evidence may remove all reference
-            // rows from this training split without losing the recorded reference.
+            // The shared rule (docs/02 §4.2) keeps the recorded reference while any contribution
+            // holds it, even with no row in this training split; only then does it re-anchor.
             let previous = firmware_references.get(&member.realization);
-            let reference_still_exists = if let Some(reference) = previous
-                && !eligibility.native_capture_counts.contains_key(reference)
-            {
-                let unrestricted = crate::pool::build(
-                    db_pool,
-                    config,
-                    &member.body,
-                    &plan.family,
-                    &member.realization,
-                    &EvidenceScope::Experimental,
-                )
-                .await?;
-                unrestricted.images.iter().any(|row| {
-                    row.is_eligible()
-                        && row.role == EvidenceRole::Native
-                        && row
-                            .contribution
-                            .firmware
-                            .parse::<looklab_schema::FirmwareVersion>()
-                            .is_ok_and(|version| version == reference.version)
+            if !eligibility.native_capture_counts.is_empty()
+                && previous.is_none_or(|reference| {
+                    !eligibility.native_capture_counts.contains_key(reference)
                 })
-            } else {
-                false
-            };
-            if !eligibility.native_capture_counts.is_empty() && !reference_still_exists {
+            {
                 let mut tx = model_store::begin_immediate(db_pool).await?;
                 if !scoped_work::lease_current(&mut tx, ownership, now_unix()).await? {
                     return Ok((RefitOutcome::Skipped, Vec::new()));
@@ -6179,22 +6159,7 @@ async fn resolve_firmware_references<'a>(
         let versions = counts
             .entry(member.realization.clone())
             .or_insert_with(|| (plan, BTreeMap::new()));
-        for image in pool
-            .images
-            .iter()
-            .filter(|image| image.is_eligible() && image.role == EvidenceRole::Native)
-        {
-            let firmware = FirmwareId::new(
-                member.body.clone(),
-                member.realization.epoch,
-                &image.contribution.firmware,
-            )?;
-            versions
-                .1
-                .entry(firmware.version)
-                .or_insert_with(BTreeSet::new)
-                .insert(image.capture_id());
-        }
+        native_capture_ids(member, pool, &mut versions.1)?;
     }
     let mut tx = model_store::begin_immediate(db_pool).await?;
     let mut references = BTreeMap::new();
@@ -6224,6 +6189,91 @@ async fn resolve_firmware_references<'a>(
     }
     tx.commit().await?;
     Ok(references)
+}
+
+/// Distinct eligible native captures per firmware version, the reference rule's count.
+fn native_capture_ids(
+    member: &ScopeMember,
+    pool: &LookPool,
+    versions: &mut BTreeMap<looklab_schema::FirmwareVersion, BTreeSet<looklab_fit::CaptureId>>,
+) -> Result<()> {
+    for image in pool
+        .images
+        .iter()
+        .filter(|image| image.is_eligible() && image.role == EvidenceRole::Native)
+    {
+        let firmware = FirmwareId::new(
+            member.body.clone(),
+            member.realization.epoch,
+            &image.contribution.firmware,
+        )?;
+        versions
+            .entry(firmware.version)
+            .or_default()
+            .insert(image.capture_id());
+    }
+    Ok(())
+}
+
+/// A moderator's firmware re-anchor (docs/02 §4.2): in one transaction the documented rule
+/// chooses among the subject's other versions from their eligible native captures, the history
+/// and audit rows are written, and the subject's family update and realization fit are queued.
+/// `actor` is the moderator's internal id or `cli`.
+///
+/// # Errors
+/// An unknown subject, a subject without a reference, or no other version with eligible native
+/// captures.
+pub async fn moderator_reanchor_firmware(
+    db_pool: &SqlitePool,
+    config: &WorkerConfig,
+    realization: &BodyRealizationId,
+    actor: &str,
+    reason: &str,
+) -> Result<looklab_schema::FirmwareVersion> {
+    let body = UploadBodyId::new(realization.body.as_str())
+        .map_err(|error| WorkerError::Data(error.to_string()))?;
+    let plans = discover_plans(db_pool, config, std::slice::from_ref(&body)).await?;
+    let (plan, member) = plans
+        .iter()
+        .find_map(|plan| {
+            plan.members
+                .iter()
+                .chain(&plan.nonmembers)
+                .find(|member| member.realization == *realization)
+                .map(|member| (plan, member))
+        })
+        .ok_or_else(|| WorkerError::Data(format!("no fitted subject {realization:?}")))?;
+    let pool = crate::pool::build(
+        db_pool,
+        config,
+        &member.body,
+        &plan.family,
+        &member.realization,
+        &EvidenceScope::Experimental,
+    )
+    .await?;
+    let mut versions = BTreeMap::new();
+    native_capture_ids(member, &pool, &mut versions)?;
+    let captures = versions
+        .into_iter()
+        .map(|(version, ids)| (version, ids.len()))
+        .collect();
+    let now = now_unix();
+    let mut tx = model_store::begin_immediate(db_pool).await?;
+    let reference = model_store::moderator_reanchor_firmware_reference(
+        &mut tx,
+        realization,
+        &captures,
+        actor,
+        reason,
+        now,
+    )
+    .await?;
+    scoped_work::queue_firmware_family_update(&mut tx, plan, now).await?;
+    model_store::note_evidence_arrival(&mut tx, &SubjectKey::for_realization(realization), now)
+        .await?;
+    tx.commit().await?;
+    Ok(reference)
 }
 
 fn firmware_reference_fingerprint<'a>(
@@ -11042,7 +11092,15 @@ camera_to_xyz:
         surviving
             .images
             .retain(|image| image.contribution.firmware == OUT_OF_SCOPE_FIRMWARE);
-        assert_eq!(bind(surviving).await, new);
+        // Rows the fit cannot use still hold the reference; only withdrawal or rejection
+        // releases it (docs/02 §4.2).
+        assert_eq!(bind(surviving).await, old);
+        sqlx::query("UPDATE contributions SET status = 'withdrawn' WHERE firmware_version = ?")
+            .bind(FIRMWARE)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(bind(load().await.unwrap()).await, new);
     }
 
     #[tokio::test]

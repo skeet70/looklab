@@ -468,8 +468,10 @@ fn recipe_stage_never_reestimates_native_firmware_offsets() {
     assert_eq!(effective(&native), effective(&both));
 }
 
+/// A recorded reference whose rows are all reserved stays the structural zero: no alternative
+/// reference is created, and the other version is estimated against it with no matched support.
 #[test]
-fn missing_recorded_reference_never_creates_an_alternative_table() {
+fn a_held_reference_without_training_rows_keeps_its_identity_and_publishes() {
     let (mut input, mut options) = fixture([0.0; 2], false);
     let realization = &mut input.bodies[0].realizations[0];
     let old = realization.images[0].firmware.clone();
@@ -488,19 +490,21 @@ fn missing_recorded_reference_never_creates_an_alternative_table() {
         images: reserved,
     }];
     realization.images.retain(|tag| tag.firmware != old);
+    let other = realization.images[0].firmware.clone();
     options
         .firmware_references
         .insert(realization.id.clone(), old.clone());
     let eligibility = looklab_fit::eligible_local_firmware(&input, &options).unwrap();
     assert_eq!(eligibility.reference.as_ref(), Some(&old));
-    assert!(eligibility.firmware.is_empty());
-    let fit = fit_realizations(&input, &options).unwrap();
-    assert_eq!(fit.local_firmware[0].reference.as_ref(), Some(&old));
-    assert!(
-        fit.local_firmware[0]
-            .entries
-            .iter()
-            .all(|row| row.offset.is_none())
+    assert!(eligibility.firmware.contains(&old) && eligibility.firmware.contains(&other));
+    let fit = solve(&input, &options);
+    let report = &fit.local_firmware[0];
+    assert_eq!(report.reference.as_ref(), Some(&old));
+    assert_eq!(arm(report, &old), Some(FirmwareArm::Reference));
+    assert_eq!(
+        not_resolved(arm(report, &other)),
+        Some(NotResolvedReason::NoMatchedSupport),
+        "{:?}",
+        report.entries
     );
-    assert!(fit.diagnostics.native_not_fitted.is_some());
 }

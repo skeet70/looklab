@@ -36,11 +36,13 @@ There are **no user accounts**. Identity is a passkey credential ([05 §2](05-tr
 - `FirmwareVersion`: `body_id`, `version_string`, `ordinal`, `release_date?`.
 - `Epoch`: `body_id`, `ordinal`, `control_schema_version`, `native_sims[]`, `notes`, `split_from?`.
 - **Epoch map:** a versioned mapping from firmware version to epoch. Contributions store `firmware_version` only. **The epoch is resolved at fit time** against the current epoch map, so splits never leave stale ids.
-- Fuzzy rules:
-  1. A known version maps to its epoch.
-  2. An unknown version above the newest maps to the latest epoch, marked `provisional`.
-  3. An unknown version between known ones maps to the nearest lower version's epoch.
-  4. Splits are proposed (automatically, [02 §4.5](02-color-pipeline.md), or manually) and approved through moderation.
+- Fuzzy rules, one shared function (`ControlSchema::resolve_firmware`):
+  1. A version inside an epoch's declared range maps to that epoch.
+  2. A version above every range maps to the latest epoch, provisionally.
+  3. A version between ranges maps to the nearest lower epoch, provisionally.
+  4. A version below every range maps to the first epoch, provisionally.
+  5. Only an unparseable version, or a camera with no epochs, maps to nothing.
+  6. A provisional placement is accepted and used as its own firmware arm. It is marked by the open `epoch_range` proposal the server files for it ([05](05-trust-and-integrity.md)); approval widens the declared range, rejection splits the versions into their own epoch. Splits are also proposed (automatically, [02 §4.5](02-color-pipeline.md), or manually) and approved through moderation.
 
 ### ControlSchema
 YAML, versioned per epoch. The server store is the authority; `data/bodies/` holds exported snapshots. A body's control schema is `data/bodies/<slug>.yaml`; its Body entity is `data/bodies/<slug>.body.yaml`. An approved mapping proposal inserts or replaces its `native_sims` entry in the epoch it names, and the updated schema is published in the next snapshot. A body is registered by its first upload, with a provisional server-derived body entity, schema and input transform ([05 §8.4](05-trust-and-integrity.md#84-moderation-after-the-fact)); a `SchemaChange` proposal carrying the complete validated document corrects it. Example (the makernote tags and values are **placeholders** that must be verified against fixtures):
@@ -327,7 +329,7 @@ For the prospective nonmember conditional firmware method, `RealizationParams` b
 - A contribution received without a settings mapping retains its sanitized tag values after resolution so it can be checked again if the settings change is corrected or rejected. It does not count toward fitting or trust while it waits.
 
 ### Proposal and ModerationDecision
-- `Proposal`: `id`, `credential_id`, `type` (`body` | `schema_change` | `mapping` | `interface_profile` | `lut_look` | `epoch_split` | `look_split` | `gate_override`), `payload` (validated YAML/JSON), `human_summary` (a menu-level description, e.g. "adds Reala Ace to X-T5 firmware 2.0+"), `evidence[]` (confirmations carrying parsed whitelisted tag values; fixture donations; worker evidence), `status`, `created_at`.
+- `Proposal`: `id`, `credential_id`, `origin` (`credential` | `worker` | `system`), `type` (`body` | `schema_change` | `mapping` | `interface_profile` | `lut_look` | `epoch_split` | `epoch_range` | `look_split` | `gate_override`), `payload` (validated YAML/JSON), `human_summary` (a menu-level description, e.g. "adds Reala Ace to X-T5 firmware 2.0+"), `evidence[]` (confirmations carrying parsed whitelisted tag values; fixture donations; worker evidence; an `epoch_range` proposal's provisional versions), `status`, `created_at`.
 - An experimental application records the proposal and its body, plus the epoch and simulation key for a mapping. It stays open for moderation. A correction preserves the submitted payload alongside the moderator's replacement.
 - `ModerationDecision`: `proposal_id`, `moderator_credential`, `decision`, `reason`, `decided_at`. Logged.
 - **Moderation actions** beyond proposals (also logged): re-anchor a Look, revert to version N and reject contribution(s) C ([05 §8](05-trust-and-integrity.md)), block a credential's future intake (`credential_intake_blocks`: `credential_id`, `moderator_credential`, `reason`, `blocked_at`, append-only), handle serial-reuse and new-credential-burst flags, review endorsement nominations. A block denies new contributions only; it does not revoke the credential or change existing data, standing, tier or qualification.

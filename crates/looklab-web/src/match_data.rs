@@ -249,7 +249,7 @@ async fn inputs_for_bundle(
     } else {
         *mode
     };
-    let firmware_range = epoch_range(body_page, *epoch)?;
+    let epoch_ranges = epoch_ranges(body_page)?;
     let mut unchecked_firmware = Vec::new();
 
     if !version_page.applicability.is_current() {
@@ -344,12 +344,12 @@ async fn inputs_for_bundle(
             .is_some_and(|binding| {
                 binding.owner == looklab_schema::FirmwareOwner::ConditionalRealization
             });
-        // A stated version is served when the table lists it or it lies inside the epoch's
-        // declared range (docs/04 §2); a conditional table needs a stated version unless the
-        // requester said theirs is unmeasured.
+        // A stated version is served when the table lists it or it resolves to this epoch, inside
+        // its declared range or provisionally outside every range (docs/04 §2); a conditional
+        // table needs a stated version unless the requester said theirs is unmeasured.
         let firmware_served = match firmware.as_ref() {
             Some(requested) => realization
-                .serve_firmware(requested, &firmware_range)
+                .serve_firmware(requested, &epoch_ranges)
                 .is_ok_and(|served| {
                     !*firmware_unmeasured
                         || served.composition == looklab_schema::FirmwareComposition::Unmeasured
@@ -371,7 +371,7 @@ async fn inputs_for_bundle(
         // back to the explicit experimental path with the reason (docs/04 §2).
         let unmeasured = match firmware.as_ref() {
             Some(requested) => realization
-                .serve_firmware(requested, &firmware_range)
+                .serve_firmware(requested, &epoch_ranges)
                 .is_ok_and(|served| {
                     served.composition == looklab_schema::FirmwareComposition::Unmeasured
                 }),
@@ -723,24 +723,28 @@ fn physical_covers(
     firmware && wb
 }
 
-/// The declared firmware range of one epoch on the camera's published page.
-pub(crate) fn epoch_range(
+/// The declared firmware ranges of the camera's epochs on its published page.
+pub(crate) fn epoch_ranges(
     body_page: &looklab_publish::BodyPage,
-    epoch: u32,
-) -> Result<looklab_schema::FirmwareRange, String> {
-    let page = body_page
-        .epochs
-        .iter()
-        .find(|candidate| candidate.id == epoch)
-        .ok_or_else(|| format!("This camera has no firmware range {epoch}."))?;
+) -> Result<looklab_schema::EpochRanges, String> {
     let parse = |text: &str| {
         text.parse()
             .map_err(|_| format!("The camera's firmware range names an invalid version {text}."))
     };
-    Ok(looklab_schema::FirmwareRange {
-        from: parse(&page.firmware_from)?,
-        to: parse(&page.firmware_to)?,
-    })
+    body_page
+        .epochs
+        .iter()
+        .map(|page| {
+            Ok((
+                page.id,
+                looklab_schema::FirmwareRange {
+                    from: parse(&page.firmware_from)?,
+                    to: parse(&page.firmware_to)?,
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map(looklab_schema::EpochRanges::new)
 }
 
 fn eligibility_status_label(status: looklab_schema::TargetEligibilityStatus) -> &'static str {

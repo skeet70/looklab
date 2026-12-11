@@ -999,12 +999,10 @@ fn load_camera_bundle(
         .map(looklab_schema::FirmwareId::parse)
         .transpose()
         .map_err(|error| anyhow::anyhow!(error))?;
-    let firmware_range = schema
-        .epochs
-        .iter()
-        .find(|candidate| candidate.id == epoch)
-        .map(|candidate| candidate.firmware.clone())
-        .ok_or_else(|| anyhow::anyhow!("the body schema has no epoch {epoch}"))?;
+    if !schema.epochs.iter().any(|candidate| candidate.id == epoch) {
+        anyhow::bail!("the body schema has no epoch {epoch}");
+    }
+    let epoch_ranges = schema.epoch_ranges();
     let mut sims = Vec::with_capacity(manifest.sims.len());
     for entry in &manifest.sims {
         let base_path = dir.join(entry.base_artifact.to_hex());
@@ -1065,12 +1063,12 @@ fn load_camera_bundle(
                 entry.native_sim
             ),
         };
-        // A stated version is served when the table lists it or it lies inside the epoch's
-        // declared range; with no stated version, a conditional table needs one unless the
-        // requester said the version is unmeasured.
+        // A stated version is served when the table lists it or it resolves to this epoch, inside
+        // its declared range or provisionally outside every range; with no stated version, a
+        // conditional table needs one unless the requester said the version is unmeasured.
         let served = match &firmware {
             Some(firmware) => realization_params
-                .serve_firmware(firmware, &firmware_range)
+                .serve_firmware(firmware, &epoch_ranges)
                 .is_ok(),
             None => {
                 firmware_unmeasured

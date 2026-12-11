@@ -214,9 +214,9 @@ pub fn MatchPage() -> impl IntoView {
     let fw_typed_error = RwSignal::new(None::<String>);
     let modes_ready = RwSignal::new(false);
     let firmware_choice_required = RwSignal::new(false);
-    let fw_range = Signal::derive(move || {
+    let fw_ranges = Signal::derive(move || {
         let page = body.get()?;
-        match_data::epoch_range(&page, epoch.get()?).ok()
+        Some((match_data::epoch_ranges(&page).ok()?, epoch.get()?))
     });
     let output_encoding = RwSignal::new(looklab_schema::OutputEncoding::Srgb);
     let run = Callback::new(move |()| {
@@ -686,7 +686,10 @@ pub fn MatchPage() -> impl IntoView {
                         }}
                         {move || {
                             let firmwares = firmwares.get();
-                            let range = fw_range.get();
+                            let ranges = fw_ranges.get();
+                            let range = ranges
+                                .as_ref()
+                                .and_then(|(ranges, epoch)| ranges.range(*epoch).cloned());
                             let range_text = range
                                 .as_ref()
                                 .map(|range| format!("{}–{}", range.from.as_str(), range.to.as_str()));
@@ -702,10 +705,7 @@ pub fn MatchPage() -> impl IntoView {
                                     view! { <p class="muted">{text}</p> }
                                 }).into_any();
                             }
-                            let other = match &range_text {
-                                Some(range_text) => format!("Another version in {range_text} (not measured)"),
-                                None => "Another version (not measured)".to_owned(),
-                            };
+                            let other = "Another version (not measured)".to_owned();
                             let measured = firmwares.clone();
                             view! {
                                 <label>
@@ -733,7 +733,7 @@ pub fn MatchPage() -> impl IntoView {
                                 </label>
                                 {move || fw_unmeasured.get().then(|| {
                                     let measured = measured.clone();
-                                    let range = range.clone();
+                                    let ranges = ranges.clone();
                                     view! {
                                         <label>
                                             "Your firmware version (optional)"
@@ -744,7 +744,11 @@ pub fn MatchPage() -> impl IntoView {
                                                 prop:value=move || fw_typed.get()
                                                 on:input=move |event| {
                                                     let text = event_target_value(&event).trim().to_owned();
-                                                    let (choice, error) = typed_firmware(&text, &measured, range.as_ref());
+                                                    let (choice, error) = typed_firmware(
+                                                        &text,
+                                                        &measured,
+                                                        ranges.as_ref().map(|(ranges, epoch)| (ranges, *epoch)),
+                                                    );
                                                     fw_typed.set(text);
                                                     fw_choice.set(choice);
                                                     fw_typed_error.set(error);
@@ -752,7 +756,7 @@ pub fn MatchPage() -> impl IntoView {
                                             />
                                         </label>
                                         {move || fw_typed_error.get().map(|error| view! { <p class="notice">{error}</p> })}
-                                        <p class="muted">"A version we have not measured gets the model measured on this camera's reference firmware, as an experimental result."</p>
+                                        <p class="muted">"A version we have not measured gets the model measured on this camera's reference firmware, as an experimental result. A version outside the range we have recorded is used the same way."</p>
                                     }
                                 })}
                             }.into_any()
@@ -1853,11 +1857,12 @@ async fn camera_page(id: &BodyId) -> Result<looklab_publish::BodyPage, String> {
 const UNMEASURED_CHOICE: &str = "unmeasured";
 
 /// The typed version for the "not measured" choice: `None` without an error when empty
-/// (docs/04 §2). `measured` is never empty; its first entry gives the body and epoch.
+/// (docs/04 §2). `measured` is never empty; its first entry gives the body and epoch. A version
+/// that resolves to another of the camera's epochs belongs to that range's model.
 fn typed_firmware(
     text: &str,
     measured: &[looklab_schema::FirmwareId],
-    range: Option<&looklab_schema::FirmwareRange>,
+    ranges: Option<(&looklab_schema::EpochRanges, u32)>,
 ) -> (Option<looklab_schema::FirmwareId>, Option<String>) {
     if text.is_empty() {
         return (None, None);
@@ -1868,13 +1873,15 @@ fn typed_firmware(
             Some(format!("{text} is not a firmware version such as 1.50.")),
         );
     };
-    if let Some(range) = range
-        && !range.contains(&version)
+    if let Some((ranges, epoch)) = ranges
+        && let Some((resolved, _)) = ranges.resolve(&version)
+        && resolved != epoch
+        && let Some(range) = ranges.range(resolved)
     {
         return (
             None,
             Some(format!(
-                "{text} is outside this camera's firmware range {}–{}.",
+                "{text} belongs to this camera's firmware range {}–{}; choose that range above.",
                 range.from.as_str(),
                 range.to.as_str()
             )),
@@ -1899,6 +1906,20 @@ fn typed_firmware(
     (Some(firmware), None)
 }
 
+/// Whether the requested version lies outside the epoch's declared range (docs/03, epoch map).
+fn outside_recorded_range(serving: &looklab_wasm::dto::FirmwareServingDto) -> bool {
+    let (Some(requested), Ok(from), Ok(to)) = (
+        serving.requested.as_ref(),
+        serving
+            .range_from
+            .parse::<looklab_schema::FirmwareVersion>(),
+        serving.range_to.parse::<looklab_schema::FirmwareVersion>(),
+    ) else {
+        return false;
+    };
+    !(looklab_schema::FirmwareRange { from, to }).contains(&requested.version)
+}
+
 /// The result's statement for a version that has not been measured, or that was fitted without
 /// an established difference from the reference firmware (docs/04 §2, docs/08).
 fn firmware_note(serving: Option<&looklab_wasm::dto::FirmwareServingDto>) -> Option<String> {
@@ -1910,6 +1931,10 @@ fn firmware_note(serving: Option<&looklab_wasm::dto::FirmwareServingDto>) -> Opt
                 |reference| format!("firmware {}", reference.version.as_str()),
             );
             Some(match &serving.requested {
+                Some(requested) if outside_recorded_range(serving) => format!(
+                    "Measured on {measured}; your firmware ({}) is outside the range we have recorded; not measured.",
+                    requested.version.as_str()
+                ),
                 Some(requested) => format!(
                     "Measured on {measured}; your version ({}) has not been measured.",
                     requested.version.as_str()
@@ -1968,6 +1993,9 @@ fn firmware_detail(serving: &looklab_wasm::dto::FirmwareServingDto) -> String {
             ),
             None => "fitted on photos from this firmware".to_owned(),
         },
+        looklab_schema::FirmwareComposition::Unmeasured if outside_recorded_range(serving) => {
+            "reference composition, outside the recorded range, not measured".to_owned()
+        }
         looklab_schema::FirmwareComposition::Unmeasured => {
             "reference composition, not measured".to_owned()
         }
@@ -2206,22 +2234,34 @@ mod tests {
     };
 
     #[test]
-    fn a_typed_unmeasured_version_must_be_in_range_and_not_measured() {
+    fn a_typed_unmeasured_version_resolves_to_this_range_and_is_not_measured() {
         let measured = vec![looklab_schema::FirmwareId::parse("fujifilm/x-m1@1:1.00").unwrap()];
-        let range = looklab_schema::FirmwareRange {
-            from: "1.00".parse().unwrap(),
-            to: "1.50".parse().unwrap(),
+        let range = |from: &str, to: &str| looklab_schema::FirmwareRange {
+            from: from.parse().unwrap(),
+            to: to.parse().unwrap(),
         };
-        assert_eq!(typed_firmware("", &measured, Some(&range)), (None, None));
-        assert_eq!(
-            typed_firmware("1.50", &measured, Some(&range)),
-            (
-                Some(looklab_schema::FirmwareId::parse("fujifilm/x-m1@1:1.50").unwrap()),
-                None
-            )
-        );
-        for rejected in ["1.51", "1.00", "one"] {
-            let (choice, error) = typed_firmware(rejected, &measured, Some(&range));
+        let ranges = looklab_schema::EpochRanges::new(vec![
+            (1, range("1.00", "1.50")),
+            (2, range("2.00", "2.99")),
+        ]);
+        let here = Some((&ranges, 1));
+        assert_eq!(typed_firmware("", &measured, here), (None, None));
+        // Inside the range, and between the ranges (provisionally this epoch).
+        for accepted in ["1.50", "1.51"] {
+            assert_eq!(
+                typed_firmware(accepted, &measured, here),
+                (
+                    Some(
+                        looklab_schema::FirmwareId::parse(&format!("fujifilm/x-m1@1:{accepted}"))
+                            .unwrap()
+                    ),
+                    None
+                ),
+                "{accepted}"
+            );
+        }
+        for rejected in ["2.10", "1.00", "one"] {
+            let (choice, error) = typed_firmware(rejected, &measured, here);
             assert_eq!(choice, None, "{rejected}");
             assert!(error.is_some(), "{rejected}");
         }
@@ -2246,6 +2286,15 @@ mod tests {
             firmware_note(Some(&serving)).as_deref(),
             Some("Measured on firmware 1.00; your version (1.50) has not been measured.")
         );
+        serving.requested =
+            Some(looklab_schema::FirmwareId::parse("fujifilm/x-m1@1:1.60").unwrap());
+        assert_eq!(
+            firmware_note(Some(&serving)).as_deref(),
+            Some(
+                "Measured on firmware 1.00; your firmware (1.60) is outside the range we have recorded; not measured."
+            )
+        );
+        assert!(firmware_detail(&serving).contains("outside the recorded range"));
         serving.requested = None;
         assert_eq!(
             firmware_note(Some(&serving)).as_deref(),

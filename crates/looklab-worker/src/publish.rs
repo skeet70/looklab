@@ -1950,6 +1950,36 @@ async fn audit_event(
                 reason: text(payload, "reason").unwrap_or_default().to_owned(),
             }
         }
+        "firmware_reference_change" => {
+            let (
+                Some(camera),
+                Some(epoch),
+                Some(sim),
+                Some(previous),
+                Some(reference),
+                Some(trigger),
+            ) = (
+                text(payload, "body"),
+                number(payload, "epoch"),
+                text(payload, "native_sim"),
+                text(payload, "previous"),
+                text(payload, "reference"),
+                text(payload, "trigger"),
+            )
+            else {
+                return Ok(None);
+            };
+            AuditEvent::FirmwareReferenceChange {
+                camera: body_id(camera)?,
+                epoch: u32::try_from(epoch)
+                    .map_err(|error| WorkerError::Data(error.to_string()))?,
+                sim: sim.to_owned(),
+                previous: previous.to_owned(),
+                reference: reference.to_owned(),
+                moderated: trigger == "moderator",
+                reason: text(payload, "reason").unwrap_or_default().to_owned(),
+            }
+        }
         "revert" => {
             let (Some(look), Some(plan)) = (text(payload, "look"), payload.get("plan")) else {
                 return Ok(None);

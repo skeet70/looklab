@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{BodyId, ExposureModeKey};
 use crate::model_subject::{BodyRealizationVersionId, ControlEpochId};
-use crate::schema::{FirmwareRange, FirmwareVersion};
+use crate::schema::{EpochRanges, FirmwareVersion};
 
 pub const MATCH_PARAMS_FORMAT: &str = "looklab-match-params/1";
 
@@ -445,14 +445,15 @@ impl MatchRealizationParams {
         }
     }
 
-    /// Serves `firmware` in the epoch whose declared range is `range`. A listed version keeps its
-    /// stored offset; a version the table does not estimate, or does not list inside the range,
-    /// takes the reference composition and is unmeasured; a version outside the range has no
-    /// prediction.
+    /// Serves `firmware` for this realization. A listed version keeps its stored offset. A
+    /// version the table lists as not estimated, or that resolves to this realization's epoch
+    /// (inside its declared range, or provisionally outside every range, docs/03), takes the
+    /// reference composition and is unmeasured. A version that resolves to another epoch or to
+    /// none has no prediction.
     pub fn serve_firmware(
         &self,
         firmware: &FirmwareId,
-        range: &FirmwareRange,
+        epochs: &EpochRanges,
     ) -> Result<ServedFirmware, &'static str> {
         let scope = &self.realization.realization;
         if firmware.body != scope.body || firmware.epoch != scope.epoch {
@@ -495,11 +496,13 @@ impl MatchRealizationParams {
             .firmware_not_estimated
             .iter()
             .any(|entry| &entry.firmware == firmware)
-            || range.contains(&firmware.version)
+            || epochs
+                .resolve(&firmware.version)
+                .is_some_and(|(epoch, _)| epoch == scope.epoch.get())
         {
             Ok(unmeasured)
         } else {
-            Err("firmware is outside the epoch's declared range")
+            Err("firmware resolves to another epoch or to none")
         }
     }
 }
@@ -552,6 +555,7 @@ impl MatchParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::FirmwareRange;
     use crate::{
         BodyRealizationId, FamilyTargetId, LookId, RealizationVersion, SimKey, TargetVersion,
     };
@@ -658,17 +662,19 @@ mod tests {
         assert!(params.validate().is_err());
     }
 
-    fn range(from: &str, to: &str) -> FirmwareRange {
-        FirmwareRange {
+    /// Epoch 1 declares 1.00–1.50 and epoch 2 declares 2.00–2.99.
+    fn ranges() -> EpochRanges {
+        let range = |from: &str, to: &str| FirmwareRange {
             from: from.parse().unwrap(),
             to: to.parse().unwrap(),
-        }
+        };
+        EpochRanges::new(vec![(1, range("1.00", "1.50")), (2, range("2.00", "2.99"))])
     }
 
     #[test]
-    fn serving_keeps_listed_offsets_and_serves_in_range_versions_unmeasured() {
+    fn serving_keeps_listed_offsets_and_serves_versions_resolving_here_unmeasured() {
         let params = params();
-        let range = range("1.00", "1.50");
+        let range = ranges();
         let id = |text: &str| FirmwareId::parse(text).unwrap();
         assert_eq!(
             params.firmware_reference(),
@@ -699,9 +705,15 @@ mod tests {
             params.serve_firmware(&id("fujifilm/x-t5@1:1.50"), &range),
             unmeasured
         );
+        // Between the two ranges: provisionally epoch 1, so served unmeasured.
+        assert_eq!(
+            params.serve_firmware(&id("fujifilm/x-t5@1:1.51"), &range),
+            unmeasured
+        );
+        // Inside epoch 2's range: another epoch's version.
         assert!(
             params
-                .serve_firmware(&id("fujifilm/x-t5@1:1.51"), &range)
+                .serve_firmware(&id("fujifilm/x-t5@1:2.10"), &range)
                 .is_err()
         );
         assert!(
@@ -796,8 +808,14 @@ mod tests {
             params
         );
         let id = |text: &str| FirmwareId::parse(text).unwrap();
-        // Narrower than the not-estimated version, which is still served as listed.
-        let range = range("1.00", "1.10");
+        // 1.20 resolves to epoch 2 here; the not-estimated version is still served as listed.
+        let range = {
+            let range = |from: &str, to: &str| FirmwareRange {
+                from: from.parse().unwrap(),
+                to: to.parse().unwrap(),
+            };
+            EpochRanges::new(vec![(1, range("1.00", "1.10")), (2, range("1.15", "1.99"))])
+        };
         let served = params
             .serve_firmware(&id("fujifilm/x-t5@1:1.01"), &range)
             .unwrap();

@@ -155,8 +155,8 @@ async fn firmware_reference_survives_count_changes_and_audits_loss() {
     );
     tx.commit().await.unwrap();
 
-    let history: Vec<(String, String, i64, i64)> = sqlx::query_as(
-        "SELECT firmware_version, reason, native_captures, recorded_at
+    let history: Vec<(String, String, i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT firmware_version, reason, native_captures, recorded_at, previous_version
          FROM model_firmware_reference_history WHERE subject_key = ? ORDER BY id",
     )
     .bind(SubjectKey::for_realization(&subject).as_str())
@@ -166,16 +166,185 @@ async fn firmware_reference_survives_count_changes_and_audits_loss() {
     assert_eq!(
         history,
         vec![
-            (old.as_str().to_owned(), "initial_fit".to_owned(), 4, 1),
-            (new.as_str().to_owned(), "reference_lost".to_owned(), 8, 3),
+            (
+                old.as_str().to_owned(),
+                "initial_fit".to_owned(),
+                4,
+                1,
+                None
+            ),
+            (
+                new.as_str().to_owned(),
+                "reference_lost".to_owned(),
+                8,
+                3,
+                Some(old.as_str().to_owned())
+            ),
         ]
     );
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT payload FROM audit_log WHERE type = 'firmware_reference_change'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let [payload] = audit.as_slice() else {
+        panic!("one audited change: {audit:?}");
+    };
+    let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(payload["actor"], "system");
+    assert_eq!(payload["previous"], old.as_str());
+    assert_eq!(payload["reference"], new.as_str());
+    assert_eq!(payload["trigger"], "reference_lost");
+    assert_eq!(payload["evidence"]["captures"][new.as_str()], 8);
     assert!(
         sqlx::query("DELETE FROM model_firmware_reference_history")
             .execute(&pool)
             .await
             .is_err()
     );
+}
+
+async fn contribution_at(pool: &SqlitePool, subject: &BodyRealizationId, firmware: &str) -> String {
+    let credential = looklab_server::CredentialId::new();
+    sqlx::query(
+        "INSERT INTO credentials(id,credential_id,webauthn_credential,tier,roles,reputation,created_at,status)
+         VALUES(?,?,'{}','new','[]',0.5,0,'active')",
+    )
+    .bind(credential.as_str())
+    .bind(credential.as_str().as_bytes())
+    .execute(pool)
+    .await
+    .unwrap();
+    let contribution = looklab_server::ContributionId::new();
+    sqlx::query(
+        "INSERT INTO contributions(id,credential_id,batch_manifest_hash,session_token_hash,pow,kind,
+                                   intent,body_id,firmware_version,sim_key,settings,status,created_at)
+         VALUES(?,?,x'00',x'00','pow','library','native',?,?,?,'{}','quarantined',0)",
+    )
+    .bind(contribution.as_str())
+    .bind(credential.as_str())
+    .bind(subject.body.as_str())
+    .bind(firmware)
+    .bind(subject.native_sim.as_str())
+    .execute(pool)
+    .await
+    .unwrap();
+    contribution.as_str().to_owned()
+}
+
+/// Anything reversible holds a reference (docs/02 §4.2); a withdrawn or rejected contribution
+/// releases it, and a moderator re-anchors only by the documented rule.
+#[tokio::test]
+async fn a_firmware_reference_is_held_until_withdrawn_and_a_moderator_reanchors_by_rule() {
+    use std::collections::BTreeMap;
+    let (_dir, pool) = fixture().await;
+    let subject = realization(1, "classic_chrome");
+    let version = |text: &str| text.parse::<FirmwareVersion>().unwrap();
+    let bind = |captures: BTreeMap<FirmwareVersion, usize>, now: i64| {
+        let pool = pool.clone();
+        let subject = subject.clone();
+        async move {
+            let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+            let bound = model_store::bind_firmware_reference(&mut tx, &subject, &captures, now)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            bound
+        }
+    };
+    bind(BTreeMap::from([(version("1.00"), 3)]), 1).await;
+    let held = contribution_at(&pool, &subject, "1.00").await;
+    let rejected = contribution_at(&pool, &subject, "1.00").await;
+
+    // Quarantined rows of the reference hold it although no fit-eligible capture remains.
+    assert_eq!(
+        bind(BTreeMap::from([(version("2.00"), 5)]), 2).await,
+        model_store::FirmwareReferenceBinding::Unchanged(Some(version("1.00")))
+    );
+    sqlx::query(
+        "INSERT INTO contribution_rejections (contribution_id, moderator_credential, reason, rejected_at)
+         VALUES (?, 'moderator', 'test', 0)",
+    )
+    .bind(&rejected)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        bind(BTreeMap::from([(version("2.00"), 5)]), 3).await,
+        model_store::FirmwareReferenceBinding::Unchanged(Some(version("1.00")))
+    );
+    sqlx::query("UPDATE contributions SET status = 'withdrawn' WHERE id = ?")
+        .bind(&held)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        bind(BTreeMap::from([(version("2.00"), 5)]), 4).await,
+        model_store::FirmwareReferenceBinding::Reanchored(version("2.00"))
+    );
+    let evidence: String = sqlx::query_scalar(
+        "SELECT evidence FROM model_firmware_reference_history ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let evidence: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(
+        evidence["reference_rows"],
+        serde_json::json!({"holding": 0, "withdrawn": 1, "rejected": 1})
+    );
+
+    // The moderator names a reason, never a version; with no other version there is nothing to
+    // re-anchor to.
+    let mut tx = model_store::begin_immediate(&pool).await.unwrap();
+    assert!(
+        model_store::moderator_reanchor_firmware_reference(
+            &mut tx,
+            &subject,
+            &BTreeMap::from([(version("2.00"), 5)]),
+            "cli",
+            "reference photos are suspect",
+            5,
+        )
+        .await
+        .is_err()
+    );
+    let chosen = model_store::moderator_reanchor_firmware_reference(
+        &mut tx,
+        &subject,
+        &BTreeMap::from([
+            (version("2.00"), 9),
+            (version("3.00"), 4),
+            (version("3.10"), 4),
+        ]),
+        "cli",
+        "reference photos are suspect",
+        6,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(chosen, version("3.00"));
+    let (reason, previous): (String, String) = sqlx::query_as(
+        "SELECT reason, previous_version FROM model_firmware_reference_history
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((reason.as_str(), previous.as_str()), ("moderator", "2.00"));
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT payload FROM audit_log WHERE type = 'firmware_reference_change' ORDER BY seq",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.len(), 2);
+    let moderated: serde_json::Value = serde_json::from_str(&audit[1]).unwrap();
+    assert_eq!(moderated["actor"], "cli");
+    assert_eq!(moderated["trigger"], "moderator");
+    assert_eq!(moderated["reason"], "reference photos are suspect");
 }
 
 fn family_target(version: u32) -> FamilyTargetId {

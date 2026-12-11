@@ -3266,28 +3266,92 @@ impl FirmwareReferenceBinding {
     }
 }
 
-/// Select the reference in a write transaction. Equal capture counts prefer the lowest version.
-pub async fn bind_firmware_reference(
+/// What holds a subject's firmware reference (docs/02 §4.2): the subject's contributions at that
+/// version, of any intent or state. Anything reversible holds it; only a withdrawn (and so
+/// erased) or rejected contribution releases it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct FirmwareReferenceHold {
+    pub holding: u64,
+    pub withdrawn: u64,
+    pub rejected: u64,
+}
+
+pub async fn firmware_reference_hold(
     conn: &mut SqliteConnection,
     realization: &BodyRealizationId,
-    captures: &BTreeMap<looklab_schema::FirmwareVersion, usize>,
-    now: i64,
-) -> Result<FirmwareReferenceBinding> {
-    let stored = firmware_reference(conn, realization).await?;
-    if let Some(reference) = &stored
-        && captures.get(reference).is_some_and(|count| *count > 0)
-    {
-        return Ok(FirmwareReferenceBinding::Unchanged(stored));
-    }
-    let Some((version, count)) = captures.iter().filter(|(_, count)| **count > 0).max_by(
-        |(left_version, left_count), (right_version, right_count)| {
+    version: &looklab_schema::FirmwareVersion,
+) -> Result<FirmwareReferenceHold> {
+    let rows: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT c.firmware_version,
+                SUM(c.status != 'withdrawn' AND r.contribution_id IS NULL),
+                SUM(c.status = 'withdrawn'),
+                SUM(c.status != 'withdrawn' AND r.contribution_id IS NOT NULL)
+         FROM contributions AS c
+         LEFT JOIN contribution_rejections AS r ON r.contribution_id = c.id
+         WHERE c.body_id = ? AND c.sim_key = ?
+         GROUP BY c.firmware_version",
+    )
+    .bind(realization.body.as_str())
+    .bind(realization.native_sim.as_str())
+    .fetch_all(&mut *conn)
+    .await?;
+    let count = |value: i64| u64::try_from(value).unwrap_or(0);
+    Ok(rows
+        .into_iter()
+        .filter(|(stored, ..)| {
+            stored
+                .parse::<looklab_schema::FirmwareVersion>()
+                .is_ok_and(|stored| stored == *version)
+        })
+        .fold(
+            FirmwareReferenceHold::default(),
+            |hold, (_, holding, withdrawn, rejected)| FirmwareReferenceHold {
+                holding: hold.holding + count(holding),
+                withdrawn: hold.withdrawn + count(withdrawn),
+                rejected: hold.rejected + count(rejected),
+            },
+        ))
+}
+
+/// The documented reference rule: most distinct eligible native captures, ties to the lowest
+/// version, never `excluded`.
+fn choose_firmware_reference<'a>(
+    captures: &'a BTreeMap<looklab_schema::FirmwareVersion, usize>,
+    excluded: Option<&looklab_schema::FirmwareVersion>,
+) -> Option<(&'a looklab_schema::FirmwareVersion, usize)> {
+    captures
+        .iter()
+        .filter(|(version, count)| **count > 0 && Some(*version) != excluded)
+        .max_by(|(left_version, left_count), (right_version, right_count)| {
             left_count
                 .cmp(right_count)
                 .then_with(|| right_version.cmp(left_version))
-        },
-    ) else {
-        return Ok(FirmwareReferenceBinding::Unchanged(stored));
-    };
+        })
+        .map(|(version, count)| (version, *count))
+}
+
+/// Who changed a reference, and why, for its history and audit rows.
+enum ReferenceChange<'a> {
+    Initial,
+    Lost(FirmwareReferenceHold),
+    Moderator {
+        actor: &'a str,
+        reason: &'a str,
+        hold: FirmwareReferenceHold,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_firmware_reference(
+    conn: &mut SqliteConnection,
+    realization: &BodyRealizationId,
+    previous: Option<&looklab_schema::FirmwareVersion>,
+    reference: &looklab_schema::FirmwareVersion,
+    count: usize,
+    captures: &BTreeMap<looklab_schema::FirmwareVersion, usize>,
+    change: ReferenceChange<'_>,
+    now: i64,
+) -> Result<()> {
     let subject = register_subject(
         conn,
         &ModelSubject::BodyRealization {
@@ -3296,27 +3360,158 @@ pub async fn bind_firmware_reference(
         now,
     )
     .await?;
+    let (reason, actor, stated, hold) = match change {
+        ReferenceChange::Initial => ("initial_fit", None, None, None),
+        ReferenceChange::Lost(hold) => (
+            "reference_lost",
+            Some("system"),
+            Some("every contribution at the reference version was withdrawn or rejected"),
+            Some(hold),
+        ),
+        ReferenceChange::Moderator {
+            actor,
+            reason,
+            hold,
+        } => ("moderator", Some(actor), Some(reason), Some(hold)),
+    };
+    let evidence = hold
+        .map(|hold| {
+            serde_json::to_string(&serde_json::json!({
+                "captures": captures
+                    .iter()
+                    .map(|(version, count)| (version.as_str(), count))
+                    .collect::<BTreeMap<_, _>>(),
+                "reference_rows": hold,
+            }))
+        })
+        .transpose()?;
     sqlx::query(
         "INSERT INTO model_firmware_reference_history
-         (subject_key, firmware_version, native_captures, recorded_at, reason)
-         VALUES (?, ?, ?, ?, ?)",
+         (subject_key, firmware_version, native_captures, recorded_at, reason, previous_version,
+          evidence)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(subject.as_str())
-    .bind(version.as_str())
-    .bind(i64::try_from(*count).map_err(|error| StoreError::InvalidInput(error.to_string()))?)
+    .bind(reference.as_str())
+    .bind(i64::try_from(count).map_err(|error| StoreError::InvalidInput(error.to_string()))?)
     .bind(now)
-    .bind(if stored.is_some() {
-        "reference_lost"
-    } else {
-        "initial_fit"
-    })
+    .bind(reason)
+    .bind(previous.map(|version| version.as_str()))
+    .bind(evidence.as_deref())
     .execute(&mut *conn)
+    .await?;
+    if let (Some(actor), Some(previous), Some(stated)) = (actor, previous, stated) {
+        crate::audit::insert_at(
+            conn,
+            crate::audit::AuditKind::FirmwareReferenceChange,
+            &serde_json::json!({
+                "event": "firmware_reference_change",
+                "actor": actor,
+                "subject": subject.as_str(),
+                "body": realization.body.as_str(),
+                "epoch": realization.epoch.get(),
+                "native_sim": realization.native_sim.as_str(),
+                "previous": previous.as_str(),
+                "reference": reference.as_str(),
+                "trigger": reason,
+                "reason": stated,
+                "evidence": evidence
+                    .as_deref()
+                    .map(serde_json::from_str::<serde_json::Value>)
+                    .transpose()?,
+            }),
+            now,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Select the reference in a write transaction (docs/02 §4.2). A stored reference is kept while
+/// any contribution holds it; once none does, the documented rule chooses among the versions
+/// with eligible native captures, and the change is audit-logged.
+pub async fn bind_firmware_reference(
+    conn: &mut SqliteConnection,
+    realization: &BodyRealizationId,
+    captures: &BTreeMap<looklab_schema::FirmwareVersion, usize>,
+    now: i64,
+) -> Result<FirmwareReferenceBinding> {
+    let stored = firmware_reference(conn, realization).await?;
+    let change = match &stored {
+        Some(reference) if captures.get(reference).is_some_and(|count| *count > 0) => {
+            return Ok(FirmwareReferenceBinding::Unchanged(stored));
+        }
+        Some(reference) => {
+            let hold = firmware_reference_hold(conn, realization, reference).await?;
+            if hold.holding > 0 {
+                return Ok(FirmwareReferenceBinding::Unchanged(stored));
+            }
+            ReferenceChange::Lost(hold)
+        }
+        None => ReferenceChange::Initial,
+    };
+    let Some((version, count)) = choose_firmware_reference(captures, None) else {
+        return Ok(FirmwareReferenceBinding::Unchanged(stored));
+    };
+    record_firmware_reference(
+        conn,
+        realization,
+        stored.as_ref(),
+        version,
+        count,
+        captures,
+        change,
+        now,
+    )
     .await?;
     Ok(if stored.is_some() {
         FirmwareReferenceBinding::Reanchored(version.clone())
     } else {
         FirmwareReferenceBinding::Initial(version.clone())
     })
+}
+
+/// A moderator's re-anchor (docs/02 §4.2), in the caller's write transaction: the documented
+/// rule chooses among the versions other than the current reference. `actor` is the moderator's
+/// internal id or `cli`; the moderator supplies the reason, never the version.
+///
+/// # Errors
+/// A subject without a reference, or no other version with eligible native captures.
+pub async fn moderator_reanchor_firmware_reference(
+    conn: &mut SqliteConnection,
+    realization: &BodyRealizationId,
+    captures: &BTreeMap<looklab_schema::FirmwareVersion, usize>,
+    actor: &str,
+    reason: &str,
+    now: i64,
+) -> Result<looklab_schema::FirmwareVersion> {
+    let Some(previous) = firmware_reference(conn, realization).await? else {
+        return Err(StoreError::InvalidInput(
+            "the subject has no firmware reference".to_owned(),
+        ));
+    };
+    let Some((version, count)) = choose_firmware_reference(captures, Some(&previous)) else {
+        return Err(StoreError::InvalidInput(
+            "no other firmware version has eligible native captures".to_owned(),
+        ));
+    };
+    let hold = firmware_reference_hold(conn, realization, &previous).await?;
+    record_firmware_reference(
+        conn,
+        realization,
+        Some(&previous),
+        version,
+        count,
+        captures,
+        ReferenceChange::Moderator {
+            actor,
+            reason,
+            hold,
+        },
+        now,
+    )
+    .await?;
+    Ok(version.clone())
 }
 
 pub async fn family_head(

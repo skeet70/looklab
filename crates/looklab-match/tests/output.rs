@@ -371,8 +371,15 @@ fn conditional_firmware_applies_only_the_selected_exact_offset() {
         version: "2.00".parse().unwrap(),
         ..reference.clone()
     });
+    // Above the only declared range: provisionally this epoch, so unmeasured.
     assert!(!model.firmware_range().contains(&"2.00".parse().unwrap()));
-    assert!(model.realized_look().is_err());
+    assert_eq!(
+        model
+            .served_firmware()
+            .unwrap()
+            .map(|served| served.composition),
+        Some(looklab_schema::FirmwareComposition::Unmeasured)
+    );
     // An unlisted version inside the epoch's declared range takes the reference composition.
     let unlisted = FirmwareId {
         version: "1.50".parse().unwrap(),

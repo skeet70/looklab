@@ -1551,6 +1551,12 @@ enum SnapshotEdit<'a> {
         schema: &'a str,
     },
     Reject(&'a looklab_schema::BodyId),
+    /// A rejected `EpochRange`: its provisional versions become their own epoch.
+    SplitProvisional {
+        body: &'a looklab_schema::BodyId,
+        epoch: u32,
+        versions: &'a [looklab_schema::FirmwareVersion],
+    },
     ReviewSettings {
         scope: SettingsScope<'a>,
         synthetic_epoch: bool,
@@ -1644,6 +1650,43 @@ pub(crate) async fn record_review(
         && let Some(auto) = automatic_registration(&state.db, proposal).await?
     {
         let prepared = prepare_snapshot(state, SnapshotEdit::Reject(&auto.body), &[]).await?;
+        admin::decide_recording(
+            &state.db,
+            actor,
+            proposal,
+            decision,
+            reason,
+            Some(admin::Publication {
+                version: prepared.version,
+                content_hash: &prepared.content_hash,
+            }),
+        )
+        .await?;
+        publish_prepared(state, proposal, &prepared).await?;
+        return Ok(Some(prepared.record()));
+    }
+    // A range extension is approved by rewriting the range and rejected by splitting its
+    // provisional versions into their own epoch; both publish, so the activation rebinds the
+    // photos and repairs the fits that used them (docs/03, epoch map).
+    if kind == ProposalKind::EpochRange && decision != ModDecision::RequestInfo {
+        let Ok(ValidatedPayload::EpochRange(range)) = validate_proposal(kind, &payload) else {
+            return Err(ProposalError::Corrupt);
+        };
+        let covered: crate::admin::ProvisionalVersions =
+            serde_json::from_str(&evidence).map_err(|_| ProposalError::Corrupt)?;
+        let edit = if decision == ModDecision::Approve {
+            SnapshotEdit::Proposal {
+                kind,
+                payload: &payload,
+            }
+        } else {
+            SnapshotEdit::SplitProvisional {
+                body: &range.body,
+                epoch: range.epoch,
+                versions: &covered.provisional_versions,
+            }
+        };
+        let prepared = prepare_snapshot(state, edit, &[]).await?;
         admin::decide_recording(
             &state.db,
             actor,
@@ -2121,6 +2164,7 @@ async fn publish_prepared(
         ValidatedPayload::SchemaChange(schema) => Some(&schema.body),
         ValidatedPayload::Mapping(mapping) => Some(&mapping.body),
         ValidatedPayload::InterfaceProfile(_) => None,
+        ValidatedPayload::EpochRange(range) => Some(&range.body),
         _ => return Err(ProposalError::Corrupt),
     };
     let status = ProposalStatus::parse(&row.status).ok_or(ProposalError::Corrupt)?;
@@ -2509,6 +2553,16 @@ async fn prepare_snapshot(
             ]);
             Vec::new()
         }
+        SnapshotEdit::SplitProvisional {
+            body,
+            epoch,
+            versions,
+        } => {
+            let (path, schema) = base_schema_document(state, &documents, body)?;
+            let updated = looklab_schema::split_provisional_versions(&schema, epoch, versions)
+                .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
+            vec![(path, updated.into_bytes())]
+        }
         SnapshotEdit::ReviewSettings {
             scope,
             synthetic_epoch,
@@ -2754,36 +2808,26 @@ fn documents_for(
             payload.as_bytes().to_vec(),
         )],
         ValidatedPayload::Mapping(mapping) => {
-            let path = export_name(schema_export_path(&mapping.body))?;
-            let schema = match base.get(&path) {
-                Some(bytes) => {
-                    String::from_utf8(bytes.clone()).map_err(|_| ProposalError::Corrupt)?
-                }
-                None => {
-                    let file = state
-                        .config
-                        .bodies_dir
-                        .join(format!("{}.yaml", mapping.body.as_str().replace('/', "-")));
-                    let text = std::fs::read_to_string(&file).map_err(|_| {
-                        ProposalError::Snapshot(format!("no control schema for {}", mapping.body))
-                    })?;
-                    let shipped = looklab_schema::validate_control_schema(&text)
-                        .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
-                    if shipped.body != mapping.body {
-                        return Err(ProposalError::Snapshot(format!(
-                            "{} belongs to another body",
-                            file.display()
-                        )));
-                    }
-                    text
-                }
-            };
+            let (path, schema) = base_schema_document(state, base, &mapping.body)?;
             let updated = apply_sim_mapping(
                 &schema,
                 mapping.epoch,
                 &mapping.firmware_from,
                 mapping.firmware_to.as_ref(),
                 &mapping.native_sim(),
+            )
+            .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
+            vec![(path, updated.into_bytes())]
+        }
+        ValidatedPayload::EpochRange(range) => {
+            let (path, schema) = base_schema_document(state, base, &range.body)?;
+            let updated = looklab_schema::apply_epoch_range(
+                &schema,
+                range.epoch,
+                &looklab_schema::FirmwareRange {
+                    from: range.firmware_from.clone(),
+                    to: range.firmware_to.clone(),
+                },
             )
             .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
             vec![(path, updated.into_bytes())]
@@ -2798,6 +2842,36 @@ fn documents_for(
         }
     };
     Ok(document)
+}
+
+/// A body's control schema document: the snapshot's when it has one, else the shipped file.
+fn base_schema_document(
+    state: &AppState,
+    base: &BTreeMap<String, Vec<u8>>,
+    body: &looklab_schema::BodyId,
+) -> Result<(String, String), ProposalError> {
+    let path = export_name(schema_export_path(body))?;
+    let schema = match base.get(&path) {
+        Some(bytes) => String::from_utf8(bytes.clone()).map_err(|_| ProposalError::Corrupt)?,
+        None => {
+            let file = state
+                .config
+                .bodies_dir
+                .join(format!("{}.yaml", body.as_str().replace('/', "-")));
+            let text = std::fs::read_to_string(&file)
+                .map_err(|_| ProposalError::Snapshot(format!("no control schema for {body}")))?;
+            let shipped = looklab_schema::validate_control_schema(&text)
+                .map_err(|errors| ProposalError::InvalidPayload(join_errors(&errors)))?;
+            if shipped.body != *body {
+                return Err(ProposalError::Snapshot(format!(
+                    "{} belongs to another body",
+                    file.display()
+                )));
+            }
+            text
+        }
+    };
+    Ok((path, schema))
 }
 
 fn export_name(path: String) -> Result<String, ProposalError> {

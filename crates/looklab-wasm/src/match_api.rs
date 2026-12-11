@@ -339,12 +339,13 @@ impl Case {
             .selection
             .as_ref()
             .is_some_and(|selection| selection.firmware_unmeasured);
-        let firmware_range = schema
-            .epochs
-            .iter()
-            .find(|epoch| epoch.id == inputs.epoch)
-            .map(|epoch| epoch.firmware.clone())
-            .ok_or_else(|| FacadeError::Input(format!("no epoch {} in the body", inputs.epoch)))?;
+        if !schema.epochs.iter().any(|epoch| epoch.id == inputs.epoch) {
+            return Err(FacadeError::Input(format!(
+                "no epoch {} in the body",
+                inputs.epoch
+            )));
+        }
+        let epoch_ranges = schema.epoch_ranges();
         for input in &inputs.sims {
             let base = LookDocument::decode(&input.base_look)?;
             let crm = decode_crm(&input.crm)?;
@@ -443,10 +444,11 @@ impl Case {
                             input.sim
                         )));
                     }
-                    // A version outside the epoch's declared range has no prediction; a version
-                    // inside it is served even when the table does not list it.
+                    // A version that resolves to this epoch, inside its declared range or
+                    // provisionally outside every range, is served even when the table does not
+                    // list it; a version resolving to another epoch has no prediction.
                     let served = match chosen_firmware.or(input.firmware.as_ref()) {
-                        Some(firmware) => match params.serve_firmware(firmware, &firmware_range) {
+                        Some(firmware) => match params.serve_firmware(firmware, &epoch_ranges) {
                             Ok(served)
                                 if unmeasured
                                     && served.composition
@@ -2074,7 +2076,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unmeasured_in_range_firmware_is_served_experimental_and_recorded() {
+    fn an_unmeasured_or_provisional_firmware_is_served_experimental_and_recorded() {
         let measured = firmware("1.00");
         let daylight = WbModeKey::new("daylight").expect("wb mode");
         let mut mask = SupportedMask::new();
@@ -2153,14 +2155,16 @@ mod tests {
             .expect("selection")
             .firmware = Some(firmware("2.00"));
         outside.inputs.sims[0].firmware = Some(firmware("2.00"));
-        let outcome = crate::run_match(&round_trip(&outside));
+        // Above every recorded range: provisionally this epoch, served like an unmeasured version.
+        let reply = crate::run_match(&round_trip(&outside)).expect("served");
+        let serving = reply.firmware.as_ref().expect("firmware serving");
+        assert_eq!(serving.composition, FirmwareComposition::Unmeasured);
+        assert_eq!(serving.requested, Some(firmware("2.00")));
         assert!(
-            outcome.as_ref().is_err()
-                || outcome.as_ref().is_ok_and(|reply| reply
-                    .excluded
-                    .iter()
-                    .any(|entry| entry.reason == SimExclusion::MissingFirmware)),
-            "a version outside the epoch's range has no prediction"
+            reply
+                .excluded
+                .iter()
+                .all(|entry| entry.reason != SimExclusion::MissingFirmware)
         );
     }
 

@@ -654,7 +654,7 @@ fn derived_settings(
     let schema = looklab_schema::validate_control_schema(&yaml).expect("schema validates");
     let metadata = &fixture.images[index].metadata;
     let firmware = metadata.firmware.as_deref().expect("firmware");
-    let epoch = schema.epoch_for(firmware).expect("epoch");
+    let epoch = schema.resolve_firmware(firmware).expect("epoch").epoch;
     let values = looklab_schema::MakernoteValues::from(metadata);
     let classification =
         looklab_schema::classify_render(epoch, &values).expect("the render classifies");

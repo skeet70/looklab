@@ -476,8 +476,9 @@ pub async fn upload(
     if priority {
         let epoch = body_record
             .schema
-            .epoch_for(envelope.manifest.firmware_version.as_str())
-            .ok_or_else(|| ApiError::new(ErrorCode::SchemaInvalid))?;
+            .resolve_firmware(envelope.manifest.firmware_version.as_str())
+            .ok_or_else(|| ApiError::new(ErrorCode::SchemaInvalid))?
+            .epoch;
         for image in &envelope.manifest.images {
             let actual = looklab_schema::classify_render(
                 epoch,
@@ -552,8 +553,9 @@ pub async fn upload(
     {
         let epoch = body_record
             .schema
-            .epoch_for(envelope.manifest.firmware_version.as_str())
-            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+            .resolve_firmware(envelope.manifest.firmware_version.as_str())
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?
+            .epoch;
         let classified = classified
             .first()
             .ok_or_else(|| ApiError::new(ErrorCode::MalformedEnvelope))?;
@@ -581,6 +583,14 @@ pub async fn upload(
         }
         None => None,
     };
+    let provisional = (!awaiting_settings)
+        .then(|| {
+            crate::admin::ProvisionalFirmware::of(
+                &body_record.schema,
+                envelope.manifest.firmware_version.as_str(),
+            )
+        })
+        .flatten();
     drop(bodies);
     let registration = match registration_draft {
         Some(draft) => {
@@ -744,6 +754,7 @@ pub async fn upload(
             awaiting_settings,
             priority,
             active_version,
+            provisional,
         },
     )
     .await;
@@ -833,6 +844,8 @@ struct IntakeCommit {
     awaiting_settings: bool,
     priority: bool,
     active_version: looklab_upload::CommunitySnapshotVersion,
+    /// A firmware version outside every declared range: files or widens the range proposal.
+    provisional: Option<crate::admin::ProvisionalFirmware>,
 }
 
 async fn complete(
@@ -847,6 +860,7 @@ async fn complete(
         awaiting_settings,
         priority,
         active_version,
+        provisional,
     } = admission;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     // An approved but not yet activated snapshot may have checked that
@@ -928,6 +942,13 @@ async fn complete(
         )
         .await
         .map_err(database_error)?;
+    }
+    if rejected.is_none()
+        && let Some(provisional) = &provisional
+    {
+        crate::admin::note_provisional_firmware(&mut tx, provisional, now_unix())
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
     }
     if !priority
         && !awaiting_settings
@@ -1636,6 +1657,7 @@ epochs:
                 awaiting_settings: false,
                 priority: false,
                 active_version: CommunitySnapshotVersion::SHIPPED,
+                provisional: None,
             },
         )
         .await

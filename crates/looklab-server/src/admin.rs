@@ -3278,6 +3278,153 @@ async fn insert_worker_proposal(
     Ok(Some(id))
 }
 
+/// The provisionally placed versions an `epoch_range` proposal covers, kept in its evidence.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct ProvisionalVersions {
+    pub(crate) provisional_versions: Vec<looklab_schema::FirmwareVersion>,
+}
+
+/// A firmware version outside every declared range and the epoch it resolves to (docs/03,
+/// epoch map).
+#[derive(Debug, Clone)]
+pub(crate) struct ProvisionalFirmware {
+    body: looklab_schema::BodyId,
+    epoch: u32,
+    declared: looklab_schema::FirmwareRange,
+    version: looklab_schema::FirmwareVersion,
+}
+
+impl ProvisionalFirmware {
+    /// `None` for a version inside a declared range or one no epoch takes.
+    pub(crate) fn of(schema: &looklab_schema::ControlSchema, firmware: &str) -> Option<Self> {
+        let version = firmware.parse::<looklab_schema::FirmwareVersion>().ok()?;
+        let resolved = schema
+            .resolve_version(&version)
+            .filter(looklab_schema::EpochResolution::is_provisional)?;
+        Some(Self {
+            body: schema.body.clone(),
+            epoch: resolved.epoch.id,
+            declared: resolved.epoch.firmware.clone(),
+            version,
+        })
+    }
+}
+
+/// Files, or widens, the one open system `EpochRange` proposal for a provisionally placed
+/// version's epoch, in the caller's write transaction: `proposal_opened` when it files,
+/// `proposal_widened` when the version is new to the open proposal.
+pub(crate) async fn note_provisional_firmware(
+    conn: &mut SqliteConnection,
+    provisional: &ProvisionalFirmware,
+    now: i64,
+) -> Result<(), AdminError> {
+    use looklab_schema::{EpochRangeProposal, ValidatedPayload};
+    let ProvisionalFirmware {
+        body,
+        epoch,
+        declared,
+        version,
+    } = provisional;
+    let proposal = |versions: &[looklab_schema::FirmwareVersion]| {
+        let range = versions.iter().fold(
+            (declared.from.clone(), declared.to.clone()),
+            |(from, to), version| (from.min(version.clone()), to.max(version.clone())),
+        );
+        let proposal = EpochRangeProposal {
+            body: body.clone(),
+            epoch: *epoch,
+            firmware_from: range.0,
+            firmware_to: range.1,
+        };
+        let payload = looklab_schema::encode_proposal(&proposal)
+            .map_err(|errors| AdminError::InvalidProposal(format!("{errors:?}")))?;
+        let summary =
+            looklab_schema::validate_proposal(looklab_schema::ProposalKind::EpochRange, &payload)
+                .map_err(|errors| AdminError::InvalidProposal(format!("{errors:?}")))?
+                .summary()
+                .text();
+        Ok::<_, AdminError>((payload, summary))
+    };
+    let open: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, payload, evidence FROM proposals
+         WHERE type = 'epoch_range' AND status IN ('pending', 'needs_info')",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for (id, payload, evidence) in open {
+        let Ok(ValidatedPayload::EpochRange(existing)) =
+            looklab_schema::validate_proposal(looklab_schema::ProposalKind::EpochRange, &payload)
+        else {
+            return Err(AdminError::Corrupt);
+        };
+        if existing.body != *body || existing.epoch != *epoch {
+            continue;
+        }
+        let mut covered: ProvisionalVersions =
+            serde_json::from_str(&evidence).map_err(|_| AdminError::Corrupt)?;
+        if covered.provisional_versions.contains(version) {
+            return Ok(());
+        }
+        covered.provisional_versions.push(version.clone());
+        covered.provisional_versions.sort();
+        let (payload, summary) = proposal(&covered.provisional_versions)?;
+        sqlx::query(
+            "UPDATE proposals SET payload = ?, human_summary = ?, evidence = ? WHERE id = ?",
+        )
+        .bind(&payload)
+        .bind(&summary)
+        .bind(serde_json::to_string(&covered).map_err(|_| AdminError::Corrupt)?)
+        .bind(&id)
+        .execute(&mut *conn)
+        .await?;
+        audit::insert_at(
+            &mut *conn,
+            AuditKind::ProposalWidened,
+            &json!({
+                "event": "proposal_widened",
+                "actor": "system",
+                "proposal": id,
+                "versions": &covered.provisional_versions,
+                "summary": summary,
+            }),
+            now,
+        )
+        .await?;
+        return Ok(());
+    }
+    let covered = ProvisionalVersions {
+        provisional_versions: vec![version.clone()],
+    };
+    let (payload, summary) = proposal(&covered.provisional_versions)?;
+    let id = ProposalId::new();
+    sqlx::query(
+        "INSERT INTO proposals
+         (id, credential_id, origin, type, payload, human_summary, evidence, status, created_at)
+         VALUES (?, NULL, 'system', 'epoch_range', ?, ?, ?, 'pending', ?)",
+    )
+    .bind(id.as_str())
+    .bind(&payload)
+    .bind(&summary)
+    .bind(serde_json::to_string(&covered).map_err(|_| AdminError::Corrupt)?)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    audit::insert_at(
+        &mut *conn,
+        AuditKind::ProposalOpened,
+        &json!({
+            "event": "proposal_opened",
+            "actor": "system",
+            "proposal": id,
+            "kind": "epoch_range",
+            "summary": summary,
+        }),
+        now,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Opens a worker proposal only while the caller still owns the job and its
 /// accepted numerical sources and evidence snapshot are current.
 pub async fn submit_worker_proposal_fenced(
@@ -4413,6 +4560,7 @@ pub enum ProposalKind {
     InterfaceProfile,
     LutLook,
     EpochSplit,
+    EpochRange,
     LookSplit,
     GateOverride,
 }
@@ -4443,6 +4591,7 @@ fn parse_proposal_kind(value: &str) -> Result<ProposalKind, AdminError> {
         "interface_profile" => Ok(ProposalKind::InterfaceProfile),
         "lut_look" => Ok(ProposalKind::LutLook),
         "epoch_split" => Ok(ProposalKind::EpochSplit),
+        "epoch_range" => Ok(ProposalKind::EpochRange),
         "look_split" => Ok(ProposalKind::LookSplit),
         "gate_override" => Ok(ProposalKind::GateOverride),
         _ => Err(AdminError::Corrupt),

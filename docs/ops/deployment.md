@@ -278,6 +278,16 @@ sudo -u looklab looklab admin designate-gauge \
   --reason "G1 starts the canonical Look from white-balanced scene colour; Custom WB set from a neutral target is the closest class. AutoAmbiancePriority keeps warm light and has 3 images. Relies on the 17 Custom images having been set from a neutral target."
 ```
 
+**Re-anchor a realization's firmware reference.** The reference changes by itself only when every contribution at the old reference version has been withdrawn or rejected ([02 §4.2](../02-color-pipeline.md)). A moderator can re-anchor earlier with a reason; the documented rule (most distinct eligible native captures, ties to the lowest version) chooses among the other versions, and the command refuses when no other version has eligible native captures. It writes the history row and a `firmware_reference_change` audit row in one transaction, queues the family update and the realization's fit, prints the new reference and exits.
+
+```sh
+sudo -u looklab looklab-worker \
+  --db /var/lib/looklab/looklab.sqlite3 \
+  --blobs /var/lib/looklab/blobs \
+  --reanchor-firmware fujifilm/x-m1@1:provia \
+  --reason "the reference firmware's photos were shot with a lens correction profile"
+```
+
 **Block future intake.** Blocking stops a profile from proposing, uploading, donating fixtures or confirming from files. It does not change the profile's tier, roles or reputation, and withdrawal still works. A repeated block records nothing new.
 
 ```sh

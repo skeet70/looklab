@@ -55,6 +55,24 @@ struct Args {
     /// Threads of one hierarchical fit; defaults to the available parallelism.
     #[arg(long, env = "LOOKLAB_FIT_THREADS")]
     fit_threads: Option<NonZeroUsize>,
+    /// Re-anchor this subject's firmware reference by the documented rule, then exit
+    /// (docs/02 §4.2). Names the realization as `<body>@<epoch>:<sim>`.
+    #[arg(long, requires = "reason", value_parser = parse_realization)]
+    reanchor_firmware: Option<looklab_schema::BodyRealizationId>,
+    /// The moderator's reason for --reanchor-firmware.
+    #[arg(long, requires = "reanchor_firmware")]
+    reason: Option<String>,
+}
+
+fn parse_realization(text: &str) -> Result<looklab_schema::BodyRealizationId, String> {
+    let invalid = || format!("{text} is not <body>@<epoch>:<sim>");
+    let (body, rest) = text.split_once('@').ok_or_else(invalid)?;
+    let (epoch, sim) = rest.split_once(':').ok_or_else(invalid)?;
+    Ok(looklab_schema::BodyRealizationId {
+        body: looklab_schema::BodyId::new(body).map_err(|error| error.to_string())?,
+        epoch: looklab_schema::ControlEpochId::new(epoch.parse().map_err(|_| invalid())?),
+        native_sim: looklab_schema::SimKey::new(sim).map_err(|error| error.to_string())?,
+    })
 }
 
 #[tokio::main]
@@ -83,6 +101,19 @@ async fn main() -> anyhow::Result<()> {
     let certify_endpoint = args.native_endpoint.is_some();
     config.native_endpoint = args.native_endpoint;
     let worker = Worker::open(config).await?;
+    if let (Some(realization), Some(reason)) = (&args.reanchor_firmware, &args.reason) {
+        let reference = looklab_worker::model_fit::moderator_reanchor_firmware(
+            worker.pool(),
+            worker.config(),
+            realization,
+            "cli",
+            reason,
+        )
+        .await
+        .context("re-anchoring the firmware reference")?;
+        println!("firmware reference is now {}", reference.as_str());
+        return Ok(());
+    }
     schedule_startup(&worker).await?;
     if args.once {
         if certify_endpoint {

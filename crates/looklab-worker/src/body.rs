@@ -10,7 +10,7 @@ use looklab_body::{
 use looklab_color::Mat3;
 use looklab_color::dng::{CalibrationMatrix, DngColorSpec};
 use looklab_schema::{
-    Body, ControlSchema, Epoch, FirmwareVersion, SNAPSHOT_MANIFEST, SnapshotManifest, content_hash,
+    Body, ControlSchema, Epoch, SNAPSHOT_MANIFEST, SnapshotManifest, content_hash,
 };
 use looklab_upload::{BodyId, LookSlug};
 use serde::Deserialize;
@@ -486,25 +486,15 @@ pub fn resolve_look(
     })
 }
 
-/// Fuzzy epoch map.
+/// The shared firmware-to-epoch resolution ([`ControlSchema::resolve_firmware`]).
 pub fn epoch_for<'a>(schema: &'a ControlSchema, firmware: &str) -> Result<&'a Epoch> {
-    let version: FirmwareVersion = firmware
-        .parse()
-        .map_err(|_| WorkerError::Data(format!("invalid firmware `{firmware}`")))?;
-    let mut epochs: Vec<&Epoch> = schema.epochs.iter().collect();
-    epochs.sort_by(|left, right| left.firmware.from.cmp(&right.firmware.from));
-    if let Some(epoch) = epochs
-        .iter()
-        .find(|epoch| epoch.firmware.from <= version && version <= epoch.firmware.to)
-    {
-        return Ok(epoch);
-    }
-    let lower = epochs
-        .iter()
-        .rev()
-        .find(|epoch| epoch.firmware.from <= version);
-    lower
-        .or_else(|| epochs.first())
-        .copied()
-        .ok_or_else(|| WorkerError::Data("body schema has no epochs".to_owned()))
+    schema
+        .resolve_firmware(firmware)
+        .map(|resolved| resolved.epoch)
+        .ok_or_else(|| {
+            WorkerError::Data(format!(
+                "firmware `{firmware}` resolves to no epoch of {}",
+                schema.body
+            ))
+        })
 }

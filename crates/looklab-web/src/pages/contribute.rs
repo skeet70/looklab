@@ -206,8 +206,10 @@ fn control_for<'a>(
     key: &str,
 ) -> Option<&'a looklab_schema::Control> {
     let schema = schema?;
+    // No parseable firmware yet: the form shows the first epoch's controls.
     let epoch = schema
-        .epoch_for(firmware)
+        .resolve_firmware(firmware)
+        .map(|resolved| resolved.epoch)
         .or_else(|| schema.epochs.first())?;
     epoch
         .controls
@@ -4266,7 +4268,8 @@ fn BatchEditor(
                 .iter()
                 .find(|schema| schema.body.as_str() == body)?;
             let epoch = schema
-                .epoch_for(&firmware)
+                .resolve_firmware(&firmware)
+                .map(|resolved| resolved.epoch)
                 .or_else(|| schema.epochs.first())?;
             Some(epoch.controls.clone())
         })
@@ -4601,7 +4604,8 @@ fn sim_menu_label(
         let epoch = fact
             .firmware
             .as_deref()
-            .and_then(|firmware| schema.epoch_for(firmware))
+            .and_then(|firmware| schema.resolve_firmware(firmware))
+            .map(|resolved| resolved.epoch)
             .or_else(|| schema.epochs.first())?;
         let sim = epoch.native_sims.iter().find(|sim| sim.key == *key)?;
         catalog
@@ -5052,14 +5056,15 @@ async fn reading_for_render(
         .collect::<Vec<_>>();
     match prefill_settings_parsed(&site.yaml, &pair_files) {
         Ok(prefill) => {
-            let epoch = site.schema.epoch_for(&prefill.firmware);
-            if let Some(epoch) = epoch
-                && let Ok(version) = prefill.firmware.parse::<looklab_schema::FirmwareVersion>()
-                && (version < epoch.firmware.from || version > epoch.firmware.to)
+            let resolved = site.schema.resolve_firmware(&prefill.firmware);
+            let epoch = resolved.map(|resolved| resolved.epoch);
+            if let Some(resolved) = resolved
+                && resolved.is_provisional()
             {
+                let epoch = resolved.epoch;
                 reading.note = Some(format!(
-                    "Firmware {} uses epoch {} provisionally; its published range is {} to {}.",
-                    prefill.firmware, epoch.id, epoch.firmware.from, epoch.firmware.to
+                    "Firmware {} is outside the range we have recorded ({} to {}). Your photos are used with epoch {}, and a range update is reviewed after you send.",
+                    prefill.firmware, epoch.firmware.from, epoch.firmware.to, epoch.id
                 ));
             }
             reading.epoch = epoch.map(|epoch| epoch.id);
@@ -5905,8 +5910,9 @@ fn validate_batch_sims(batches: &BatchSet, catalog: Option<&GroupCatalog>) -> Re
         let sim =
             looklab_schema::SimKey::new(&group.fields.sim).map_err(|error| error.to_string())?;
         let epoch = schema
-            .epoch_for(&group.fields.firmware)
-            .ok_or_else(|| "This firmware isn't listed in the camera's settings.".to_owned())?;
+            .resolve_firmware(&group.fields.firmware)
+            .ok_or_else(|| "This firmware isn't listed in the camera's settings.".to_owned())?
+            .epoch;
         let native = epoch
             .native_sims
             .iter()

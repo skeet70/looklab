@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use looklab_schema::{
-    Control, ControlSchema, ControlType, Epoch, FirmwareVersion, LookId, MakernoteValues,
-    MappingError, MonoFilter, applicable_controls, classify_card_render, classify_render,
-    validate_body, validate_control_schema,
+    Control, ControlSchema, ControlType, Epoch, LookId, MakernoteValues, MappingError, MonoFilter,
+    applicable_controls, classify_card_render, classify_render, validate_body,
+    validate_control_schema,
 };
 use looklab_upload::{
     BodyId, CommunitySnapshotVersion, ControlKey, ControlSettings, ManifestMetadata, RenderClass,
@@ -375,7 +375,11 @@ fn validate_settings_inner(
         deferred,
         priority,
     } = checks;
-    let epoch = resolve_epoch(&record.schema, firmware).ok_or(SettingsProblem::NoEpoch)?;
+    let epoch = record
+        .schema
+        .resolve_firmware(firmware)
+        .ok_or(SettingsProblem::NoEpoch)?
+        .epoch;
     let sim = epoch
         .native_sim(sim_key)
         .ok_or_else(|| SettingsProblem::UnknownSim(sim_key.clone()))?;
@@ -437,8 +441,14 @@ pub(crate) fn validate_physical_settings(
     firmware: &str,
     settings: &ControlSettings,
 ) -> Result<(), SettingsProblem> {
-    let signed = resolve_epoch(signed, firmware).ok_or(SettingsProblem::NoEpoch)?;
-    let active = resolve_epoch(active, firmware).ok_or(SettingsProblem::NoEpoch)?;
+    let signed = signed
+        .resolve_firmware(firmware)
+        .ok_or(SettingsProblem::NoEpoch)?
+        .epoch;
+    let active = active
+        .resolve_firmware(firmware)
+        .ok_or(SettingsProblem::NoEpoch)?
+        .epoch;
     for entry in settings.entries() {
         let physical = |epoch: &Epoch| {
             let control = epoch
@@ -468,8 +478,12 @@ pub(crate) fn same_physical_lattice(
     firmware: &str,
 ) -> bool {
     match (
-        resolve_epoch(previous, firmware),
-        resolve_epoch(proposed, firmware),
+        previous
+            .resolve_firmware(firmware)
+            .map(|resolved| resolved.epoch),
+        proposed
+            .resolve_firmware(firmware)
+            .map(|resolved| resolved.epoch),
     ) {
         (None, None) => true,
         (Some(old), Some(new)) => {
@@ -499,7 +513,7 @@ pub fn mono_filter_setting(
     firmware: &str,
     settings: &ControlSettings,
 ) -> Option<MonoFilter> {
-    let epoch = resolve_epoch(&record.schema, firmware)?;
+    let epoch = record.schema.resolve_firmware(firmware)?.epoch;
     let control = epoch
         .controls
         .iter()
@@ -573,7 +587,11 @@ pub fn classify_renders<'a>(
         card_family,
         setting_filter,
     } = declaration;
-    let epoch = resolve_epoch(&record.schema, firmware).ok_or(RenderClassProblem::NoEpoch)?;
+    let epoch = record
+        .schema
+        .resolve_firmware(firmware)
+        .ok_or(RenderClassProblem::NoEpoch)?
+        .epoch;
     let signed = epoch
         .native_sim(sim_key)
         .ok_or_else(|| RenderClassProblem::UnknownSim(sim_key.clone()))?;
@@ -711,8 +729,11 @@ pub(crate) fn resolve_render(
     monochrome_authorized: bool,
     metadata: &ManifestMetadata,
 ) -> Result<(ClassifiedRender, ControlSettings), String> {
-    let epoch = resolve_epoch(&record.schema, firmware)
-        .ok_or_else(|| RenderClassProblem::NoEpoch.to_string())?;
+    let epoch = record
+        .schema
+        .resolve_firmware(firmware)
+        .ok_or_else(|| RenderClassProblem::NoEpoch.to_string())?
+        .epoch;
     let values = MakernoteValues::from(metadata);
     let native = classify_render(epoch, &values).map_err(|error| error.to_string())?;
     let class = match card_family {
@@ -795,22 +816,6 @@ fn step_in_range(control: &Control, step: i64) -> bool {
             !steps.is_empty() && steps.contains(&step)
         }
     }
-}
-
-pub fn resolve_epoch<'a>(schema: &'a ControlSchema, firmware: &str) -> Option<&'a Epoch> {
-    let version: FirmwareVersion = firmware.parse().ok()?;
-    if let Some(epoch) = schema
-        .epochs
-        .iter()
-        .find(|epoch| epoch.firmware.from <= version && version <= epoch.firmware.to)
-    {
-        return Some(epoch);
-    }
-    schema
-        .epochs
-        .iter()
-        .filter(|epoch| epoch.firmware.to < version)
-        .max_by(|a, b| a.firmware.to.cmp(&b.firmware.to))
 }
 
 #[cfg(test)]
@@ -904,20 +909,6 @@ epochs:
             .collect::<Vec<_>>();
         entries.push(entry);
         ControlSettings::new(entries).expect("unique settings")
-    }
-
-    #[test]
-    fn epochs_resolve_by_range_and_nearest_lower() {
-        let record = record();
-        assert_eq!(
-            resolve_epoch(&record.schema, "1.50").map(|epoch| epoch.id),
-            Some(1)
-        );
-        assert_eq!(
-            resolve_epoch(&record.schema, "2.10").map(|epoch| epoch.id),
-            Some(1)
-        );
-        assert_eq!(resolve_epoch(&record.schema, "0.90"), None);
     }
 
     #[test]

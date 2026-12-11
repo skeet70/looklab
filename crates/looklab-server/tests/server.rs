@@ -1805,6 +1805,10 @@ async fn public_submissions_cannot_impersonate_worker_or_moderator_proposals() {
             "body: fujifilm/x-t5\nfrom_epoch: 1\nnew_epoch: 2\nsplit_at: '2.00'\n",
         ),
         (
+            "epoch_range",
+            "body: fujifilm/x-t5\nepoch: 1\nfirmware_from: '1.00'\nfirmware_to: '2.10'\n",
+        ),
+        (
             "look_split",
             "look: classic-chrome\nnew_look: other-look\nname: Other Look\n",
         ),
@@ -10712,6 +10716,143 @@ async fn unbound_legacy_recipe_settings_do_not_poison_current_authority() {
     assert_eq!(status, StatusCode::OK);
     let reply: serde_json::Value = serde_json::from_slice(&bytes).expect("recipes json");
     assert_eq!(reply, serde_json::json!([]));
+}
+
+/// The X-T5 fixture declares firmware 1.00–1.99, so the default upload's 2.10 lies above every
+/// recorded range (docs/03, epoch map).
+async fn epoch_range_proposals(server: &TestServer) -> Vec<(String, String, String, String)> {
+    sqlx::query_as("SELECT id, origin, payload, evidence FROM proposals WHERE type = 'epoch_range'")
+        .fetch_all(&server.db)
+        .await
+        .expect("range proposals")
+}
+
+async fn audit_count(server: &TestServer, kind: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE type = ?")
+        .bind(kind)
+        .fetch_one(&server.db)
+        .await
+        .expect("audit rows")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn firmware_outside_every_range_files_one_widening_range_proposal_and_approval_covers_it() {
+    let mut server = TestServer::start().await;
+    let (status, receipt) = server.upload_valid(None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let proposals = epoch_range_proposals(&server).await;
+    let [(proposal, origin, payload, evidence)] = proposals.as_slice() else {
+        panic!("one range proposal: {proposals:?}");
+    };
+    assert_eq!(origin, "system");
+    let Ok(looklab_schema::ValidatedPayload::EpochRange(range)) =
+        looklab_schema::validate_proposal(looklab_schema::ProposalKind::EpochRange, payload)
+    else {
+        panic!("an epoch range payload: {payload}");
+    };
+    assert_eq!(
+        (
+            range.epoch,
+            range.firmware_from.as_str(),
+            range.firmware_to.as_str()
+        ),
+        (1, "1.00", "2.10")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(evidence).unwrap(),
+        json!({"provisional_versions": ["2.10"]})
+    );
+    assert_eq!(audit_count(&server, "proposal_opened").await, 1);
+    let feed = server.feed().await;
+    assert_eq!(
+        feed["activities"][0]["contributions"][0]["firmware_provisional"],
+        true
+    );
+
+    // A second version widens the same proposal; an in-range version files nothing.
+    for firmware in ["2.20", "1.50"] {
+        let (mut manifest, blobs) = manifest(valid_settings());
+        manifest.firmware_version = FirmwareVersionString::new(firmware).unwrap();
+        let (status, body) = server.upload_manifest(&manifest, &blobs, None).await;
+        assert_eq!(status, StatusCode::CREATED, "{firmware}: {body}");
+    }
+    let proposals = epoch_range_proposals(&server).await;
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&proposals[0].3).unwrap(),
+        json!({"provisional_versions": ["2.10", "2.20"]})
+    );
+    assert_eq!(audit_count(&server, "proposal_opened").await, 1);
+    assert_eq!(audit_count(&server, "proposal_widened").await, 1);
+
+    let token = server.moderator_token().await;
+    let (status, body) = server.decide(&token, proposal, "same rendering").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = BodyId::new("fujifilm/x-t5").unwrap();
+    let bodies = server.state.bodies.read().await;
+    let schema = &bodies.get(&body).expect("x-t5").schema;
+    assert_eq!(
+        schema
+            .resolve_firmware("2.20")
+            .map(|resolved| (resolved.epoch.id, resolved.placement)),
+        Some((1, looklab_schema::FirmwarePlacement::InRange))
+    );
+    drop(bodies);
+    let feed = server.feed().await;
+    assert!(
+        feed["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|activity| activity["contributions"].as_array().unwrap())
+            .all(|contribution| contribution["firmware_provisional"] == false),
+        "{feed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_range_proposal_moves_its_photos_into_their_own_epoch() {
+    let mut server = TestServer::start().await;
+    let (status, receipt) = server.upload_valid(None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let contribution = receipt["contribution_id"].as_str().unwrap().to_owned();
+    let proposal = epoch_range_proposals(&server).await[0].0.clone();
+    let scope = |server: &TestServer| {
+        let db = server.db.clone();
+        let contribution = contribution.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT realization_key FROM model_photo_fit_scopes WHERE contribution_id = ?",
+            )
+            .bind(contribution)
+            .fetch_one(&db)
+            .await
+            .expect("fit scope")
+        }
+    };
+    assert!(
+        scope(&server).await.is_some_and(|key| key.contains("/1/")),
+        "provisionally epoch 1"
+    );
+    let token = server.moderator_token().await;
+    let (status, body) = server
+        .decide_with(&token, &proposal, "reject", "renders differently")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let body = BodyId::new("fujifilm/x-t5").unwrap();
+    let bodies = server.state.bodies.read().await;
+    let schema = &bodies.get(&body).expect("x-t5").schema;
+    assert_eq!(
+        schema
+            .resolve_firmware("2.10")
+            .map(|resolved| (resolved.epoch.id, resolved.placement)),
+        Some((2, looklab_schema::FirmwarePlacement::InRange))
+    );
+    drop(bodies);
+    assert!(
+        scope(&server).await.is_some_and(|key| key.contains("/2/")),
+        "the photo moved to the new epoch"
+    );
 }
 
 #[path = "server/priority.rs"]

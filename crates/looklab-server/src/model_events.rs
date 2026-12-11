@@ -171,8 +171,9 @@ pub(crate) async fn rebind_photo_fit_scopes(
         let contribution = ContributionId::try_from(id).map_err(database_error)?;
         let sim = SimKey::new(&sim).map_err(database_error)?;
         let scope = schema
-            .and_then(|schema| schema.epoch_for(&firmware))
-            .and_then(|epoch| {
+            .and_then(|schema| schema.resolve_firmware(&firmware))
+            .and_then(|resolved| {
+                let epoch = resolved.epoch;
                 epoch
                     .native_sim(&sim)
                     .map(|mapping| (epoch.id, &mapping.look))

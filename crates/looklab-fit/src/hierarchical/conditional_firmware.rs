@@ -228,12 +228,12 @@ fn select_local(
                 .map(|(key, _)| key.clone())
         });
     let mut offsets = BTreeMap::new();
-    if let Some(reference) = &reference
-        && counts.contains_key(reference)
-    {
+    if let Some(reference) = &reference {
+        // The recorded reference stays the structural zero while any row holds it, with or
+        // without a training row here (docs/02 §4.2). Every other version with native training
+        // captures enters with a free arm under the firmware prior; the matched-support and rank
+        // rules gate claims, not use.
         offsets.insert(reference.clone(), [0.0; 2]);
-        // Every in-range version with native training captures enters with a free arm under
-        // the firmware prior; the matched-support and rank rules gate claims, not use.
         for key in counts.keys().filter(|key| *key != reference) {
             offsets.insert(
                 key.clone(),
@@ -290,6 +290,9 @@ fn initial_report(
     local: &LocalFirmwareState,
 ) -> LocalFirmwareReport {
     let mut offered = BTreeMap::new();
+    if let Some(reference) = &local.reference {
+        offered.insert(reference.clone(), 0);
+    }
     for tag in &realization.images {
         let n = offered.entry(tag.firmware.clone()).or_insert(0);
         if tag.image.intent == ImageIntent::Native {
@@ -308,11 +311,7 @@ fn initial_report(
                 .all(|part| part.bytes().all(|c| c == b'0'))
             {
                 FirmwareEstimateStatus::UnknownFirmware
-            } else if local
-                .reference
-                .as_ref()
-                .is_none_or(|r| !local.offsets.contains_key(r))
-            {
+            } else if local.reference.is_none() {
                 FirmwareEstimateStatus::MissingReference
             } else if local.offsets.contains_key(&firmware) {
                 FirmwareEstimateStatus::NativeEndpointUncertified
@@ -742,7 +741,7 @@ pub(super) fn assess_local_firmware(
     }
     for row in &mut report.entries {
         row.retained_native_rows = retained.get(&row.firmware).copied().unwrap_or(0);
-        if &row.firmware == reference && row.retained_native_rows > 0 {
+        if &row.firmware == reference {
             row.status = FirmwareEstimateStatus::StructuralReference;
             row.offset = Some([0.0; 2]);
         } else if local.offsets.contains_key(&row.firmware) {
@@ -757,9 +756,11 @@ pub(super) fn assess_local_firmware(
         }
     }
     if !retained.contains_key(reference) {
+        // A held reference with no weighted row here: the arms are estimated against its
+        // structural zero with no matched support (docs/02 §4.2).
         for row in &mut report.entries {
-            if row.status != FirmwareEstimateStatus::UnknownFirmware {
-                row.status = FirmwareEstimateStatus::MissingReference;
+            if &row.firmware != reference && row.offset.is_some() {
+                row.status = FirmwareEstimateStatus::MatchedSupportBelowRule;
             }
         }
         return Ok(vec![report]);

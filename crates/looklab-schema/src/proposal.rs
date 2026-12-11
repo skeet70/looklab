@@ -62,18 +62,20 @@ pub enum ProposalKind {
     InterfaceProfile,
     LutLook,
     EpochSplit,
+    EpochRange,
     LookSplit,
     GateOverride,
 }
 
 impl ProposalKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Body,
         Self::SchemaChange,
         Self::Mapping,
         Self::InterfaceProfile,
         Self::LutLook,
         Self::EpochSplit,
+        Self::EpochRange,
         Self::LookSplit,
         Self::GateOverride,
     ];
@@ -86,6 +88,7 @@ impl ProposalKind {
             Self::InterfaceProfile => "interface_profile",
             Self::LutLook => "lut_look",
             Self::EpochSplit => "epoch_split",
+            Self::EpochRange => "epoch_range",
             Self::LookSplit => "look_split",
             Self::GateOverride => "gate_override",
         }
@@ -100,6 +103,7 @@ impl ProposalKind {
             Self::InterfaceProfile => "Software interface profile",
             Self::LutLook => "LUT-defined look",
             Self::EpochSplit => "Firmware epoch split",
+            Self::EpochRange => "Firmware range extension",
             Self::LookSplit => "Look split",
             Self::GateOverride => "Release gate override",
         }
@@ -120,7 +124,11 @@ impl ProposalKind {
     pub const fn contributes_document(self) -> bool {
         matches!(
             self,
-            Self::Body | Self::SchemaChange | Self::Mapping | Self::InterfaceProfile
+            Self::Body
+                | Self::SchemaChange
+                | Self::Mapping
+                | Self::InterfaceProfile
+                | Self::EpochRange
         )
     }
 }
@@ -165,6 +173,7 @@ pub enum ValidatedPayload {
     InterfaceProfile(InterfaceProfile),
     LutLook(LutLookProposal),
     EpochSplit(EpochSplitProposal),
+    EpochRange(EpochRangeProposal),
     LookSplit(LookSplitProposal),
     GateOverride(GateOverrideProposal),
 }
@@ -178,6 +187,7 @@ impl ValidatedPayload {
             Self::InterfaceProfile(_) => ProposalKind::InterfaceProfile,
             Self::LutLook(_) => ProposalKind::LutLook,
             Self::EpochSplit(_) => ProposalKind::EpochSplit,
+            Self::EpochRange(_) => ProposalKind::EpochRange,
             Self::LookSplit(_) => ProposalKind::LookSplit,
             Self::GateOverride(_) => ProposalKind::GateOverride,
         }
@@ -311,6 +321,10 @@ pub fn validate_proposal(
         ProposalKind::EpochSplit => structured(payload).and_then(|proposal: EpochSplitProposal| {
             proposal.validate()?;
             Ok(ValidatedPayload::EpochSplit(proposal))
+        }),
+        ProposalKind::EpochRange => structured(payload).and_then(|proposal: EpochRangeProposal| {
+            proposal.validate()?;
+            Ok(ValidatedPayload::EpochRange(proposal))
         }),
         ProposalKind::LookSplit => structured(payload).and_then(|proposal: LookSplitProposal| {
             proposal.validate()?;
@@ -856,6 +870,40 @@ impl EpochSplitProposal {
         }
         if self.new_epoch == self.from_epoch {
             errors.extend(invalid("new_epoch", "an epoch other than from_epoch"));
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// The system-filed extension of one epoch's declared firmware range to cover versions placed in
+/// it provisionally (docs/03, epoch map). Approval rewrites the range; rejection splits those
+/// versions into their own epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpochRangeProposal {
+    pub body: BodyId,
+    pub epoch: u32,
+    pub firmware_from: FirmwareVersion,
+    pub firmware_to: FirmwareVersion,
+}
+
+impl EpochRangeProposal {
+    /// # Errors
+    /// An epoch below 1, or a range whose end precedes its start.
+    pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
+        let mut errors = Vec::new();
+        if self.epoch == 0 {
+            errors.extend(invalid("epoch", "an epoch ordinal of at least 1"));
+        }
+        if self.firmware_to < self.firmware_from {
+            errors.extend(invalid(
+                "firmware_to",
+                "a version at or above firmware_from",
+            ));
         }
         if errors.is_empty() {
             Ok(())

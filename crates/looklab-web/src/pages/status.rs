@@ -87,6 +87,8 @@ struct ContributionView {
     new_camera: bool,
     #[serde(default)]
     body_rejected: bool,
+    #[serde(default)]
+    firmware_provisional: bool,
     waiting: Option<ContributionWait>,
     #[serde(default)]
     uses: Vec<ScopedUseView>,
@@ -103,6 +105,10 @@ enum IntentView {
     Recipe,
     Card,
 }
+
+/// A contribution whose firmware an open range update covers (docs/07).
+const PROVISIONAL_FIRMWARE: &str =
+    "firmware outside the range we have recorded; a range update is under review";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(from = "String")]
@@ -852,6 +858,11 @@ fn technical_table(contributions: Vec<ContributionView>) -> impl IntoView {
                             "received, awaiting monochrome analysis".to_owned()
                         } else {
                             contribution.status.as_str().to_owned()
+                        };
+                        let status = if contribution.firmware_provisional {
+                            format!("{status}; {PROVISIONAL_FIRMWARE}")
+                        } else {
+                            status
                         };
                         let render = if waiting_settings {
                             "Not checked"

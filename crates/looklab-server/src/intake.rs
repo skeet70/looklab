@@ -135,8 +135,8 @@ impl Repair<'_> {
             (row.sim_key == mapping.sim_key.as_str()
                 && self
                     .previous
-                    .and_then(|schema| schema.epoch_for(&row.firmware_version))
-                    .is_some_and(|epoch| epoch.id == mapping.epoch))
+                    .and_then(|schema| schema.resolve_firmware(&row.firmware_version))
+                    .is_some_and(|resolved| resolved.epoch.id == mapping.epoch))
                 || (row.retained && row.sim_key == looklab_schema::UNRESOLVED_SIM_WIRE)
         })
     }
@@ -341,8 +341,9 @@ async fn resolve_in(
             if !is_monochrome && intent != IntentKind::Card {
                 let epoch = record
                     .schema
-                    .epoch_for(&row.firmware_version)
-                    .ok_or_else(|| protocol("resolved contribution has no epoch"))?;
+                    .resolve_firmware(&row.firmware_version)
+                    .ok_or_else(|| protocol("resolved contribution has no epoch"))?
+                    .epoch;
                 let realization = BodyRealizationId {
                     body,
                     epoch: ControlEpochId::new(epoch.id),
@@ -356,6 +357,13 @@ async fn resolve_in(
                     now,
                 )
                 .await?;
+            }
+            if let Some(provisional) =
+                crate::admin::ProvisionalFirmware::of(&record.schema, &row.firmware_version)
+            {
+                crate::admin::note_provisional_firmware(conn, &provisional, now)
+                    .await
+                    .map_err(|_| protocol("the firmware range proposal could not be filed"))?;
             }
             if !is_monochrome {
                 store::enqueue_consistency_score(conn, &id).await?;

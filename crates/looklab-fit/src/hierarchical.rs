@@ -7378,8 +7378,10 @@ fn family_firmware_offsets(
 }
 
 /// The family path's arms. It computes units and weighted rows but not the matched-support or
-/// rank rules, so no arm here is `resolved`.
+/// rank rules, so no arm here is `resolved`. A held reference with no row in the pool is still
+/// the table's structural zero.
 fn family_firmware_arms(
+    family: &LookId,
     pool: &FamilyPool<'_>,
     firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     bodies: &[BodyData],
@@ -7413,7 +7415,7 @@ fn family_firmware_arms(
             units.entry(key).or_default().insert(unit);
         }
     }
-    Ok(pool
+    let mut arms: Vec<_> = pool
         .firmware
         .iter()
         .collect::<BTreeSet<_>>()
@@ -7449,7 +7451,26 @@ fn family_firmware_arms(
             };
             (key.clone(), arm)
         })
-        .collect())
+        .collect();
+    for realization in bodies
+        .iter()
+        .flat_map(|body| &body.realizations)
+        .filter(|realization| &realization.target.family == family)
+    {
+        let tabled = |reference: bool| {
+            arms.iter().any(|(key, arm)| {
+                key.realization == realization.id
+                    && (!reference || matches!(arm, FirmwareArm::Reference))
+            })
+        };
+        if let Some(reference) = references.get(&realization.id)
+            && tabled(false)
+            && !tabled(true)
+        {
+            arms.push((realization.firmware_key(reference), FirmwareArm::Reference));
+        }
+    }
+    Ok(arms)
 }
 
 #[cfg(feature = "replay")]
@@ -9661,6 +9682,7 @@ fn finish_recipe(
             &options.fit,
         );
         firmware_arms.extend(family_firmware_arms(
+            family_id,
             &pool,
             firmware,
             &input.bodies,

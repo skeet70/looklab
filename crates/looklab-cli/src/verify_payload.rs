@@ -30,7 +30,7 @@ use looklab_schema::{
 };
 use looklab_server::StatusToken;
 use looklab_server::body_schema::{
-    Bodies, BodyRecord, resolve_epoch, validate_priority_settings, validate_settings,
+    Bodies, BodyRecord, validate_priority_settings, validate_settings,
 };
 use looklab_upload::{
     BatchManifest, BlobKind, BodyId, CardDeclaration, Challenge, CommunitySnapshotVersion,
@@ -1213,8 +1213,11 @@ fn derive_one(
         .ok_or("the image carries no EXIF firmware")?;
     let firmware = FirmwareVersionString::new(firmware_text)
         .map_err(|error| format!("EXIF firmware {firmware_text:?}: {error}"))?;
-    let epoch = resolve_epoch(&record.schema, firmware_text)
-        .ok_or_else(|| format!("no epoch covers firmware {firmware_text}"))?;
+    let epoch = record
+        .schema
+        .resolve_firmware(firmware_text)
+        .ok_or_else(|| format!("no epoch covers firmware {firmware_text}"))?
+        .epoch;
     let values = MakernoteValues::from(metadata);
     let native = classify_render(epoch, &values);
     let native_sim = match &native {

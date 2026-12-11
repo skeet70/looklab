@@ -100,8 +100,9 @@ pub fn prefill_settings_parsed(
         .cloned()
         .ok_or_else(|| FacadeError::Input("the files carry no EXIF firmware".to_owned()))?;
     let epoch = schema
-        .epoch_for(&firmware)
-        .ok_or_else(|| FacadeError::Input(format!("no epoch covers firmware {firmware}")))?;
+        .resolve_firmware(&firmware)
+        .ok_or_else(|| FacadeError::Input(format!("no epoch covers firmware {firmware}")))?
+        .epoch;
     let dr_priority = metadata
         .fuji
         .as_ref()
@@ -245,7 +246,7 @@ epochs:
     #[test]
     fn a_monochrome_native_sim_is_classified_apart() {
         let schema = validate_control_schema(SCHEMA).expect("the schema validates");
-        let epoch = schema.epoch_for("1.00").expect("epoch");
+        let epoch = schema.resolve_firmware("1.00").expect("epoch").epoch;
 
         let mut acros = MakernoteValues::new();
         acros.insert(FujiTag::Saturation, vec![0x0500]);

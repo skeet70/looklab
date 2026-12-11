@@ -8,8 +8,9 @@ use crate::control::Control;
 use crate::ids::ControlKey;
 use crate::interface::{Format, IlluminantHandling, InsertionPoint, InterfaceProfile};
 use crate::proposal::{
-    DATA_LICENSE, EpochSplitProposal, GateOverrideProposal, LookSplitProposal, LutEmulationDecl,
-    LutEncoding, LutLookProposal, MappingProposal, ValidatedPayload, describe_control,
+    DATA_LICENSE, EpochRangeProposal, EpochSplitProposal, GateOverrideProposal, LookSplitProposal,
+    LutEmulationDecl, LutEncoding, LutLookProposal, MappingProposal, ValidatedPayload,
+    describe_control,
 };
 use crate::schema::MakernoteValue;
 
@@ -151,6 +152,7 @@ pub(crate) fn summarize(payload: &ValidatedPayload) -> ProposalSummary {
         ValidatedPayload::InterfaceProfile(profile) => interface_summary(profile),
         ValidatedPayload::LutLook(look) => lut_summary(look),
         ValidatedPayload::EpochSplit(split) => epoch_summary(split),
+        ValidatedPayload::EpochRange(range) => epoch_range_summary(range),
         ValidatedPayload::LookSplit(split) => look_split_summary(split),
         ValidatedPayload::GateOverride(override_) => gate_summary(override_),
     }
@@ -277,6 +279,19 @@ fn epoch_summary(split: &EpochSplitProposal) -> ProposalSummary {
                 split.new_epoch, split.split_at
             ),
         ],
+    )
+}
+
+fn epoch_range_summary(range: &EpochRangeProposal) -> ProposalSummary {
+    ProposalSummary::with_details(
+        format!(
+            "extends firmware range {} of {} to {}–{}",
+            range.epoch,
+            menu_words(range.body.model()),
+            range.firmware_from,
+            range.firmware_to
+        ),
+        vec!["filed automatically for photos from firmware outside the recorded ranges".to_owned()],
     )
 }
 

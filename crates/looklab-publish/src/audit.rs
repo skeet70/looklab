@@ -128,6 +128,17 @@ pub enum AuditEvent {
         version: VersionRef,
         reason: String,
     },
+    /// A realization's firmware reference changed (docs/02 §4.2): automatically when every
+    /// contribution at the old reference was withdrawn or rejected, or by a moderator.
+    FirmwareReferenceChange {
+        camera: BodyId,
+        epoch: u32,
+        sim: String,
+        previous: String,
+        reference: String,
+        moderated: bool,
+        reason: String,
+    },
     Revert {
         look: LookRef,
         to_version: VersionRef,
@@ -201,6 +212,7 @@ impl AuditEvent {
             Self::ProposalExpired { .. } => "proposal_expired",
             Self::ProposalLegacyRejected { .. } => "proposal_legacy_rejected",
             Self::ReAnchor { .. } => "re_anchor",
+            Self::FirmwareReferenceChange { .. } => "firmware_reference_change",
             Self::Revert { .. } => "revert",
             Self::CredentialIntakeBlocked { .. } => "credential_intake_blocked",
             Self::CredentialEvidenceModerated { .. } => "credential_evidence_moderated",
