@@ -42,6 +42,7 @@ pub struct Pins {
     label: Option<String>,
     hashes: BTreeMap<String, String>,
     foreign: Option<String>,
+    describe_against: Option<FirmwareVersion>,
 }
 
 /// Per-frame inputs that select offsets.
@@ -183,6 +184,7 @@ impl Pins {
             label: None,
             hashes: reader.hashes,
             foreign: None,
+            describe_against: None,
         })
     }
 
@@ -243,6 +245,7 @@ impl Pins {
             label: Some("immutable revision, no published bundle".to_owned()),
             hashes: reader.hashes,
             foreign: None,
+            describe_against: None,
         })
     }
 
@@ -265,6 +268,40 @@ impl Pins {
         Ok(())
     }
 
+    /// Scores frames on a firmware the realization does not list against the listed `version`,
+    /// with every prediction labelled. For descriptive readouts only; nothing is estimated.
+    pub fn describe_unlisted_firmware_against(&mut self, version: &str) -> Result<()> {
+        let parsed: FirmwareVersion = version
+            .parse()
+            .map_err(|_| anyhow!("pins: {version} is not a firmware version"))?;
+        ensure!(
+            self.realization
+                .firmware
+                .iter()
+                .any(|entry| entry.firmware.version == parsed),
+            "pins: the realization does not list firmware {version}"
+        );
+        self.describe_against = Some(parsed);
+        Ok(())
+    }
+
+    /// The label every prediction carries when `firmware` is unlisted and described against a
+    /// listed version.
+    pub fn firmware_note(&self, firmware: Option<&str>) -> Option<String> {
+        let version = firmware?.parse::<FirmwareVersion>().ok()?;
+        let against = self.describe_against.as_ref()?;
+        let listed = self
+            .realization
+            .firmware
+            .iter()
+            .any(|entry| entry.firmware.version == version);
+        (!listed).then(|| {
+            format!(
+                "firmware {version} not listed; scored against the {against} realization; any firmware effect is unseparated"
+            )
+        })
+    }
+
     pub fn camera_to_xyz(&self) -> Mat3 {
         Mat3(self.params.transform.camera_to_xyz)
     }
@@ -276,6 +313,17 @@ impl Pins {
     /// The realization's film-simulation family id, such as `classic-chrome`.
     pub fn family_id(&self) -> &str {
         &self.family_id
+    }
+
+    /// The body's fitted WB-class offsets, natural-log gains on r and b.
+    pub fn wb_offsets(&self) -> Value {
+        json!(
+            self.params
+                .wb
+                .iter()
+                .map(|offset| json!({"mode": offset.mode.as_str(), "r": offset.r, "b": offset.b}))
+                .collect::<Vec<_>>()
+        )
     }
 
     pub fn describe(&self) -> Value {
@@ -312,12 +360,20 @@ impl Pins {
         else {
             return Err("frame firmware version not recorded".to_owned());
         };
-        // An exact firmware entry is required; an unlisted version does not inherit another's offset.
+        // An exact firmware entry is required; an unlisted version inherits no other offset unless
+        // it is described against a named listed entry, which labels every prediction.
         let Some(firmware) = self
             .realization
             .firmware
             .iter()
             .find(|entry| entry.firmware.version == version)
+            .or_else(|| {
+                let against = self.describe_against.as_ref()?;
+                self.realization
+                    .firmware
+                    .iter()
+                    .find(|entry| &entry.firmware.version == against)
+            })
         else {
             let listed: Vec<String> = self
                 .realization
@@ -379,6 +435,7 @@ impl Pins {
             chroma_available: fitted.is_some() || reference,
             wb_class: key,
             firmware: version.to_string(),
+            firmware_note: self.firmware_note(frame.firmware),
             frame_body,
         })
     }
@@ -439,11 +496,13 @@ impl Pins {
                 composed.frame_body
             ));
         }
+        reasons.extend(composed.firmware_note.iter().cloned());
         json!({
             "available": true,
             "reason": if reasons.is_empty() { Value::Null } else { json!(reasons.join("; ")) },
             "chroma_available": chroma_available,
             "wb_class": composed.wb_class,
+            "firmware_note": composed.firmware_note,
             "firmware": composed.firmware,
             "exposure_ev": composed.exposure_ev,
             "wb_gain": composed.wb_gain,
@@ -464,6 +523,8 @@ pub struct Composed {
     pub wb_class: Option<String>,
     pub firmware: String,
     pub frame_body: String,
+    /// Set when the frame's firmware is unlisted and described against a listed entry.
+    pub firmware_note: Option<String>,
 }
 
 fn reference_wb(gauge: &Value) -> Option<String> {

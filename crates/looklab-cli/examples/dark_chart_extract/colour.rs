@@ -17,6 +17,8 @@ use looklab_model::solve::ucs_of_xyz;
 use looklab_model::{Look, OutputPin, soft_clip};
 use serde_json::{Value, json};
 
+use crate::pins::{FrameContext, Pins};
+
 /// Working space of P: the card's NEUTRAL space.
 pub const P_SPACE: RgbSpace = RgbSpace::Rec2020;
 /// Working space of the sensitivity variant of P.
@@ -146,24 +148,10 @@ impl Predictors {
         }
     }
 
-    fn render(look: &Look, xyz: Xyz) -> ([f64; 3], [f64; 3]) {
-        let pin = OutputPin {
-            clip_k: look.clip.k,
-            ..REFERENCE_OUTPUT_PIN
-        };
-        let codes = encode(
-            OUTPUT
-                .xyz_to_rgb_linear(ucs_to_xyz(pin.render(look.eval(xyz))))
-                .to_array(),
-        );
-        let preclip = OUTPUT.xyz_to_rgb_linear(preclip_xyz(look, xyz)).to_array();
-        (codes, preclip)
-    }
-
     /// F, T, P and the sensitivity P for one patch's scene XYZ against the observed sRGB medians.
     pub fn score(&self, xyz: Xyz, observed: [f64; 3]) -> Value {
-        let (f_codes, f_pre) = Self::render(&self.fitted, xyz);
-        let (t_codes, t_pre) = Self::render(&self.tone_tint, xyz);
+        let (f_codes, f_pre) = render(&self.fitted, xyz);
+        let (t_codes, t_pre) = render(&self.tone_tint, xyz);
         let k = self.fitted.clip.k;
         let (p_codes, p_pre, p_negative) = self.curves[0].predict(xyz, k);
         let (s_codes, s_pre, s_negative) = self.curves[1].predict(xyz, k);
@@ -176,6 +164,100 @@ impl Predictors {
             "input_chroma": input_chroma(xyz),
         })
     }
+}
+
+/// Codes and pre-clip linear sRGB of `look` at `xyz` through the production output pin.
+fn render(look: &Look, xyz: Xyz) -> ([f64; 3], [f64; 3]) {
+    let pin = OutputPin {
+        clip_k: look.clip.k,
+        ..REFERENCE_OUTPUT_PIN
+    };
+    let codes = encode(
+        OUTPUT
+            .xyz_to_rgb_linear(ucs_to_xyz(pin.render(look.eval(xyz))))
+            .to_array(),
+    );
+    let preclip = OUTPUT.xyz_to_rgb_linear(preclip_xyz(look, xyz)).to_array();
+    (codes, preclip)
+}
+
+/// Natural-log gains on the white-balanced camera R and B that zero the grey patches'
+/// predicted-minus-observed a′b′ under the realized Look (Gauss-Newton, central differences).
+/// `context` should carry no WB class, so that no fitted offset is applied; `greys` pairs each
+/// grey patch's white-balanced camera RGB with its observed sRGB medians.
+pub fn fit_wb_gains(
+    pins: &Pins,
+    context: &FrameContext<'_>,
+    greys: &[([f64; 3], [f64; 3])],
+) -> Result<Value, String> {
+    const STEP: f64 = 1e-4;
+    if greys.len() < 2 {
+        return Err(format!(
+            "{} usable grey patches; at least 2 needed",
+            greys.len()
+        ));
+    }
+    let residuals = |gains: [f64; 2]| -> Result<Vec<f64>, String> {
+        let mut out = Vec::with_capacity(2 * greys.len());
+        for (camera, observed) in greys {
+            let scaled = [
+                camera[0] * libm::exp(gains[0]),
+                camera[1],
+                camera[2] * libm::exp(gains[1]),
+            ];
+            let composed = pins.compose(scaled, context)?;
+            let (codes, _) = render(&composed.look, composed.xyz);
+            let ucs = |c: [f64; 3]| appearance_of_encoded(Rgb::from_array(c.map(|v| v / 255.0)));
+            let (predicted, seen) = (ucs(codes), ucs(*observed));
+            out.push(predicted.a - seen.a);
+            out.push(predicted.b - seen.b);
+        }
+        Ok(out)
+    };
+    let rms = |r: &[f64]| (r.iter().map(|v| v * v).sum::<f64>() / r.len() as f64).sqrt();
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    let start = residuals([0.0; 2])?;
+    let mut gains = [0.0; 2];
+    let mut converged = false;
+    for _ in 0..50 {
+        let r = residuals(gains)?;
+        let mut columns = [Vec::new(), Vec::new()];
+        for (k, column) in columns.iter_mut().enumerate() {
+            let (mut up, mut down) = (gains, gains);
+            up[k] += STEP;
+            down[k] -= STEP;
+            let (ru, rd) = (residuals(up)?, residuals(down)?);
+            *column = ru
+                .iter()
+                .zip(&rd)
+                .map(|(u, d)| (u - d) / (2.0 * STEP))
+                .collect();
+        }
+        let (a00, a01, a11) = (
+            dot(&columns[0], &columns[0]),
+            dot(&columns[0], &columns[1]),
+            dot(&columns[1], &columns[1]),
+        );
+        let (b0, b1) = (dot(&columns[0], &r), dot(&columns[1], &r));
+        let det = a00 * a11 - a01 * a01;
+        if det.abs() <= f64::EPSILON * a00 * a11 {
+            return Err("the grey patches do not determine both gains".to_owned());
+        }
+        let step = [-(a11 * b0 - a01 * b1) / det, -(a00 * b1 - a01 * b0) / det];
+        gains = [gains[0] + step[0], gains[1] + step[1]];
+        if step[0].abs().max(step[1].abs()) < 1e-7 {
+            converged = true;
+            break;
+        }
+    }
+    let end = residuals(gains)?;
+    Ok(json!({
+        "gains": gains,
+        "rms_before": rms(&start),
+        "rms_after": rms(&end),
+        "patches": greys.len(),
+        "converged": converged,
+    }))
 }
 
 pub fn definitions() -> Value {

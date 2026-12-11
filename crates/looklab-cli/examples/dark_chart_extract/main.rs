@@ -11,10 +11,16 @@
 //!
 //! Section F scores in-camera re-renders of the 0 EV RAF, one JPEG per film simulation, against
 //! three predictors (`colour.rs`); the RENDERS file lists `{"renders": [{"jpeg", "pins"}]}` with
-//! paths relative to it. The shadow verdict does not read section F.
+//! paths relative to it. A 0 EV frame shot in Auto WB, labelled `0-auto`, is the other source of
+//! section F and half of the WB offset look. The shadow verdict reads neither.
+//!
+//! `--describe-unlisted-firmware-against VERSION` scores frames on a firmware the pinned
+//! realization does not list against its listed VERSION, labelling every prediction; it is for
+//! descriptive readouts only.
 //!
 //! Usage: `cargo run -p looklab-cli --example dark_chart_extract -- PATCHES.json OUT.json
-//! [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run]] [--renders RENDERS.json]`
+//! [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run]
+//! [--describe-unlisted-firmware-against VERSION]] [--renders RENDERS.json]`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +53,17 @@ const REGISTRATION_MIN_CORRELATION: f64 = 0.5;
 /// D65 white, CIE 1931 2° observer, Y = 1.
 const D65: [f64; 3] = [0.950_47, 1.0, 1.088_83];
 const LUMA_Y: usize = 1;
+/// The 0 EV frame shot in Auto WB: section F's colour frame and half of the WB offset look.
+const AUTO_FRAME: &str = "0-auto";
+/// Settings rows the X-M1 has no control or tag for.
+const X_M1_ABSENT: [&str; 6] = [
+    "D-range priority",
+    "clarity",
+    "color chrome effect",
+    "color chrome FX blue",
+    "grain",
+    "smooth skin",
+];
 
 #[derive(Deserialize)]
 struct PatchFile {
@@ -87,6 +104,7 @@ struct Args {
     pins: Option<PathBuf>,
     foreign_pins_dry_run: bool,
     renders: Option<PathBuf>,
+    describe_firmware: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -95,6 +113,7 @@ fn parse_args() -> Result<Args> {
     let mut pins = None;
     let mut foreign_pins_dry_run = false;
     let mut renders = None;
+    let mut describe_firmware = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -106,6 +125,12 @@ fn parse_args() -> Result<Args> {
                     args.next().context("--renders RENDERS.json")?,
                 ));
             }
+            "--describe-unlisted-firmware-against" => {
+                describe_firmware = Some(
+                    args.next()
+                        .context("--describe-unlisted-firmware-against VERSION")?,
+                );
+            }
             _ => positional.push(PathBuf::from(arg)),
         }
     }
@@ -113,7 +138,7 @@ fn parse_args() -> Result<Args> {
         .try_into()
         .map_err(|_| {
             anyhow!(
-                "usage: dark_chart_extract PATCHES.json OUT.json [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run]] [--renders RENDERS.json]"
+                "usage: dark_chart_extract PATCHES.json OUT.json [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run] [--describe-unlisted-firmware-against VERSION]] [--renders RENDERS.json]"
             )
         })?;
     Ok(Args {
@@ -123,6 +148,7 @@ fn parse_args() -> Result<Args> {
         pins,
         foreign_pins_dry_run,
         renders,
+        describe_firmware,
     })
 }
 
@@ -687,6 +713,7 @@ fn row(
 }
 
 fn settings(
+    label: &str,
     jpeg: &BTreeMap<String, Value>,
     raw: &BTreeMap<String, Value>,
     reference: Option<&BTreeMap<String, Value>>,
@@ -740,12 +767,21 @@ fn settings(
             text(jpeg, "FujiFilm:DRangePriority"),
             |s| s == "Off",
         ),
-        row(
-            "white balance",
-            "Custom (or fixed Kelvin)",
-            text(jpeg, "FujiFilm:WhiteBalance"),
-            |s| s.starts_with("Custom") || s.starts_with("Kelvin"),
-        ),
+        if label == AUTO_FRAME {
+            row(
+                "white balance",
+                "Auto (this frame only)",
+                text(jpeg, "FujiFilm:WhiteBalance"),
+                |s| s == "Auto",
+            )
+        } else {
+            row(
+                "white balance",
+                "Custom (or fixed Kelvin)",
+                text(jpeg, "FujiFilm:WhiteBalance"),
+                |s| s.starts_with("Custom") || s.starts_with("Kelvin"),
+            )
+        },
         row(
             "white balance shift",
             "Red +0, Blue +0",
@@ -837,12 +873,8 @@ fn settings(
             text(raw, "RAF:RAFCompression"),
             |s| s == "Uncompressed" || s.starts_with("Lossless"),
         ),
-        row(
-            "aperture",
-            "f/5.6 to f/8",
-            number(jpeg, "ExifIFD:FNumber").map(|v| format!("{v}")),
-            |s| s.parse::<f64>().is_ok_and(|f| (5.6..=8.0).contains(&f)),
-        ),
+        json!({"name": "aperture", "expected": "recorded; the same in every frame (checked below)",
+               "observed": number(jpeg, "ExifIFD:FNumber").map(|v| format!("{v}")), "ok": Value::Null}),
         row(
             "image generation",
             "Original Image",
@@ -855,28 +887,103 @@ fn settings(
         json!({"name": "lens", "expected": "recorded", "observed": text(jpeg, "ExifIFD:LensModel"), "ok": Value::Null}),
         json!({"name": "exposure time", "expected": "varies by frame", "observed": text(jpeg, "ExifIFD:ExposureTime"), "ok": Value::Null}),
     ];
+    if model == "X-M1" {
+        rows.retain(|r| !X_M1_ABSENT.contains(&r["name"].as_str().unwrap_or("")));
+    }
     if let Some(reference) = reference {
-        let keys = [
+        let keys: Vec<&str> = [
             "ExifIFD:ISO",
             "ExifIFD:FNumber",
             "ExifIFD:FocalLength",
             "FujiFilm:WhiteBalance",
             "FujiFilm:FilmMode",
             "FujiFilm:DevelopmentDynamicRange",
-        ];
+        ]
+        .into_iter()
+        .filter(|k| label != AUTO_FRAME || *k != "FujiFilm:WhiteBalance")
+        .collect();
         let differing: Vec<&str> = keys
             .iter()
             .copied()
             .filter(|k| jpeg.get(*k) != reference.get(*k))
             .collect();
+        let name = if label == AUTO_FRAME {
+            "same as 0 EV (ISO, aperture, focal length, film simulation, DR)"
+        } else {
+            "same as 0 EV (ISO, aperture, focal length, WB, film simulation, DR)"
+        };
         rows.push(json!({
-            "name": "same as 0 EV (ISO, aperture, focal length, WB, film simulation, DR)",
+            "name": name,
             "expected": "identical",
             "observed": if differing.is_empty() { "identical".to_owned() } else { format!("differs: {}", differing.join(", ")) },
             "ok": differing.is_empty(),
         }));
     }
     rows
+}
+
+/// Section F scores for patches given as `(id, kind, camera, observed)`; `Err` says why the
+/// render cannot be scored.
+fn score_patches(
+    pins: &pins::Pins,
+    context: &pins::FrameContext<'_>,
+    items: &[(String, String, [f64; 3], [f64; 3])],
+) -> std::result::Result<Vec<Value>, String> {
+    let mut predictors: Option<colour::Predictors> = None;
+    let mut out = Vec::new();
+    for (id, kind, camera, observed) in items {
+        let composed = pins.compose(*camera, context)?;
+        if !composed.chroma_available {
+            return Err(format!(
+                "no pinned body WB offset for class {} on {}",
+                composed.wb_class.as_deref().unwrap_or("unknown"),
+                composed.frame_body
+            ));
+        }
+        let predictors = predictors.get_or_insert_with(|| colour::Predictors::new(&composed.look));
+        let mut scored = predictors.score(composed.xyz, *observed);
+        scored["id"] = json!(id);
+        scored["kind"] = json!(kind);
+        scored["observed"] = json!(observed);
+        scored["zero_channels"] = json!((0..3).filter(|&c| observed[c] < 0.5).collect::<Vec<_>>());
+        out.push(scored);
+    }
+    Ok(out)
+}
+
+/// One section F render entry; `settings_ok` covers the rows the caller checked.
+#[allow(clippy::too_many_arguments)]
+fn colour_entry(
+    pins: &pins::Pins,
+    jpeg_path: &Path,
+    jpeg_bytes: &[u8],
+    firmware: Option<&str>,
+    settings: Vec<Value>,
+    settings_ok: bool,
+    scored: std::result::Result<Vec<Value>, String>,
+    unscored_settings: &str,
+) -> Value {
+    let (patches, failure) = match scored {
+        Ok(patches) => (patches, None),
+        Err(reason) => (Vec::new(), Some(reason)),
+    };
+    let reason = match (failure, settings_ok) {
+        (Some(reason), _) => Some(reason),
+        (None, false) => Some(unscored_settings.to_owned()),
+        (None, true) => None,
+    };
+    json!({
+        "family": pins.family_id(),
+        "jpeg": jpeg_path.display().to_string(),
+        "jpeg_sha256": sha256(jpeg_bytes),
+        "firmware": firmware,
+        "settings": settings,
+        "pins": pins.describe(),
+        "firmware_note": pins.firmware_note(firmware),
+        "scored": reason.is_none(),
+        "reason": reason,
+        "patches": patches,
+    })
 }
 
 /// Section F checks of one re-render against the 0 EV JPEG: the same capture and development,
@@ -1033,31 +1140,12 @@ fn score_renders(path: &Path, frame0: &Frame0<'_>) -> Result<Value> {
             dr_percent: dr.as_deref(),
             firmware: firmware.as_deref(),
         };
-        let mut failure = None;
-        let mut patches = Vec::new();
-        if (codes.width, codes.height) == frame0.jpeg_size {
-            let mut predictors: Option<colour::Predictors> = None;
+        let mut items = Vec::new();
+        let scored = if (codes.width, codes.height) == frame0.jpeg_size {
             for (id, kind, inner) in &frame0.patches {
                 let Some(camera) = frame0.cameras.get(id) else {
                     continue;
                 };
-                let composed = match pins.compose(*camera, &context) {
-                    Ok(composed) if composed.chroma_available => composed,
-                    Ok(composed) => {
-                        failure = Some(format!(
-                            "no pinned body WB offset for class {} on {}",
-                            composed.wb_class.as_deref().unwrap_or("unknown"),
-                            composed.frame_body
-                        ));
-                        break;
-                    }
-                    Err(reason) => {
-                        failure = Some(reason);
-                        break;
-                    }
-                };
-                let predictors =
-                    predictors.get_or_insert_with(|| colour::Predictors::new(&composed.look));
                 let stats = jpeg_stats(&codes.triplets(*inner), space);
                 let median: Vec<f64> = stats["median"]
                     .as_array()
@@ -1065,34 +1153,27 @@ fn score_renders(path: &Path, frame0: &Frame0<'_>) -> Result<Value> {
                     .iter()
                     .filter_map(Value::as_f64)
                     .collect();
-                let observed = [median[0], median[1], median[2]];
-                let mut scored = predictors.score(composed.xyz, observed);
-                scored["id"] = json!(id);
-                scored["kind"] = json!(kind);
-                scored["observed"] = json!(observed);
-                scored["zero_channels"] =
-                    json!((0..3).filter(|&c| observed[c] < 0.5).collect::<Vec<_>>());
-                patches.push(scored);
+                items.push((
+                    id.clone(),
+                    kind.clone(),
+                    *camera,
+                    [median[0], median[1], median[2]],
+                ));
             }
+            score_patches(&pins, &context, &items)
         } else {
-            failure = Some("JPEG size differs from the 0 EV JPEG".to_owned());
-        }
-        let reason = match (&failure, settings_ok) {
-            (Some(reason), _) => Some(reason.clone()),
-            (None, false) => Some("settings differ from the 0 EV capture; see the rows".to_owned()),
-            (None, true) => None,
+            Err("JPEG size differs from the 0 EV JPEG".to_owned())
         };
-        renders.push(json!({
-            "family": family,
-            "jpeg": jpeg_path.display().to_string(),
-            "jpeg_sha256": sha256(&bytes),
-            "firmware": firmware,
-            "settings": settings,
-            "pins": pins.describe(),
-            "scored": reason.is_none(),
-            "reason": reason,
-            "patches": if failure.is_none() { json!(patches) } else { json!([]) },
-        }));
+        renders.push(colour_entry(
+            &pins,
+            &jpeg_path,
+            &bytes,
+            firmware.as_deref(),
+            settings,
+            settings_ok,
+            scored,
+            "settings differ from the 0 EV capture; see the rows",
+        ));
     }
     Ok(json!({"available": true, "definitions": colour::definitions(), "renders": renders}))
 }
@@ -1169,6 +1250,10 @@ fn main() -> Result<()> {
         .find(|f| f.label == "0")
         .context("the patch file needs a frame labelled \"0\"")?;
     ensure!(
+        !(args.renders.is_some() && spec.frames.iter().any(|f| f.label == AUTO_FRAME)),
+        "one section F frame per readout: --renders and a {AUTO_FRAME} frame are both given"
+    );
+    ensure!(
         spec.patches
             .iter()
             .any(|p| p.id == spec.mid_grey && p.kind == "neutral"),
@@ -1203,7 +1288,14 @@ fn main() -> Result<()> {
     let mut pins = args.pins.as_deref().map(pins::Pins::load).transpose()?;
     if let Some(pins) = &mut pins {
         pins.check_body(&camera_model, args.foreign_pins_dry_run)?;
+        if let Some(version) = &args.describe_firmware {
+            pins.describe_unlisted_firmware_against(version)?;
+        }
     }
+    ensure!(
+        args.describe_firmware.is_none() || pins.is_some(),
+        "--describe-unlisted-firmware-against needs --pins"
+    );
 
     struct Geometry {
         spec: PatchSpec,
@@ -1310,9 +1402,11 @@ fn main() -> Result<()> {
 
     let mut frames_out = Vec::new();
     let mut frame0_cameras: BTreeMap<String, [f64; 3]> = BTreeMap::new();
+    let mut auto_entry: Option<Value> = None;
+    let mut wb_looks = Vec::new();
     let mut greens: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut mid_signal = None;
-    let order = ["0", "-4", "-5.5", "-7", "cap"];
+    let order = ["0", AUTO_FRAME, "-4", "-5.5", "-7", "cap"];
     let mut frames: Vec<&FrameSpec> = spec.frames.iter().collect();
     frames.sort_by_key(|f| {
         order
@@ -1370,6 +1464,7 @@ fn main() -> Result<()> {
 
         let g = green(&decoded);
         let against = match frame.label.as_str() {
+            AUTO_FRAME => Some("0"),
             "-4" => Some("0"),
             "-5.5" => Some("-4"),
             "-7" if greens.contains_key("-5.5") => Some("-5.5"),
@@ -1428,6 +1523,7 @@ fn main() -> Result<()> {
             "XYZ via the RAW's D65 colour matrix (as-shot WB applied)"
         };
         let mut patches_out = Vec::new();
+        let mut colour_items: Vec<(String, String, [f64; 3], [f64; 3])> = Vec::new();
         for g in &geometry {
             let triplets = codes.triplets(g.inner);
             let jpeg_json = jpeg_stats(&triplets, space);
@@ -1489,6 +1585,14 @@ fn main() -> Result<()> {
                 }
                 Some(pins) => pins.predict(camera, &context, space, &observed),
             };
+            if g.status == "ok" && observed.len() == 3 {
+                colour_items.push((
+                    g.spec.id.clone(),
+                    g.spec.kind.clone(),
+                    camera,
+                    [observed[0], observed[1], observed[2]],
+                ));
+            }
             patches_out.push(json!({
                 "id": g.spec.id, "kind": g.spec.kind, "status": g.status,
                 "jpeg_rect_inner": g.inner, "pixels": triplets.len(), "jpeg": jpeg_json,
@@ -1509,11 +1613,64 @@ fn main() -> Result<()> {
             };
             patch["raw"]["s_ev"] = s;
         }
+        if let Some(pins) = pins
+            .as_ref()
+            .filter(|_| matches!(frame.label.as_str(), "0" | AUTO_FRAME))
+        {
+            let greys: Vec<([f64; 3], [f64; 3])> = colour_items
+                .iter()
+                .filter(|(_, kind, _, observed)| {
+                    kind == "neutral" && observed.iter().all(|&c| c > 2.0 && c < 253.0)
+                })
+                .map(|(_, _, camera, observed)| (*camera, *observed))
+                .collect();
+            let unbalanced = pins::FrameContext {
+                wb_mode: None,
+                ..context
+            };
+            wb_looks.push(json!({
+                "label": frame.label,
+                "wb_mode": context_wb.clone(),
+                "as_shot_wb": decoded.as_shot_wb,
+                "firmware_note": pins.firmware_note(firmware.as_deref()),
+                "fit": colour::fit_wb_gains(pins, &unbalanced, &greys)
+                    .unwrap_or_else(|reason| json!({"error": reason})),
+            }));
+            if frame.label == AUTO_FRAME {
+                let family = pins.family_id();
+                let rows = vec![
+                    row(
+                        "film simulation",
+                        family,
+                        text(&exif_jpeg, "FujiFilm:FilmMode"),
+                        |s| colour::film_mode_matches(family, s),
+                    ),
+                    row(
+                        "white balance",
+                        "Auto (the fitted class)",
+                        context_wb.clone(),
+                        |s| s == "Auto",
+                    ),
+                    row("converter firmware", "recorded", firmware.clone(), |_| true),
+                ];
+                let rows_ok = rows.iter().all(|r| r["ok"] == json!(true));
+                auto_entry = Some(colour_entry(
+                    pins,
+                    &jpeg_path,
+                    &jpeg_bytes,
+                    firmware.as_deref(),
+                    rows,
+                    rows_ok,
+                    score_patches(pins, &context, &colour_items),
+                    "settings differ from the colour frame's; see the rows",
+                ));
+            }
+        }
         frames_out.push(json!({
             "label": frame.label,
             "files": {"raw": raw_path.display().to_string(), "jpeg": jpeg_path.display().to_string(),
                       "raw_sha256": sha256(&raw_bytes), "jpeg_sha256": sha256(&jpeg_bytes)},
-            "settings": settings(&exif_jpeg, &exif_raw, (frame.label != "0").then_some(&exif0), space_name, (codes.width, codes.height)),
+            "settings": settings(&frame.label, &exif_jpeg, &exif_raw, (frame.label != "0").then_some(&exif0), space_name, (codes.width, codes.height)),
             "exposure": {"shutter_s": number(&exif_jpeg, "ExifIFD:ExposureTime"),
                          "aperture": number(&exif_jpeg, "ExifIFD:FNumber"),
                          "iso": number(&exif_jpeg, "ExifIFD:ISO")},
@@ -1536,9 +1693,9 @@ fn main() -> Result<()> {
             "patches": patches_out,
         }));
     }
-    let colour_renders = match &args.renders {
-        None => json!({"available": false, "reason": "no --renders given"}),
-        Some(path) => score_renders(
+    let colour_renders = match (&args.renders, auto_entry) {
+        (Some(_), Some(_)) => unreachable!("rejected before reading frames"),
+        (Some(path), None) => score_renders(
             path,
             &Frame0 {
                 patches: geometry
@@ -1552,6 +1709,19 @@ fn main() -> Result<()> {
                 jpeg_size: mapping.jpeg_size,
             },
         )?,
+        (None, Some(entry)) => json!({
+            "available": true,
+            "source": format!("frame {AUTO_FRAME}"),
+            "definitions": colour::definitions(),
+            "renders": [entry],
+        }),
+        (None, None) => {
+            json!({"available": false, "reason": format!("no --renders given and no {AUTO_FRAME} frame with pins")})
+        }
+    };
+    let wb_offset_look = match &pins {
+        Some(pins) => json!({"available": true, "fitted": pins.wb_offsets(), "frames": wb_looks}),
+        None => json!({"available": false, "reason": "no --pins given"}),
     };
 
     let pins_json = match &pins {
@@ -1578,6 +1748,7 @@ fn main() -> Result<()> {
                   "k_reference": 0.005, "code_at_k_reference": floor(0.005)},
         "frames": frames_out,
         "colour_renders": colour_renders,
+        "wb_offset_look": wb_offset_look,
     });
     if let Some(parent) = args.out.parent() {
         std::fs::create_dir_all(parent)?;

@@ -22,7 +22,9 @@ import numpy as np
 from scipy.optimize import minimize
 
 SCHEMA = "looklab-dark-chart-readout/1"
-FRAMES = ("0", "-4", "-5.5", "-7", "cap")
+FRAMES = ("0", "0-auto", "-4", "-5.5", "-7", "cap")
+# The 0 EV frame shot in Auto WB: section F's colour frame and half of the WB offset look; optional.
+AUTO_FRAME = "0-auto"
 LIT = ("0", "-4", "-5.5", "-7")
 DARK = ("-4", "-5.5", "-7")
 # A chart-neutral patch counts as neutral when its white-balanced RAW r/g and b/g are within this of 1.
@@ -86,6 +88,22 @@ IN_SAMPLE_SATURATED = {
     "classic-negative": (8.78, 9.66), "eterna": (3.32, 5.20), "eterna-bleach-bypass": (5.35, 14.37),
     "pro-neg-hi": (5.13, 5.17), "pro-neg-std": (4.07, 5.23), "velvia": (12.86, 9.31),
 }
+# As-shot WB multipliers of each body's single-render training images, as (ln r/g, ln b/g) ranges, with
+# the margin the architect fixed before any frame existed (0.10, five times the 0.02 capture WB prior sd).
+# X-M1: the 16 training blobs of body_realization:fujifilm/x-m1/1/provia@8 (evidence membership e16e7b32,
+# production, 2026-12-11). A colour frame strictly inside the expanded box is in regime.
+TRAINED_WB = {"fujifilm/x-m1": ((0.1812, 0.2031), (1.0253, 1.0886))}
+TRAINED_WB_MARGIN = 0.10
+SINGLE_RENDER_LIMITS = (
+    "Limits: one render of one capture, on the body that supplies 26 of Provia's 30 images, so it speaks to this "
+    "realization and not to the family. The thresholds are conventions fixed in advance (architect, 2026-12-11), "
+    "not significance levels."
+)
+G_CAVEAT = (
+    "Descriptive, no rule: one capture carries its own capture nuisance (prior sd 0.02 in each log gain), at one "
+    "light. Gains are natural-log multipliers on the white-balanced camera R and B that zero the grey patches' "
+    "predicted-minus-observed a′b′ under the pinned Look, with no fitted WB offset applied."
+)
 LUMA = np.array([0.2126, 0.7152, 0.0722])
 
 
@@ -230,7 +248,8 @@ class Report:
         for label in FRAMES:
             frame = self.frames.get(label)
             if frame is None:
-                self.out(f"- Frame {label}: missing.")
+                if label != AUTO_FRAME:
+                    self.out(f"- Frame {label}: missing.")
                 continue
             rows = []
             for row in frame["settings"]:
@@ -487,6 +506,18 @@ class Report:
                      (" (" + ", ".join(f"{f['frame']}/{f['id']} {f['gap']:.2f} codes below" for f in hits) + ")"
                       if hits else "") + ".")
         self.out()
+        failing, by_plane, examined = 0, {}, 0
+        for label in LIT:
+            for patch in ok_patches(self.frames.get(label) or {"patches": []}):
+                examined += 1
+                weak = [name for name, v in planes(patch).items() if not (v["se"] > 0 and v["mean"] / v["se"] > 5)]
+                if weak:
+                    failing += 1
+                    for name in weak:
+                        by_plane[name] = by_plane.get(name, 0) + 1
+        self.out(f"Patches failing the per-plane RAW signal test (mean/SE ≤ 5 on a plane), lit frames: {failing} of "
+                 f"{examined}" + (" (" + ", ".join(f"{name} plane {n}" for name, n in sorted(by_plane.items())) + ")"
+                                  if by_plane else "") + ".")
         infeasible = flagged[floors[0][0]]
         self.findings["c"] = dict(primary=floors[0][0], infeasible=infeasible,
                                   near_floor=bool(infeasible) and all(f["gap"] <= 1.0 for f in infeasible))
@@ -511,6 +542,11 @@ class Report:
         self.out()
         self.out(f"**{D_CHROMATIC_CAVEAT}**")
         self.out()
+        notes = sorted({patch["prediction"]["firmware_note"] for frame in self.frames.values()
+                        for patch in frame["patches"] if patch["prediction"].get("firmware_note")})
+        for note in notes:
+            self.out(f"**Every row: {note}.**")
+            self.out()
         rows = []
         for label in FRAMES:
             frame = self.frames.get(label)
@@ -718,7 +754,10 @@ class Report:
         return "saturated" if chroma is not None and chroma >= SATURATED_MIN_INPUT_CHROMA else "chromatic"
 
     def section_f(self):
-        self.out("## F. Colour scoring of the 0 EV re-renders (descriptive; the verdict above does not read it)")
+        colour = self.data.get("colour_renders") or {}
+        single = colour.get("source") == f"frame {AUTO_FRAME}"
+        subject = "the 0 EV Auto-WB frame" if single else "the 0 EV re-renders"
+        self.out(f"## F. Colour scoring of {subject} (descriptive; the shadow verdict does not read it)")
         colour = self.data.get("colour_renders") or {}
         if not colour.get("available"):
             self.out("Unavailable: " + (colour.get("reason") or "no re-renders in the readout") + ".")
@@ -738,7 +777,9 @@ class Report:
             failed = [f"{s['name']} = {s['observed']} (expected {s['expected']})" for s in render["settings"]
                       if s["name"] != "image generation" and s["ok"] is not True]
             rows.append([render["family"], render["pins"].get("realization") or "–", render.get("firmware") or "–",
-                         "yes" if render["scored"] else "**no**", render.get("reason") or "", "; ".join(failed)])
+                         "yes" if render["scored"] else "**no**",
+                         "; ".join(filter(None, [render.get("reason"), render.get("firmware_note")])),
+                         "; ".join(failed)])
         self.out(table(["Render", "Realization", "Firmware", "Scored", "Reason", "Failed checks"], rows))
         self.out()
         scored = [r for r in colour["renders"] if r["scored"]]
@@ -767,7 +808,7 @@ class Report:
             family = render["family"]
             saturated, chromatic = clean(render, "saturated"), clean(render, "chromatic")
             margin = de(saturated, "P") - de(saturated, "F") if saturated else None
-            reference = IN_SAMPLE_SATURATED.get(family)
+            reference = None if single else IN_SAMPLE_SATURATED.get(family)
             rows.append([family, len(saturated), fmt(four(saturated)), f"{beats(saturated, 'F', 'T')}/{len(saturated)}",
                          f"{fmt(margin)} ({fmt(reference[1] - reference[0]) if reference else '–'})",
                          len(chromatic), fmt(four(chromatic)), f"{beats(chromatic, 'F', 'T')}/{len(chromatic)}",
@@ -803,6 +844,9 @@ class Report:
                 if len(clean(r, "saturated")) < MIN_SATURATED_PER_RENDER]
         too_few = (f"inconclusive: too few saturated patches (fewer than {MIN_SATURATED_PER_RENDER} in "
                    f"{', '.join(thin)})") if thin else None
+        if single:
+            self.single_render_reading(scored[0], pooled, too_few, de, beats)
+            return
         q1_wins = beats(pooled, "F", "T")
         q1_renders = sum(de(clean(r, "saturated"), "F") < de(clean(r, "saturated"), "T") for r in with_saturated)
         if too_few:
@@ -855,24 +899,115 @@ class Report:
         self.out(F_LIMITS)
         self.out()
 
-    def run(self):
-        self.out("# Dark-chart readout")
+    def single_render_reading(self, render, saturated, too_few, de, beats):
+        """The architect's predeclared single-render reading (2026-12-11), with the trained-WB regime test."""
+        n, wins = len(saturated), beats(saturated, "F", "T")
+        if too_few:
+            verdict = too_few
+        elif wins >= Q1_PATCH_SHARE * n:
+            verdict = "generalize"
+        elif wins < Q1_FAIL_SHARE * n:
+            verdict = "do not generalize"
+        else:
+            verdict = "inconclusive"
+        body = render["pins"].get("body")
+        wb = self.frames[AUTO_FRAME]["raw_file"]["as_shot_wb"]
+        ln_r, ln_b = math.log(wb[0] / wb[1]), math.log(wb[2] / wb[1])
+        box = TRAINED_WB.get(body)
+        if box is None:
+            regime = f"no trained white-balance range is embedded for {body}"
+            in_regime = False
+        else:
+            (r_lo, r_hi), (b_lo, b_hi) = box
+            m = TRAINED_WB_MARGIN
+            in_regime = r_lo - m < ln_r < r_hi + m and b_lo - m < ln_b < b_hi + m
+            regime = (f"as-shot ln(r/g) {ln_r:.4f}, ln(b/g) {ln_b:.4f}; trained box ln(r/g) [{r_lo}, {r_hi}], "
+                      f"ln(b/g) [{b_lo}, {b_hi}]; with the {m} margin [{r_lo - m:.4f}, {r_hi + m:.4f}] and "
+                      f"[{b_lo - m:.4f}, {b_hi + m:.4f}]: **{'inside' if in_regime else 'outside'}**")
+        self.out(f"**Single-render reading ({body}, {render['family']}):** F beats T on {wins} of {n} saturated "
+                 f"patches (mean ΔE F {fmt(de(saturated, 'F'))}, T {fmt(de(saturated, 'T'))}). Printed with no rule: "
+                 f"P {fmt(de(saturated, 'P'))} (P sRGB {fmt(de(saturated, 'P_sensitivity'))}), P beats F on "
+                 f"{beats(saturated, 'P', 'F')} and T on {beats(saturated, 'P', 'T')}. Rule: generalize at "
+                 f"≥ {Q1_PATCH_SHARE} of saturated patches, do not generalize below {Q1_FAIL_SHARE}, at least "
+                 f"{MIN_SATURATED_PER_RENDER} saturated patches.")
+        self.out()
+        self.out(f"White-balance regime of the colour frame: {regime}.")
+        self.out()
+        firmware_note = render.get("firmware_note")
+        if firmware_note:
+            self.out(f"**Reading: descriptive only: {firmware_note}.** The counts above stand as measurements of "
+                     "that mismatch.")
+        elif in_regime:
+            self.out(f"**Reading: layers {verdict} on {body.split('/')[-1].upper()} {render['family'].capitalize()}.**")
+        else:
+            self.out("**Reading: outside the trained white-balance range: descriptive only.**")
+        self.out()
+        self.out(SINGLE_RENDER_LIMITS)
+        self.out()
+
+    def section_g(self):
+        self.out("## G. White-balance offset look (descriptive; the shadow verdict does not read it)")
+        look = self.data.get("wb_offset_look") or {}
+        if not look.get("available"):
+            self.out("Unavailable: " + (look.get("reason") or "not in the readout") + ".")
+            self.out()
+            return
+        self.out(G_CAVEAT)
+        self.out()
+        fitted = {entry["mode"]: (entry["r"], entry["b"]) for entry in look["fitted"]}
+        rows = []
+        multipliers = {}
+        for entry in look["frames"]:
+            wb = entry["as_shot_wb"]
+            multipliers[entry["label"]] = wb
+            fit = entry["fit"]
+            mode = entry.get("wb_mode") or "–"
+            pinned = fitted.get(mode)
+            if "error" in fit:
+                rows.append([entry["label"], mode, f"{wb[0] / wb[1]:.4f} / {wb[2] / wb[1]:.4f}", "–", "–", "–",
+                             "; ".join(filter(None, [fit["error"], entry.get("firmware_note")]))])
+                continue
+            note = (f"fitted {mode} offset {pinned[0]:+.3f} / {pinned[1]:+.3f}" if pinned
+                    else f"no fitted {mode} offset: an estimate of one")
+            rows.append([entry["label"], mode, f"{wb[0] / wb[1]:.4f} / {wb[2] / wb[1]:.4f}",
+                         f"{fit['gains'][0]:+.4f} / {fit['gains'][1]:+.4f}",
+                         f"{fit['rms_before']:.2f} → {fit['rms_after']:.2f}", fit["patches"],
+                         "; ".join(filter(None, [note + ("" if fit.get("converged") else "; did not converge"),
+                                                 entry.get("firmware_note")]))])
+        self.out(table(["Frame", "WB", "As-shot r/g / b/g", "Gains ln r / ln b", "Grey a′b′ RMS before → after",
+                        "Grey patches", "Compare"], rows))
+        self.out()
+        if "0" in multipliers and AUTO_FRAME in multipliers:
+            c, a = multipliers["0"], multipliers[AUTO_FRAME]
+            self.out(f"Auto's scene choice, not the offset: ln(Custom/Auto) of the as-shot multipliers, r/g "
+                     f"{math.log((c[0] / c[1]) / (a[0] / a[1])):+.4f}, b/g {math.log((c[2] / c[1]) / (a[2] / a[1])):+.4f}.")
+            self.out()
+
+    def run(self, colour_only=False):
+        self.out("# Dark-chart readout" + (" (colour only)" if colour_only else ""))
         self.out()
         self.settings()
         self.neutrality()
         self.registration()
-        self.section_a()
-        self.section_b()
-        self.section_c()
-        self.section_d()
-        self.section_e()
-        verdict = self.verdict()
-        self.out()
-        try:
-            self.section_f()
-        except (KeyError, TypeError, ValueError, IndexError) as error:
-            self.out(f"Section F could not be read ({type(error).__name__}: {error}); the verdict above does not "
-                     "depend on it.")
+        if colour_only:
+            self.out("Shadow sections A–E and the stage verdict are not run in colour-only mode.")
+            self.out()
+            verdict = "colour-only"
+        else:
+            self.section_a()
+            self.section_b()
+            self.section_c()
+            self.section_d()
+            self.section_e()
+            verdict = self.verdict()
+            self.out()
+        for name, section in (("F", self.section_f), ("G", self.section_g)):
+            try:
+                section()
+            except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError) as error:
+                self.out(f"Section {name} could not be read ({type(error).__name__}: {error}); the verdict above "
+                         "does not depend on it.")
+                self.out()
         return "\n".join(self.lines) + "\n", verdict
 
 
@@ -946,11 +1081,13 @@ def zero_masses(reference, model, nu, theta, mu):
 
 
 def main(argv):
+    colour_only = "--colour-only" in argv
+    argv = [a for a in argv if a != "--colour-only"]
     if len(argv) != 3:
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
     try:
-        text, verdict = Report(load(argv[1])).run()
+        text, verdict = Report(load(argv[1])).run(colour_only)
     except ReadoutError as error:
         print(f"readout error: {error}", file=sys.stderr)
         return 1
