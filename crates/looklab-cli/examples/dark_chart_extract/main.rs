@@ -14,13 +14,14 @@
 //! paths relative to it. A 0 EV frame shot in Auto WB, labelled `0-auto`, is the other source of
 //! section F and half of the WB offset look. The shadow verdict reads neither.
 //!
-//! `--describe-unlisted-firmware-against VERSION` scores frames on a firmware the pinned
-//! realization does not list against its listed VERSION, labelling every prediction; it is for
-//! descriptive readouts only.
+//! A frame on a firmware version the realization does not list, but inside the pinned epoch's
+//! declared range, is scored with the reference composition and every prediction is labelled
+//! unmeasured. `--firmware-equivalence-basis TEXT` names documentation accepted as rendering
+//! equivalence for such versions; the label then says so, and it is still not a measured contrast.
 //!
 //! Usage: `cargo run -p looklab-cli --example dark_chart_extract -- PATCHES.json OUT.json
 //! [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run]
-//! [--describe-unlisted-firmware-against VERSION]] [--renders RENDERS.json]`
+//! [--firmware-equivalence-basis TEXT]] [--renders RENDERS.json]`
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -104,7 +105,7 @@ struct Args {
     pins: Option<PathBuf>,
     foreign_pins_dry_run: bool,
     renders: Option<PathBuf>,
-    describe_firmware: Option<String>,
+    equivalence_basis: Option<String>,
     cap_black: bool,
     cap_black_offset: BTreeMap<String, f64>,
 }
@@ -115,7 +116,7 @@ fn parse_args() -> Result<Args> {
     let mut pins = None;
     let mut foreign_pins_dry_run = false;
     let mut renders = None;
-    let mut describe_firmware = None;
+    let mut equivalence_basis = None;
     let mut cap_black = false;
     let mut cap_black_offset = BTreeMap::new();
     let mut args = std::env::args().skip(1);
@@ -129,11 +130,8 @@ fn parse_args() -> Result<Args> {
                     args.next().context("--renders RENDERS.json")?,
                 ));
             }
-            "--describe-unlisted-firmware-against" => {
-                describe_firmware = Some(
-                    args.next()
-                        .context("--describe-unlisted-firmware-against VERSION")?,
-                );
+            "--firmware-equivalence-basis" => {
+                equivalence_basis = Some(args.next().context("--firmware-equivalence-basis TEXT")?);
             }
             "--cap-black" => cap_black = true,
             "--cap-black-offset" => {
@@ -155,7 +153,7 @@ fn parse_args() -> Result<Args> {
         .try_into()
         .map_err(|_| {
             anyhow!(
-                "usage: dark_chart_extract PATCHES.json OUT.json [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run] [--describe-unlisted-firmware-against VERSION]] [--renders RENDERS.json] [--cap-black [--cap-black-offset PLANE=DN,...]]"
+                "usage: dark_chart_extract PATCHES.json OUT.json [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run] [--firmware-equivalence-basis TEXT]] [--renders RENDERS.json] [--cap-black [--cap-black-offset PLANE=DN,...]]"
             )
         })?;
     Ok(Args {
@@ -165,7 +163,7 @@ fn parse_args() -> Result<Args> {
         pins,
         foreign_pins_dry_run,
         renders,
-        describe_firmware,
+        equivalence_basis,
         cap_black,
         cap_black_offset,
     })
@@ -999,6 +997,7 @@ fn colour_entry(
         "settings": settings,
         "pins": pins.describe(),
         "firmware_note": pins.firmware_note(firmware),
+        "firmware_equivalence": pins.firmware_note(firmware).and(pins.equivalence_basis()),
         "scored": reason.is_none(),
         "reason": reason,
         "patches": patches,
@@ -1307,13 +1306,13 @@ fn main() -> Result<()> {
     let mut pins = args.pins.as_deref().map(pins::Pins::load).transpose()?;
     if let Some(pins) = &mut pins {
         pins.check_body(&camera_model, args.foreign_pins_dry_run)?;
-        if let Some(version) = &args.describe_firmware {
-            pins.describe_unlisted_firmware_against(version)?;
+        if let Some(basis) = &args.equivalence_basis {
+            pins.set_equivalence_basis(basis.clone());
         }
     }
     ensure!(
-        args.describe_firmware.is_none() || pins.is_some(),
-        "--describe-unlisted-firmware-against needs --pins"
+        args.equivalence_basis.is_none() || pins.is_some(),
+        "--firmware-equivalence-basis needs --pins"
     );
 
     struct Geometry {
@@ -1700,6 +1699,7 @@ fn main() -> Result<()> {
                 "wb_mode": context_wb.clone(),
                 "as_shot_wb": decoded.as_shot_wb,
                 "firmware_note": pins.firmware_note(firmware.as_deref()),
+                "firmware_equivalence": pins.firmware_note(firmware.as_deref()).and(pins.equivalence_basis()),
                 "fit": colour::fit_wb_gains(pins, &unbalanced, &greys)
                     .unwrap_or_else(|reason| json!({"error": reason})),
             }));

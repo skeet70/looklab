@@ -20,7 +20,7 @@ use looklab_model::realization::{
     ControlResponseModel, ExposureInput, Settings, decode_crm, realize,
 };
 use looklab_model::{Look, LookDocument};
-use looklab_schema::{FirmwareVersion, MatchParams, MatchRealizationParams};
+use looklab_schema::{FirmwareRange, FirmwareVersion, MatchParams, MatchRealizationParams};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -42,7 +42,11 @@ pub struct Pins {
     label: Option<String>,
     hashes: BTreeMap<String, String>,
     foreign: Option<String>,
-    describe_against: Option<FirmwareVersion>,
+    /// The pinned epoch's declared firmware range; `None` for a revision export, which carries no
+    /// body schema, so only listed versions are scored.
+    epoch_range: Option<FirmwareRange>,
+    /// Documentation the owner accepted as rendering equivalence for unmeasured in-range versions.
+    equivalence_basis: Option<String>,
 }
 
 /// Per-frame inputs that select offsets.
@@ -176,7 +180,7 @@ impl Pins {
                 sim["family_version"]["family"].as_str().unwrap_or(SIM),
                 sim["family_version"]["version"]
             ),
-            composition: "control response at schema-default settings, exact-firmware offset, body exposure-mode and WB-class offsets",
+            composition: "control response at schema-default settings, exact-firmware offset (reference composition for an unmeasured in-range version), body exposure-mode and WB-class offsets",
             source: format!(
                 "published match bundle {} (control settings: schema defaults)",
                 dir.display()
@@ -184,7 +188,8 @@ impl Pins {
             label: None,
             hashes: reader.hashes,
             foreign: None,
-            describe_against: None,
+            epoch_range: Some(epoch.firmware.clone()),
+            equivalence_basis: None,
         })
     }
 
@@ -245,7 +250,8 @@ impl Pins {
             label: Some("immutable revision, no published bundle".to_owned()),
             hashes: reader.hashes,
             foreign: None,
-            describe_against: None,
+            epoch_range: None,
+            equivalence_basis: None,
         })
     }
 
@@ -268,37 +274,69 @@ impl Pins {
         Ok(())
     }
 
-    /// Scores frames on a firmware the realization does not list against the listed `version`,
-    /// with every prediction labelled. For descriptive readouts only; nothing is estimated.
-    pub fn describe_unlisted_firmware_against(&mut self, version: &str) -> Result<()> {
-        let parsed: FirmwareVersion = version
-            .parse()
-            .map_err(|_| anyhow!("pins: {version} is not a firmware version"))?;
-        ensure!(
-            self.realization
-                .firmware
-                .iter()
-                .any(|entry| entry.firmware.version == parsed),
-            "pins: the realization does not list firmware {version}"
-        );
-        self.describe_against = Some(parsed);
-        Ok(())
+    /// Labels unmeasured in-range versions as treated rendering-equivalent on a documented basis,
+    /// which is still not a measured contrast.
+    pub fn set_equivalence_basis(&mut self, basis: String) {
+        self.equivalence_basis = Some(basis);
     }
 
-    /// The label every prediction carries when `firmware` is unlisted and described against a
-    /// listed version.
-    pub fn firmware_note(&self, firmware: Option<&str>) -> Option<String> {
-        let version = firmware?.parse::<FirmwareVersion>().ok()?;
-        let against = self.describe_against.as_ref()?;
-        let listed = self
-            .realization
+    /// The documented equivalence basis, when unmeasured in-range firmware is treated as equivalent.
+    pub fn equivalence_basis(&self) -> Option<&str> {
+        self.equivalence_basis.as_deref()
+    }
+
+    fn listed(&self, version: &FirmwareVersion) -> bool {
+        self.realization
             .firmware
             .iter()
-            .any(|entry| entry.firmware.version == version);
-        (!listed).then(|| {
-            format!(
-                "firmware {version} not listed; scored against the {against} realization; any firmware effect is unseparated"
-            )
+            .any(|entry| &entry.firmware.version == version)
+    }
+
+    fn in_range(&self, version: &FirmwareVersion) -> bool {
+        self.epoch_range
+            .as_ref()
+            .is_some_and(|range| range.from <= *version && *version <= range.to)
+    }
+
+    /// The version whose composition is the offset-zero reference: the binding's reference when
+    /// the table is bound, else the listed entries with zero offsets.
+    fn reference(&self) -> String {
+        if let Some(reference) = self
+            .realization
+            .firmware_binding
+            .as_ref()
+            .and_then(|binding| binding.reference.as_ref())
+        {
+            return reference.version.to_string();
+        }
+        self.realization
+            .firmware
+            .iter()
+            .filter(|entry| entry.t_shift == 0.0 && entry.log_g_shift == 0.0)
+            .map(|entry| entry.firmware.version.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The label every prediction carries when `firmware` is an unmeasured version inside the
+    /// pinned epoch's declared range.
+    pub fn firmware_note(&self, firmware: Option<&str>) -> Option<String> {
+        let version = firmware?.parse::<FirmwareVersion>().ok()?;
+        if self.listed(&version) || !self.in_range(&version) {
+            return None;
+        }
+        let reference = self.reference();
+        Some(match &self.equivalence_basis {
+            Some(basis) => format!(
+                "firmware {version}; realization fitted on {reference}; treated as rendering-equivalent per {basis}; not a measured contrast"
+            ),
+            None => {
+                let range = self.epoch_range.as_ref().expect("in range");
+                format!(
+                    "measured on firmware {reference}; firmware {version} has not been measured (epoch range {}–{}); reference composition; any firmware effect is unseparated",
+                    range.from, range.to
+                )
+            }
         })
     }
 
@@ -360,34 +398,35 @@ impl Pins {
         else {
             return Err("frame firmware version not recorded".to_owned());
         };
-        // An exact firmware entry is required; an unlisted version inherits no other offset unless
-        // it is described against a named listed entry, which labels every prediction.
-        let Some(firmware) = self
+        // A listed version takes its own offset; an unmeasured version inside the epoch's declared
+        // range takes the reference composition (offset zero) and a label; anything else is refused.
+        let shift = match self
             .realization
             .firmware
             .iter()
             .find(|entry| entry.firmware.version == version)
-            .or_else(|| {
-                let against = self.describe_against.as_ref()?;
-                self.realization
+        {
+            Some(entry) => [entry.t_shift, entry.log_g_shift],
+            None if self.in_range(&version) => [0.0, 0.0],
+            None => {
+                let listed: Vec<String> = self
+                    .realization
                     .firmware
                     .iter()
-                    .find(|entry| &entry.firmware.version == against)
-            })
-        else {
-            let listed: Vec<String> = self
-                .realization
-                .firmware
-                .iter()
-                .map(|entry| entry.firmware.version.to_string())
-                .collect();
-            return Err(format!(
-                "no firmware offset for {version} in the realization (listed: {})",
-                listed.join(", ")
-            ));
+                    .map(|entry| entry.firmware.version.to_string())
+                    .collect();
+                return Err(format!(
+                    "no firmware offset for {version} in the realization (listed: {}) and {}",
+                    listed.join(", "),
+                    match &self.epoch_range {
+                        Some(range) =>
+                            format!("outside the epoch range {}–{}", range.from, range.to),
+                        None => "no declared epoch range in the pins".to_owned(),
+                    }
+                ));
+            }
         };
-        let mut look =
-            looklab_fit::firmware_look(&self.base_look, [firmware.t_shift, firmware.log_g_shift]);
+        let mut look = looklab_fit::firmware_look(&self.base_look, shift);
         look.clip.k = self.realization.clip_k;
         let mut realization = realize(
             &look,

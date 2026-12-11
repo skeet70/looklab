@@ -1014,11 +1014,12 @@ class Report:
         self.out(f"White-balance regime of the colour frame: {regime}.")
         self.out()
         firmware_note = render.get("firmware_note")
-        if firmware_note:
+        if firmware_note and not render.get("firmware_equivalence"):
             self.out(f"**Reading: descriptive only: {firmware_note}.** The counts above stand as measurements of "
                      "that mismatch.")
         elif in_regime:
-            self.out(f"**Reading: layers {verdict} on {body.split('/')[-1].upper()} {render['family'].capitalize()}.**")
+            self.out(f"**Reading: layers {verdict} on {body.split('/')[-1].upper()} {render['family'].capitalize()}"
+                     f"{f' ({firmware_note})' if firmware_note else ''}.**")
         else:
             self.out("**Reading: outside the trained white-balance range: descriptive only.**")
         self.out()
