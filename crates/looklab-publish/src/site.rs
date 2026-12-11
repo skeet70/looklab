@@ -107,9 +107,9 @@ pub struct VersionNotes {
     pub weak_spots: Vec<WeakSpot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
-    /// The colours the version's published density lacks, from [`crate::wanted_colours`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub wanted_colours: Vec<crate::HueSector>,
+    /// The colour request from the version's published density, from [`crate::wanted_colours`].
+    #[serde(default, skip_serializing_if = "crate::WantedColours::is_empty")]
+    pub wanted_colours: crate::WantedColours,
 }
 
 impl LookVersionPage {
@@ -304,8 +304,8 @@ pub struct VersionSummary {
     pub applicability: Applicability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eligibility_status: Option<looklab_schema::TargetEligibilityStatus>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub wanted_colours: Vec<crate::HueSector>,
+    #[serde(default, skip_serializing_if = "crate::WantedColours::is_empty")]
+    pub wanted_colours: crate::WantedColours,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<ArtifactEntry>,
     pub manifest: SitePath,
@@ -1141,7 +1141,7 @@ mod tests {
                 changelog: vec!["initial".to_owned()],
                 weak_spots: Vec::new(),
                 notice: None,
-                wanted_colours: Vec::new(),
+                wanted_colours: Default::default(),
             },
         )
         .expect("version");

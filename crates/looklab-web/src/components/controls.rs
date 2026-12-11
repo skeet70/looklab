@@ -281,16 +281,29 @@ pub fn wanted_colour_sentence(colours: &[looklab_publish::HueSector]) -> Option<
     }
 }
 
-/// The line under every colour request.
+/// The line under a colour request that names every missing colour.
 pub const WANTED_COLOUR_HELP: &str = "Anything vividly coloured works, and a colour chart counts.";
+
+/// The line under a colour request when more colours are missing than it names.
+pub const WANTED_COLOUR_HELP_OTHERS: &str =
+    "Other vivid colours help too, and a colour chart counts.";
+
+pub fn wanted_colour_help(colours: &looklab_publish::WantedColours) -> &'static str {
+    if colours.others_missing {
+        WANTED_COLOUR_HELP_OTHERS
+    } else {
+        WANTED_COLOUR_HELP
+    }
+}
 
 /// A Look's colour request and its helper line.
 #[component]
-pub fn WantedColours(colours: Vec<looklab_publish::HueSector>) -> impl IntoView {
-    wanted_colour_sentence(&colours).map(|sentence| {
+pub fn WantedColourRequest(colours: looklab_publish::WantedColours) -> impl IntoView {
+    let help = wanted_colour_help(&colours);
+    wanted_colour_sentence(&colours.named).map(|sentence| {
         view! {
-            <p class="wanted-colours">{sentence}</p>
-            <p class="muted">{WANTED_COLOUR_HELP}</p>
+            <p>{sentence}</p>
+            <p class="muted">{help}</p>
         }
     })
 }
@@ -322,6 +335,24 @@ mod closeness_tests {
         assert_eq!(
             wanted_colour_sentence(&[HueSector::Reds, HueSector::Blues]).as_deref(),
             Some("We're looking for shots with heavy reds and blues.")
+        );
+    }
+
+    #[test]
+    fn the_helper_line_says_when_other_colours_are_missing_too() {
+        use looklab_publish::{HueSector, WantedColours};
+        let mut colours = WantedColours {
+            named: vec![HueSector::Reds, HueSector::Greens],
+            others_missing: false,
+        };
+        assert_eq!(
+            wanted_colour_help(&colours),
+            "Anything vividly coloured works, and a colour chart counts."
+        );
+        colours.others_missing = true;
+        assert_eq!(
+            wanted_colour_help(&colours),
+            "Other vivid colours help too, and a colour chart counts."
         );
     }
 

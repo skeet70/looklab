@@ -269,7 +269,7 @@ fn upsert_index(
             approximated: false,
             applicability: looklab_schema::Applicability::Unassessed,
             eligibility_status: None,
-            wanted_colours: Vec::new(),
+            wanted_colours: Default::default(),
             card: None,
             manifest: SitePath::new(format!("data/looks/{SLUG}/{VERSION}/manifest.json"))
                 .map_err(|error| error.to_string())?,

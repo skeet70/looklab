@@ -95,7 +95,7 @@ pub use source_lut::{
 };
 pub use wanted_colours::{
     HUE_SECTOR_BOUNDS, HueSector, MISSING_SECTOR_SHARE, VIVID_INPUT_CHROMA,
-    WANTED_COLOUR_DENSITY_FLOOR, WANTED_COLOUR_STOPS, wanted_colours,
+    WANTED_COLOUR_DENSITY_FLOOR, WANTED_COLOUR_STOPS, WantedColours, wanted_colours,
 };
 
 #[derive(Debug, thiserror::Error)]

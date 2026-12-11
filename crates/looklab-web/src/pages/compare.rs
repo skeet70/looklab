@@ -1121,7 +1121,7 @@ mod tests {
             approximated: false,
             applicability: looklab_schema::Applicability::Unassessed,
             eligibility_status: None,
-            wanted_colours: Vec::new(),
+            wanted_colours: Default::default(),
             card: None,
             manifest: path(&format!("data/looks/x/{name}/manifest.json")),
             manifest_sha256: ArtifactHash::of(b"manifest"),

@@ -595,7 +595,7 @@ fn camera_fixture_with_stamp(stamp: Option<u32>) -> CameraFixture {
                 approximated: false,
                 applicability: Applicability::Current,
                 eligibility_status: None,
-                wanted_colours: Vec::new(),
+                wanted_colours: Default::default(),
                 card: Some(card.clone()),
                 manifest: target_manifest_path,
                 manifest_sha256: ArtifactHash::of(&target_manifest_bytes),

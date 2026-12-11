@@ -570,7 +570,7 @@ fn experimental_fixture(support: Vec<f64>) -> ExperimentalFixture {
                 approximated: false,
                 applicability: looklab_schema::Applicability::Current,
                 eligibility_status: None,
-                wanted_colours: Vec::new(),
+                wanted_colours: Default::default(),
                 card: None,
                 manifest: target_manifest_path,
                 manifest_sha256: ArtifactHash::of(&target_manifest_bytes),

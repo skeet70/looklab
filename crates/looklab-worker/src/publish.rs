@@ -949,7 +949,7 @@ pub(crate) async fn site_data(pool: &SqlitePool, config: &PublishConfig) -> Resu
                 .unwrap_or_default(),
             weak_spots: Vec::new(),
             notice: None,
-            wanted_colours: Vec::new(),
+            wanted_colours: Default::default(),
         };
         let gate = release.as_ref().map(gate_summary).unwrap_or_default();
         let provenance = release

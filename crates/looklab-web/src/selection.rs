@@ -387,7 +387,7 @@ mod tests {
             approximated: false,
             applicability: Applicability::Current,
             eligibility_status: None,
-            wanted_colours: Vec::new(),
+            wanted_colours: Default::default(),
             card: None,
             manifest: SitePath::new("data/looks/provia/1.0.0/manifest.json").expect("path"),
             manifest_sha256: ArtifactHash::of(b""),

@@ -349,7 +349,7 @@ pub fn evidence_look<'a>(
 pub fn look_wanted_colours(
     index: &SiteIndex,
     look: &looklab_model::file::Slug,
-) -> Vec<looklab_publish::HueSector> {
+) -> looklab_publish::WantedColours {
     index
         .looks
         .iter()

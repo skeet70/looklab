@@ -63,7 +63,7 @@ struct WantedShots {
 #[derive(Clone, Debug, PartialEq)]
 struct ColourRequest {
     look: String,
-    colours: Vec<looklab_publish::HueSector>,
+    colours: looklab_publish::WantedColours,
 }
 
 /// Colour requests of the published Looks that no evidence request names; a Look with an
@@ -875,7 +875,7 @@ fn EvidenceRequestCard(
             <h2>{title}</h2>
             <p>{context}</p>
             <p>{detail}</p>
-            <ui::WantedColours colours/>
+            <ui::WantedColourRequest colours/>
             {observed.map(|groups| view! {
                 <p class="muted">{observed_groups_line(groups)}</p>
             })}
@@ -901,7 +901,7 @@ fn ColourRequestCard(request: ColourRequest, show_action: bool) -> impl IntoView
         <article class="wanted-card">
             <p class="help-meta">"5 to 10 minutes · From the published look"</p>
             <h2>{format!("Colours for {}", request.look)}</h2>
-            <ui::WantedColours colours=request.colours/>
+            <ui::WantedColourRequest colours=request.colours/>
             {show_action.then(|| view! {
                 <a href=crate::base::site_url("/contribute")>"Add your photos →"</a>
             })}
@@ -972,7 +972,7 @@ mod tests {
             approximated: false,
             applicability: looklab_schema::Applicability::Current,
             eligibility_status: None,
-            wanted_colours: Vec::new(),
+            wanted_colours: Default::default(),
             card: None,
             manifest: looklab_publish::SitePath::new("data/looks/provia/1.0.0/manifest.json")
                 .expect("manifest path"),
@@ -1081,18 +1081,19 @@ mod tests {
     #[test]
     fn a_colour_request_gets_its_own_card_only_when_no_evidence_request_carries_it() {
         let mut index = index(true);
-        index.looks[0].versions[0].wanted_colours = vec![
-            looklab_publish::HueSector::Reds,
-            looklab_publish::HueSector::Blues,
-        ];
+        let colours = looklab_publish::WantedColours {
+            named: vec![
+                looklab_publish::HueSector::Reds,
+                looklab_publish::HueSector::Blues,
+            ],
+            others_missing: true,
+        };
+        index.looks[0].versions[0].wanted_colours = colours.clone();
         assert_eq!(
             colour_requests(&index, &[], &[]),
             vec![ColourRequest {
                 look: "Look".to_owned(),
-                colours: vec![
-                    looklab_publish::HueSector::Reds,
-                    looklab_publish::HueSector::Blues
-                ],
+                colours,
             }]
         );
         assert_eq!(colour_requests(&index, &[], &[request()]), Vec::new());
