@@ -105,6 +105,8 @@ struct Args {
     foreign_pins_dry_run: bool,
     renders: Option<PathBuf>,
     describe_firmware: Option<String>,
+    cap_black: bool,
+    cap_black_offset: BTreeMap<String, f64>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -114,6 +116,8 @@ fn parse_args() -> Result<Args> {
     let mut foreign_pins_dry_run = false;
     let mut renders = None;
     let mut describe_firmware = None;
+    let mut cap_black = false;
+    let mut cap_black_offset = BTreeMap::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -131,6 +135,19 @@ fn parse_args() -> Result<Args> {
                         .context("--describe-unlisted-firmware-against VERSION")?,
                 );
             }
+            "--cap-black" => cap_black = true,
+            "--cap-black-offset" => {
+                for item in args
+                    .next()
+                    .context("--cap-black-offset PLANE=DN,...")?
+                    .split(',')
+                {
+                    let (plane, dn) = item.split_once('=').with_context(|| {
+                        format!("--cap-black-offset item {item} is not PLANE=DN")
+                    })?;
+                    cap_black_offset.insert(plane.to_owned(), dn.parse::<f64>()?);
+                }
+            }
             _ => positional.push(PathBuf::from(arg)),
         }
     }
@@ -138,7 +155,7 @@ fn parse_args() -> Result<Args> {
         .try_into()
         .map_err(|_| {
             anyhow!(
-                "usage: dark_chart_extract PATCHES.json OUT.json [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run] [--describe-unlisted-firmware-against VERSION]] [--renders RENDERS.json]"
+                "usage: dark_chart_extract PATCHES.json OUT.json [--overlay OUT.png] [--pins BUNDLE_DIR [--foreign-pins-dry-run] [--describe-unlisted-firmware-against VERSION]] [--renders RENDERS.json] [--cap-black [--cap-black-offset PLANE=DN,...]]"
             )
         })?;
     Ok(Args {
@@ -149,6 +166,8 @@ fn parse_args() -> Result<Args> {
         foreign_pins_dry_run,
         renders,
         describe_firmware,
+        cap_black,
+        cap_black_offset,
     })
 }
 
@@ -1400,6 +1419,49 @@ fn main() -> Result<()> {
         ]
     };
 
+    // With --cap-black the cap frame's pooled plane means over the patch sites are the black level
+    // of every lit frame; the cap frame itself keeps rawler's black so section A can test it.
+    let black_adjust: Option<Vec<f64>> = if args.cap_black {
+        let cap = spec
+            .frames
+            .iter()
+            .find(|f| f.label == "cap")
+            .context("--cap-black needs a frame labelled \"cap\"")?;
+        let (_, cap_bytes) = read(&base, &cap.raw)?;
+        let cap_cfa = Cfa::decode(&cap_bytes)?;
+        let mut sums = vec![(0usize, 0.0f64); cap_cfa.plane_names.len()];
+        for sites in geometry
+            .iter()
+            .filter(|g| g.status == "ok")
+            .filter_map(|g| g.sites)
+        {
+            for (sum, (n, mean, _, _)) in sums.iter_mut().zip(cap_cfa.stats(sites).planes) {
+                sum.0 += n;
+                sum.1 += mean * n as f64;
+            }
+        }
+        ensure!(
+            args.cap_black_offset
+                .keys()
+                .all(|plane| cap_cfa.plane_names.contains(&plane.as_str())),
+            "--cap-black-offset names a plane the RAW lacks (planes: {:?})",
+            cap_cfa.plane_names
+        );
+        Some(
+            sums.into_iter()
+                .zip(&cap_cfa.plane_names)
+                .map(|((n, s), name)| {
+                    s / n as f64 + args.cap_black_offset.get(*name).copied().unwrap_or(0.0)
+                })
+                .collect(),
+        )
+    } else {
+        ensure!(
+            args.cap_black_offset.is_empty(),
+            "--cap-black-offset needs --cap-black"
+        );
+        None
+    };
     let mut frames_out = Vec::new();
     let mut frame0_cameras: BTreeMap<String, [f64; 3]> = BTreeMap::new();
     let mut auto_entry: Option<Value> = None;
@@ -1536,7 +1598,12 @@ fn main() -> Result<()> {
                     "prediction": {"available": false, "reason": "patch outside the mapped RAW"}}));
                 continue;
             };
-            let stats = cfa.stats(sites);
+            let mut stats = cfa.stats(sites);
+            if let Some(adjust) = black_adjust.as_ref().filter(|_| frame.label != "cap") {
+                for (plane, black) in stats.planes.iter_mut().zip(adjust) {
+                    plane.1 -= black;
+                }
+            }
             let planes: serde_json::Map<String, Value> = cfa
                 .plane_names
                 .iter()
@@ -1749,6 +1816,14 @@ fn main() -> Result<()> {
         "frames": frames_out,
         "colour_renders": colour_renders,
         "wb_offset_look": wb_offset_look,
+        "black_adjust": match &black_adjust {
+            Some(adjust) => json!({
+                "source": "cap frame, plane means pooled over the patch sites, plus any --cap-black-offset; subtracted from every lit frame's plane means",
+                "dn": cfa0.plane_names.iter().zip(adjust).map(|(name, v)| (name.to_string(), json!(v))).collect::<serde_json::Map<_, _>>(),
+                "offset": args.cap_black_offset,
+            }),
+            None => Value::Null,
+        },
     });
     if let Some(parent) = args.out.parent() {
         std::fs::create_dir_all(parent)?;

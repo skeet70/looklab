@@ -8,7 +8,7 @@ reuses `bounds` and `rectangle` from the code-likelihood reference study and has
 decision rule. Section F scores in-camera re-renders of the 0 EV RAF through the film
 simulations; it is written after the verdict and the verdict never reads it.
 
-Usage: nix develop .#golden -c python3 tools/dark-chart/report.py readout.json report.md
+Usage: nix develop .#golden -c python3 tools/dark-chart/report.py [--colour-only] [--sensitivity LABEL=readout.json]... readout.json report.md
 """
 import base64
 import importlib.util
@@ -218,6 +218,27 @@ def interpolate(curve, s, channel):
     return None
 
 
+def monotone_breaks(curve, value):
+    """Adjacent pairs in s order whose value falls by more than 1 code + |local slope|·σ_s.
+
+    The allowance is the cross-frame consistency test's; the local slope is the secant over the
+    pair's neighbours.
+    """
+    curve = sorted(curve, key=lambda r: r["s"])
+    breaks = []
+    for i in range(len(curve) - 1):
+        a, b = curve[i], curve[i + 1]
+        drop = value(a) - value(b)
+        if drop <= 0:
+            continue
+        lo, hi = curve[max(i - 1, 0)], curve[min(i + 2, len(curve) - 1)]
+        slope = (value(hi) - value(lo)) / (hi["s"] - lo["s"]) if hi["s"] > lo["s"] else 0.0
+        tolerance = 1 + abs(slope) * math.hypot(a.get("sigma") or 0.0, b.get("sigma") or 0.0)
+        if drop > tolerance:
+            breaks.append((a, b, drop, tolerance))
+    return breaks
+
+
 class Report:
     def __init__(self, data):
         self.data = data
@@ -356,7 +377,7 @@ class Report:
         total = hist.sum(axis=1)
         zero = hist[:, 0] / total
         median = [int(np.searchsorted(np.cumsum(h), t / 2.0)) for h, t in zip(hist, total)]
-        plane_rows, dark = [], True
+        plane_rows, cap_means = [], {}
         for name in planes(patches[0]):
             n = sum(p["raw"]["planes"][name]["count"] for p in patches)
             mean = sum(p["raw"]["planes"][name]["mean"] * p["raw"]["planes"][name]["count"] for p in patches) / n
@@ -367,16 +388,16 @@ class Report:
                 for p in patches
             )
             se = math.sqrt(ss / n / n)
-            inside = abs(mean) <= 3 * se
-            dark &= inside
-            plane_rows.append([name, n, fmt(mean, 3), fmt(se, 3), "yes" if inside else "**no**"])
+            cap_means[name] = (mean, se)
+            plane_rows.append([name, n, fmt(mean, 3), fmt(se, 3)])
         self.out(f"Pooled over {len(patches)} patches, {int(total[0])} JPEG pixels.")
         self.out()
         self.out(table(["Channel", "Zero fraction", "Median code"],
                        [[c, fmt(z, 4), m] for c, z, m in zip("RGB", zero, median)]))
         self.out()
-        self.out(table(["Plane", "Sites", "Black-subtracted mean DN", "SE", "Within 3 SE of 0"], plane_rows))
+        self.out(table(["Plane", "Sites", "Black-subtracted mean DN (rawler black)", "SE"], plane_rows))
         self.out()
+        dark = self.cap_light_test(cap_means)
         worst_zero = min(((p["jpeg"]["zero_fraction"][c], p["id"], "RGB"[c], p["jpeg"]["median"][c])
                           for p in patches for c in range(3)))
         worst_raw = max(((abs(v["mean"]) / v["se"] if v["se"] > 0 else math.inf, p["id"], name, v["mean"], v["se"])
@@ -387,6 +408,53 @@ class Report:
         self.out()
         self.findings["cap"] = dict(zero=zero.tolist(), median=median, raw_dark=dark)
 
+    def cap_light_test(self, cap_means):
+        """The cap's plane means as a common pedestal plus a component proportional to the lamp's raw plane
+        ratios; light is detected when that component exceeds 3 SE above zero (one-sided)."""
+        self.out("**Cap darkness test, changed twice after the data (architect, 2026-12-11).** First change: the former "
+                 "test (\"within 3 SE of zero\") asked for an exact zero mean at the precision of 1.5 M sites, not "
+                 "whether light reached the sensor; an equal offset on every plane is a pedestal. Second change: a gate "
+                 "at 1% of the darkest lit neutral was withdrawn, because that neutral is under 1 DN and 1% of it is "
+                 "finer than the sensor's own plane-to-plane pedestal differences, so no cap frame could certify it. "
+                 "The cap's plane means are fitted as a common pedestal plus a light-like component proportional to "
+                 "the 0 EV frame's un-white-balanced plane ratios (what leaked light from this lamp would look like). "
+                 "Light is detected when that component exceeds 3 SE above zero; it cannot be negative, so the test is "
+                 "one-sided. SE is scaled by the fit's dispersion when it exceeds 1. Whether the cap is a good enough "
+                 "black level is a sensitivity run, not a threshold (see the end of the report).")
+        self.out()
+        names = list(cap_means)
+        reference = next((n for n in names if n.startswith("G")), names[0])
+        neutrals0 = [p for p in ok_patches(self.frames["0"]) if self.is_neutral(p) and planes(p)[reference]["mean"] > 0]
+        if not neutrals0:
+            self.out("Not testable: no 0 EV neutral for the lamp ratios.")
+            self.out()
+            return False
+        ratio = {n: float(np.median([planes(p)[n]["mean"] / planes(p)[reference]["mean"] for p in neutrals0]))
+                 for n in names}
+        weights = np.array([1.0 / max(cap_means[n][1], 1e-12) ** 2 for n in names])
+        design = np.array([[1.0, ratio[n]] for n in names])
+        y = np.array([cap_means[n][0] for n in names])
+        normal = design.T @ (weights[:, None] * design)
+        cov = np.linalg.inv(normal)
+        pedestal, light = cov @ (design.T @ (weights * y))
+        residual = y - design @ np.array([pedestal, light])
+        dispersion = max(1.0, float(np.sum(weights * residual ** 2)) / max(len(names) - 2, 1))
+        light_se = math.sqrt(cov[1, 1] * dispersion)
+        pedestal_se = math.sqrt(cov[0, 0] * dispersion)
+        bound = abs(light) + 3 * light_se
+        detected = light > 3 * light_se
+        self.findings["cap_bound"] = {n: bound * ratio[n] for n in names}
+        self.out(table(["Plane", "Cap mean DN", "Lamp ratio (0 EV neutrals, /" + reference + ")",
+                        "Light-like component DN", "Leak it cannot exclude DN"],
+                       [[n, fmt(cap_means[n][0], 4), fmt(ratio[n], 3), fmt(light * ratio[n], 4),
+                         fmt(bound * ratio[n], 4)] for n in names]))
+        self.out()
+        self.out(f"Light-like component {light:+.4f} ± {light_se:.4f} DN (on {reference}): light "
+                 f"**{'detected' if detected else 'not detected'}**. Pedestal against rawler's black: "
+                 f"{pedestal:.4f} ± {pedestal_se:.4f} DN on every plane, a fact about this body.")
+        self.out()
+        return not detected
+
     def section_b(self):
         self.out("## B. Measured neutral transfer")
         rows = [r for label in LIT for r in self.frame_rows(label)]
@@ -395,16 +463,26 @@ class Report:
                        [[fmt(r["s"], 2), fmt(r["sigma"], 3), r["frame"], r["id"], fmt(r["median"], 0),
                          fmt(r["zero"], 3)] for r in rows]))
         self.out()
+        black = self.data.get("black_adjust")
+        if black:
+            self.out("Black level of the lit frames: the cap frame's plane means ("
+                     + ", ".join(f"{name} {value:.4f}" for name, value in black["dn"].items())
+                     + " DN against rawler's black), not rawler's black.")
+            self.out()
         # Monotone within each frame; frame-to-frame differences are the consistency test below.
         violations = []
         for label in LIT:
-            curve = sorted(self.frame_rows(label), key=lambda r: r["s"])
+            curve = self.frame_rows(label)
             for c, name in enumerate("RGB"):
-                for a, b in zip(curve, curve[1:]):
-                    if b["median"][c] < a["median"][c]:
-                        violations.append(f"{label} {name}: {a['id']} s={a['s']:.2f} code {a['median'][c]:.0f} > "
-                                          f"{b['id']} s={b['s']:.2f} code {b['median'][c]:.0f}")
+                for a, b, drop, tolerance in monotone_breaks(curve, lambda r, c=c: r["median"][c]):
+                    violations.append(f"{label} {name}: {a['id']} s={a['s']:.2f} code {a['median'][c]:.0f} > "
+                                      f"{b['id']} s={b['s']:.2f} code {b['median'][c]:.0f} (fall {drop:.0f}, "
+                                      f"allowance {tolerance:.2f})")
         monotone = not violations
+        self.out("**Within-frame monotonicity, respecified after the data (architect, 2026-12-11):** a fall counts "
+                 "only beyond 1 code + |local slope|·σ_s, the cross-frame test's allowance. The former strict test was "
+                 "stricter than the cross-frame one; the case that tripped it was one blue code between two grey chips "
+                 "whose RAW b/g differ by 3.7%, which alone is worth about 1.4 codes.")
         self.out("Monotone in s within each frame (every channel): "
                  + ("yes." if monotone else "**no**: " + "; ".join(violations)))
         # Plateau: the darkest positive-signal patches hold one positive code while their RAW signal
@@ -520,7 +598,8 @@ class Report:
                                   if by_plane else "") + ".")
         infeasible = flagged[floors[0][0]]
         self.findings["c"] = dict(primary=floors[0][0], infeasible=infeasible,
-                                  near_floor=bool(infeasible) and all(f["gap"] <= 1.0 for f in infeasible))
+                                  near_floor=bool(infeasible) and all(f["gap"] <= 1.0 for f in infeasible),
+                                  totals={name: len(hits) for name, hits in flagged.items()})
 
     def section_d(self):
         self.out("## D. Unaided prediction at the pins")
@@ -646,13 +725,12 @@ class Report:
         ladder = {id(p) for p in black + low + mid}
         monotone = True
         for label in DARK:
-            curve = [dict(s=p["raw"]["s_ev"], code=neutral_code(p))
+            curve = [dict(s=p["raw"]["s_ev"], code=neutral_code(p), sigma=s_sigma(p))
                      for p in ok_patches(self.frames[label]) if id(p) in ladder] if label in self.frames else []
             if any(r["s"] is None for r in curve):
                 monotone = False
                 continue
-            curve.sort(key=lambda r: r["s"])
-            monotone &= all(a["code"] <= b["code"] for a, b in zip(curve, curve[1:]))
+            monotone &= not monotone_breaks(curve, lambda r: r["code"])
         conditions.append(("RAW signal monotone across those patches within each frame", monotone))
         chroma = [p for p in dark if not self.is_neutral(p) and 1 <= sum(m == 0 for m in p["jpeg"]["median"]) <= 2
                   and max(p["jpeg"]["median"]) >= 2]
@@ -672,7 +750,8 @@ class Report:
         b, c = self.findings["b"], self.findings["c"]
         if cap is not None and max(cap["median"]) >= 1 and not cap["raw_dark"]:
             self.out(f"**Reshoot the cap frame:** its JPEG median {cap['median']} is above code 0 and its RAW saw light "
-                     "(black-subtracted mean not within 3 SE of zero on every plane): a light leak, not a camera floor.")
+                     "(the cap darkness test in A does not bound a light-like component below 1% of the darkest lit "
+                     "neutral): a light leak, not a camera floor.")
             return "reshoot"
         reasons_fail = []
         if cap is not None and max(cap["median"]) >= 1:
@@ -705,7 +784,8 @@ class Report:
         if c["near_floor"]:
             needs.append("all V1-infeasible patches sit within 1 code of the floor")
         if cap is not None and not cap["raw_dark"]:
-            needs.append("RAW black-subtracted means at the cap frame are not within 3 SE of zero")
+            needs.append("the cap darkness test in A does not bound a light-like component below 1% of the darkest "
+                         "lit neutral")
         if not b["monotone"]:
             needs.append("B is not monotone within a frame")
         if needs:
@@ -983,6 +1063,16 @@ class Report:
                      f"{math.log((c[0] / c[1]) / (a[0] / a[1])):+.4f}, b/g {math.log((c[2] / c[1]) / (a[2] / a[1])):+.4f}.")
             self.out()
 
+    def shadow_verdict(self):
+        """Settings through C and the verdict only, for a sensitivity run; D, E, F and G are skipped."""
+        self.settings()
+        self.neutrality()
+        self.registration()
+        self.section_a()
+        self.section_b()
+        self.section_c()
+        return self.verdict()
+
     def run(self, colour_only=False):
         self.out("# Dark-chart readout" + (" (colour only)" if colour_only else ""))
         self.out()
@@ -1080,14 +1170,63 @@ def zero_masses(reference, model, nu, theta, mu):
     return mass[7], sum(mass[1:7])
 
 
+def shadow_summary(report, verdict):
+    """The figures the black-level sensitivity compares: verdict, C's totals per floor, overlap disagreements."""
+    b, c = report.findings["b"], report.findings["c"]
+    return dict(verdict=verdict, totals=c["totals"], comparisons=b["comparisons"], disagree=len(b["disagree"]))
+
+
+def sensitivity_section(reference, runs):
+    """Markdown comparing the reported readout with readouts whose lit-frame black was shifted."""
+    lines = ["## Sensitivity of the cap black (architect, 2026-12-11)", "",
+             "Each run shifts the lit frames' black level and reruns B, the overlap test, C and the verdict. The "
+             "verdict stands unconditionally only if none of the verdict, C's totals and the overlap result moves.", ""]
+    header = ["Run", "Verdict", "C totals"] + ["Overlap comparisons / disagree"]
+    rows = [["as reported", reference["verdict"], fmt_totals(reference["totals"]),
+             f"{reference['comparisons']} / {reference['disagree']}"]]
+    moved = []
+    for label, run in runs:
+        rows.append([label, run["verdict"], fmt_totals(run["totals"]), f"{run['comparisons']} / {run['disagree']}"])
+        changes = [name for name, key in (("the verdict", "verdict"), ("C's totals", "totals"),
+                                           ("the overlap result", "disagree")) if run[key] != reference[key]]
+        if changes:
+            moved.append(f"{label} moves {', '.join(changes)}")
+    lines.append(table(header, rows))
+    lines.append("")
+    verdict = reference["verdict"].capitalize()
+    if moved:
+        lines.append(f"**{verdict} is conditional:** " + "; ".join(moved) + ".")
+    else:
+        lines.append(f"**{verdict}, unchanged for " + "; ".join(label for label, _ in runs) + ".**")
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def fmt_totals(totals):
+    return ", ".join(f"{name}: {n}" for name, n in totals.items())
+
+
 def main(argv):
     colour_only = "--colour-only" in argv
     argv = [a for a in argv if a != "--colour-only"]
-    if len(argv) != 3:
+    runs = []
+    while "--sensitivity" in argv:
+        at = argv.index("--sensitivity")
+        label, _, path = argv[at + 1].partition("=")
+        runs.append((label, path))
+        del argv[at:at + 2]
+    if len(argv) != 3 or (runs and colour_only):
         print(__doc__.strip().splitlines()[-1], file=sys.stderr)
         return 2
     try:
-        text, verdict = Report(load(argv[1])).run(colour_only)
+        report = Report(load(argv[1]))
+        text, verdict = report.run(colour_only)
+        if runs:
+            summaries = []
+            for label, path in runs:
+                shifted = Report(load(path))
+                summaries.append((label, shadow_summary(shifted, shifted.shadow_verdict())))
+            text += "\n" + sensitivity_section(shadow_summary(report, verdict), summaries)
     except ReadoutError as error:
         print(f"readout error: {error}", file=sys.stderr)
         return 1

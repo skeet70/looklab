@@ -31,6 +31,10 @@ SITES = {"R": 8 / 36, "G": 20 / 36, "B": 8 / 36}
 DN_AT_ONE = 16000.0
 READ_NOISE_DN = 3.0
 K = 0.03
+# As-shot white-balance multipliers; a neutral's raw plane responses are their inverses, so lamp light
+# and a black-level pedestal have different plane patterns, as on a real sensor.
+AS_SHOT_WB = (1.9, 1.0, 1.6)
+RAW_RESPONSE = 1.0 / np.array(AS_SHOT_WB)
 SETTINGS = [
     ("film simulation", "Provia/Standard", "Provia/Standard"),
     ("dynamic range", "DR100", "DR100"),
@@ -146,8 +150,8 @@ def build(scenario, seed):
                 linear = np.full(3, LEAK)
             codes = np.array([camera(scenario, x, label) for x in linear])
             px = pixels(rng, codes)
-            planes = raw_stats(rng, linear)
-            measured = np.array([planes[c]["mean"] for c in "RGB"]) / DN_AT_ONE
+            planes = raw_stats(rng, linear * RAW_RESPONSE)
+            measured = np.array([planes[c]["mean"] for c in "RGB"]) / DN_AT_ONE / RAW_RESPONSE
             signal = float(np.dot([0.2126, 0.7152, 0.0722], measured))
             if label == "0" and name == "N4":
                 mid_signal = signal
@@ -205,7 +209,7 @@ def build(scenario, seed):
                           "color_space_source": "synthetic", "icc_description": None, "subsampling": "4:2:2",
                           "quant_tables": [[2, 1] + [1] * 62, [2, 2] + [2] * 62]},
             "raw_file": {"cfa": "X-Trans 6x6 (synthetic)", "planes": ["R", "G", "B"], "black_level": [1024.0] * 3,
-                         "black_source": "synthetic", "white_level": 16383.0, "as_shot_wb": [1.9, 1.0, 1.6],
+                         "black_source": "synthetic", "white_level": 16383.0, "as_shot_wb": list(AS_SHOT_WB),
                          "compression": "uncompressed"},
             "registration": registration,
             "patches": patches_json,
