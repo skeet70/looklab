@@ -342,13 +342,16 @@ fn conditional_firmware_applies_only_the_selected_exact_offset() {
                 firmware: reference.clone(),
                 t_shift: 0.0,
                 log_g_shift: 0.0,
+                state: None,
             },
             FirmwareOffset {
                 firmware: alternate.clone(),
                 t_shift: 0.25,
                 log_g_shift: -0.125,
+                state: None,
             },
         ],
+        firmware_not_estimated: Vec::new(),
         firmware_binding: Some(FirmwareBinding {
             owner: FirmwareOwner::ConditionalRealization,
             reference: Some(reference.clone()),

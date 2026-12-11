@@ -1232,11 +1232,13 @@ mod tests {
                 version: 1,
                 control_response_version: 1,
                 clip_k: 1.,
+                firmware_not_estimated: Vec::new(),
                 firmware_binding: None,
                 firmware: vec![FirmwareOffset {
                     firmware: firmware.clone(),
                     t_shift: firmware_shift,
                     log_g_shift: 0.0,
+                    state: None,
                 }],
             },
             1.,

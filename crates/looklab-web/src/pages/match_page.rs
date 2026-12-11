@@ -1899,33 +1899,78 @@ fn typed_firmware(
     (Some(firmware), None)
 }
 
-/// The result's statement for a version that has not been measured (docs/04 §2).
+/// The result's statement for a version that has not been measured, or that was fitted without
+/// an established difference from the reference firmware (docs/04 §2, docs/08).
 fn firmware_note(serving: Option<&looklab_wasm::dto::FirmwareServingDto>) -> Option<String> {
     let serving = serving?;
-    if serving.composition != looklab_schema::FirmwareComposition::Unmeasured {
-        return None;
+    match serving.composition {
+        looklab_schema::FirmwareComposition::Unmeasured => {
+            let measured = serving.reference.as_ref().map_or_else(
+                || "this camera's reference firmware".to_owned(),
+                |reference| format!("firmware {}", reference.version.as_str()),
+            );
+            Some(match &serving.requested {
+                Some(requested) => format!(
+                    "Measured on {measured}; your version ({}) has not been measured.",
+                    requested.version.as_str()
+                ),
+                None => format!("Measured on {measured}; your version has not been measured."),
+            })
+        }
+        looklab_schema::FirmwareComposition::Fitted => {
+            let evidence = serving.evidence.as_ref()?;
+            let version = serving.requested.as_ref().map_or_else(
+                || "this firmware".to_owned(),
+                |firmware| format!("firmware {}", firmware.version.as_str()),
+            );
+            Some(format!(
+                "Fitted on photos from {version}; {}.",
+                identification(evidence)
+            ))
+        }
+        looklab_schema::FirmwareComposition::Reference => None,
     }
-    let measured = serving.reference.as_ref().map_or_else(
-        || "this camera's reference firmware".to_owned(),
-        |reference| format!("firmware {}", reference.version.as_str()),
-    );
-    Some(match &serving.requested {
-        Some(requested) => format!(
-            "Measured on {measured}; your version ({}) has not been measured.",
-            requested.version.as_str()
+}
+
+/// What a typed table's evidence lets the page say, in the words of docs/08.
+fn identification(evidence: &looklab_schema::FirmwareEvidence) -> String {
+    use looklab_schema::{NotResolvedReason, TrainingIdentification};
+    match evidence.training_identification {
+        TrainingIdentification::Resolved => "estimated, not independently checked".to_owned(),
+        TrainingIdentification::NotResolved { reason } => format!(
+            "difference from the reference firmware not established ({})",
+            match reason {
+                NotResolvedReason::SingleUnit => "based on one batch of photos",
+                NotResolvedReason::NoMatchedSupport => {
+                    "its photos and the reference firmware's photos do not cover the same exposures, white balance and colours"
+                }
+                NotResolvedReason::RankDeficient => {
+                    "its photos cannot separate a tone difference from a colour difference"
+                }
+                NotResolvedReason::NotEvaluated => {
+                    "the comparison with the reference firmware was not run"
+                }
+            }
         ),
-        None => format!("Measured on {measured}; your version has not been measured."),
-    })
+    }
 }
 
 fn firmware_detail(serving: &looklab_wasm::dto::FirmwareServingDto) -> String {
     let state = match serving.composition {
         looklab_schema::FirmwareComposition::Reference if serving.reference.is_none() => {
-            "firmware state not recorded for this model"
+            "firmware state not recorded for this model".to_owned()
         }
-        looklab_schema::FirmwareComposition::Reference => "reference firmware",
-        looklab_schema::FirmwareComposition::Fitted => "fitted on photos from this firmware",
-        looklab_schema::FirmwareComposition::Unmeasured => "reference composition, not measured",
+        looklab_schema::FirmwareComposition::Reference => "reference firmware".to_owned(),
+        looklab_schema::FirmwareComposition::Fitted => match &serving.evidence {
+            Some(evidence) => format!(
+                "fitted on photos from this firmware; {}",
+                identification(evidence)
+            ),
+            None => "fitted on photos from this firmware".to_owned(),
+        },
+        looklab_schema::FirmwareComposition::Unmeasured => {
+            "reference composition, not measured".to_owned()
+        }
     };
     let version = serving.requested.as_ref().map_or_else(
         || "not stated".to_owned(),
@@ -2183,12 +2228,13 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unmeasured_result_states_that_the_version_was_not_measured() {
+    fn the_result_states_unmeasured_and_unresolved_firmware() {
         let reference = looklab_schema::FirmwareId::parse("fujifilm/x-m1@1:1.00").unwrap();
         let mut serving = looklab_wasm::dto::FirmwareServingDto {
             composition: looklab_schema::FirmwareComposition::Reference,
             requested: Some(reference.clone()),
             reference: Some(reference),
+            evidence: None,
             range_from: "1.00".to_owned(),
             range_to: "1.50".to_owned(),
         };
@@ -2204,6 +2250,33 @@ mod tests {
         assert_eq!(
             firmware_note(Some(&serving)).as_deref(),
             Some("Measured on firmware 1.00; your version has not been measured.")
+        );
+        serving.composition = looklab_schema::FirmwareComposition::Fitted;
+        serving.requested =
+            Some(looklab_schema::FirmwareId::parse("fujifilm/x-m1@1:1.50").unwrap());
+        assert_eq!(firmware_note(Some(&serving)), None, "a legacy fitted entry");
+        serving.evidence = Some(looklab_schema::FirmwareEvidence {
+            native_units: 1,
+            retained_rows: 300,
+            matched_units: Some([0, 0]),
+            rank: None,
+            training_identification: looklab_schema::TrainingIdentification::NotResolved {
+                reason: looklab_schema::NotResolvedReason::SingleUnit,
+            },
+        });
+        assert_eq!(
+            firmware_note(Some(&serving)).as_deref(),
+            Some(
+                "Fitted on photos from firmware 1.50; difference from the reference firmware not established (based on one batch of photos)."
+            )
+        );
+        assert!(firmware_detail(&serving).contains("not established (based on one batch"));
+        if let Some(evidence) = &mut serving.evidence {
+            evidence.training_identification = looklab_schema::TrainingIdentification::Resolved;
+        }
+        assert_eq!(
+            firmware_note(Some(&serving)).as_deref(),
+            Some("Fitted on photos from firmware 1.50; estimated, not independently checked.")
         );
     }
 

@@ -2632,7 +2632,9 @@ mod tests {
                 firmware: firmware.clone(),
                 t_shift: 0.0,
                 log_g_shift: 0.0,
+                state: None,
             }],
+            firmware_not_estimated: Vec::new(),
             firmware_binding: None,
         };
         let mut legacy = BundleModes::default();

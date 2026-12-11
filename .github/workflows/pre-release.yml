@@ -128,6 +128,8 @@ jobs:
         run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(a_member_recovers_the_roughness_penalized_component_at_its_own_pin) | test(interior_barrier_does_not_bias_gray_axis) | test(joint_sandwich_matches_replicate_spread) | test(component_and_scalar_sandwich_agree_at_shared_endpoint)' --ignore-default-filter
       - name: Bootstrap uncertainty fallback
         run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(=bootstrap::tests::uncertified_refits_preserve_only_available_uncertainty)' --ignore-default-filter
+      - name: Thin firmware arm beside a control response
+        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(=hierarchical::control_response_tests::a_one_capture_firmware_arm_leaves_the_control_response_in_place)' --ignore-default-filter
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

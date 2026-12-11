@@ -3,11 +3,13 @@
 #![cfg(feature = "synth")]
 
 use looklab_fit::hierarchical::{
-    BodyPin, BodyResume, BodyWarmStart, FamilyData, FirmwareEstimateStatus, FirmwareId, HierInput,
-    HierOptions, LocalFirmwareScope, PrecisionStatus, RealizationFit, fit_realizations,
+    BodyPin, BodyResume, BodyWarmStart, FamilyData, FirmwareArm, FirmwareEstimateStatus,
+    FirmwareId, HierInput, HierOptions, LocalFirmwareReport, LocalFirmwareScope, PrecisionStatus,
+    RealizationFit, fit_realizations,
 };
 use looklab_fit::synth::{MultiBodyConfig, multi_body};
 use looklab_fit::{ContributorId, ExposureOffset, FitOptions, HoldoutGroupId, ImageIntent};
+use looklab_schema::{NotEstimatedReason, NotResolvedReason, TrainingIdentification};
 
 const T_SHIFT: f64 = 1.5;
 const G_SHIFT: f64 = 0.075;
@@ -244,8 +246,27 @@ fn zero_truth_remains_small_and_stored_reference_survives_count_reversal() {
     );
 }
 
+fn arm(report: &LocalFirmwareReport, firmware: &FirmwareId) -> Option<FirmwareArm> {
+    report
+        .arms()
+        .expect("a publishable table")
+        .into_iter()
+        .find(|(id, _)| id == firmware)
+        .map(|(_, arm)| arm)
+}
+
+fn not_resolved(arm: Option<FirmwareArm>) -> Option<NotResolvedReason> {
+    match arm {
+        Some(FirmwareArm::Estimated { evidence, .. }) => match evidence.training_identification {
+            TrainingIdentification::NotResolved { reason } => Some(reason),
+            TrainingIdentification::Resolved => None,
+        },
+        _ => None,
+    }
+}
+
 #[test]
-fn disjoint_known_modes_and_recipe_only_firmware_do_not_create_offsets() {
+fn disjoint_modes_estimate_without_resolving_and_recipe_only_firmware_has_no_value() {
     let (mut input, options) = fixture([T_SHIFT, G_SHIFT], true);
     // Firmware and exposure mode are perfectly confounded. The RAW samples are
     // real synthetic renders, but there is no common exact native mode stratum.
@@ -266,21 +287,92 @@ fn disjoint_known_modes_and_recipe_only_firmware_do_not_create_offsets() {
         .unwrap();
     assert_eq!(
         other.status,
-        FirmwareEstimateStatus::InsufficientTrainingSupport,
+        FirmwareEstimateStatus::MatchedSupportBelowRule,
         "{other:?}; {:?}",
         fit.diagnostics
     );
     assert_eq!(other.matched_training_units, [0, 0]);
-    assert!(other.offset.is_none() && other.rank.is_none());
-    assert!(
-        report
-            .entries
-            .iter()
-            .find(|entry| entry.firmware == recipe_firmware)
-            .is_none_or(|entry| entry.offset.is_none() && entry.rank.is_none())
+    assert!(other.offset.is_some() && other.rank.is_none());
+    assert!(other.retained_native_rows > 0);
+    assert_eq!(
+        not_resolved(arm(report, &other.firmware)),
+        Some(NotResolvedReason::NoMatchedSupport)
     );
-    assert!(report.entries.iter().all(|entry| entry.firmware != unseen));
-    assert_eq!(other.retained_native_rows, 0);
+    assert_eq!(
+        arm(report, &recipe_firmware),
+        Some(FirmwareArm::NotEstimated(NotEstimatedReason::NoFreeArm))
+    );
+    assert_eq!(arm(report, &unseen), None);
+}
+
+#[test]
+fn a_one_unit_arm_enters_with_a_regularized_offset_and_is_not_resolved() {
+    let (input, options) = fixture_n([T_SHIFT, G_SHIFT], false, 3);
+    let fit = solve(&input, &options);
+    let report = &fit.local_firmware[0];
+    let thin = report
+        .entries
+        .iter()
+        .find(|entry| entry.firmware.version.as_str() == "1.1")
+        .unwrap();
+    assert_eq!(
+        thin.status,
+        FirmwareEstimateStatus::MatchedSupportBelowRule,
+        "{thin:?}; {:?}",
+        fit.diagnostics
+    );
+    // Matched captures share EV and RAW WB, so both reference units and the one thin unit
+    // fall inside common support.
+    assert_eq!(thin.matched_training_units, [2, 1]);
+    let offset = thin.offset.expect("a regularized offset");
+    assert!(
+        offset[0] > 0.25 * T_SHIFT && offset[1] > 0.25 * G_SHIFT,
+        "{offset:?}"
+    );
+    assert_eq!(
+        not_resolved(arm(report, &thin.firmware)),
+        Some(NotResolvedReason::SingleUnit)
+    );
+}
+
+/// A one-unit arm absorbs a mismatch common to every capture as firmware: it predicts that
+/// version's photos better, but the attribution is wrong, which is why its difference is never
+/// reported as resolved.
+#[test]
+fn a_one_unit_arm_absorbs_a_common_body_mismatch_without_resolving_it() {
+    let (input, mut options) = fixture_n([0.0, 0.0], false, 3);
+    let BodyPin::Published(pins) = &mut options.body_pin else {
+        unreachable!()
+    };
+    // A 5% camera-space chroma overstatement, white preserved: `Δ += ε·(I − J/3)`.
+    let e = 0.05;
+    let extra = [
+        2.0 * e / 3.0,
+        -e / 3.0,
+        -e / 3.0,
+        2.0 * e / 3.0,
+        -e / 3.0,
+        -e / 3.0,
+    ];
+    let params = pins[0].state.delta.params();
+    pins[0].state.delta =
+        looklab_body::Delta6::new(core::array::from_fn(|i| params[i] + extra[i])).unwrap();
+    let fit = solve(&input, &options);
+    let report = &fit.local_firmware[0];
+    let thin = report
+        .entries
+        .iter()
+        .find(|entry| entry.firmware.version.as_str() == "1.1")
+        .unwrap();
+    let offset = thin.offset.expect("a regularized offset");
+    assert!(
+        offset[1] < -0.02,
+        "the arm absorbs the chroma mismatch: {offset:?}"
+    );
+    assert_eq!(
+        not_resolved(arm(report, &thin.firmware)),
+        Some(NotResolvedReason::SingleUnit)
+    );
 }
 
 #[test]

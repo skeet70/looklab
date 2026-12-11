@@ -598,6 +598,82 @@ fn a_realization_at_one_non_default_value_certifies_and_is_unsupported_at_refere
     assert_eq!(model.support.unsupported_at_reference(), vec![key("color")]);
 }
 
+/// A one-capture firmware arm enters the family fit under its prior, and the control response
+/// the realization carries moves by less than a tenth of its length. The arm's only capture is at
+/// the response's setting, so the arm's gain offset competes with the response there.
+#[cfg(feature = "long-tests")]
+#[test]
+fn a_one_capture_firmware_arm_leaves_the_control_response_in_place() {
+    use looklab_schema::{NotResolvedReason, TrainingIdentification};
+    let schema = schema();
+    let zero = zero_model(&schema);
+    let color = value_of(&zero, "color", "2");
+    let mut truth = zero.clone();
+    let control = truth
+        .controls
+        .iter_mut()
+        .find(|entry| entry.key == key("color"))
+        .expect("color");
+    let default = control.default.clone();
+    control
+        .values
+        .iter_mut()
+        .find(|value| value.value == color)
+        .expect("color +2")
+        .delta
+        .add(LayerKind::Chroma, 1, 0.15);
+    let mut settings = vec![settings_at(&zero, "color", default); 2];
+    settings.extend(vec![settings_at(&zero, "color", color.clone()); 3]);
+    let data = dataset(&schema, truth, settings);
+    let without = input(&schema, &data);
+    let mut with = without.clone();
+    let thin = FirmwareId::new(schema.body.clone(), ControlEpochId::new(1), "1.1")
+        .expect("firmware identity");
+    with.bodies[0].realizations[0].images[4].firmware = thin.clone();
+    let response = |fit: &HierarchicalFit| {
+        let (delta, _) = fitted_model(fit).delta(&settings_at(&zero, "color", color.clone()));
+        delta
+            .layers
+            .iter()
+            .flat_map(|layer| {
+                layer
+                    .entries
+                    .iter()
+                    .map(move |(feature, value)| (layer.layer, *feature, *value))
+            })
+            .collect::<Vec<_>>()
+    };
+    let without = fit_hierarchical(&without, &options()).expect("fit without the thin arm");
+    let with = fit_hierarchical(&with, &options()).expect("fit with the thin arm");
+    let (before, after) = (response(&without), response(&with));
+    assert_eq!(before.len(), after.len(), "{before:?} / {after:?}");
+    let mut moved = 0.0;
+    let mut length = 0.0;
+    for (left, right) in before.iter().zip(&after) {
+        assert_eq!((left.0, left.1), (right.0, right.1));
+        moved += (left.2 - right.2) * (left.2 - right.2);
+        length += left.2 * left.2;
+    }
+    assert!(
+        moved.sqrt() < 0.1 * length.sqrt(),
+        "the response moved: {before:?} / {after:?}"
+    );
+    let arm = with
+        .firmware_arms
+        .iter()
+        .find(|(key, _)| key.firmware == thin)
+        .map(|(_, arm)| arm.clone());
+    assert!(
+        matches!(
+            &arm,
+            Some(FirmwareArm::Estimated { evidence, .. })
+                if evidence.training_identification
+                    == TrainingIdentification::NotResolved { reason: NotResolvedReason::SingleUnit }
+        ),
+        "{arm:?}"
+    );
+}
+
 #[cfg(feature = "long-tests")]
 const DR200_EV: f64 = 0.6;
 

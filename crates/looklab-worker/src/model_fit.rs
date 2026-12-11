@@ -212,6 +212,9 @@ struct PinnedFitInputs {
     firmware: Vec<(FamilyFirmwareId, [f64; 2])>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     firmware_references: Vec<(BodyRealizationId, FirmwareId)>,
+    /// The family fit's typed arms, so pinned stages publish the same typed table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    firmware_arms: Vec<(FamilyFirmwareId, looklab_fit::hierarchical::FirmwareArm)>,
 }
 
 #[derive(Deserialize)]
@@ -7653,6 +7656,14 @@ trait FitOutput {
             .map(|(key, offset)| (key.firmware.clone(), *offset))
             .collect()
     }
+    /// The realization's typed firmware arms (docs/02 §4.2); `None` publishes the legacy table.
+    fn firmware_arms(
+        &self,
+        _target: &FamilyTargetId,
+        _realization: &BodyRealizationId,
+    ) -> Option<Vec<(FirmwareId, looklab_fit::hierarchical::FirmwareArm)>> {
+        None
+    }
     fn native_body_warm(&self, body: &UploadBodyId) -> Option<BodyWarmStart>;
     fn native_realization_warm(
         &self,
@@ -7693,6 +7704,20 @@ impl FitOutput for looklab_fit::hierarchical::HierarchicalFit {
 
     fn firmware(&self) -> &[(FamilyFirmwareId, [f64; 2])] {
         &self.state.firmware
+    }
+
+    fn firmware_arms(
+        &self,
+        target: &FamilyTargetId,
+        realization: &BodyRealizationId,
+    ) -> Option<Vec<(FirmwareId, looklab_fit::hierarchical::FirmwareArm)>> {
+        let arms: Vec<_> = self
+            .firmware_arms
+            .iter()
+            .filter(|(key, _)| key.family == target.family && &key.realization == realization)
+            .map(|(key, arm)| (key.firmware.clone(), arm.clone()))
+            .collect();
+        (!arms.is_empty()).then_some(arms)
     }
 
     fn native_body_warm(&self, body: &UploadBodyId) -> Option<BodyWarmStart> {
@@ -7753,6 +7778,18 @@ impl FitOutput for looklab_fit::hierarchical::RealizationFit {
         self.local_firmware
             .iter()
             .find(|report| &report.scope == scope)
+    }
+
+    fn firmware_arms(
+        &self,
+        target: &FamilyTargetId,
+        realization: &BodyRealizationId,
+    ) -> Option<Vec<(FirmwareId, looklab_fit::hierarchical::FirmwareArm)>> {
+        self.local_firmware(&looklab_fit::LocalFirmwareScope {
+            target: target.clone(),
+            realization: realization.clone(),
+        })
+        .and_then(looklab_fit::LocalFirmwareReport::arms)
     }
 
     fn native_body_warm(&self, body: &UploadBodyId) -> Option<BodyWarmStart> {
@@ -7877,6 +7914,7 @@ async fn persist_realization<F: FitOutput>(
         || fit.family_firmware(target, &member.realization),
         local_firmware_effective,
     );
+    let firmware_arms = fit.firmware_arms(target, &member.realization);
     let local_state_firmware = local_firmware.map(|_| {
         family_firmware
             .iter()
@@ -7953,6 +7991,7 @@ async fn persist_realization<F: FitOutput>(
                 &native_edges,
                 native_warm.clip_k,
                 &family_firmware,
+                firmware_arms.as_deref(),
                 realization.native_sample_counts,
                 now,
             )
@@ -8020,6 +8059,7 @@ async fn persist_realization<F: FitOutput>(
         &published_edges,
         realization.clip_k,
         &family_firmware,
+        firmware_arms.as_deref(),
         realization.sample_counts,
         now,
     )
@@ -8083,6 +8123,7 @@ async fn persist_one_revision(
     dependencies: &[DependencyRef],
     clip_k: f64,
     family_firmware: &[(FirmwareId, [f64; 2])],
+    firmware_arms: Option<&[(FirmwareId, looklab_fit::hierarchical::FirmwareArm)]>,
     sample_counts: looklab_schema::FitSampleCounts,
     now: i64,
 ) -> Result<RealizationVersion> {
@@ -8115,6 +8156,7 @@ async fn persist_one_revision(
             crm,
             clip_k,
             family_firmware,
+            firmware_arms,
             state.firmware_reference,
             state.local_firmware,
         )?;
@@ -8262,30 +8304,64 @@ fn realization_params(
     crm: Option<&ControlResponseModel>,
     clip_k: f64,
     firmware: &[(FirmwareId, [f64; 2])],
+    firmware_arms: Option<&[(FirmwareId, looklab_fit::hierarchical::FirmwareArm)]>,
     firmware_reference: Option<&FirmwareId>,
     local_firmware: Option<&looklab_fit::LocalFirmwareReport>,
 ) -> Result<MatchRealizationParams> {
-    let mut firmware: Vec<_> = firmware
-        .iter()
-        .filter(|(id, _)| local_firmware.is_some() || Some(id) != firmware_reference)
-        .map(|(id, offset)| (id, *offset))
-        .chain(
-            firmware_reference
-                .filter(|_| local_firmware.is_none())
-                .map(|reference| (reference, [0.0; 2])),
-        )
-        .filter(|(id, _)| id.body == member.body && id.epoch == member.realization.epoch)
-        .map(|(id, offset)| FirmwareOffset {
-            firmware: looklab_schema::FirmwareId {
-                body: id.body.clone(),
-                epoch: id.epoch,
-                version: id.version.clone(),
-            },
-            t_shift: offset[0],
-            log_g_shift: offset[1],
-        })
-        .collect();
+    use looklab_fit::hierarchical::FirmwareArm;
+    let in_scope = |id: &FirmwareId| id.body == member.body && id.epoch == member.realization.epoch;
+    let mut firmware_not_estimated = Vec::new();
+    let mut firmware: Vec<_> = match firmware_arms {
+        Some(arms) => arms
+            .iter()
+            .filter(|(id, _)| in_scope(id))
+            .filter_map(|(id, arm)| {
+                let (offset, state) = match arm {
+                    FirmwareArm::Reference => {
+                        ([0.0; 2], looklab_schema::FirmwareEntryState::Reference)
+                    }
+                    FirmwareArm::Estimated { offset, evidence } => (
+                        *offset,
+                        looklab_schema::FirmwareEntryState::Estimated {
+                            evidence: *evidence,
+                        },
+                    ),
+                    FirmwareArm::NotEstimated(reason) => {
+                        firmware_not_estimated.push(looklab_schema::FirmwareNotEstimated {
+                            firmware: schema_firmware_id(id),
+                            reason: *reason,
+                        });
+                        return None;
+                    }
+                };
+                Some(FirmwareOffset {
+                    firmware: schema_firmware_id(id),
+                    t_shift: offset[0],
+                    log_g_shift: offset[1],
+                    state: Some(state),
+                })
+            })
+            .collect(),
+        None => firmware
+            .iter()
+            .filter(|(id, _)| local_firmware.is_some() || Some(id) != firmware_reference)
+            .map(|(id, offset)| (id, *offset))
+            .chain(
+                firmware_reference
+                    .filter(|_| local_firmware.is_none())
+                    .map(|reference| (reference, [0.0; 2])),
+            )
+            .filter(|(id, _)| in_scope(id))
+            .map(|(id, offset)| FirmwareOffset {
+                firmware: schema_firmware_id(id),
+                t_shift: offset[0],
+                log_g_shift: offset[1],
+                state: None,
+            })
+            .collect(),
+    };
     firmware.sort_unstable_by(|left, right| left.firmware.cmp(&right.firmware));
+    firmware_not_estimated.sort_unstable_by(|left, right| left.firmware.cmp(&right.firmware));
     let params = MatchRealizationParams {
         format: MatchParamsFormat::V1,
         realization: looklab_schema::BodyRealizationVersionId {
@@ -8308,6 +8384,7 @@ fn realization_params(
                 reference: Some(schema_firmware_id(reference)),
             })
         }),
+        firmware_not_estimated,
     };
     Ok(params)
 }
@@ -9423,6 +9500,12 @@ async fn record_pinned_fit_inputs(
             .filter(|(id, _)| id.family == family.target.family)
             .cloned()
             .collect(),
+        firmware_arms: fit
+            .firmware_arms
+            .iter()
+            .filter(|(id, _)| id.family == family.target.family)
+            .cloned()
+            .collect(),
     };
     let hash = store_binding(
         config,
@@ -9502,6 +9585,7 @@ async fn load_pinned_fit_inputs(
             lambdas: legacy.lambdas,
             firmware,
             firmware_references: Vec::new(),
+            firmware_arms: Vec::new(),
         },
     )))
 }
@@ -9929,6 +10013,7 @@ camera_to_xyz:
             control_response_version: 1,
             clip_k: 1.0,
             firmware: Vec::new(),
+            firmware_not_estimated: Vec::new(),
             firmware_binding: None,
         };
         store_blob(
@@ -10706,6 +10791,7 @@ camera_to_xyz:
             lambdas: StageLambdas::default(),
             firmware: vec![(saved_firmware(&second_body()), [0.1, 0.01])],
             firmware_references: Vec::new(),
+            firmware_arms: Vec::new(),
         };
         assert!(local_firmware_scope(&plan, &target(), &member, &pins).is_ok());
         pins.firmware.push((saved_firmware(&body()), [0.0; 2]));
@@ -10790,6 +10876,7 @@ camera_to_xyz:
         let entry = |firmware: &looklab_fit::FirmwareId, offset: Option<[f64; 2]>, status: &str| {
             serde_json::json!({
                 "firmware": firmware, "offset": offset, "status": status,
+                "eligible_training_units": 2, "retained_native_rows": 300,
                 "matched_training_units": [2, 2], "rank": null, "boundary_dependent_rank": false,
                 "precision": "not_assessed", "heldout": null,
             })
@@ -10799,7 +10886,7 @@ camera_to_xyz:
             "entries": [
                 entry(&reference, Some([0.0; 2]), "structural_reference"),
                 entry(&other, Some([0.2, -0.01]), "conditional_predictive_offset"),
-                entry(&unknown, None, "insufficient_training_support"),
+                entry(&unknown, None, "no_free_arm"),
             ],
         }))
         .unwrap();
@@ -10811,6 +10898,7 @@ camera_to_xyz:
             None,
             1.0,
             &local_firmware_effective(&report),
+            report.arms().as_deref(),
             report.reference.as_ref(),
             Some(&report),
         )
@@ -10828,6 +10916,23 @@ camera_to_xyz:
                 .iter()
                 .all(|entry| entry.firmware != schema_firmware_id(&unknown))
         );
+        assert!(params.typed_firmware());
+        assert_eq!(
+            params.firmware_not_estimated,
+            vec![looklab_schema::FirmwareNotEstimated {
+                firmware: schema_firmware_id(&unknown),
+                reason: looklab_schema::NotEstimatedReason::NoFreeArm,
+            }]
+        );
+        assert!(matches!(
+            params
+                .firmware
+                .iter()
+                .find(|entry| entry.firmware == schema_firmware_id(&other))
+                .and_then(|entry| entry.state),
+            Some(looklab_schema::FirmwareEntryState::Estimated { evidence })
+                if evidence.training_identification == looklab_schema::TrainingIdentification::Resolved
+        ));
         params
             .firmware
             .iter_mut()
@@ -11115,6 +11220,7 @@ camera_to_xyz:
             lambdas: StageLambdas::default(),
             firmware: Vec::new(),
             firmware_references: Vec::new(),
+            firmware_arms: Vec::new(),
         };
         let store =
             |role, bytes: Vec<u8>| store_binding(&fixture.config, &bytes, role).expect("artifact");
@@ -13369,6 +13475,7 @@ camera_to_xyz:
             &dependencies,
             NATIVE_CLIP_K,
             &[],
+            None,
             evidence.fit_samples,
             0,
         )

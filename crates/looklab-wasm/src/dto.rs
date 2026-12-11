@@ -268,6 +268,9 @@ pub struct FirmwareServingDto {
     pub requested: Option<looklab_schema::FirmwareId>,
     /// The realization's reference version, whose composition an unmeasured version is served by.
     pub reference: Option<looklab_schema::FirmwareId>,
+    /// The fit's evidence for an estimated version of a typed table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<looklab_schema::FirmwareEvidence>,
     /// The epoch's declared firmware range.
     pub range_from: String,
     pub range_to: String,

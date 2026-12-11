@@ -223,6 +223,7 @@ impl MatchModel {
             None if self.firmware_unmeasured => Ok(Some(ServedFirmware {
                 composition: FirmwareComposition::Unmeasured,
                 entry: None,
+                evidence: None,
             })),
             None => Ok(None),
         }

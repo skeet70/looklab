@@ -63,12 +63,86 @@ pub enum FirmwareEstimateStatus {
     UnknownFirmware,
     StructuralReference,
     MissingReference,
+    /// Excluded by the earlier two-unit rule; read from stored reports only.
     InsufficientTrainingSupport,
     NativeEndpointUncertified,
     DataInformationBudgetUnavailable,
     DataInformationUnavailable,
     DataRankDeficient,
     ConditionalPredictiveOffset,
+    /// Estimated under the firmware prior with matched support below the two-unit rule.
+    MatchedSupportBelowRule,
+    /// The version's native rows carried no weight in the fit.
+    NoRowWeight,
+    /// The version has no native training capture, so it has no free arm.
+    NoFreeArm,
+}
+
+impl LocalFirmwareReport {
+    /// The report as typed firmware arms (docs/02 §4.2); `None` when the table cannot publish.
+    pub fn arms(&self) -> Option<Vec<(FirmwareId, FirmwareArm)>> {
+        use looklab_schema::{
+            FirmwareEvidence, NotEstimatedReason, NotResolvedReason, TrainingIdentification,
+        };
+        let mut arms = Vec::new();
+        for entry in &self.entries {
+            let not_resolved = |reason| TrainingIdentification::NotResolved { reason };
+            let identification = match entry.status {
+                FirmwareEstimateStatus::UnknownFirmware => continue,
+                FirmwareEstimateStatus::MissingReference
+                | FirmwareEstimateStatus::NativeEndpointUncertified
+                | FirmwareEstimateStatus::InsufficientTrainingSupport => return None,
+                FirmwareEstimateStatus::StructuralReference => {
+                    arms.push((entry.firmware.clone(), FirmwareArm::Reference));
+                    continue;
+                }
+                FirmwareEstimateStatus::NoRowWeight | FirmwareEstimateStatus::NoFreeArm => {
+                    let reason = if entry.status == FirmwareEstimateStatus::NoRowWeight {
+                        NotEstimatedReason::NoRowWeight
+                    } else {
+                        NotEstimatedReason::NoFreeArm
+                    };
+                    arms.push((entry.firmware.clone(), FirmwareArm::NotEstimated(reason)));
+                    continue;
+                }
+                FirmwareEstimateStatus::ConditionalPredictiveOffset => {
+                    TrainingIdentification::Resolved
+                }
+                FirmwareEstimateStatus::MatchedSupportBelowRule => {
+                    not_resolved(if entry.eligible_training_units < 2 {
+                        NotResolvedReason::SingleUnit
+                    } else {
+                        NotResolvedReason::NoMatchedSupport
+                    })
+                }
+                FirmwareEstimateStatus::DataRankDeficient => {
+                    not_resolved(NotResolvedReason::RankDeficient)
+                }
+                FirmwareEstimateStatus::DataInformationBudgetUnavailable
+                | FirmwareEstimateStatus::DataInformationUnavailable => {
+                    not_resolved(NotResolvedReason::NotEvaluated)
+                }
+            };
+            let offset = entry.offset?;
+            let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+            arms.push((
+                entry.firmware.clone(),
+                FirmwareArm::Estimated {
+                    offset,
+                    evidence: FirmwareEvidence {
+                        native_units: count(entry.eligible_training_units),
+                        retained_rows: entry.retained_native_rows as u64,
+                        matched_units: Some(entry.matched_training_units.map(count)),
+                        rank: entry.rank.as_ref().map(|rank| count(rank.rank)),
+                        training_identification: identification,
+                    },
+                },
+            ));
+        }
+        arms.iter()
+            .any(|(_, arm)| *arm == FirmwareArm::Reference)
+            .then_some(arms)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -158,16 +232,16 @@ fn select_local(
         && counts.contains_key(reference)
     {
         offsets.insert(reference.clone(), [0.0; 2]);
+        // Every in-range version with native training captures enters with a free arm under
+        // the firmware prior; the matched-support and rank rules gate claims, not use.
         for key in counts.keys().filter(|key| *key != reference) {
-            if training.matched_training(reference, key).eligible() {
-                offsets.insert(
-                    key.clone(),
-                    resumed
-                        .get(&realization.firmware_key(key))
-                        .copied()
-                        .unwrap_or([0.0; 2]),
-                );
-            }
+            offsets.insert(
+                key.clone(),
+                resumed
+                    .get(&realization.firmware_key(key))
+                    .copied()
+                    .unwrap_or([0.0; 2]),
+            );
         }
     }
     LocalFirmwareState { reference, offsets }
@@ -243,7 +317,7 @@ fn initial_report(
             } else if local.offsets.contains_key(&firmware) {
                 FirmwareEstimateStatus::NativeEndpointUncertified
             } else {
-                FirmwareEstimateStatus::InsufficientTrainingSupport
+                FirmwareEstimateStatus::NoFreeArm
             };
             LocalFirmwareEntry {
                 eligible_training_units: units.get(&firmware).copied().unwrap_or(0),
@@ -672,7 +746,14 @@ pub(super) fn assess_local_firmware(
             row.status = FirmwareEstimateStatus::StructuralReference;
             row.offset = Some([0.0; 2]);
         } else if local.offsets.contains_key(&row.firmware) {
-            row.status = FirmwareEstimateStatus::InsufficientTrainingSupport;
+            if row.retained_native_rows == 0 {
+                row.status = FirmwareEstimateStatus::NoRowWeight;
+            } else {
+                // Every arm with weighted rows is a joint coordinate; the rules below record
+                // what its training data resolved.
+                row.status = FirmwareEstimateStatus::DataInformationUnavailable;
+                row.offset = local.offsets.get(&row.firmware).copied();
+            }
         }
     }
     if !retained.contains_key(reference) {
@@ -688,7 +769,7 @@ pub(super) fn assess_local_firmware(
     }
     if *remaining < objective.sample_cost {
         for row in &mut report.entries {
-            if &row.firmware != reference && local.offsets.contains_key(&row.firmware) {
+            if &row.firmware != reference && row.offset.is_some() {
                 row.status = FirmwareEstimateStatus::DataInformationBudgetUnavailable;
             }
         }
@@ -836,6 +917,7 @@ pub(super) fn assess_local_firmware(
         };
         row.matched_training_units = matched.retain_informative();
         if row.matched_training_units.iter().any(|&count| count < 2) {
+            row.status = FirmwareEstimateStatus::MatchedSupportBelowRule;
             continue;
         }
         let pair = layout
@@ -860,7 +942,6 @@ pub(super) fn assess_local_firmware(
             }
         };
         if rank.rank == 2 {
-            row.offset = local.offsets.get(&row.firmware).copied();
             row.status = FirmwareEstimateStatus::ConditionalPredictiveOffset;
             if heldout::reserve_eligible(
                 realization,

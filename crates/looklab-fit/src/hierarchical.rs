@@ -109,6 +109,20 @@ pub struct FamilyFirmwareId {
     pub firmware: FirmwareId,
 }
 
+/// One observed firmware version of a realization as the fit leaves it (docs/02 §4.2).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum FirmwareArm {
+    /// The realization's structural reference, at offset zero.
+    Reference,
+    /// A free arm under the firmware prior, with what the training data resolved.
+    Estimated {
+        offset: [f64; FIRMWARE_PARAMETERS],
+        evidence: looklab_schema::FirmwareEvidence,
+    },
+    /// Observed without a value.
+    NotEstimated(looklab_schema::NotEstimatedReason),
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "replay", derive(serde::Serialize, serde::Deserialize))]
 pub struct HierImage {
@@ -360,8 +374,9 @@ fn resolved_firmware_references(
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Conditional realization-local firmware ownership.
-    pub const CURRENT: Self = Self(14);
+    /// Conditional realization-local firmware: every in-range version enters with a
+    /// prior-regularized arm.
+    pub const CURRENT: Self = Self(15);
     /// Whether a fit can resume from a state of this generation.
     pub fn resumable(self) -> bool {
         self == Self::CURRENT
@@ -714,6 +729,8 @@ pub struct HierarchicalFit {
     pub components: Vec<ComponentGauge>,
     pub diagnostics: HierDiagnostics,
     pub state: HierState,
+    /// Every natively observed firmware version of each family realization.
+    pub firmware_arms: Vec<(FamilyFirmwareId, FirmwareArm)>,
     /// Log noise scales profiled from the component's native likelihood rows.
     #[cfg_attr(feature = "replay", serde(skip_serializing_if = "BTreeMap::is_empty"))]
     pub estimated_noise: BTreeMap<ContributorId, f64>,
@@ -7238,6 +7255,9 @@ fn fingerprint_for_generation(
             scope.realization.hash(&mut hasher);
         }
     }
+    if generation.0 >= 15 && !options.local_firmware.is_empty() {
+        "conditional-firmware-regularized-arms".hash(&mut hasher);
+    }
     for (id, offset) in &options.firmware {
         id.hash(&mut hasher);
         for value in offset {
@@ -7345,19 +7365,91 @@ fn diagnostics(
     }
 }
 
+/// Estimated offsets only: a version without a coordinate has no value (docs/02 §4.2).
 fn family_firmware_offsets(
     tags: &[FamilyFirmwareId],
     firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
 ) -> Vec<(FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS])> {
     tags.iter()
-        .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|id| {
-            let offset = firmware.get(&id).copied().unwrap_or([0.0; 2]);
-            (id, offset)
-        })
+        .filter_map(|id| firmware.get(id).map(|offset| (id.clone(), *offset)))
         .collect()
+}
+
+/// The family path's arms. It computes units and weighted rows but not the matched-support or
+/// rank rules, so no arm here is `resolved`.
+fn family_firmware_arms(
+    pool: &FamilyPool<'_>,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
+    bodies: &[BodyData],
+    options: &HierOptions,
+) -> Result<Vec<(FamilyFirmwareId, FirmwareArm)>> {
+    use looklab_schema::{
+        FirmwareEvidence, NotEstimatedReason, NotResolvedReason, TrainingIdentification,
+    };
+    let references: BTreeMap<&BodyRealizationId, FirmwareId> = bodies
+        .iter()
+        .flat_map(|body| &body.realizations)
+        .filter_map(|realization| {
+            realization
+                .firmware_reference(options)
+                .map(|reference| (&realization.id, reference))
+        })
+        .collect();
+    let mut rows = BTreeMap::<&FamilyFirmwareId, u64>::new();
+    let mut units =
+        BTreeMap::<&FamilyFirmwareId, BTreeSet<(Option<crate::HoldoutGroupId>, usize)>>::new();
+    if !pool.images.is_empty() {
+        let problem = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?;
+        for sample in problem.samples.iter().filter(|sample| sample.weight > 0.0) {
+            let index = sample.image as usize;
+            let key = &pool.firmware[index];
+            *rows.entry(key).or_default() += 1;
+            // An image without a holdout group is its own unit.
+            let unit = pool.images[index]
+                .holdout_group
+                .map_or((None, index), |group| (Some(group), 0));
+            units.entry(key).or_default().insert(unit);
+        }
+    }
+    Ok(pool
+        .firmware
+        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|key| {
+            let weighted = rows.get(key).copied().unwrap_or(0);
+            let arm = if references.get(&key.realization) == Some(&key.firmware) {
+                FirmwareArm::Reference
+            } else if weighted == 0 {
+                FirmwareArm::NotEstimated(NotEstimatedReason::NoRowWeight)
+            } else if let Some(offset) = firmware.get(key) {
+                let native_units = units.get(key).map_or(0, BTreeSet::len);
+                FirmwareArm::Estimated {
+                    offset: *offset,
+                    evidence: FirmwareEvidence {
+                        native_units: u32::try_from(native_units).unwrap_or(u32::MAX),
+                        retained_rows: weighted,
+                        matched_units: None,
+                        rank: None,
+                        training_identification: TrainingIdentification::NotResolved {
+                            reason: if native_units < 2 {
+                                NotResolvedReason::SingleUnit
+                            } else {
+                                NotResolvedReason::NotEvaluated
+                            },
+                        },
+                    },
+                }
+            } else {
+                // No reference anchors the arm, or no estimate was ever accepted: it stayed at
+                // the reference composition.
+                FirmwareArm::NotEstimated(NotEstimatedReason::NoFreeArm)
+            };
+            (key.clone(), arm)
+        })
+        .collect())
 }
 
 #[cfg(feature = "replay")]
@@ -9548,6 +9640,7 @@ fn finish_recipe(
     }
 
     let mut families = Vec::new();
+    let mut firmware_arms = Vec::new();
     for family in &input.families {
         let family_id = &family.target.family;
         let Some(result) = native_results.get(family_id) else {
@@ -9567,6 +9660,12 @@ fn finish_recipe(
             firmware,
             &options.fit,
         );
+        firmware_arms.extend(family_firmware_arms(
+            &pool,
+            firmware,
+            &input.bodies,
+            options,
+        )?);
         let mut provenance = Vec::new();
         for (body_index, body) in input.bodies.iter().enumerate() {
             for (realization_index, realization) in body.realizations.iter().enumerate() {
@@ -9697,6 +9796,7 @@ fn finish_recipe(
         components: gauges.clone(),
         diagnostics,
         state,
+        firmware_arms,
         estimated_noise: start
             .sigma
             .iter()

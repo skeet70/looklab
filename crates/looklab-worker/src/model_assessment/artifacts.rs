@@ -265,6 +265,7 @@ async fn reference_params(
             },
             t_shift,
             log_g_shift,
+            state: None,
         })
         .collect();
     Ok(MatchRealizationParams {
@@ -275,6 +276,7 @@ async fn reference_params(
         control_response_version: 0,
         clip_k: revision.clip_k,
         firmware,
+        firmware_not_estimated: Vec::new(),
         firmware_binding,
     })
 }

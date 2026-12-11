@@ -807,6 +807,7 @@ fn firmware_serving(model: &MatchModel) -> Result<Option<FirmwareServingDto>, Fa
         composition: served.composition,
         requested: model.firmware.clone(),
         reference: realization.firmware_reference().cloned(),
+        evidence: served.evidence,
         range_from: model.firmware_range().from.as_str().to_owned(),
         range_to: model.firmware_range().to.as_str().to_owned(),
     }))
@@ -1674,6 +1675,7 @@ mod tests {
                 version: candidate.version.get(),
                 control_response_version: body.model.crm.version,
                 clip_k: 0.03,
+                firmware_not_estimated: Vec::new(),
                 firmware_binding: None,
                 firmware: pinned_firmware
                     .iter()
@@ -1681,6 +1683,7 @@ mod tests {
                         firmware: firmware.clone(),
                         t_shift: 0.0,
                         log_g_shift: 0.0,
+                        state: None,
                     })
                     .collect(),
             })

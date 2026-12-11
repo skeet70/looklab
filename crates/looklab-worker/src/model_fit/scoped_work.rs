@@ -2726,6 +2726,12 @@ async fn fit_recipe(
         .filter(|(id, _)| id.family == plan.family_id && id.realization == member.realization)
         .map(|(id, shift)| (id.firmware.clone(), *shift))
         .collect::<Vec<_>>();
+    let firmware_arms = pins
+        .firmware_arms
+        .iter()
+        .filter(|(id, _)| id.family == plan.family_id && id.realization == member.realization)
+        .map(|(id, arm)| (id.firmware.clone(), arm.clone()))
+        .collect::<Vec<_>>();
     let safety = CandidateSafety {
         numerical: SafetyCheck::Passed,
         release_gates: SafetyCheck::Passed,
@@ -2763,6 +2769,7 @@ async fn fit_recipe(
         &dependencies,
         warm.clip_k,
         &firmware,
+        (!firmware_arms.is_empty()).then_some(firmware_arms.as_slice()),
         parameters.sample_counts,
         now,
     )
@@ -4305,6 +4312,7 @@ mod tests {
             lambdas: StageLambdas::default(),
             firmware: Vec::new(),
             firmware_references: vec![(subject.clone(), old)],
+            firmware_arms: Vec::new(),
         };
         assert!(!pins.firmware_reference_matches(&subject, Some(&new)));
         target.version = TargetVersion::new(2).unwrap();
