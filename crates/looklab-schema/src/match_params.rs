@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{BodyId, ExposureModeKey};
 use crate::model_subject::{BodyRealizationVersionId, ControlEpochId};
-use crate::schema::FirmwareVersion;
+use crate::schema::{FirmwareRange, FirmwareVersion};
 
 pub const MATCH_PARAMS_FORMAT: &str = "looklab-match-params/1";
 
@@ -139,6 +139,29 @@ pub struct FirmwareBinding {
     pub reference: Option<FirmwareId>,
 }
 
+/// How matching serves one requested firmware version from a realization's table
+/// (docs/02 §4.3, docs/04 §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirmwareComposition {
+    /// The subject's reference firmware, at offset zero.
+    Reference,
+    /// A listed version with its own fitted offset.
+    Fitted,
+    /// A version inside the epoch's declared range that the table does not fit: it has no entry,
+    /// or an entry of exactly zero that is not the table's known reference. It is served by the
+    /// reference composition.
+    Unmeasured,
+}
+
+/// One requested firmware version as matching serves it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ServedFirmware {
+    pub composition: FirmwareComposition,
+    /// The table entry's stored offset, applied as stored; `None` when the version has no entry.
+    pub entry: Option<[f64; 2]>,
+}
+
 /// Body physics shared by every source sim of one `(body, epoch)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchParams {
@@ -260,6 +283,62 @@ impl MatchRealizationParams {
             [] => Ok(None),
             [only] => Ok(Some([only.t_shift, only.log_g_shift])),
             _ => Err("several firmware offsets are pinned; choose one"),
+        }
+    }
+
+    /// The reference firmware: the binding's reference, else the only zero-offset entry.
+    pub fn firmware_reference(&self) -> Option<&FirmwareId> {
+        if let Some(binding) = &self.firmware_binding {
+            return binding.reference.as_ref();
+        }
+        let mut zero = self
+            .firmware
+            .iter()
+            .filter(|entry| entry.t_shift == 0.0 && entry.log_g_shift == 0.0);
+        match (zero.next(), zero.next()) {
+            (Some(only), None) => Some(&only.firmware),
+            _ => None,
+        }
+    }
+
+    /// Serves `firmware` in the epoch whose declared range is `range`. A listed version keeps its
+    /// stored offset; a version without an entry inside the range takes the reference composition
+    /// and is unmeasured; a version outside the range has no prediction.
+    pub fn serve_firmware(
+        &self,
+        firmware: &FirmwareId,
+        range: &FirmwareRange,
+    ) -> Result<ServedFirmware, &'static str> {
+        let scope = &self.realization.realization;
+        if firmware.body != scope.body || firmware.epoch != scope.epoch {
+            return Err("firmware names another body or epoch");
+        }
+        if let Some(entry) = self
+            .firmware
+            .iter()
+            .find(|entry| &entry.firmware == firmware)
+        {
+            let offset = [entry.t_shift, entry.log_g_shift];
+            // An exact zero beside a known, different reference records no fitted state; a table
+            // without a known reference gives every zero entry the reference composition.
+            let composition = match self.firmware_reference() {
+                Some(reference) if reference == firmware => FirmwareComposition::Reference,
+                Some(_) if offset == [0.0, 0.0] => FirmwareComposition::Unmeasured,
+                None if offset == [0.0, 0.0] => FirmwareComposition::Reference,
+                _ => FirmwareComposition::Fitted,
+            };
+            return Ok(ServedFirmware {
+                composition,
+                entry: Some(offset),
+            });
+        }
+        if range.contains(&firmware.version) {
+            Ok(ServedFirmware {
+                composition: FirmwareComposition::Unmeasured,
+                entry: None,
+            })
+        } else {
+            Err("firmware is outside the epoch's declared range")
         }
     }
 }
@@ -413,5 +492,103 @@ mod tests {
         params.firmware_binding.as_mut().unwrap().reference =
             Some(FirmwareId::parse("fujifilm/x-m1@1:1.00").unwrap());
         assert!(params.validate().is_err());
+    }
+
+    fn range(from: &str, to: &str) -> FirmwareRange {
+        FirmwareRange {
+            from: from.parse().unwrap(),
+            to: to.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn serving_keeps_listed_offsets_and_serves_in_range_versions_unmeasured() {
+        let params = params();
+        let range = range("1.00", "1.50");
+        let id = |text: &str| FirmwareId::parse(text).unwrap();
+        assert_eq!(
+            params.firmware_reference(),
+            Some(&id("fujifilm/x-t5@1:1.00"))
+        );
+        assert_eq!(
+            params.serve_firmware(&id("fujifilm/x-t5@1:1.00"), &range),
+            Ok(ServedFirmware {
+                composition: FirmwareComposition::Reference,
+                entry: Some([0.0; 2]),
+            })
+        );
+        assert_eq!(
+            params.serve_firmware(&id("fujifilm/x-t5@1:1.01"), &range),
+            Ok(ServedFirmware {
+                composition: FirmwareComposition::Fitted,
+                entry: Some([0.2, -0.1]),
+            })
+        );
+        let unmeasured = Ok(ServedFirmware {
+            composition: FirmwareComposition::Unmeasured,
+            entry: None,
+        });
+        assert_eq!(
+            params.serve_firmware(&id("fujifilm/x-t5@1:1.50"), &range),
+            unmeasured
+        );
+        assert!(
+            params
+                .serve_firmware(&id("fujifilm/x-t5@1:1.51"), &range)
+                .is_err()
+        );
+        assert!(
+            params
+                .serve_firmware(&id("fujifilm/x-t5@2:1.20"), &range)
+                .is_err()
+        );
+        assert!(
+            params
+                .serve_firmware(&id("fujifilm/x-m1@1:1.20"), &range)
+                .is_err()
+        );
+
+        let mut bound = params.clone();
+        bound.firmware_binding = Some(FirmwareBinding {
+            owner: FirmwareOwner::ConditionalRealization,
+            reference: Some(id("fujifilm/x-t5@1:1.00")),
+        });
+        bound.validate().unwrap();
+        assert!(
+            bound
+                .firmware_offset(Some(&id("fujifilm/x-t5@1:1.20")))
+                .is_err()
+        );
+        assert_eq!(
+            bound.serve_firmware(&id("fujifilm/x-t5@1:1.20"), &range),
+            unmeasured
+        );
+        bound.firmware.push(FirmwareOffset {
+            firmware: id("fujifilm/x-t5@1:1.10"),
+            t_shift: 0.0,
+            log_g_shift: 0.0,
+        });
+        bound.validate().unwrap();
+        assert_eq!(
+            bound.serve_firmware(&id("fujifilm/x-t5@1:1.10"), &range),
+            Ok(ServedFirmware {
+                composition: FirmwareComposition::Unmeasured,
+                entry: Some([0.0; 2]),
+            })
+        );
+
+        let mut ambiguous = params;
+        ambiguous.firmware[1].t_shift = 0.0;
+        ambiguous.firmware[1].log_g_shift = 0.0;
+        assert_eq!(ambiguous.firmware_reference(), None);
+        for version in ["fujifilm/x-t5@1:1.00", "fujifilm/x-t5@1:1.01"] {
+            assert_eq!(
+                ambiguous
+                    .serve_firmware(&id(version), &range)
+                    .map(|served| served.composition),
+                Ok(FirmwareComposition::Reference),
+                "{version}"
+            );
+        }
     }
 }

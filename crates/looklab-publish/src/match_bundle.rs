@@ -103,7 +103,8 @@ pub enum SimExclusion {
     TargetIneligible,
     /// Only unassessed legacy artifacts exist for the sim.
     UnassessedRealization,
-    /// The sim's realization table lacks the requested firmware.
+    /// The requested firmware is outside the epoch's declared range, or a conditional realization
+    /// was given no version (docs/04 §2).
     MissingFirmware,
 }
 

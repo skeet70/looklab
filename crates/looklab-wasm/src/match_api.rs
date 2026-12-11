@@ -20,7 +20,9 @@ use looklab_schema::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::dto::{CardDto, DeltaStatsDto, MatchReply, StatsDto, SuggestionDto, VerifyReply};
+use crate::dto::{
+    CardDto, DeltaStatsDto, FirmwareServingDto, MatchReply, StatsDto, SuggestionDto, VerifyReply,
+};
 use crate::error::FacadeError;
 
 pub const TRANSFORM_FORMAT: &str = "looklab-transform/1";
@@ -183,6 +185,9 @@ pub struct MatchSelection {
     pub reports: Vec<ReportPin>,
     #[serde(default)]
     pub firmware: Option<looklab_schema::FirmwareId>,
+    /// The requester's version is in the epoch's range and not measured (docs/04 §2).
+    #[serde(default)]
+    pub firmware_unmeasured: bool,
     #[serde(default)]
     pub wb_mode: Option<looklab_schema::WbModeKey>,
     /// One passing controls report per ranked destination realization.
@@ -198,6 +203,7 @@ impl MatchSelection {
             mode: self.mode,
             reports: self.reports.clone(),
             firmware: self.firmware.clone(),
+            firmware_unmeasured: self.firmware_unmeasured,
             wb_mode: self.wb_mode.clone(),
         };
         context.validate()?;
@@ -329,6 +335,16 @@ impl Case {
             .selection
             .as_ref()
             .and_then(|selection| selection.firmware.as_ref());
+        let unmeasured = inputs
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.firmware_unmeasured);
+        let firmware_range = schema
+            .epochs
+            .iter()
+            .find(|epoch| epoch.id == inputs.epoch)
+            .map(|epoch| epoch.firmware.clone())
+            .ok_or_else(|| FacadeError::Input(format!("no epoch {} in the body", inputs.epoch)))?;
         for input in &inputs.sims {
             let base = LookDocument::decode(&input.base_look)?;
             let crm = decode_crm(&input.crm)?;
@@ -427,12 +443,27 @@ impl Case {
                             input.sim
                         )));
                     }
-                    if (chosen_firmware.is_some() || conditional)
-                        && !matches!(
-                            params.firmware_offset(chosen_firmware.or(input.firmware.as_ref())),
-                            Ok(Some(_))
-                        )
-                    {
+                    // A version outside the epoch's declared range has no prediction; a version
+                    // inside it is served even when the table does not list it.
+                    let served = match chosen_firmware.or(input.firmware.as_ref()) {
+                        Some(firmware) => match params.serve_firmware(firmware, &firmware_range) {
+                            Ok(served)
+                                if unmeasured
+                                    && served.composition
+                                        != looklab_schema::FirmwareComposition::Unmeasured =>
+                            {
+                                return Err(FacadeError::Input(format!(
+                                    "firmware {} is measured for {}, not an unmeasured version",
+                                    firmware.version.as_str(),
+                                    input.sim
+                                )));
+                            }
+                            Ok(_) => true,
+                            Err(_) => false,
+                        },
+                        None => unmeasured || !conditional,
+                    };
+                    if !served {
                         excluded.push(ExcludedSim {
                             sim: input.sim.clone(),
                             reason: looklab_publish::SimExclusion::MissingFirmware,
@@ -469,7 +500,9 @@ impl Case {
             if let Some(realization) = &realization {
                 model = model.with_realization(realization.clone());
             }
-            model = model.with_modes(input.wb_mode.clone(), input.firmware.clone());
+            model = model
+                .with_modes(input.wb_mode.clone(), input.firmware.clone())
+                .with_unmeasured_firmware(unmeasured);
             sims.push(LoadedSim {
                 input: input.clone(),
                 base,
@@ -565,6 +598,14 @@ impl Case {
         selection.context()?;
         if selection.mode != SelectionMode::Qualified {
             return Ok(std::collections::BTreeMap::new());
+        }
+        for loaded in &self.sims {
+            if served_unmeasured(&loaded.model)? {
+                return Err(FacadeError::Input(format!(
+                    "{} has no measurement for the requested firmware, so it has no checked result",
+                    loaded.input.sim
+                )));
+            }
         }
         if selection.controls.is_empty() {
             return Err(FacadeError::Input(
@@ -726,21 +767,49 @@ impl Case {
                 covariance: loaded.input.sources.covariance.clone(),
             },
             calibration: calibration.clone(),
-            selection: self
-                .inputs
-                .selection
-                .as_ref()
-                .map(|selection| SelectionContext {
-                    bundle: selection.bundle,
-                    mode: mode.unwrap_or(selection.mode),
-                    reports: selection.reports.clone(),
-                    firmware: selection.firmware.clone(),
-                    wb_mode: selection.wb_mode.clone(),
-                }),
+            selection: self.selection_context(loaded, mode)?,
             recipe: recipe.cloned(),
         }
         .canonical())
     }
+
+    /// The selection a result records, with the firmware state its sim was served by.
+    fn selection_context(
+        &self,
+        loaded: &LoadedSim,
+        mode: Option<SelectionMode>,
+    ) -> Result<Option<SelectionContext>, FacadeError> {
+        let Some(selection) = &self.inputs.selection else {
+            return Ok(None);
+        };
+        Ok(Some(SelectionContext {
+            bundle: selection.bundle,
+            mode: mode.unwrap_or(selection.mode),
+            reports: selection.reports.clone(),
+            firmware: selection.firmware.clone(),
+            firmware_unmeasured: served_unmeasured(&loaded.model)?,
+            wb_mode: selection.wb_mode.clone(),
+        }))
+    }
+}
+
+fn served_unmeasured(model: &MatchModel) -> Result<bool, FacadeError> {
+    Ok(model.served_firmware()?.is_some_and(|served| {
+        served.composition == looklab_schema::FirmwareComposition::Unmeasured
+    }))
+}
+
+fn firmware_serving(model: &MatchModel) -> Result<Option<FirmwareServingDto>, FacadeError> {
+    let (Some(served), Some(realization)) = (model.served_firmware()?, &model.realization) else {
+        return Ok(None);
+    };
+    Ok(Some(FirmwareServingDto {
+        composition: served.composition,
+        requested: model.firmware.clone(),
+        reference: realization.firmware_reference().cloned(),
+        range_from: model.firmware_range().from.as_str().to_owned(),
+        range_to: model.firmware_range().to.as_str().to_owned(),
+    }))
 }
 
 /// Runs the optimizer on every sim the published bundle supplies.
@@ -832,17 +901,8 @@ pub fn run_match(message: &MatchRequest) -> Result<MatchReply, FacadeError> {
             None,
             case.inputs.recipe.as_ref().map(|pin| &pin.settings),
         )?,
-        selection: case
-            .inputs
-            .selection
-            .as_ref()
-            .map(|selection| SelectionContext {
-                bundle: selection.bundle,
-                mode: selection.mode,
-                reports: selection.reports.clone(),
-                firmware: selection.firmware.clone(),
-                wb_mode: selection.wb_mode.clone(),
-            }),
+        selection: case.selection_context(winner, None)?,
+        firmware: firmware_serving(winner_model)?,
         card: CardDto::from_card(&card),
         results: outcome
             .results
@@ -1180,9 +1240,9 @@ mod tests {
     use looklab_publish::{ExcludedSim, PublishedReportSummary, ReportFormat, SimExclusion};
     use looklab_schema::{
         AssessedPoint, AssessmentOutcome, BodyId, BodyRealizationId, BodyRealizationVersionId,
-        CellId, CombinationBasis, ControlEpochId, DomainId, FamilyTargetId, FirmwareId,
-        FirmwareOffset, LookId, MatchParams, MatchParamsFormat, MatchRealizationParams, MatchStage,
-        MatchTransform, ModelReportId, ModelSubject, ModelVersionId, OutputEncoding,
+        CellId, CombinationBasis, ControlEpochId, DomainId, FamilyTargetId, FirmwareComposition,
+        FirmwareId, FirmwareOffset, LookId, MatchParams, MatchParamsFormat, MatchRealizationParams,
+        MatchStage, MatchTransform, ModelReportId, ModelSubject, ModelVersionId, OutputEncoding,
         QualificationCapability, RealizationRevisionId, RealizationVersion, ReportMetrics,
         ReportScope, RuleRevision, SettingCombination, SettingValue, Sha256Hex, SimKey,
         SupportedMask, TargetVersion, WbModeKey, WbModeOffset,
@@ -1637,6 +1697,7 @@ mod tests {
                 reference: QualificationRef::Report(ModelReportId::from_digest([7; 32])),
             }],
             firmware: requested.as_ref().map(|(firmware, _)| firmware.clone()),
+            firmware_unmeasured: false,
             wb_mode: requested.as_ref().map(|(_, wb)| wb.clone()),
             controls,
         });
@@ -2007,6 +2068,97 @@ mod tests {
             crate::run_match(&round_trip(&uncovered)),
             Err(FacadeError::Match(_))
         ));
+    }
+
+    #[test]
+    fn an_unmeasured_in_range_firmware_is_served_experimental_and_recorded() {
+        let measured = firmware("1.00");
+        let daylight = WbModeKey::new("daylight").expect("wb mode");
+        let mut mask = SupportedMask::new();
+        mask.insert(two_probe_cells().0);
+        let fixture = qualified_request_with(
+            std::slice::from_ref(&measured),
+            std::slice::from_ref(&daylight),
+            &[(measured.clone(), daylight.clone())],
+            Some((firmware("1.50"), daylight.clone())),
+            mask,
+        );
+        assert!(
+            matches!(
+                crate::run_match(&fixture.wire()),
+                Err(FacadeError::Input(_))
+            ),
+            "an unmeasured version never gets a checked result"
+        );
+
+        let mut experimental = fixture.message.clone();
+        let selection = experimental.inputs.selection.as_mut().expect("selection");
+        selection.mode = SelectionMode::Experimental;
+        selection.controls.clear();
+        let reply = crate::run_match(&round_trip(&experimental)).expect("served");
+        let serving = reply.firmware.as_ref().expect("firmware serving");
+        assert_eq!(serving.composition, FirmwareComposition::Unmeasured);
+        assert_eq!(serving.requested, Some(firmware("1.50")));
+        assert_eq!(serving.reference, Some(measured.clone()));
+        assert!(
+            reply
+                .selection
+                .as_ref()
+                .expect("selection")
+                .firmware_unmeasured
+        );
+        assert!(reply.permalink.contains("|firmware_state=unmeasured"));
+
+        let mut unstated = experimental.clone();
+        let selection = unstated.inputs.selection.as_mut().expect("selection");
+        selection.firmware = None;
+        selection.firmware_unmeasured = true;
+        unstated.inputs.sims[0].firmware = None;
+        let reply = crate::run_match(&round_trip(&unstated)).expect("served");
+        assert_eq!(
+            reply
+                .firmware
+                .as_ref()
+                .map(|serving| (serving.composition, serving.requested.clone())),
+            Some((FirmwareComposition::Unmeasured, None))
+        );
+
+        let mut claimed = experimental.clone();
+        claimed
+            .inputs
+            .selection
+            .as_mut()
+            .expect("selection")
+            .firmware_unmeasured = true;
+        claimed
+            .inputs
+            .selection
+            .as_mut()
+            .expect("selection")
+            .firmware = Some(measured.clone());
+        claimed.inputs.sims[0].firmware = Some(measured);
+        assert!(matches!(
+            crate::run_match(&round_trip(&claimed)),
+            Err(FacadeError::Input(_))
+        ));
+
+        let mut outside = experimental;
+        outside
+            .inputs
+            .selection
+            .as_mut()
+            .expect("selection")
+            .firmware = Some(firmware("2.00"));
+        outside.inputs.sims[0].firmware = Some(firmware("2.00"));
+        let outcome = crate::run_match(&round_trip(&outside));
+        assert!(
+            outcome.as_ref().is_err()
+                || outcome.as_ref().is_ok_and(|reply| reply
+                    .excluded
+                    .iter()
+                    .any(|entry| entry.reason == SimExclusion::MissingFirmware)),
+            "a version outside the epoch's range has no prediction"
+        );
     }
 
     #[test]

@@ -368,12 +368,42 @@ fn conditional_firmware_applies_only_the_selected_exact_offset() {
         version: "2.00".parse().unwrap(),
         ..reference.clone()
     });
+    assert!(!model.firmware_range().contains(&"2.00".parse().unwrap()));
+    assert!(model.realized_look().is_err());
+    // An unlisted version inside the epoch's declared range takes the reference composition.
+    let unlisted = FirmwareId {
+        version: "1.50".parse().unwrap(),
+        ..reference.clone()
+    };
+    assert!(model.firmware_range().contains(&unlisted.version));
+    model.firmware = Some(unlisted);
+    assert_eq!(
+        model
+            .served_firmware()
+            .unwrap()
+            .map(|served| served.composition),
+        Some(looklab_schema::FirmwareComposition::Unmeasured)
+    );
+    assert_eq!(model.realized_look().unwrap(), model.base_look);
+    model.firmware = None;
+    assert!(model.realized_look().is_err());
+    model.firmware_unmeasured = true;
+    assert_eq!(model.realized_look().unwrap(), model.base_look);
+    model.firmware = Some(alternate_id(&reference));
     assert!(model.realized_look().is_err());
     params.firmware.clear();
     model = model
         .with_realization(params)
-        .with_modes(None, Some(reference));
-    assert!(model.realized_look().is_err());
+        .with_modes(None, Some(reference))
+        .with_unmeasured_firmware(false);
+    assert_eq!(model.realized_look().unwrap(), model.base_look);
+}
+
+fn alternate_id(reference: &looklab_schema::FirmwareId) -> looklab_schema::FirmwareId {
+    looklab_schema::FirmwareId {
+        version: "1.01".parse().unwrap(),
+        ..reference.clone()
+    }
 }
 
 #[test]
@@ -676,6 +706,7 @@ fn selection_permalink_round_trips_with_typed_subjects() {
         mode: SelectionMode::Qualified,
         reports: vec![realization_pin(), report_pin(), report_pin()],
         firmware: None,
+        firmware_unmeasured: false,
         wb_mode: None,
     };
     let permalink = scoped_permalink(Some(selection));
@@ -690,12 +721,51 @@ fn selection_permalink_round_trips_with_typed_subjects() {
 }
 
 #[test]
+fn unmeasured_firmware_state_round_trips_and_old_links_read_as_measured() {
+    let firmware = looklab_schema::FirmwareId::parse("fujifilm/x-t5@1:1.50").unwrap();
+    let mut selection = SelectionContext {
+        bundle: Sha256Hex::from_bytes([5; 32]),
+        mode: SelectionMode::Experimental,
+        reports: Vec::new(),
+        firmware: Some(firmware),
+        firmware_unmeasured: false,
+        wb_mode: None,
+    };
+    let measured = scoped_permalink(Some(selection.clone())).canonical();
+    assert!(!measured.contains("firmware_state"));
+    let parsed = Permalink::parse(&measured).expect("parse");
+    assert!(!parsed.selection.expect("selection").firmware_unmeasured);
+
+    selection.firmware_unmeasured = true;
+    let unmeasured = scoped_permalink(Some(selection.clone())).canonical();
+    assert!(unmeasured.contains("|firmware_state=unmeasured"));
+    let parsed = Permalink::parse(&unmeasured).expect("parse");
+    assert_eq!(parsed.selection.as_ref(), Some(&selection));
+    assert_eq!(parsed.canonical(), unmeasured);
+
+    selection.firmware = None;
+    let unstated = scoped_permalink(Some(selection.clone())).canonical();
+    assert_eq!(
+        Permalink::parse(&unstated).expect("parse").selection,
+        Some(selection)
+    );
+
+    let unknown = unmeasured.replacen("firmware_state=unmeasured", "firmware_state=estimated", 1);
+    assert!(Permalink::parse(&unknown).is_err());
+    for legacy in ["looklab-match/1", "looklab-match/2"] {
+        let downgraded = unmeasured.replacen("looklab-match/3", legacy, 1);
+        assert!(Permalink::parse(&downgraded).is_err(), "{legacy}");
+    }
+}
+
+#[test]
 fn qualified_selection_requires_a_pinned_report() {
     let selection = SelectionContext {
         bundle: Sha256Hex::from_bytes([5; 32]),
         mode: SelectionMode::Qualified,
         reports: Vec::new(),
         firmware: None,
+        firmware_unmeasured: false,
         wb_mode: None,
     };
     assert!(Permalink::parse(&scoped_permalink(Some(selection)).canonical()).is_err());
@@ -708,6 +778,7 @@ fn experimental_selection_may_pin_no_report() {
         mode: SelectionMode::Experimental,
         reports: Vec::new(),
         firmware: None,
+        firmware_unmeasured: false,
         wb_mode: None,
     };
     let text = scoped_permalink(Some(selection)).canonical();
@@ -725,6 +796,7 @@ fn legacy_formats_reject_selection_fields() {
         mode: SelectionMode::Experimental,
         reports: Vec::new(),
         firmware: None,
+        firmware_unmeasured: false,
         wb_mode: None,
     }))
     .canonical();

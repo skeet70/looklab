@@ -1163,13 +1163,21 @@ pub(crate) async fn current_realizations(
 #[derive(Default)]
 pub(crate) struct BundleModes {
     pub wb: Vec<WbModeKey>,
+    /// The firmware versions the realization tables measured.
     pub firmware: Vec<FirmwareId>,
     conditional_firmware: bool,
+    /// A current native Look of the epoch has a checked (qualified) result, which a version that
+    /// is not measured cannot inherit.
+    qualified: bool,
 }
 
 impl BundleModes {
+    /// The answer changes the result: a conditional table needs a version, two measured
+    /// versions differ, and a checked result holds only for its measured version.
     pub(crate) fn needs_firmware_choice(&self) -> bool {
-        self.conditional_firmware || self.firmware.len() > 1
+        self.conditional_firmware
+            || self.firmware.len() > 1
+            || (self.qualified && !self.firmware.is_empty())
     }
 
     fn add_firmware(&mut self, realization: looklab_schema::MatchRealizationParams) {
@@ -1199,10 +1207,16 @@ pub(crate) async fn bundle_modes(
                 .insert(sim.clone());
         }
     }
+    let qualified = page
+        .native_looks
+        .iter()
+        .any(|card| card.epoch == epoch && card.scope == SelectionScope::Qualified);
     if sims_by_bundle.is_empty()
         && let Some(selection) = selected_bundle(page, epoch)
     {
-        return modes_in_bundle(index, page, epoch, selection.bundle, None).await;
+        let mut modes = modes_in_bundle(index, page, epoch, selection.bundle, None).await?;
+        modes.qualified = qualified;
+        return Ok(modes);
     }
     let mut wb_modes = BTreeSet::new();
     let mut firmware = BTreeSet::new();
@@ -1230,6 +1244,7 @@ pub(crate) async fn bundle_modes(
         wb: wb_modes.into_iter().collect(),
         firmware: firmware.into_iter().collect(),
         conditional_firmware,
+        qualified,
     })
 }
 
@@ -2632,6 +2647,19 @@ mod tests {
         bound.add_firmware(params);
         assert_eq!(bound.firmware, vec![firmware]);
         assert!(bound.needs_firmware_choice());
+    }
+
+    #[test]
+    fn a_single_measured_version_is_asked_only_when_a_checked_result_exists() {
+        let mut modes = BundleModes {
+            firmware: vec![FirmwareId::parse("fujifilm/x-m1@1:1.00").unwrap()],
+            ..BundleModes::default()
+        };
+        assert!(!modes.needs_firmware_choice());
+        modes.qualified = true;
+        assert!(modes.needs_firmware_choice());
+        modes.firmware.clear();
+        assert!(!modes.needs_firmware_choice());
     }
 
     #[test]

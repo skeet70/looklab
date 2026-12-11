@@ -260,6 +260,19 @@ impl DeltaStatsDto {
     }
 }
 
+/// How the result's sim served the requested firmware version (docs/04 §2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FirmwareServingDto {
+    pub composition: looklab_schema::FirmwareComposition,
+    /// The stated version; `None` when an unmeasured version was not named.
+    pub requested: Option<looklab_schema::FirmwareId>,
+    /// The realization's reference version, whose composition an unmeasured version is served by.
+    pub reference: Option<looklab_schema::FirmwareId>,
+    /// The epoch's declared firmware range.
+    pub range_from: String,
+    pub range_to: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MatchReply {
     pub target_slug: Slug,
@@ -272,6 +285,9 @@ pub struct MatchReply {
     pub crm_version: u32,
     pub permalink: String,
     pub selection: Option<looklab_match::SelectionContext>,
+    /// `None` when the sim has no pinned realization or no version was requested.
+    #[serde(default)]
+    pub firmware: Option<FirmwareServingDto>,
     pub card: CardDto,
     pub results: Vec<SuggestionDto>,
     pub stats: StatsDto,

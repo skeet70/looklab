@@ -717,6 +717,7 @@ fn experimental_inputs(fixture: &ExperimentalFixture) -> MatchInputs {
             mode: looklab_match::SelectionMode::Experimental,
             reports: Vec::new(),
             firmware: None,
+            firmware_unmeasured: false,
             wb_mode: None,
             controls: Vec::new(),
         }),

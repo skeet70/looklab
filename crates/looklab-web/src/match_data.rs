@@ -25,6 +25,7 @@ use crate::data::{self, LoadedVersion};
 
 const NO_MODEL: &str = "We do not have a settings model for this camera yet. Try a different camera or help by sharing photos.";
 const BODY_PARAMS: &str = "body_params.json";
+const UNMEASURED_FIRMWARE: &str = "Your firmware version has not been measured, so this match is experimental. Checked results apply only to measured firmware versions.";
 
 /// Match inputs plus the selection scope, blockers and target camera-model provenance.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +51,9 @@ pub struct MatchRequest<'a> {
     pub mode: SelectionScope,
     pub wb_mode: Option<looklab_schema::WbModeKey>,
     pub firmware: Option<looklab_schema::FirmwareId>,
+    /// The camera's firmware is in the epoch's range and not measured; with no `firmware`, the
+    /// version was not stated (docs/04 §2).
+    pub firmware_unmeasured: bool,
     pub output_encoding: OutputEncoding,
 }
 
@@ -215,7 +219,7 @@ async fn inputs_for_bundle(
     let MatchRequest {
         version,
         page,
-        body_page: _,
+        body_page,
         camera,
         emphasis,
         epoch,
@@ -223,6 +227,7 @@ async fn inputs_for_bundle(
         mode,
         wb_mode,
         firmware,
+        firmware_unmeasured,
         output_encoding,
     } = request;
     let target = data::published_target(&version.manifest.look, &version.manifest.version)
@@ -241,9 +246,13 @@ async fn inputs_for_bundle(
                 .to_owned(),
         );
         SelectionScope::Experimental
+    } else if *firmware_unmeasured {
+        blockers.push(UNMEASURED_FIRMWARE.to_owned());
+        SelectionScope::Experimental
     } else {
         *mode
     };
+    let firmware_range = epoch_range(body_page, *epoch)?;
 
     if !version_page.applicability.is_current() {
         blockers.push(format!(
@@ -337,8 +346,19 @@ async fn inputs_for_bundle(
             .is_some_and(|binding| {
                 binding.owner == looklab_schema::FirmwareOwner::ConditionalRealization
             });
-        if ((firmware.is_some() || conditional)
-            && !matches!(realization.firmware_offset(firmware.as_ref()), Ok(Some(_))))
+        // A stated version is served when the table lists it or it lies inside the epoch's
+        // declared range (docs/04 §2); a conditional table needs a stated version unless the
+        // requester said theirs is unmeasured.
+        let firmware_served = match firmware.as_ref() {
+            Some(requested) => realization
+                .serve_firmware(requested, &firmware_range)
+                .is_ok_and(|served| {
+                    !*firmware_unmeasured
+                        || served.composition == looklab_schema::FirmwareComposition::Unmeasured
+                }),
+            None => *firmware_unmeasured || !conditional,
+        };
+        if !firmware_served
             || wb_mode
                 .as_ref()
                 .is_some_and(|mode| !pinned_wb.contains(mode))
@@ -521,6 +541,7 @@ async fn inputs_for_bundle(
                 reports,
                 controls,
                 firmware: firmware.clone(),
+                firmware_unmeasured: *firmware_unmeasured,
                 wb_mode: wb_mode.clone(),
             }),
             metric: ScoringMetric::RenderedPostClipV1,
@@ -667,6 +688,26 @@ fn physical_covers(
     firmware && wb
 }
 
+/// The declared firmware range of one epoch on the camera's published page.
+pub(crate) fn epoch_range(
+    body_page: &looklab_publish::BodyPage,
+    epoch: u32,
+) -> Result<looklab_schema::FirmwareRange, String> {
+    let page = body_page
+        .epochs
+        .iter()
+        .find(|candidate| candidate.id == epoch)
+        .ok_or_else(|| format!("This camera has no firmware range {epoch}."))?;
+    let parse = |text: &str| {
+        text.parse()
+            .map_err(|_| format!("The camera's firmware range names an invalid version {text}."))
+    };
+    Ok(looklab_schema::FirmwareRange {
+        from: parse(&page.firmware_from)?,
+        to: parse(&page.firmware_to)?,
+    })
+}
+
 fn eligibility_status_label(status: looklab_schema::TargetEligibilityStatus) -> &'static str {
     match status {
         looklab_schema::TargetEligibilityStatus::Eligible => "eligible",
@@ -764,6 +805,7 @@ async fn current_inputs_from_permalink(
             mode: scope,
             wb_mode: selection.wb_mode.clone(),
             firmware: selection.firmware.clone(),
+            firmware_unmeasured: selection.firmware_unmeasured,
             output_encoding: output,
         },
         Some(&sim),
@@ -1074,6 +1116,7 @@ async fn scoped_inputs_from_permalink(
                 reports: selection.reports.clone(),
                 controls,
                 firmware: selection.firmware.clone(),
+                firmware_unmeasured: selection.firmware_unmeasured,
                 wb_mode: selection.wb_mode.clone(),
             }),
             metric: permalink.metric,

@@ -56,11 +56,25 @@ const KNOWN_FIELDS: &[&str] = &[
     "selection",
     "reports",
     "firmware",
+    "firmware_state",
     "wb_mode",
     "recipe",
 ];
 
 const MAX_REPORT_PINS: usize = 256;
+
+/// The fields of a selection block.
+const SELECTION_FIELDS: [&str; 6] = [
+    "bundle",
+    "selection",
+    "reports",
+    "firmware",
+    "firmware_state",
+    "wb_mode",
+];
+
+/// The `firmware_state` value of a version in the epoch's range that is not measured.
+const FIRMWARE_UNMEASURED: &str = "unmeasured";
 
 const MAX_PERMALINK_BYTES: usize = 512 * 1024;
 
@@ -179,6 +193,10 @@ pub struct SelectionContext {
     pub reports: Vec<ReportPin>,
     #[serde(default)]
     pub firmware: Option<looklab_schema::FirmwareId>,
+    /// The firmware was served as a version in the epoch's range that is not measured, by the
+    /// reference composition (docs/04 §2). With no `firmware`, the version was not stated.
+    #[serde(default)]
+    pub firmware_unmeasured: bool,
     #[serde(default)]
     pub wb_mode: Option<looklab_schema::WbModeKey>,
 }
@@ -300,6 +318,9 @@ impl Permalink {
             push("reports", &reports_field(&selection.reports));
             if let Some(firmware) = &selection.firmware {
                 push("firmware", &firmware.as_text());
+            }
+            if selection.firmware_unmeasured {
+                push("firmware_state", FIRMWARE_UNMEASURED);
             }
             if let Some(wb_mode) = &selection.wb_mode {
                 push("wb_mode", wb_mode.as_str());
@@ -425,9 +446,7 @@ impl Permalink {
         } else {
             None
         };
-        let carries_selection = ["bundle", "selection", "reports", "firmware", "wb_mode"]
-            .iter()
-            .any(|key| values.contains_key(*key));
+        let carries_selection = SELECTION_FIELDS.iter().any(|key| values.contains_key(*key));
         let selection = if format == SELECTION_PERMALINK_FORMAT
             || (format == RENDERED_PERMALINK_FORMAT && carries_selection)
         {
@@ -445,11 +464,21 @@ impl Permalink {
                 .map(|text| looklab_schema::WbModeKey::new(text))
                 .transpose()
                 .map_err(|error| MatchError::Permalink(error.to_owned()))?;
+            let firmware_unmeasured = match values.get("firmware_state").map(String::as_str) {
+                None => false,
+                Some(FIRMWARE_UNMEASURED) => true,
+                Some(other) => {
+                    return Err(MatchError::Permalink(format!(
+                        "unknown firmware_state {other:?}"
+                    )));
+                }
+            };
             let context = SelectionContext {
                 bundle,
                 mode,
                 reports,
                 firmware,
+                firmware_unmeasured,
                 wb_mode,
             };
             context.validate()?;
@@ -600,7 +629,7 @@ fn parse_recipe(text: &str) -> Result<Settings> {
 }
 
 fn reject_selection_fields(values: &BTreeMap<String, String>) -> Result<()> {
-    for key in ["bundle", "selection", "reports", "firmware", "wb_mode"] {
+    for key in SELECTION_FIELDS {
         if values.contains_key(key) {
             return Err(MatchError::Permalink(format!(
                 "{key} requires {SELECTION_PERMALINK_FORMAT}"

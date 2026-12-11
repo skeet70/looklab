@@ -141,6 +141,13 @@ pub struct FirmwareRange {
     pub to: FirmwareVersion,
 }
 
+impl FirmwareRange {
+    /// Whether `version` lies inside the declared range, both ends included.
+    pub fn contains(&self, version: &FirmwareVersion) -> bool {
+        self.from <= *version && *version <= self.to
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeSim {

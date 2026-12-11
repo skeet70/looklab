@@ -8,8 +8,8 @@ use looklab_model::realization::{
 };
 use looklab_model::{Look, LookInput};
 use looklab_schema::{
-    ControlKey, ControlSchema, FirmwareId, MatchParams, MatchRealizationParams, OutputEncoding,
-    SimKey, WbModeKey,
+    ControlKey, ControlSchema, FirmwareComposition, FirmwareId, FirmwareRange, MatchParams,
+    MatchRealizationParams, OutputEncoding, ServedFirmware, SimKey, WbModeKey,
 };
 
 use crate::covariance::{ControlCovariance, CovarianceGroup, SparseDelta};
@@ -35,6 +35,11 @@ pub struct MatchModel {
     pub realization: Option<MatchRealizationParams>,
     pub wb_mode: Option<WbModeKey>,
     pub firmware: Option<FirmwareId>,
+    /// The requester stated a version in the epoch's range that is not measured; with no
+    /// `firmware`, the version itself was not given.
+    pub firmware_unmeasured: bool,
+    /// The epoch's declared firmware range.
+    pub(crate) firmware_range: FirmwareRange,
 }
 
 impl MatchModel {
@@ -89,6 +94,8 @@ impl MatchModel {
             realization: None,
             wb_mode: None,
             firmware: None,
+            firmware_unmeasured: false,
+            firmware_range: epoch.firmware.clone(),
         })
     }
 
@@ -179,6 +186,48 @@ impl MatchModel {
         self
     }
 
+    /// Marks the requested version as unmeasured in the epoch's range (docs/04 §2).
+    pub fn with_unmeasured_firmware(mut self, unmeasured: bool) -> Self {
+        self.firmware_unmeasured = unmeasured;
+        self
+    }
+
+    pub fn firmware_range(&self) -> &FirmwareRange {
+        &self.firmware_range
+    }
+
+    /// How the realization serves the requested firmware; `None` when no realization is pinned
+    /// or no version was requested.
+    ///
+    /// # Errors
+    /// A version outside the epoch's declared range or of another body, or a measured version
+    /// requested as unmeasured.
+    pub fn served_firmware(&self) -> Result<Option<ServedFirmware>> {
+        let Some(realization) = &self.realization else {
+            return Ok(None);
+        };
+        match &self.firmware {
+            Some(firmware) => {
+                let served = realization
+                    .serve_firmware(firmware, &self.firmware_range)
+                    .map_err(|error| MatchError::Schema(error.to_owned()))?;
+                if self.firmware_unmeasured && served.composition != FirmwareComposition::Unmeasured
+                {
+                    return Err(MatchError::Schema(format!(
+                        "firmware {} is measured, not an unmeasured version",
+                        firmware.version.as_str()
+                    )));
+                }
+                Ok(Some(served))
+            }
+            None if self.firmware_unmeasured => Ok(Some(ServedFirmware {
+                composition: FirmwareComposition::Unmeasured,
+                entry: None,
+            })),
+            None => Ok(None),
+        }
+    }
+
     pub fn sim(&self) -> &SimKey {
         &self.crm.base_sim
     }
@@ -217,9 +266,14 @@ impl MatchModel {
     pub fn realized_look(&self) -> Result<Look> {
         let mut look = self.base_look.clone();
         if let Some(realization) = &self.realization {
-            let offset = realization
-                .firmware_offset(self.firmware.as_ref())
-                .map_err(|error| MatchError::Schema(error.to_owned()))?;
+            // A listed version applies its stored offset; an unmeasured in-range version takes
+            // the reference composition, which is the base Look itself.
+            let offset = match self.served_firmware()? {
+                Some(served) => served.entry,
+                None => realization
+                    .firmware_offset(None)
+                    .map_err(|error| MatchError::Schema(error.to_owned()))?,
+            };
             if let Some(offset) = offset {
                 look = looklab_fit::firmware_look(&look, offset);
             }
@@ -453,6 +507,8 @@ impl MatchModel {
             realization: self.realization.clone(),
             wb_mode: self.wb_mode.clone(),
             firmware: self.firmware.clone(),
+            firmware_unmeasured: self.firmware_unmeasured,
+            firmware_range: self.firmware_range.clone(),
         }
     }
 
@@ -481,6 +537,8 @@ impl MatchModel {
             realization: self.realization.clone(),
             wb_mode: self.wb_mode.clone(),
             firmware: self.firmware.clone(),
+            firmware_unmeasured: self.firmware_unmeasured,
+            firmware_range: self.firmware_range.clone(),
         })
     }
 

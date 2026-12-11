@@ -129,6 +129,10 @@ pub struct MatchArgs {
     /// Pinned firmware identity, `body@epoch:version`.
     #[arg(long)]
     pub firmware: Option<String>,
+    /// The camera's firmware is inside the epoch's declared range and not measured; it is
+    /// served by the reference composition. With no `--firmware`, the version is not stated.
+    #[arg(long)]
+    pub firmware_unmeasured: bool,
     /// Pinned logical white-balance mode.
     #[arg(long)]
     pub wb_mode: Option<String>,
@@ -218,12 +222,18 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
             "selected matching needs a publication root authenticating the bundle inventory; pass --publication"
         );
     }
-    let (wb_mode, firmware) = selection.as_ref().map_or((None, None), |context| {
-        (context.wb_mode.clone(), context.firmware.clone())
-    });
+    let (wb_mode, firmware, firmware_unmeasured) =
+        selection.as_ref().map_or((None, None, false), |context| {
+            (
+                context.wb_mode.clone(),
+                context.firmware.clone(),
+                context.firmware_unmeasured,
+            )
+        });
     for sim in &mut sims {
         sim.model.wb_mode = wb_mode.clone();
         sim.model.firmware = firmware.clone();
+        sim.model.firmware_unmeasured = firmware_unmeasured;
     }
     if selection.is_some()
         && sims
@@ -389,7 +399,16 @@ pub fn run_match(args: &MatchArgs) -> Result<()> {
                 .map(|path| relative_source(path, base_dir)),
         },
         calibration: Calibration::default(),
-        selection,
+        selection: match selection {
+            Some(mut context) => {
+                context.firmware_unmeasured =
+                    winner.model.served_firmware()?.is_some_and(|served| {
+                        served.composition == looklab_schema::FirmwareComposition::Unmeasured
+                    });
+                Some(context)
+            }
+            None => None,
+        },
         recipe: None,
         metric: ScoringMetric::RenderedPostClipV1,
         output: Some(target.output_context(&winner.model, &best.settings)?),
@@ -524,10 +543,11 @@ fn selection_context(
             || eligibility.is_some()
             || args.controls_report.is_some()
             || args.firmware.is_some()
+            || args.firmware_unmeasured
             || args.wb_mode.is_some()
         {
             bail!(
-                "--bundle-revision, --report, --controls-report, --target-eligibility, --firmware and --wb-mode require --selection"
+                "--bundle-revision, --report, --controls-report, --target-eligibility, --firmware, --firmware-unmeasured and --wb-mode require --selection"
             );
         }
         return Ok(None);
@@ -591,6 +611,7 @@ fn selection_context(
         mode,
         reports,
         firmware,
+        firmware_unmeasured: args.firmware_unmeasured,
         wb_mode,
     };
     context
@@ -648,8 +669,11 @@ fn load_match_inputs(
         if let Some(loaded) = load_camera_bundle(
             bundle_path,
             args.epoch,
-            args.wb_mode.as_deref(),
-            args.firmware.as_deref(),
+            PhysicalRequest {
+                wb_mode: args.wb_mode.as_deref(),
+                firmware: args.firmware.as_deref(),
+                firmware_unmeasured: args.firmware_unmeasured,
+            },
             args.publication.as_deref(),
             selection.map(|selection| {
                 looklab_schema::MatchBundleRevisionId::from_digest(*selection.bundle.as_bytes())
@@ -837,15 +861,27 @@ fn load_match_inputs(
     })
 }
 
+/// The physical capture context a camera-bundle match requests.
+struct PhysicalRequest<'a> {
+    wb_mode: Option<&'a str>,
+    firmware: Option<&'a str>,
+    /// The version is inside the epoch's declared range and not measured (docs/04 §2).
+    firmware_unmeasured: bool,
+}
+
 fn load_camera_bundle(
     path: &Path,
     epoch: u32,
-    wb_mode: Option<&str>,
-    firmware: Option<&str>,
+    physical: PhysicalRequest<'_>,
     publication: Option<&Path>,
     expected_bundle: Option<looklab_schema::MatchBundleRevisionId>,
     output_encoding: OutputEncoding,
 ) -> Result<Option<LoadedMatchInputs>> {
+    let PhysicalRequest {
+        wb_mode,
+        firmware,
+        firmware_unmeasured,
+    } = physical;
     let dir = if path.is_dir() {
         path.to_path_buf()
     } else {
@@ -963,6 +999,12 @@ fn load_camera_bundle(
         .map(looklab_schema::FirmwareId::parse)
         .transpose()
         .map_err(|error| anyhow::anyhow!(error))?;
+    let firmware_range = schema
+        .epochs
+        .iter()
+        .find(|candidate| candidate.id == epoch)
+        .map(|candidate| candidate.firmware.clone())
+        .ok_or_else(|| anyhow::anyhow!("the body schema has no epoch {epoch}"))?;
     let mut sims = Vec::with_capacity(manifest.sims.len());
     for entry in &manifest.sims {
         let base_path = dir.join(entry.base_artifact.to_hex());
@@ -1023,11 +1065,20 @@ fn load_camera_bundle(
                 entry.native_sim
             ),
         };
-        if realization_params.firmware_binding.is_some()
-            && realization_params
-                .firmware_offset(firmware.as_ref())
-                .is_err()
-        {
+        // A stated version is served when the table lists it or it lies inside the epoch's
+        // declared range; with no stated version, a conditional table needs one unless the
+        // requester said the version is unmeasured.
+        let served = match &firmware {
+            Some(firmware) => realization_params
+                .serve_firmware(firmware, &firmware_range)
+                .is_ok(),
+            None => {
+                firmware_unmeasured
+                    || realization_params.firmware_binding.is_none()
+                    || realization_params.firmware_offset(None).is_ok()
+            }
+        };
+        if !served {
             continue;
         }
         let model = MatchModel::new(
@@ -1045,6 +1096,7 @@ fn load_camera_bundle(
         .with_weights(entry.weights.clone())?
         .with_params(params.clone())?
         .with_modes(wb_mode.clone(), firmware.clone())
+        .with_unmeasured_firmware(firmware_unmeasured)
         .with_realization(realization_params);
         sims.push(LoadedSim {
             base_document,
@@ -1642,8 +1694,14 @@ fn verify_context(
         let loaded = load_camera_bundle(
             path,
             permalink.epoch,
-            wb.as_deref(),
-            firmware.as_deref(),
+            PhysicalRequest {
+                wb_mode: wb.as_deref(),
+                firmware: firmware.as_deref(),
+                firmware_unmeasured: permalink
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.firmware_unmeasured),
+            },
             args.publication.as_deref(),
             permalink.selection.as_ref().map(|selection| {
                 looklab_schema::MatchBundleRevisionId::from_digest(*selection.bundle.as_bytes())
@@ -1987,6 +2045,12 @@ fn load_bundle_context(
                 .selection
                 .as_ref()
                 .and_then(|context| context.firmware.clone()),
+        )
+        .with_unmeasured_firmware(
+            permalink
+                .selection
+                .as_ref()
+                .is_some_and(|context| context.firmware_unmeasured),
         );
         sims.push(VerifySim {
             base_document,
@@ -2215,16 +2279,23 @@ fn load_single_context(
             .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
         model = model.with_realization(params);
     }
-    model = model.with_modes(
-        permalink
-            .selection
-            .as_ref()
-            .and_then(|context| context.wb_mode.clone()),
-        permalink
-            .selection
-            .as_ref()
-            .and_then(|context| context.firmware.clone()),
-    );
+    model = model
+        .with_modes(
+            permalink
+                .selection
+                .as_ref()
+                .and_then(|context| context.wb_mode.clone()),
+            permalink
+                .selection
+                .as_ref()
+                .and_then(|context| context.firmware.clone()),
+        )
+        .with_unmeasured_firmware(
+            permalink
+                .selection
+                .as_ref()
+                .is_some_and(|context| context.firmware_unmeasured),
+        );
     Ok(VerifyContext {
         schema,
         body_path,
