@@ -36,6 +36,7 @@ There are **no user accounts**. Identity is a passkey credential ([05 §2](05-tr
 - `FirmwareVersion`: `body_id`, `version_string`, `ordinal`, `release_date?`.
 - `Epoch`: `body_id`, `ordinal`, `control_schema_version`, `native_sims[]`, `notes`, `split_from?`.
 - **Epoch map:** a versioned mapping from firmware version to epoch. Contributions store `firmware_version` only. **The epoch is resolved at fit time** against the current epoch map, so splits never leave stale ids.
+- **Epoch identity and order:** an epoch's id is an identity. A new epoch, from a split or a rejected range proposal, takes the next unused id, and ids are never renumbered or reused. The firmware range is the epoch's only order: a schema lists its epochs in firmware order (validation rejects any other order), so its first epoch is the earliest firmware and its last the latest. Nothing chooses an epoch by comparing ids. Where ids are sorted (a Look's provenance list, deterministic database iteration, a tie-break between equally scored recipes), the order is a canonical serialization and carries no firmware meaning.
 - Fuzzy rules, one shared function (`ControlSchema::resolve_firmware`):
   1. A version inside an epoch's declared range maps to that epoch.
   2. A version above every range maps to the latest epoch, provisionally.

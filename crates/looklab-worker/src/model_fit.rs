@@ -5735,7 +5735,7 @@ fn reference_modes(
     modes: &BodyModes,
     wb_counts: &BTreeMap<WbModeClass, usize>,
 ) -> (ExposureModeId, WbModeClass) {
-    let epoch = schema.epochs.iter().max_by_key(|epoch| epoch.id);
+    let epoch = schema.epochs.last();
     let exposure = epoch
         .and_then(Epoch::default_exposure_mode)
         .and_then(|key| {

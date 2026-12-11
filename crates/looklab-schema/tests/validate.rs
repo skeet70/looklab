@@ -354,6 +354,17 @@ fn rejects_overlapping_firmware_ranges() {
     );
 }
 
+#[test]
+fn rejects_epochs_listed_out_of_firmware_order() {
+    let yaml = "body: test/body\nepochs:\n  - id: 1\n    firmware: { from: \"3.00\", to: \"3.99\" }\n    native_sims: []\n    exposure_modes: []\n    controls: []\n    solve_plan: []\n  - id: 2\n    firmware: { from: \"1.00\", to: \"1.99\" }\n    native_sims: []\n    exposure_modes: []\n    controls: []\n    solve_plan: []\n";
+    let errors = validate_control_schema(yaml).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.kind == ErrorKind::FirmwareRangeOrder)
+    );
+}
+
 const TWO_EPOCHS: &str = "body: test/body\nepochs:\n  - id: 1\n    firmware: { from: \"1.00\", to: \"1.99\" }\n    native_sims: []\n    exposure_modes: []\n    controls: []\n    solve_plan: []\n  - id: 2\n    firmware: { from: \"3.00\", to: \"3.99\" }\n    native_sims: []\n    exposure_modes: []\n    controls: []\n    solve_plan: []\n";
 
 fn placement(yaml: &str, firmware: &str) -> Option<(u32, FirmwarePlacement)> {
@@ -419,7 +430,16 @@ fn an_epoch_range_extends_or_splits_off_its_provisional_versions() {
         ],
     )
     .unwrap();
-    assert_eq!(validate_control_schema(&split).unwrap().epochs.len(), 4);
+    // New epochs take the next unused ids and are listed in firmware order.
+    assert_eq!(
+        validate_control_schema(&split)
+            .unwrap()
+            .epochs
+            .iter()
+            .map(|epoch| epoch.id)
+            .collect::<Vec<_>>(),
+        [3, 1, 4, 2]
+    );
     assert_eq!(
         placement(&split, "0.90"),
         Some((3, FirmwarePlacement::InRange))

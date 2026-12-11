@@ -10760,7 +10760,7 @@ async fn firmware_outside_every_range_files_one_widening_range_proposal_and_appr
     );
     assert_eq!(
         serde_json::from_str::<Value>(evidence).unwrap(),
-        json!({"provisional_versions": ["2.10"]})
+        json!([{"kind": "provisional_firmware", "versions": ["2.10"]}])
     );
     assert_eq!(audit_count(&server, "proposal_opened").await, 1);
     let feed = server.feed().await;
@@ -10780,10 +10780,38 @@ async fn firmware_outside_every_range_files_one_widening_range_proposal_and_appr
     assert_eq!(proposals.len(), 1, "{proposals:?}");
     assert_eq!(
         serde_json::from_str::<Value>(&proposals[0].3).unwrap(),
-        json!({"provisional_versions": ["2.10", "2.20"]})
+        json!([{"kind": "provisional_firmware", "versions": ["2.10", "2.20"]}])
     );
     assert_eq!(audit_count(&server, "proposal_opened").await, 1);
     assert_eq!(audit_count(&server, "proposal_widened").await, 1);
+
+    // The reviewer sees what each decision does and the camera's firmware release notes.
+    let (status, _, bytes) = server
+        .get(&format!("/api/proposals/{proposal}/detail"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail: Value = serde_json::from_slice(&bytes).expect("detail json");
+    assert_eq!(
+        detail["proposal"]["summary"]["details"],
+        json!([
+            "filed automatically for photos from firmware outside the recorded ranges",
+            "Covers 2 photos of fujifilm/x-t5 at firmware 2.10, 2.20, placed in epoch 1 provisionally.",
+            "Approving widens epoch 1 to firmware 1.00–2.20; no photo or fit moves.",
+            "Rejecting creates epoch 2 for firmware 2.10–2.20, moves these 2 photos into it and queues every fit that used them.",
+        ]),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["proposal"]["evidence"][1],
+        json!({
+            "kind": "documentation",
+            "title": "X-T5 Firmware update",
+            "url": "https://www.fujifilm-x.com/en-us/support/download/firmware/cameras/x-t5/",
+            "edition": "firmware notes page, last updated 07.26.2025",
+            "firmware_scope": "latest listed Ver.4.31",
+        }),
+        "{detail}"
+    );
 
     let token = server.moderator_token().await;
     let (status, body) = server.decide(&token, proposal, "same rendering").await;
@@ -10808,6 +10836,51 @@ async fn firmware_outside_every_range_files_one_widening_range_proposal_and_appr
             .all(|contribution| contribution["firmware_provisional"] == false),
         "{feed}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn photos_stored_outside_every_range_are_reconciled_into_one_range_proposal() {
+    let mut server = TestServer::start().await;
+    let (status, receipt) = server.upload_valid(None).await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    // The upload already filed the proposal; reconciling adds nothing.
+    assert_eq!(
+        looklab_server::admin::reconcile_provisional_firmware(&server.state)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(epoch_range_proposals(&server).await.len(), 1);
+
+    // A photo accepted before uploads filed range proposals.
+    sqlx::query("DELETE FROM proposals WHERE type = 'epoch_range'")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        looklab_server::admin::reconcile_provisional_firmware(&server.state)
+            .await
+            .unwrap(),
+        1
+    );
+    let proposals = epoch_range_proposals(&server).await;
+    let [(_, origin, _, evidence)] = proposals.as_slice() else {
+        panic!("one range proposal: {proposals:?}");
+    };
+    assert_eq!(origin, "system");
+    assert_eq!(
+        serde_json::from_str::<Value>(evidence).unwrap(),
+        json!([{"kind": "provisional_firmware", "versions": ["2.10"]}])
+    );
+    assert_eq!(audit_count(&server, "proposal_opened").await, 2);
+    assert_eq!(
+        looklab_server::admin::reconcile_provisional_firmware(&server.state)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(epoch_range_proposals(&server).await.len(), 1);
+    assert_eq!(audit_count(&server, "proposal_widened").await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

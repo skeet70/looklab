@@ -2951,8 +2951,7 @@ pub async fn designate_gauge(
     let default = record
         .schema
         .epochs
-        .iter()
-        .max_by_key(|epoch| epoch.id)
+        .last()
         .and_then(looklab_schema::Epoch::default_exposure_mode);
     if default != Some(&reference.exposure_mode) {
         return Err(AdminError::NotDefaultExposureMode(default.cloned()));
@@ -3084,7 +3083,7 @@ async fn body_wb_modes(
     Ok(modes)
 }
 
-async fn current_component_designation(
+pub(crate) async fn current_component_designation(
     conn: &mut SqliteConnection,
     body: &looklab_upload::BodyId,
 ) -> Result<Option<GaugeDesignation>, AdminError> {
@@ -3278,10 +3277,17 @@ async fn insert_worker_proposal(
     Ok(Some(id))
 }
 
-/// The provisionally placed versions an `epoch_range` proposal covers, kept in its evidence.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub(crate) struct ProvisionalVersions {
-    pub(crate) provisional_versions: Vec<looklab_schema::FirmwareVersion>,
+/// The provisionally placed versions an `epoch_range` proposal's evidence covers.
+pub(crate) fn provisional_versions(
+    evidence: &[looklab_schema::Evidence],
+) -> &[looklab_schema::FirmwareVersion] {
+    evidence
+        .iter()
+        .find_map(|item| match item {
+            looklab_schema::Evidence::ProvisionalFirmware { versions } => Some(versions.as_slice()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// A firmware version outside every declared range and the epoch it resolves to (docs/03,
@@ -3312,12 +3318,13 @@ impl ProvisionalFirmware {
 
 /// Files, or widens, the one open system `EpochRange` proposal for a provisionally placed
 /// version's epoch, in the caller's write transaction: `proposal_opened` when it files,
-/// `proposal_widened` when the version is new to the open proposal.
+/// `proposal_widened` when the version is new to the open proposal. Returns false when the open
+/// proposal already covers the version.
 pub(crate) async fn note_provisional_firmware(
     conn: &mut SqliteConnection,
     provisional: &ProvisionalFirmware,
     now: i64,
-) -> Result<(), AdminError> {
+) -> Result<bool, AdminError> {
     use looklab_schema::{EpochRangeProposal, ValidatedPayload};
     let ProvisionalFirmware {
         body,
@@ -3360,20 +3367,28 @@ pub(crate) async fn note_provisional_firmware(
         if existing.body != *body || existing.epoch != *epoch {
             continue;
         }
-        let mut covered: ProvisionalVersions =
+        let mut items: Vec<looklab_schema::Evidence> =
             serde_json::from_str(&evidence).map_err(|_| AdminError::Corrupt)?;
-        if covered.provisional_versions.contains(version) {
-            return Ok(());
+        let mut versions = provisional_versions(&items).to_vec();
+        if versions.contains(version) {
+            return Ok(false);
         }
-        covered.provisional_versions.push(version.clone());
-        covered.provisional_versions.sort();
-        let (payload, summary) = proposal(&covered.provisional_versions)?;
+        versions.push(version.clone());
+        versions.sort();
+        let (payload, summary) = proposal(&versions)?;
+        items.retain(|item| !matches!(item, looklab_schema::Evidence::ProvisionalFirmware { .. }));
+        items.insert(
+            0,
+            looklab_schema::Evidence::ProvisionalFirmware {
+                versions: versions.clone(),
+            },
+        );
         sqlx::query(
             "UPDATE proposals SET payload = ?, human_summary = ?, evidence = ? WHERE id = ?",
         )
         .bind(&payload)
         .bind(&summary)
-        .bind(serde_json::to_string(&covered).map_err(|_| AdminError::Corrupt)?)
+        .bind(serde_json::to_string(&items).map_err(|_| AdminError::Corrupt)?)
         .bind(&id)
         .execute(&mut *conn)
         .await?;
@@ -3384,18 +3399,18 @@ pub(crate) async fn note_provisional_firmware(
                 "event": "proposal_widened",
                 "actor": "system",
                 "proposal": id,
-                "versions": &covered.provisional_versions,
+                "versions": &versions,
                 "summary": summary,
             }),
             now,
         )
         .await?;
-        return Ok(());
+        return Ok(true);
     }
-    let covered = ProvisionalVersions {
-        provisional_versions: vec![version.clone()],
-    };
-    let (payload, summary) = proposal(&covered.provisional_versions)?;
+    let items = [looklab_schema::Evidence::ProvisionalFirmware {
+        versions: vec![version.clone()],
+    }];
+    let (payload, summary) = proposal(std::slice::from_ref(version))?;
     let id = ProposalId::new();
     sqlx::query(
         "INSERT INTO proposals
@@ -3405,7 +3420,7 @@ pub(crate) async fn note_provisional_firmware(
     .bind(id.as_str())
     .bind(&payload)
     .bind(&summary)
-    .bind(serde_json::to_string(&covered).map_err(|_| AdminError::Corrupt)?)
+    .bind(serde_json::to_string(&items).map_err(|_| AdminError::Corrupt)?)
     .bind(now)
     .execute(&mut *conn)
     .await?;
@@ -3422,7 +3437,49 @@ pub(crate) async fn note_provisional_firmware(
         now,
     )
     .await?;
-    Ok(())
+    Ok(true)
+}
+
+/// Files or widens the range proposal for every stored contribution whose firmware lies outside
+/// its camera's declared ranges (docs/03, epoch map), returning how many versions it newly
+/// covered. Uploads and resolved receipts file the same proposals as photos arrive; this covers
+/// photos accepted before that and repeats nothing a proposal already covers. Withdrawn, rejected
+/// and settings-waiting contributions are skipped.
+///
+/// # Errors
+/// A database failure or a stored proposal that does not parse.
+pub async fn reconcile_provisional_firmware(state: &crate::AppState) -> Result<usize, AdminError> {
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT c.body_id, c.firmware_version FROM contributions c
+         WHERE c.status != 'withdrawn'
+           AND NOT EXISTS (SELECT 1 FROM contribution_rejections r WHERE r.contribution_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM unmapped_contributions u
+                           WHERE u.contribution_id = c.id AND u.waiting = 1)
+         ORDER BY c.body_id, c.firmware_version",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let provisional: Vec<ProvisionalFirmware> = {
+        let bodies = state.bodies.read().await;
+        stored
+            .iter()
+            .filter_map(|(body, firmware)| {
+                let body = looklab_upload::BodyId::new(body).ok()?;
+                ProvisionalFirmware::of(&bodies.get(&body)?.schema, firmware)
+            })
+            .collect()
+    };
+    if provisional.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let now = now_unix();
+    let mut covered = 0;
+    for placement in &provisional {
+        covered += usize::from(note_provisional_firmware(&mut tx, placement, now).await?);
+    }
+    tx.commit().await?;
+    Ok(covered)
 }
 
 /// Opens a worker proposal only while the caller still owns the job and its

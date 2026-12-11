@@ -881,10 +881,45 @@ pub async fn admit_lut(
 }
 
 pub async fn view(db: &SqlitePool, proposal: &ProposalId) -> Result<ProposalView, ProposalError> {
-    Ok(detail(db, proposal).await?.proposal)
+    Ok(stored_detail(db, proposal).await?.proposal)
 }
 
+/// The proposal page. An open range proposal also states what each decision does, and a range
+/// proposal lists the camera's firmware release notes.
 pub async fn detail(
+    state: &AppState,
+    proposal: &ProposalId,
+) -> Result<looklab_schema::ProposalDetailView, ProposalError> {
+    let mut detail = stored_detail(&state.db, proposal).await?;
+    if detail.proposal.kind != ProposalKind::EpochRange {
+        return Ok(detail);
+    }
+    let payload: String = sqlx::query_scalar("SELECT payload FROM proposals WHERE id = ?")
+        .bind(proposal.as_str())
+        .fetch_one(&state.db)
+        .await?;
+    let Ok(ValidatedPayload::EpochRange(range)) =
+        validate_proposal(ProposalKind::EpochRange, &payload)
+    else {
+        return Err(ProposalError::Corrupt);
+    };
+    if detail.proposal.status.is_open() {
+        let consequences = epoch_range_consequences(
+            state,
+            &range,
+            admin::provisional_versions(&detail.proposal.evidence),
+        )
+        .await?;
+        detail.proposal.summary.details.extend(consequences);
+    }
+    detail
+        .proposal
+        .evidence
+        .extend(firmware_documentation(&state.manuals, &range.body));
+    Ok(detail)
+}
+
+async fn stored_detail(
     db: &SqlitePool,
     proposal: &ProposalId,
 ) -> Result<looklab_schema::ProposalDetailView, ProposalError> {
@@ -971,6 +1006,130 @@ pub async fn detail(
         },
         confirmation,
     })
+}
+
+/// What approving and rejecting an open `epoch_range` proposal would do, in plain words for the
+/// reviewer (docs/05, firmware outside the recorded ranges). It states consequences only.
+async fn epoch_range_consequences(
+    state: &AppState,
+    range: &looklab_schema::EpochRangeProposal,
+    versions: &[looklab_schema::FirmwareVersion],
+) -> Result<Vec<String>, ProposalError> {
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT c.firmware_version FROM contributions c
+         WHERE c.body_id = ? AND c.status != 'withdrawn'
+           AND NOT EXISTS (SELECT 1 FROM contribution_rejections r WHERE r.contribution_id = c.id)",
+    )
+    .bind(range.body.as_str())
+    .fetch_all(&state.db)
+    .await?;
+    let photos = stored
+        .iter()
+        .filter(|firmware| {
+            firmware
+                .parse::<looklab_schema::FirmwareVersion>()
+                .is_ok_and(|version| versions.contains(&version))
+        })
+        .count();
+    let listed = versions
+        .iter()
+        .map(looklab_schema::FirmwareVersion::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let photos_text = if photos == 1 {
+        "1 photo".to_owned()
+    } else {
+        format!("{photos} photos")
+    };
+    let body = range.body.as_str();
+    let mut lines = vec![format!(
+        "Covers {photos_text} of {body} at firmware {listed}, placed in epoch {} provisionally.",
+        range.epoch
+    )];
+    let mut conn = state.db.acquire().await?;
+    let gauge = admin::current_component_designation(
+        &mut conn,
+        &looklab_upload::BodyId::new(body).map_err(|_| ProposalError::Corrupt)?,
+    )
+    .await?
+    .is_some_and(|designation| designation.reference.body.as_str() == body);
+    drop(conn);
+    if gauge {
+        lines.push(format!(
+            "{body} is the gauge reference camera, so these are its reference captures."
+        ));
+    }
+    lines.push(format!(
+        "Approving widens epoch {} to firmware {}–{}; no photo or fit moves.",
+        range.epoch,
+        range.firmware_from.as_str(),
+        range.firmware_to.as_str()
+    ));
+    let bodies = state.bodies.read().await;
+    let declared = bodies
+        .get(&looklab_upload::BodyId::new(body).map_err(|_| ProposalError::Corrupt)?)
+        .and_then(|record| {
+            let next = record.schema.epochs.iter().map(|epoch| epoch.id).max()?;
+            let epoch = record
+                .schema
+                .epochs
+                .iter()
+                .find(|epoch| epoch.id == range.epoch)?;
+            Some((epoch.firmware.clone(), next))
+        });
+    drop(bodies);
+    if let Some((declared, mut next)) = declared {
+        let sides: Vec<String> = [
+            versions
+                .iter()
+                .filter(|version| **version < declared.from)
+                .collect::<Vec<_>>(),
+            versions
+                .iter()
+                .filter(|version| **version > declared.to)
+                .collect(),
+        ]
+        .into_iter()
+        .filter_map(|side| {
+            let (from, to) = (side.iter().min()?, side.iter().max()?);
+            next += 1;
+            Some(format!(
+                "epoch {next} for firmware {}–{}",
+                from.as_str(),
+                to.as_str()
+            ))
+        })
+        .collect();
+        lines.push(format!(
+            "Rejecting creates {}, moves these {photos_text} into it and queues every fit that used them.",
+            sides.join(" and ")
+        ));
+    }
+    Ok(lines)
+}
+
+/// The camera's firmware release notes from its documentation record, shown on a range
+/// proposal as documentation evidence.
+fn firmware_documentation(
+    manuals: &crate::manuals::Manuals,
+    body: &looklab_schema::BodyId,
+) -> Vec<Evidence> {
+    manuals
+        .camera(body)
+        .map(|camera| {
+            camera
+                .sources
+                .iter()
+                .filter(|source| source.kind == looklab_schema::SourceKind::FirmwareNotes)
+                .map(|source| Evidence::Documentation {
+                    title: source.title.clone(),
+                    url: source.url.as_str().to_owned(),
+                    edition: source.edition.clone(),
+                    firmware_scope: source.firmware_scope.as_str().to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn import_state(
@@ -1272,7 +1431,10 @@ fn evidence_donations(evidence: &[Evidence]) -> Vec<FixtureDonation> {
         .iter()
         .filter_map(|item| match item {
             Evidence::Fixture { donation } => Some(donation.clone()),
-            Evidence::Confirmation { .. } | Evidence::Worker { .. } => None,
+            Evidence::Confirmation { .. }
+            | Evidence::Worker { .. }
+            | Evidence::ProvisionalFirmware { .. }
+            | Evidence::Documentation { .. } => None,
         })
         .collect()
 }
@@ -1672,7 +1834,7 @@ pub(crate) async fn record_review(
         let Ok(ValidatedPayload::EpochRange(range)) = validate_proposal(kind, &payload) else {
             return Err(ProposalError::Corrupt);
         };
-        let covered: crate::admin::ProvisionalVersions =
+        let covered: Vec<Evidence> =
             serde_json::from_str(&evidence).map_err(|_| ProposalError::Corrupt)?;
         let edit = if decision == ModDecision::Approve {
             SnapshotEdit::Proposal {
@@ -1683,7 +1845,7 @@ pub(crate) async fn record_review(
             SnapshotEdit::SplitProvisional {
                 body: &range.body,
                 epoch: range.epoch,
-                versions: &covered.provisional_versions,
+                versions: admin::provisional_versions(&covered),
             }
         };
         let prepared = prepare_snapshot(state, edit, &[]).await?;

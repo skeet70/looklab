@@ -1425,7 +1425,7 @@ struct FeedRow {
 /// `(body, firmware version)` pairs an open `epoch_range` proposal covers (docs/03, epoch map).
 async fn open_provisional_firmware(
     db: &SqlitePool,
-) -> Result<std::collections::BTreeSet<(String, String)>, sqlx::Error> {
+) -> Result<std::collections::BTreeSet<(String, looklab_schema::FirmwareVersion)>, sqlx::Error> {
     let open: Vec<(String, String)> = sqlx::query_as(
         "SELECT payload, evidence FROM proposals
          WHERE type = 'epoch_range' AND status IN ('pending', 'needs_info')",
@@ -1440,13 +1440,12 @@ async fn open_provisional_firmware(
         else {
             return Err(corrupt());
         };
-        let versions: crate::admin::ProvisionalVersions =
+        let items: Vec<looklab_schema::Evidence> =
             serde_json::from_str(&evidence).map_err(|_| corrupt())?;
         covered.extend(
-            versions
-                .provisional_versions
+            crate::admin::provisional_versions(&items)
                 .iter()
-                .map(|version| (range.body.as_str().to_owned(), version.as_str().to_owned())),
+                .map(|version| (range.body.as_str().to_owned(), version.clone())),
         );
     }
     Ok(covered)
@@ -1530,10 +1529,12 @@ pub async fn status_feed(
                     sim_key: feedback_sim(row.sim_key)?,
                     new_camera: row.new_camera,
                     body_rejected: row.body_rejected,
-                    firmware_provisional: provisional.contains(&(
-                        row.body_id.clone(),
-                        row.firmware_version.clone(),
-                    )),
+                    firmware_provisional: row
+                        .firmware_version
+                        .parse::<looklab_schema::FirmwareVersion>()
+                        .is_ok_and(|version| {
+                            provisional.contains(&(row.body_id.clone(), version))
+                        }),
                     waiting: if row.pending_priority
                         && status == ContributionStatus::Quarantined
                         && row.deferred_until.is_some()

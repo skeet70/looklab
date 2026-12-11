@@ -598,13 +598,21 @@ fn a_realization_at_one_non_default_value_certifies_and_is_unsupported_at_refere
     assert_eq!(model.support.unsupported_at_reference(), vec![key("color")]);
 }
 
-/// A one-capture firmware arm enters the family fit under its prior, and the control response
-/// the realization carries moves by less than a tenth of its length. The arm's only capture is at
-/// the response's setting, so the arm's gain offset competes with the response there.
+/// A realization with a true colour +2 chroma response and five captures: two at default
+/// settings, two at colour +2, and a fifth at colour +2 or at default settings.
 #[cfg(feature = "long-tests")]
-#[test]
-fn a_one_capture_firmware_arm_leaves_the_control_response_in_place() {
-    use looklab_schema::{NotResolvedReason, TrainingIdentification};
+struct ThinArmCase {
+    data: ControlledDataset,
+    /// The fifth capture on the reference firmware.
+    relabelled: HierInput,
+    /// The fifth capture as the only capture of a second version.
+    thin_arm: HierInput,
+    thin: FirmwareId,
+    at_response: Settings,
+}
+
+#[cfg(feature = "long-tests")]
+fn thin_arm_case(thin_at_response_setting: bool) -> ThinArmCase {
     let schema = schema();
     let zero = zero_model(&schema);
     let color = value_of(&zero, "color", "2");
@@ -622,56 +630,111 @@ fn a_one_capture_firmware_arm_leaves_the_control_response_in_place() {
         .expect("color +2")
         .delta
         .add(LayerKind::Chroma, 1, 0.15);
-    let mut settings = vec![settings_at(&zero, "color", default); 2];
-    settings.extend(vec![settings_at(&zero, "color", color.clone()); 3]);
-    let data = dataset(&schema, truth, settings);
-    let without = input(&schema, &data);
-    let mut with = without.clone();
+    let at_response = settings_at(&zero, "color", color);
+    let at_default = settings_at(&zero, "color", default);
+    let thin_settings = if thin_at_response_setting {
+        at_response.clone()
+    } else {
+        at_default.clone()
+    };
+    let data = dataset(
+        &schema,
+        truth,
+        vec![
+            at_default.clone(),
+            at_default,
+            at_response.clone(),
+            at_response.clone(),
+            thin_settings,
+        ],
+    );
+    let relabelled = input(&schema, &data);
+    let mut thin_arm = relabelled.clone();
     let thin = FirmwareId::new(schema.body.clone(), ControlEpochId::new(1), "1.1")
         .expect("firmware identity");
-    with.bodies[0].realizations[0].images[4].firmware = thin.clone();
-    let response = |fit: &HierarchicalFit| {
-        let (delta, _) = fitted_model(fit).delta(&settings_at(&zero, "color", color.clone()));
-        delta
-            .layers
-            .iter()
-            .flat_map(|layer| {
-                layer
-                    .entries
-                    .iter()
-                    .map(move |(feature, value)| (layer.layer, *feature, *value))
-            })
-            .collect::<Vec<_>>()
-    };
-    let without = fit_hierarchical(&without, &options()).expect("fit without the thin arm");
-    let with = fit_hierarchical(&with, &options()).expect("fit with the thin arm");
-    let (before, after) = (response(&without), response(&with));
-    assert_eq!(before.len(), after.len(), "{before:?} / {after:?}");
-    let mut moved = 0.0;
-    let mut length = 0.0;
-    for (left, right) in before.iter().zip(&after) {
-        assert_eq!((left.0, left.1), (right.0, right.1));
-        moved += (left.2 - right.2) * (left.2 - right.2);
-        length += left.2 * left.2;
+    thin_arm.bodies[0].realizations[0].images[4].firmware = thin.clone();
+    ThinArmCase {
+        data,
+        relabelled,
+        thin_arm,
+        thin,
+        at_response,
     }
-    assert!(
-        moved.sqrt() < 0.1 * length.sqrt(),
-        "the response moved: {before:?} / {after:?}"
+}
+
+/// Probe-mean UCS ΔE between the fitted and true colour +2 renders, both on the truth Look, over
+/// the v1 probe set.
+#[cfg(feature = "long-tests")]
+fn response_error(case: &ThinArmCase, fit: &HierarchicalFit) -> f64 {
+    let render = |model: &ControlResponseModel| {
+        let (delta, _) = model.delta(&case.at_response);
+        delta
+            .apply(&case.data.truth_look)
+            .expect("a chroma response applies")
+    };
+    let truth = render(&case.data.truth_model);
+    let look = render(fitted_model(fit));
+    let probes = looklab_model::probes::v1();
+    probes
+        .probes
+        .iter()
+        .map(|probe| looklab_color::ucs::delta_e_ucs(look.eval(probe.xyz), truth.eval(probe.xyz)))
+        .sum::<f64>()
+        / probes.probes.len() as f64
+}
+
+/// How much worse, in probe-mean ΔE against the true colour +2 response, the fit with the fifth
+/// capture as a one-capture firmware arm may be than the fit with it on the reference firmware.
+/// Basis, five seeds (`SEED`, 1, 2, 3, 4) per condition, thin arm minus relabelled:
+/// fifth capture at colour +2: −0.007, +0.014, −0.022, +0.023, +0.000 (mean +0.001, SD 0.018);
+/// at default settings: −0.001, −0.003, −0.030, +0.059, −0.006 (mean +0.004, SD 0.033).
+/// The margin is about three SD of the wider condition and 1.7 times the worst seed.
+#[cfg(feature = "long-tests")]
+const THIN_ARM_MARGIN_DE: f64 = 0.10;
+
+/// The one-capture arm leaves the control response recovered as well as relabelling the capture
+/// would, and stays estimated without resolving (docs/02 §4.2).
+#[cfg(feature = "long-tests")]
+fn assert_a_thin_arm_keeps_the_control_response(thin_at_response_setting: bool) {
+    let case = thin_arm_case(thin_at_response_setting);
+    let fit = |input: &HierInput| fit_hierarchical(input, &options()).expect("the fit completes");
+    let (relabelled, thin_arm) = (fit(&case.relabelled), fit(&case.thin_arm));
+    let (relabelled_de, thin_arm_de) = (
+        response_error(&case, &relabelled),
+        response_error(&case, &thin_arm),
     );
-    let arm = with
+    assert!(
+        thin_arm_de <= relabelled_de + THIN_ARM_MARGIN_DE,
+        "thin arm {thin_arm_de:.3} against relabelled {relabelled_de:.3}"
+    );
+    let arm = thin_arm
         .firmware_arms
         .iter()
-        .find(|(key, _)| key.firmware == thin)
-        .map(|(_, arm)| arm.clone());
+        .find(|(key, _)| key.firmware == case.thin)
+        .map(|(_, arm)| arm);
     assert!(
         matches!(
-            &arm,
+            arm,
             Some(FirmwareArm::Estimated { evidence, .. })
                 if evidence.training_identification
-                    == TrainingIdentification::NotResolved { reason: NotResolvedReason::SingleUnit }
+                    == looklab_schema::TrainingIdentification::NotResolved {
+                        reason: looklab_schema::NotResolvedReason::SingleUnit,
+                    }
         ),
         "{arm:?}"
     );
+}
+
+#[cfg(feature = "long-tests")]
+#[test]
+fn a_one_capture_firmware_arm_at_the_response_setting_keeps_the_control_response() {
+    assert_a_thin_arm_keeps_the_control_response(true);
+}
+
+#[cfg(feature = "long-tests")]
+#[test]
+fn a_one_capture_firmware_arm_at_default_settings_keeps_the_control_response() {
+    assert_a_thin_arm_keeps_the_control_response(false);
 }
 
 #[cfg(feature = "long-tests")]

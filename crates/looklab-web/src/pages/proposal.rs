@@ -431,5 +431,24 @@ pub(super) fn describe(evidence: &Evidence) -> String {
             donation.donated_on
         ),
         Evidence::Worker { summary, .. } => format!("Worker evidence: {summary}"),
+        Evidence::ProvisionalFirmware { versions } => format!(
+            "Photos at firmware {} were accepted outside the recorded range and placed in it provisionally.",
+            versions
+                .iter()
+                .map(looklab_schema::FirmwareVersion::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Evidence::Documentation {
+            title,
+            url,
+            edition,
+            firmware_scope,
+        } => match edition {
+            Some(edition) => {
+                format!("Documentation: {title} ({edition}; firmware {firmware_scope}): {url}")
+            }
+            None => format!("Documentation: {title} (firmware {firmware_scope}): {url}"),
+        },
     }
 }

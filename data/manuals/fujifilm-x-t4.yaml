@@ -18,6 +18,12 @@ cameras:
     title: X-T4 Firmware update
     edition: firmware notes page, last updated 07.09.2024
     firmware_scope: latest listed Ver.2.12
+  - id: fuji-x-t4-nfg
+    kind: firmware_notes
+    url: https://fujifilm-dsc.com/en-int/manual/x-t4/x-t4_nfg_omw_en_s_f.pdf
+    title: FUJIFILM X-T4 New Features Guide
+    edition: BL00005269-200 EN, Version 2.00
+    firmware_scope: Ver.1.20 to Ver.2.00
   capabilities:
   - key: native_simulations
     label: FILM SIMULATION

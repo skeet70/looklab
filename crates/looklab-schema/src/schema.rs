@@ -699,9 +699,10 @@ pub fn apply_epoch_range(
 
 /// Splits provisionally placed versions off an epoch for a rejected `EpochRange` proposal
 /// (docs/03, epoch map): the versions below the epoch's declared range become one new epoch and
-/// those above it another, each a copy of the epoch with the next free id and a range spanning
-/// exactly that side's versions. Versions inside the declared range are not provisional and are
-/// ignored.
+/// those above it another, each a copy of the epoch with the next unused id and a range spanning
+/// exactly that side's versions. The new epochs are listed beside the epoch so the list stays in
+/// firmware order; their ids are identities and need not follow that order. Versions inside the
+/// declared range are not provisional and are ignored.
 ///
 /// # Errors
 /// The document does not validate, the epoch is absent, no version lies outside its range, or
@@ -763,7 +764,7 @@ pub fn split_provisional_versions(
         .map(|epoch| epoch.id)
         .max()
         .unwrap_or(0);
-    for (from, to) in sides.into_iter().flatten() {
+    let mut copy = |(from, to): (FirmwareVersion, FirmwareVersion)| {
         next += 1;
         let mut copy = template.clone();
         let entry = copy
@@ -778,7 +779,16 @@ pub fn split_provisional_versions(
             })
             .map_err(ValidationError::syntax)?,
         );
-        epochs.push(copy);
+        Ok::<_, Vec<ValidationError>>(copy)
+    };
+    let [below, above] = sides;
+    let below = below.map(&mut copy).transpose()?;
+    let above = above.map(&mut copy).transpose()?;
+    if let Some(above) = above {
+        epochs.insert(index + 1, above);
+    }
+    if let Some(below) = below {
+        epochs.insert(index, below);
     }
     let updated = serde_norway::to_string(&document).map_err(ValidationError::syntax)?;
     validate_control_schema(&updated)?;
@@ -1898,6 +1908,15 @@ fn validate_firmware(epochs: &[RawEpoch], errors: &mut Vec<ValidationError>) {
             ));
         } else {
             ranges.push((index, &epoch.firmware.from, &epoch.firmware.to));
+        }
+    }
+    // Epoch ids are identities; the list order is the firmware order consumers read.
+    for pair in ranges.windows(2) {
+        if pair[1].1 < pair[0].1 {
+            errors.push(ValidationError::new(
+                format!("epochs[{}].firmware", pair[1].0),
+                ErrorKind::FirmwareRangeOrder,
+            ));
         }
     }
     ranges.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.2.cmp(b.2)));

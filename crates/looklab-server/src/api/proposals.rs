@@ -282,7 +282,7 @@ pub async fn detail(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let proposal = ProposalId::try_from(id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
-    let view = crate::proposals::detail(&state.db, &proposal).await?;
+    let view = crate::proposals::detail(&state, &proposal).await?;
     Ok(Json(view).into_response())
 }
 

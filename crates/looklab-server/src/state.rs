@@ -339,6 +339,19 @@ impl AppState {
         crate::intake::resolve_waiting(&state.db, &*state.bodies.read().await, None)
             .await
             .map_err(crate::db::DbError::from)?;
+        let covered = crate::admin::reconcile_provisional_firmware(&state)
+            .await
+            .map_err(|error| {
+                crate::db::DbError::from(sqlx::Error::Protocol(format!(
+                    "reconciling provisional firmware: {error}"
+                )))
+            })?;
+        if covered > 0 {
+            tracing::info!(
+                covered,
+                "firmware outside the recorded ranges filed in range proposals"
+            );
+        }
         crate::store::quarantine_excluded_images(&state.db)
             .await
             .map_err(crate::db::DbError::from)?;

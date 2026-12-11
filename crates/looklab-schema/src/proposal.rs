@@ -1040,6 +1040,19 @@ pub enum Evidence {
         #[serde(default)]
         reference: Option<String>,
     },
+    /// The firmware versions outside the declared ranges that a system `epoch_range` proposal
+    /// covers, each placed in the proposal's epoch provisionally (docs/03, epoch map).
+    ProvisionalFirmware {
+        versions: Vec<crate::schema::FirmwareVersion>,
+    },
+    /// A manufacturer document bearing on the proposal, from the camera's documentation record.
+    Documentation {
+        title: String,
+        url: String,
+        #[serde(default)]
+        edition: Option<String>,
+        firmware_scope: String,
+    },
 }
 
 /// Where a published fixture is stored, written as `committed` in

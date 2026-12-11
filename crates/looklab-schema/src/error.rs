@@ -63,6 +63,8 @@ pub enum ErrorKind {
     FirmwareRangeInverted,
     #[error("firmware range overlaps another epoch")]
     FirmwareRangeOverlap,
+    #[error("epochs are not listed in firmware order")]
+    FirmwareRangeOrder,
     #[error("`spatial: true` requires `tolerated`")]
     SpatialToleratedRequired,
     #[error("`{tag}` is not a known makernote tag")]
