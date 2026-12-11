@@ -3086,6 +3086,7 @@ dependencies = [
  "p256",
  "png",
  "postcard",
+ "rand_chacha 0.9.0",
  "rawler",
  "same-file",
  "serde",

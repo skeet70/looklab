@@ -318,6 +318,9 @@ pub struct FitOptions {
     pub capture_wb_prior_sd: CaptureWbPriorSd,
     pub body_wb_prior_sd: BodyWbPriorSd,
     pub exposure_mode_prior_sd: f64,
+    /// How a row's stored inclusion weight enters the objective; the support density keeps the
+    /// stored weight (docs/02 §4.1).
+    pub row_weight: RowWeight,
     /// Absolute tempered effective weight per KDE bin.
     pub density_floor: f64,
     /// Post-clip σ at which a probe enters support.
@@ -340,6 +343,28 @@ pub struct FitOptions {
     pub fit_residual: bool,
     /// Sweeps of the recipe stage, which holds θ_L fixed (docs/02 §4.3).
     pub recipe_sweeps: usize,
+}
+
+/// How a sampled row's stored inverse-inclusion weight enters the fit objective (docs/02 §4.1).
+/// The density sampler covers rare colours; this decides how much each colour bin then counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowWeight {
+    /// The stored weight: each colour bin counts in proportion to its pixel count, so the fit
+    /// minimises average-pixel error.
+    StoredInclusion,
+    /// Its square root: each colour bin counts in proportion to the square root of its pixel
+    /// count, between average-pixel error and equal weight per sampled row (tentative).
+    SqrtInclusion,
+}
+
+impl RowWeight {
+    pub(crate) fn of(self, stored: f32) -> f64 {
+        match self {
+            Self::StoredInclusion => stored as f64,
+            Self::SqrtInclusion => (stored as f64).sqrt(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -367,6 +392,7 @@ impl Default for FitOptions {
             capture_wb_prior_sd: CaptureWbPriorSd(0.02),
             body_wb_prior_sd: BodyWbPriorSd(0.02),
             exposure_mode_prior_sd: 0.3,
+            row_weight: RowWeight::SqrtInclusion,
             density_floor: 0.01,
             support_sigma: 1.5,
             support_sigma_exit: 1.65,
@@ -696,8 +722,8 @@ impl PlateauHistory {
 pub struct FitStateGeneration(pub u32);
 
 impl FitStateGeneration {
-    /// Standalone residual coordinates selected in a fixed cold-reference frame.
-    pub const CURRENT: Self = Self(15);
+    /// Square-root inclusion row weights in the objective (docs/02 §4.1).
+    pub const CURRENT: Self = Self(16);
 }
 
 /// Everything needed to continue a fit that exhausted its budget.

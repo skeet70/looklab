@@ -81,7 +81,7 @@ pub(crate) fn build(problem: &Problem, params: &Params, floor: f64) -> Density {
                     sample.rgb[1] * context.exposure_scale,
                     sample.rgb[2] * context.wb_b * context.exposure_scale,
                 ]);
-                (looklab_color::Xyz::from_array(xyz), sample.weight)
+                (looklab_color::Xyz::from_array(xyz), sample.support_weight)
             }),
         floor,
     )

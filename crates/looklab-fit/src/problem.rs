@@ -144,7 +144,11 @@ pub(crate) struct Sample {
     pub rgb: [f64; 3],
     pub target: crate::predict::Target,
     pub image: u32,
+    /// The row's objective weight, from [`FitOptions::row_weight`].
     pub weight: f64,
+    /// The row's weight in the support density: the stored inclusion weight, normalised and
+    /// tempered like `weight` (docs/02 §4.1).
+    pub support_weight: f64,
     pub neutral: bool,
     /// The stored output is away from the clip shoulders, so the sample carries unclipped data.
     pub informative: bool,
@@ -1542,6 +1546,11 @@ impl Problem {
             let density = image.samples.density_w();
             let mean_density =
                 density.iter().map(|value| *value as f64).sum::<f64>() / density.len() as f64;
+            let mean_row = density
+                .iter()
+                .map(|value| options.row_weight.of(*value))
+                .sum::<f64>()
+                / density.len() as f64;
             let space = space_of(image.samples.header().output_space);
             let eligible_transform = rows[image_index].eligible_transform;
             let eligible_hint = rows[image_index].eligible_hint;
@@ -1583,17 +1592,18 @@ impl Problem {
                         out_rgb[index].map(|value| value as f64),
                     )));
                 let neutral = prior_input.c_in < 12.0;
+                let row_trust = image
+                    .sample_trust
+                    .as_ref()
+                    .map_or(1.0, |weights| weights[index] as f64);
+                let tempered =
+                    |value: f64, mean: f64| value / mean.max(1e-12) * row_trust * trust * temper;
                 samples.push(Sample {
                     rgb,
                     target: crate::predict::Target::new(target, prior_input.blend.w),
                     image: image_index as u32,
-                    weight: density[index] as f64 / mean_density.max(1e-12)
-                        * image
-                            .sample_trust
-                            .as_ref()
-                            .map_or(1.0, |weights| weights[index] as f64)
-                        * trust
-                        * temper,
+                    weight: tempered(options.row_weight.of(density[index]), mean_row),
+                    support_weight: tempered(density[index] as f64, mean_density),
                     neutral,
                     informative: out_rgb[index]
                         .iter()

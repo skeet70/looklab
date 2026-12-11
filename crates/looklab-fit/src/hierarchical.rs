@@ -374,9 +374,8 @@ fn resolved_firmware_references(
 pub struct HierStateGeneration(pub u32);
 
 impl HierStateGeneration {
-    /// Conditional realization-local firmware: every in-range version enters with a
-    /// prior-regularized arm.
-    pub const CURRENT: Self = Self(15);
+    /// Square-root inclusion row weights in the objective (docs/02 §4.1).
+    pub const CURRENT: Self = Self(16);
     /// Whether a fit can resume from a state of this generation.
     pub fn resumable(self) -> bool {
         self == Self::CURRENT

@@ -17404,6 +17404,7 @@ mod lifecycle_tests {
             FitStateGeneration(9),
             FitStateGeneration(12),
             FitStateGeneration(14),
+            FitStateGeneration(15),
         ] {
             state.generation = obsolete;
             assert!(current_resume(Some(&state)).is_none());
