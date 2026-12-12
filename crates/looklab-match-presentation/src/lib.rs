@@ -147,6 +147,10 @@ fn write_settings_card(out: &mut impl Write, card: &SettingsCard) -> fmt::Result
             images.get(),
             if images.get() == 1 { "image" } else { "images" }
         )?;
+        writeln!(
+            out,
+            "support: the uncertainty used to pick these regions does not include any check against unseen photos"
+        )?;
     }
     Ok(())
 }

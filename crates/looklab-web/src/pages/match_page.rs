@@ -1288,6 +1288,8 @@ fn recipe_text(
             images.get(),
             if images.get() == 1 { "image" } else { "images" }
         ));
+        text.push_str(EXPERIMENTAL_UNCERTAINTY_NOTE);
+        text.push('\n');
     }
     for entry in &card.entries {
         text.push_str(&format!(
@@ -1336,6 +1338,11 @@ fn equivalent_lines(card: &looklab_wasm::dto::CardDto) -> Vec<String> {
         })
         .collect()
 }
+
+/// What the σ an experimental selection reads does not contain (docs/02 §5, experimental probe
+/// rule).
+const EXPERIMENTAL_UNCERTAINTY_NOTE: &str =
+    "The uncertainty used to pick these regions does not include any check against unseen photos.";
 
 #[component]
 pub fn Card(
@@ -1485,6 +1492,7 @@ pub fn Card(
                 <p>{format!("Predicted median ΔE {:.2}; p95 {:.2}.", card.median_delta_e, card.p95_delta_e)}</p>
                 <p>{uncertainty_text}</p>
                 <p>{format!("Independently assessed: {} of {} declared points.", card.reachability.assessed, card.reachability.declared)}</p>
+                {card.experimental.map(|_| view! { <p>{EXPERIMENTAL_UNCERTAINTY_NOTE}</p> })}
                 <p>{format!("Camera discrepancy: {}.", card.weight_basis)}</p>
                 <p>{joint_uncertainty_text(card.joint_uncertainty)}</p>
                 <p>{card.residual_summary}</p>

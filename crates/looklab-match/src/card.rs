@@ -359,6 +359,9 @@ impl SettingsCard {
                 images.get(),
                 if images.get() == 1 { "image" } else { "images" }
             ));
+            out.push_str(
+                "support: the uncertainty used to pick these regions does not include any check against unseen photos\n",
+            );
         }
         out
     }
