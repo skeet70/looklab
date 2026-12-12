@@ -9,9 +9,9 @@ use looklab_fit::synth::{MultiBodyConfig, multi_body};
 use looklab_fit::{
     BodyParameters, CalibrationPin, CaptureId, CaptureNuisance, ComponentGauge, ContributorId,
     ExposureModeId, ExposureOffset, FamilyMode, FamilyNativeEndpoint, FamilyNativeFit, FitOptions,
-    HierImage, HierInput, HierOptions, ImageIntent, Look, NativeAttempt, WbModeClass,
-    firmware_look, fit_calibration_release, fit_experimental_body_calibration, fit_family_recipe,
-    fit_family_update,
+    HierImage, HierInput, HierOptions, ImageIntent, Look, NativeAttempt, RealizationData,
+    WbModeClass, firmware_look, fit_calibration_release, fit_experimental_body_calibration,
+    fit_family_recipe, fit_family_update,
 };
 use looklab_model::clip::soft_clip;
 use looklab_model::realization::{
@@ -28,6 +28,16 @@ const RECIPE_MODE: ExposureModeId = ExposureModeId(91);
 
 fn shadow_tone() -> ControlKey {
     ControlKey::new("shadow_tone").expect("control")
+}
+
+/// Puts a realization's control-response model under its own body, epoch and native sim, as the
+/// worker pairs them; firmware support reads setting defaults only from a matching model.
+fn own_model(realization: &mut RealizationData) {
+    if let Some(model) = &mut realization.model {
+        model.body = realization.id.body.clone();
+        model.epoch = realization.id.epoch.get();
+        model.base_sim = realization.id.native_sim.clone();
+    }
 }
 
 fn options() -> HierOptions {
@@ -158,6 +168,7 @@ fn pin_fixture_with_images(
         let realization = &mut body.realizations[0];
         realization.id.native_sim = sim.clone();
         realization.model = Some(response.clone());
+        own_model(realization);
         let raw = [
             realization.images[0].image.samples.clone(),
             realization.images[1].image.samples.clone(),
@@ -187,6 +198,7 @@ fn pin_fixture_with_images(
         if body_index == 0 {
             let mut sibling = realization.clone();
             sibling.id.native_sim = SimKey::new("sibling").expect("sim");
+            own_model(&mut sibling);
             sibling.images.truncate(2);
             body.realizations.push(sibling);
         }
@@ -754,6 +766,7 @@ fn cold_gcv_ignores_recipe_rows_and_propagates_calibration_covariance() {
     );
     let mut recipe_only = realization.clone();
     recipe_only.id.native_sim = SimKey::new("recipe-only").expect("sim");
+    own_model(&mut recipe_only);
     recipe_only.images = vec![recipe];
     input.bodies[0].realizations.push(recipe_only);
     let mut uncertain = pin.clone();
@@ -1113,6 +1126,7 @@ fn experimental_calibration_separates_sensor_from_pinned_targets() {
     }
     let mut sibling = seed.bodies[0].realizations[0].clone();
     sibling.id.native_sim = SimKey::new("sibling").unwrap();
+    own_model(&mut sibling);
     sibling.images.truncate(1);
     seed.bodies[0].realizations.push(sibling);
     for family in &mut input.families {
