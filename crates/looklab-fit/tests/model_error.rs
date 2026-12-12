@@ -151,6 +151,7 @@ fn neutral_probes() -> ProbeUncertainty {
             sigma_de: 0.0,
             post_ucs: Ucs::new(50.0, 0.0, 0.0),
             post_covariance: [[0.0; 3]; 3],
+            model_error: Default::default(),
             post_sigma_de: 0.0,
             bias_de: 0.0,
             pre_clip_reliable: false,

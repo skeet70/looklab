@@ -1250,6 +1250,10 @@ pub struct UncertaintyRecord {
     pub band_factor: BandFactor,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub probe_sampling_covariance: Vec<ProbeSamplingCovariance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_model_error_ref: Option<BinRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_model_error_post_ref: Option<BinRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_covariance_states: Vec<PostCovarianceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1462,6 +1466,16 @@ impl LookFile {
                 "probe_cov_post",
             ),
             (
+                &self.uncertainty.probe_model_error_ref,
+                "bin:probe_model_error",
+                "probe_model_error",
+            ),
+            (
+                &self.uncertainty.probe_model_error_post_ref,
+                "bin:probe_model_error_post",
+                "probe_model_error_post",
+            ),
+            (
                 &self.uncertainty.probe_bias_ref,
                 "bin:probe_bias",
                 "probe_bias",
@@ -1631,6 +1645,12 @@ pub struct UncertaintyData {
     pub probe_cov_post: Option<ProbeCovariance>,
     pub post_covariance_states: Vec<PostCovarianceState>,
     pub probe_sampling_covariance: Vec<ProbeSamplingCovariance>,
+    /// The model-error moment added to `probe_cov`, 9 values per probe; zero where none was
+    /// added, absent where it was not recorded. `probe_cov` minus it is the sampling, prior and
+    /// calibration part.
+    pub probe_model_error: Option<ProbeCovariance>,
+    /// The same for `probe_cov_post`.
+    pub probe_model_error_post: Option<ProbeCovariance>,
     pub fit_covariance: FitCovarianceState,
     pub band_factor: BandFactor,
     pub probe_bias: Option<ProbeScalars>,
@@ -1646,17 +1666,18 @@ impl UncertaintyData {
     /// Out-of-range indices, empty indices with stored arrays, or inconsistent dimensions.
     pub fn restrict_to(&self, indices: &[usize]) -> Result<Self> {
         let mut counts = Vec::new();
-        if let Some(covariance) = &self.probe_cov {
-            if covariance.values.len() != covariance.probes.saturating_mul(9) {
-                return Err(ModelError::Invalid("probe_cov dimensions".to_string()));
+        for (name, covariance) in [
+            ("probe_cov", &self.probe_cov),
+            ("probe_cov_post", &self.probe_cov_post),
+            ("probe_model_error", &self.probe_model_error),
+            ("probe_model_error_post", &self.probe_model_error_post),
+        ] {
+            if let Some(covariance) = covariance {
+                if covariance.values.len() != covariance.probes.saturating_mul(9) {
+                    return Err(ModelError::Invalid(format!("{name} dimensions")));
+                }
+                counts.push((name, covariance.probes));
             }
-            counts.push(("probe_cov", covariance.probes));
-        }
-        if let Some(covariance) = &self.probe_cov_post {
-            if covariance.values.len() != covariance.probes.saturating_mul(9) {
-                return Err(ModelError::Invalid("probe_cov_post dimensions".to_string()));
-            }
-            counts.push(("probe_cov_post", covariance.probes));
         }
         for (name, scalars) in [
             ("probe_bias", &self.probe_bias),
@@ -1741,6 +1762,8 @@ impl UncertaintyData {
                     .map(|index| self.probe_sampling_covariance[*index])
                     .collect()
             },
+            probe_model_error: covariance(&self.probe_model_error)?,
+            probe_model_error_post: covariance(&self.probe_model_error_post)?,
             fit_covariance: self.fit_covariance,
             band_factor: self.band_factor,
             probe_bias: scalars(&self.probe_bias)?,
@@ -1775,6 +1798,8 @@ impl UncertaintyData {
         for (name, covariance) in [
             ("probe_cov", &self.probe_cov),
             ("probe_cov_post", &self.probe_cov_post),
+            ("probe_model_error", &self.probe_model_error),
+            ("probe_model_error_post", &self.probe_model_error_post),
         ] {
             if let Some(covariance) = covariance
                 && covariance.probes != probes
@@ -1999,6 +2024,14 @@ impl LookDocument {
         self.file.uncertainty.post_covariance_states = uncertainty.post_covariance_states.clone();
         self.file.uncertainty.probe_sampling_covariance =
             uncertainty.probe_sampling_covariance.clone();
+        self.file.uncertainty.probe_model_error_ref = uncertainty
+            .probe_model_error
+            .as_ref()
+            .map(|_| BinRef::new("bin:probe_model_error").expect("static bin reference"));
+        self.file.uncertainty.probe_model_error_post_ref = uncertainty
+            .probe_model_error_post
+            .as_ref()
+            .map(|_| BinRef::new("bin:probe_model_error_post").expect("static bin reference"));
         self.file.uncertainty.fit_covariance = uncertainty.fit_covariance;
         self.file.uncertainty.band_factor = uncertainty.band_factor;
         self.file.uncertainty.probe_cov_ref = uncertainty
@@ -2044,6 +2077,10 @@ impl LookDocument {
                 != self.uncertainty.probe_cov_post.is_some()
             || self.file.uncertainty.probe_bias_ref.is_some()
                 != self.uncertainty.probe_bias.is_some()
+            || self.file.uncertainty.probe_model_error_ref.is_some()
+                != self.uncertainty.probe_model_error.is_some()
+            || self.file.uncertainty.probe_model_error_post_ref.is_some()
+                != self.uncertainty.probe_model_error_post.is_some()
             || self.file.uncertainty.probe_sigma_ref.is_some()
                 != self.uncertainty.probe_sigma.is_some()
             || self.file.uncertainty.probe_sigma_post_ref.is_some()
@@ -2179,6 +2216,8 @@ enum BinArray {
     Residual,
     ProbeCovariance,
     ProbeCovariancePost,
+    ProbeModelError,
+    ProbeModelErrorPost,
     ProbeBias,
     ProbeSigma,
     ProbeSigmaPost,
@@ -2199,6 +2238,8 @@ impl BinArray {
             Self::Residual => "res",
             Self::ProbeCovariance => "probe_cov",
             Self::ProbeCovariancePost => "probe_cov_post",
+            Self::ProbeModelError => "probe_model_error",
+            Self::ProbeModelErrorPost => "probe_model_error_post",
             Self::ProbeBias => "probe_bias",
             Self::ProbeSigma => "probe_sigma",
             Self::ProbeSigmaPost => "probe_sigma_post",
@@ -2217,6 +2258,8 @@ impl BinArray {
             Self::Residual => RESIDUAL_COEFS,
             Self::ProbeCovariance
             | Self::ProbeCovariancePost
+            | Self::ProbeModelError
+            | Self::ProbeModelErrorPost
             | Self::ProbeBias
             | Self::ProbeSigma
             | Self::ProbeSigmaPost
@@ -2237,6 +2280,8 @@ impl BinArray {
             "res" => Self::Residual,
             "probe_cov" => Self::ProbeCovariance,
             "probe_cov_post" => Self::ProbeCovariancePost,
+            "probe_model_error" => Self::ProbeModelError,
+            "probe_model_error_post" => Self::ProbeModelErrorPost,
             "probe_bias" => Self::ProbeBias,
             "probe_sigma" => Self::ProbeSigma,
             "probe_sigma_post" => Self::ProbeSigmaPost,
@@ -2263,6 +2308,12 @@ fn encode_bin(
     }
     if let Some(covariance) = &uncertainty.probe_cov_post {
         arrays.insert(BinArray::ProbeCovariancePost, covariance.values.clone());
+    }
+    if let Some(moment) = &uncertainty.probe_model_error {
+        arrays.insert(BinArray::ProbeModelError, moment.values.clone());
+    }
+    if let Some(moment) = &uncertainty.probe_model_error_post {
+        arrays.insert(BinArray::ProbeModelErrorPost, moment.values.clone());
     }
     if let Some(scalars) = &uncertainty.probe_bias {
         arrays.insert(BinArray::ProbeBias, scalars.values.clone());
@@ -2471,6 +2522,16 @@ fn uncertainty_from_arrays(
         file.uncertainty.probe_cov_post_ref.is_some(),
         arrays.remove(&BinArray::ProbeCovariancePost),
     )?;
+    let probe_model_error = covariance_from_arrays(
+        "probe_model_error",
+        file.uncertainty.probe_model_error_ref.is_some(),
+        arrays.remove(&BinArray::ProbeModelError),
+    )?;
+    let probe_model_error_post = covariance_from_arrays(
+        "probe_model_error_post",
+        file.uncertainty.probe_model_error_post_ref.is_some(),
+        arrays.remove(&BinArray::ProbeModelErrorPost),
+    )?;
     let probe_bias = scalars_from_arrays(
         "probe_bias",
         file.uncertainty.probe_bias_ref.is_some(),
@@ -2510,6 +2571,8 @@ fn uncertainty_from_arrays(
         probe_cov_post,
         post_covariance_states: file.uncertainty.post_covariance_states.clone(),
         probe_sampling_covariance: file.uncertainty.probe_sampling_covariance.clone(),
+        probe_model_error,
+        probe_model_error_post,
         fit_covariance: file.uncertainty.fit_covariance,
         band_factor: file.uncertainty.band_factor,
         probe_bias,

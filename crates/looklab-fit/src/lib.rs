@@ -83,11 +83,11 @@ pub use types::{
     Density, Diagnostics, ExcludeReason, ExcludedImage, ExposureModeId, ExposureOffset,
     FinalStageState, FitError, FitImage, FitOptions, FitResult, FitStage, FitState,
     FitStateGeneration, HoldoutGroupId, ImageFitStats, ImageIntent, ImageNuisances, ImageScores,
-    ImageWeights, Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES, PlateauHistory,
-    PlateauObjective, PreviousSupport, ProbeEstimate, ProbeUncertainty, Realization, Result,
-    RowWeight, SampleEvaluations, SampleExclusion, SampleExclusionReason, StageImageWeights,
-    StageLambdas, StationarityBounds, StationarityCertificate, StationarityReport, Verdict,
-    WarmStartBlock,
+    ImageWeights, ModelErrorMoment, Nats, ObjectiveNats, OutlierReason, PLATEAU_SAMPLES,
+    PlateauHistory, PlateauObjective, PreviousSupport, ProbeEstimate, ProbeUncertainty,
+    Realization, Result, RowWeight, SampleEvaluations, SampleExclusion, SampleExclusionReason,
+    StageImageWeights, StageLambdas, StationarityBounds, StationarityCertificate,
+    StationarityReport, Verdict, WarmStartBlock,
 };
 pub use uncertainty::{small_cluster_band_factor, small_cluster_factor};
 

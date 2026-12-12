@@ -1087,6 +1087,24 @@ fn uncertainty(result: &looklab_fit::FitResult) -> Result<UncertaintyData, Box<d
             .iter()
             .map(|probe| probe.sampling_covariance)
             .collect(),
+        probe_model_error: Some(ProbeCovariance::new(
+            probes,
+            result
+                .probes
+                .probes
+                .iter()
+                .flat_map(|probe| probe.model_error.pre.into_iter().flatten())
+                .collect(),
+        )?),
+        probe_model_error_post: Some(ProbeCovariance::new(
+            probes,
+            result
+                .probes
+                .probes
+                .iter()
+                .flat_map(|probe| probe.model_error.post.into_iter().flatten())
+                .collect(),
+        )?),
         fit_covariance: result
             .probes
             .probes

@@ -830,6 +830,7 @@ mod tests {
             sigma_de: 0.25,
             post_ucs: Ucs::new(50.0, 0.5, 0.0),
             post_covariance: [[0.125; 3]; 3],
+            model_error: Default::default(),
             post_sigma_de: 0.125,
             bias_de: 0.5,
             pre_clip_reliable: true,

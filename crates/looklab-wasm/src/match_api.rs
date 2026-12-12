@@ -1814,6 +1814,8 @@ mod tests {
             ),
             post_covariance_states: Vec::new(),
             probe_sampling_covariance: Vec::new(),
+            probe_model_error: None,
+            probe_model_error_post: None,
             fit_covariance: Default::default(),
             band_factor: Default::default(),
             probe_bias: Some(ProbeScalars::new(vec![0.0; count]).expect("scalars")),

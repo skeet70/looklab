@@ -1588,6 +1588,7 @@ pub fn apply_model_error(
         for a in 0..3 {
             for b in 0..3 {
                 probe.post_covariance[a][b] += model_post[a][b];
+                probe.model_error.post[a][b] += model_post[a][b];
             }
         }
         let mut pre_clip_reliable = crate::predict::pre_clip_identified(prediction, space, clip_k);
@@ -1607,6 +1608,7 @@ pub fn apply_model_error(
                     for a in 0..3 {
                         for b in 0..3 {
                             probe.covariance[a][b] += transported[a][b];
+                            probe.model_error.pre[a][b] += transported[a][b];
                         }
                     }
                     if let Some(trace) = &mut trace {
@@ -1758,6 +1760,7 @@ mod review_tests {
                 sigma_de: 0.0,
                 post_ucs: looklab_color::ucs::Ucs::new(50.0, 0.0, 0.0),
                 post_covariance: [[0.0; 3]; 3],
+                model_error: Default::default(),
                 post_sigma_de: 0.0,
                 bias_de: 0.0,
                 pre_clip_reliable: true,
@@ -1893,6 +1896,57 @@ mod review_tests {
         let post = estimates.probes[0].post_covariance;
         assert!(post[0][0] >= 4.0 - 1e-12);
         assert!(estimates.probes[0].post_sigma_de >= 2.0 - 1e-12);
+    }
+
+    /// The stated covariance minus the recorded moment is the covariance from before
+    /// `apply_model_error`, pre-clip and post-clip, so consumers can separate the two layers.
+    #[test]
+    fn the_recorded_moment_separates_from_the_covariance_it_was_added_to() {
+        let look = Look::colorimetric_spline().expect("look");
+        let mut field = ModelErrorField::empty();
+        field
+            .post
+            .fill([[1.0, 0.25, 0.0], [0.25, 0.5, 0.0], [0.0, 0.0, 0.75]]);
+        field.evidence.fill(true);
+        let mut estimates = probes();
+        for probe in &mut estimates.probes {
+            probe.covariance = identity_moment(0.5);
+            probe.post_covariance = identity_moment(0.25);
+        }
+        apply_model_error(
+            &mut estimates,
+            &field,
+            &look,
+            &density(),
+            RgbSpace::Srgb,
+            &FitOptions::default(),
+            0.03,
+            None,
+        );
+        let close = |left: [[f64; 3]; 3], right: [[f64; 3]; 3]| {
+            left.iter()
+                .flatten()
+                .zip(right.iter().flatten())
+                .all(|(a, b)| (a - b).abs() <= 1e-12)
+        };
+        let mut transported = 0;
+        for probe in &estimates.probes {
+            assert!(close(
+                moment_sub(probe.covariance, probe.model_error.pre),
+                identity_moment(0.5)
+            ));
+            if probe.post_covariance_state == looklab_model::file::PostCovarianceState::Estimated {
+                assert!(close(
+                    moment_sub(probe.post_covariance, probe.model_error.post),
+                    identity_moment(0.25)
+                ));
+                assert!(moment_trace(probe.model_error.post) > 2.0);
+            } else {
+                assert_eq!(probe.model_error.post, [[0.0; 3]; 3]);
+            }
+            transported += usize::from(moment_trace(probe.model_error.pre) > 0.0);
+        }
+        assert!(transported > 0, "some probes carry a pre-clip moment");
     }
 
     #[test]

@@ -99,6 +99,7 @@ pub(crate) fn mark_partly_clipped(probe: &mut ProbeEstimate) {
     probe.post_covariance_state = looklab_model::file::PostCovarianceState::PartlyClipped;
     probe.post_covariance = UNKNOWN_POST_COVARIANCE;
     probe.sampling_covariance.post = [[0.0; 3]; 3];
+    probe.model_error.post = [[0.0; 3]; 3];
     probe.post_sigma_de = (3.0 * UNKNOWN_VARIANCE).sqrt();
     probe.supported_sigma = false;
     probe.supported = false;
@@ -787,6 +788,7 @@ pub(crate) fn publish_joint_probes(
             sigma_de,
             post_ucs,
             post_covariance,
+            model_error: Default::default(),
             post_sigma_de,
             bias_de,
             pre_clip_reliable: !withheld && crate::predict::pre_clip_identified(pre, space, clip_k),
@@ -1612,6 +1614,7 @@ pub(crate) fn probe_uncertainty(
             sigma_de,
             post_ucs,
             post_covariance,
+            model_error: Default::default(),
             post_sigma_de,
             bias_de,
             pre_clip_reliable: !withheld && clip_reliable,

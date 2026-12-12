@@ -8946,6 +8946,24 @@ fn look_document(
             .iter()
             .map(|probe| probe.sampling_covariance)
             .collect(),
+        probe_model_error: Some(ProbeCovariance::new(
+            count,
+            family
+                .probes
+                .probes
+                .iter()
+                .flat_map(|probe| probe.model_error.pre.into_iter().flatten())
+                .collect(),
+        )?),
+        probe_model_error_post: Some(ProbeCovariance::new(
+            count,
+            family
+                .probes
+                .probes
+                .iter()
+                .flat_map(|probe| probe.model_error.post.into_iter().flatten())
+                .collect(),
+        )?),
         fit_covariance: family
             .probes
             .probes
@@ -12172,6 +12190,7 @@ mod tests {
                     sigma_de: 0.0,
                     post_ucs: look.eval(probe.xyz),
                     post_covariance: [[0.0; 3]; 3],
+                    model_error: Default::default(),
                     post_sigma_de: 0.0,
                     bias_de: 0.0,
                     pre_clip_reliable: true,

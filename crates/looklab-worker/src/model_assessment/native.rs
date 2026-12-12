@@ -199,6 +199,7 @@ fn probe_uncertainty(loaded: &LoadedRealization) -> Result<ProbeUncertainty, Str
             sigma_de: stored.sigma,
             post_ucs: post,
             post_covariance: [[0.0; 3]; 3],
+            model_error: Default::default(),
             post_sigma_de: stored.sigma_post,
             bias_de: stored.bias_de,
             pre_clip_reliable: stored.pre_clip_identified,

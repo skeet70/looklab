@@ -469,6 +469,7 @@ fn compose_published_uncertainty(
             sigma_de,
             post_ucs,
             post_covariance,
+            model_error: Default::default(),
             post_sigma_de,
             bias_de,
             pre_clip_reliable: false,

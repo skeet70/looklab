@@ -518,6 +518,9 @@ pub struct ProbeEstimate {
     pub post_ucs: Ucs,
     /// Post-clip covariance, UCS units squared.
     pub post_covariance: [[f64; 3]; 3],
+    /// The model-error moment added to `covariance` and `post_covariance`.
+    #[serde(default)]
+    pub model_error: ModelErrorMoment,
     /// `sqrt(tr post covariance)`, ΔE.
     pub post_sigma_de: f64,
     /// `|b_p|` from the prior, penalty and domain-barrier gradients, post-clip, ΔE.
@@ -552,6 +555,15 @@ impl ProbeEstimate {
         self.band_factor
             .sigma(self.post_sigma_de, &self.sampling_covariance.post)
     }
+}
+
+/// The model-error moment added to a probe's stated covariances, pre-clip and post-clip, UCS
+/// units squared; zero where none was added (docs/02 §5). The stated covariance minus it is the
+/// sampling, prior and calibration part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelErrorMoment {
+    pub pre: [[f64; 3]; 3],
+    pub post: [[f64; 3]; 3],
 }
 
 /// Previous published state, for support hysteresis (docs/02 §5).

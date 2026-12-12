@@ -214,6 +214,11 @@ fn uncertainty_arrays_round_trip() {
     states[0] = PostCovarianceState::PartlyClipped;
     let mut sampling = vec![looklab_model::file::ProbeSamplingCovariance::default(); probes];
     sampling[2].post[0][0] = 0.125;
+    let mut moment = vec![0.0; probes * 9];
+    moment[2 * 9 + 4] = 0.5;
+    let model_error = ProbeCovariance::new(probes, moment.clone()).expect("moment");
+    moment[2 * 9 + 4] = 0.375;
+    let model_error_post = ProbeCovariance::new(probes, moment).expect("post moment");
     let document = LookDocument::from_look(identity("unc", "1.0.0").unwrap(), decorated())
         .expect("document")
         .with_uncertainty(UncertaintyData {
@@ -221,6 +226,8 @@ fn uncertainty_arrays_round_trip() {
             probe_cov_post: Some(post.clone()),
             post_covariance_states: states.clone(),
             probe_sampling_covariance: sampling.clone(),
+            probe_model_error: Some(model_error.clone()),
+            probe_model_error_post: Some(model_error_post.clone()),
             fit_covariance: Default::default(),
             band_factor: looklab_model::file::BandFactor::new(1.25).unwrap(),
             probe_bias: Some(bias.clone()),
@@ -237,6 +244,24 @@ fn uncertainty_arrays_round_trip() {
     assert_eq!(decoded.uncertainty.probe_cov_post, Some(post));
     assert_eq!(decoded.uncertainty.post_covariance_states, states);
     assert_eq!(decoded.uncertainty.probe_sampling_covariance, sampling);
+    assert_eq!(decoded.uncertainty.probe_model_error, Some(model_error));
+    assert_eq!(
+        decoded.uncertainty.probe_model_error_post,
+        Some(model_error_post)
+    );
+    let restricted = decoded.uncertainty.restrict_to(&[2, 0]).unwrap();
+    assert_eq!(
+        restricted
+            .probe_model_error_post
+            .map(|moment| moment.values),
+        Some(
+            [
+                vec![0.0, 0.0, 0.0, 0.0, 0.375, 0.0, 0.0, 0.0, 0.0],
+                vec![0.0; 9]
+            ]
+            .concat()
+        )
+    );
     assert_eq!(
         decoded
             .uncertainty
@@ -297,6 +322,10 @@ fn probe_uncertainty_metadata_round_trips_and_legacy_values_default_to_condition
         legacy.probe_uncertainty_method,
         ProbeUncertaintyMethod::ConditionalRidge
     );
+    assert!(
+        legacy.probe_model_error_ref.is_none() && legacy.probe_model_error_post_ref.is_none(),
+        "a file written before the moment was recorded reads as not recorded"
+    );
 
     let mut document = LookDocument::from_look(
         identity("probe-method", "1.0.0").unwrap(),
@@ -329,6 +358,8 @@ fn uncertainty_dimensions_are_checked() {
         probe_cov_post: None,
         post_covariance_states: Vec::new(),
         probe_sampling_covariance: Vec::new(),
+        probe_model_error: None,
+        probe_model_error_post: None,
         fit_covariance: Default::default(),
         band_factor: Default::default(),
         probe_bias: None,
@@ -350,6 +381,8 @@ fn uncertainty_dimensions_are_checked() {
         probe_cov_post: None,
         post_covariance_states: Vec::new(),
         probe_sampling_covariance: Vec::new(),
+        probe_model_error: None,
+        probe_model_error_post: None,
         fit_covariance: Default::default(),
         band_factor: Default::default(),
         probe_bias: None,
