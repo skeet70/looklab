@@ -335,6 +335,45 @@ fn a_one_unit_arm_enters_with_a_regularized_offset_and_is_not_resolved() {
     );
 }
 
+/// Every 1.1 capture shares its holdout unit (contributor, body and month) with a 1.0 capture.
+/// The unit votes in neither arm, so the 1.1 arm has a free offset, rows and no independent
+/// unit, and the shared batch is the reason it does not resolve.
+#[test]
+fn an_arm_sharing_its_unit_with_the_reference_enters_and_reads_shared_unit() {
+    let (mut input, options) = fixture([T_SHIFT, G_SHIFT], false);
+    for (index, tag) in input.bodies[0].realizations[0]
+        .images
+        .iter_mut()
+        .enumerate()
+    {
+        if index == 0 || tag.firmware.version.as_str() == "1.1" {
+            tag.image.holdout_group = Some(HoldoutGroupId::new([99; 32]));
+        }
+    }
+    let fit = solve(&input, &options);
+    let report = &fit.local_firmware[0];
+    let shared = report
+        .entries
+        .iter()
+        .find(|entry| entry.firmware.version.as_str() == "1.1")
+        .unwrap();
+    assert_eq!(
+        (shared.eligible_training_units, shared.shared_training_units),
+        (0, 1),
+        "{shared:?}"
+    );
+    assert!(shared.offset.is_some() && shared.retained_native_rows > 0);
+    let arm = arm(report, &shared.firmware);
+    assert_eq!(
+        not_resolved(arm.clone()),
+        Some(NotResolvedReason::SharedUnit)
+    );
+    let Some(FirmwareArm::Estimated { evidence, .. }) = arm else {
+        unreachable!()
+    };
+    assert_eq!(evidence.native_units, 0);
+}
+
 /// A one-unit arm absorbs a mismatch common to every capture as firmware: it predicts that
 /// version's photos better, but the attribution is wrong, which is why its difference is never
 /// reported as resolved.

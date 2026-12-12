@@ -155,7 +155,20 @@ pub struct FirmwareEvidence {
     /// Data-only rank of the arm's two offset coordinates; absent where not computed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rank: Option<u32>,
+    /// The fit state `matched_units` and `rank` were evaluated at; absent where neither was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditioned_on: Option<EvidenceConditioning>,
     pub training_identification: TrainingIdentification,
+}
+
+/// What an arm's matched-support and rank results are conditional on (docs/02 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceConditioning {
+    /// The certified shared endpoint, with the Look, the body and every other realization held
+    /// at their endpoint values: a conditional statement about this realization's data, not a
+    /// joint one.
+    EndpointLookHeld,
 }
 
 /// Whether the unit, matched-support and rank rules were met for the arm, and nothing more.
@@ -169,6 +182,10 @@ pub enum TrainingIdentification {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotResolvedReason {
+    /// Every unit holding this version's photos also holds another version's, so no unit of
+    /// this version is independent: the photos share a batch (contributor, camera and month)
+    /// with the reference firmware's photos.
+    SharedUnit,
     /// The version has one independent unit.
     SingleUnit,
     /// Fewer than two units of the reference or of the version share common support.
@@ -393,7 +410,8 @@ impl MatchRealizationParams {
                     }
                 }
                 Some(FirmwareEntryState::Estimated { evidence }) => {
-                    if evidence.native_units == 0 || evidence.retained_rows == 0 {
+                    // An estimate rests on rows; it may have no independent unit (`shared_unit`).
+                    if evidence.retained_rows == 0 {
                         return Err("estimated firmware arm has no native rows");
                     }
                     if evidence.rank.is_some_and(|rank| rank > 2) {
@@ -786,6 +804,7 @@ mod tests {
                 retained_rows: 300,
                 matched_units: Some([0, 0]),
                 rank: None,
+                conditioned_on: Some(EvidenceConditioning::EndpointLookHeld),
                 training_identification: TrainingIdentification::NotResolved {
                     reason: NotResolvedReason::SingleUnit,
                 },
@@ -880,6 +899,19 @@ mod tests {
                 }
             })
             .is_err()
+        );
+        let shared = invalid(&|p| {
+            if let Some(FirmwareEntryState::Estimated { evidence }) = &mut p.firmware[1].state {
+                evidence.native_units = 0;
+                evidence.training_identification = TrainingIdentification::NotResolved {
+                    reason: NotResolvedReason::SharedUnit,
+                };
+            }
+        });
+        assert_eq!(
+            shared,
+            Ok(()),
+            "an arm whose photos share a batch still rests on rows"
         );
         assert!(
             invalid(&|p| {

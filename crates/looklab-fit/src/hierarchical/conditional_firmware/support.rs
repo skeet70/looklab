@@ -232,6 +232,9 @@ pub(super) struct TrainingSupport {
     defaults: SettingsKey,
     by_firmware: BTreeMap<FirmwareId, FirmwareCells>,
     native_captures: BTreeMap<FirmwareId, BTreeSet<CaptureKey>>,
+    /// Units that hold this version's eligible photos and another version's too; they vote in
+    /// neither arm.
+    shared: BTreeMap<FirmwareId, BTreeSet<Unit>>,
     images: Vec<HierImage>,
     fit: FitOptions,
 }
@@ -313,6 +316,12 @@ impl TrainingSupport {
         self.native_captures
             .iter()
             .map(|(firmware, keys)| (firmware.clone(), keys.len()))
+            .collect()
+    }
+    pub(super) fn shared_counts(&self) -> BTreeMap<FirmwareId, usize> {
+        self.shared
+            .iter()
+            .map(|(firmware, units)| (firmware.clone(), units.len()))
             .collect()
     }
     pub(super) fn matched_training(
@@ -509,6 +518,7 @@ fn inventory<'a>(
         defaults: defaults(realization)?,
         by_firmware: BTreeMap::new(),
         native_captures: BTreeMap::new(),
+        shared: BTreeMap::new(),
         images: Vec::new(),
         fit: options.fit,
     };
@@ -611,6 +621,11 @@ fn inventory<'a>(
                 .insert(key);
         }
         if ambiguous_arm.contains(&unit) {
+            result
+                .shared
+                .entry(tag.firmware.clone())
+                .or_default()
+                .insert(unit);
             continue;
         }
         result.images.push(tag.clone());

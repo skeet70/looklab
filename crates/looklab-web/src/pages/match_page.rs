@@ -1965,6 +1965,9 @@ fn identification(evidence: &looklab_schema::FirmwareEvidence) -> String {
         TrainingIdentification::NotResolved { reason } => format!(
             "difference from the reference firmware not established ({})",
             match reason {
+                NotResolvedReason::SharedUnit => {
+                    "its photos share a batch with the reference firmware's photos, so the difference can't be checked independently"
+                }
                 NotResolvedReason::SingleUnit => "based on one batch of photos",
                 NotResolvedReason::NoMatchedSupport => {
                     "its photos and the reference firmware's photos do not cover the same exposures, white balance and colours"
@@ -2309,6 +2312,7 @@ mod tests {
             retained_rows: 300,
             matched_units: Some([0, 0]),
             rank: None,
+            conditioned_on: Some(looklab_schema::EvidenceConditioning::EndpointLookHeld),
             training_identification: looklab_schema::TrainingIdentification::NotResolved {
                 reason: looklab_schema::NotResolvedReason::SingleUnit,
             },

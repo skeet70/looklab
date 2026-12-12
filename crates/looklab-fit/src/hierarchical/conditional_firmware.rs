@@ -49,6 +49,9 @@ pub struct LocalFirmwareEntry {
     pub eligible_native_captures: usize,
     #[serde(default)]
     pub retained_native_rows: usize,
+    /// Units holding this version's photos and another version's too; they vote in neither arm.
+    #[serde(default)]
+    pub shared_training_units: usize,
     pub matched_training_units: [usize; 2],
     pub rank: Option<ContrastRank>,
     /// Full rank obtained only by fixing active nuisance inequality coordinates is not evidence.
@@ -81,13 +84,10 @@ pub enum FirmwareEstimateStatus {
 impl LocalFirmwareReport {
     /// The report as typed firmware arms (docs/02 §4.2); `None` when the table cannot publish.
     pub fn arms(&self) -> Option<Vec<(FirmwareId, FirmwareArm)>> {
-        use looklab_schema::{
-            FirmwareEvidence, NotEstimatedReason, NotResolvedReason, TrainingIdentification,
-        };
+        use looklab_schema::NotEstimatedReason;
         let mut arms = Vec::new();
         for entry in &self.entries {
-            let not_resolved = |reason| TrainingIdentification::NotResolved { reason };
-            let identification = match entry.status {
+            match entry.status {
                 FirmwareEstimateStatus::UnknownFirmware => continue,
                 FirmwareEstimateStatus::MissingReference
                 | FirmwareEstimateStatus::NativeEndpointUncertified
@@ -105,43 +105,64 @@ impl LocalFirmwareReport {
                     arms.push((entry.firmware.clone(), FirmwareArm::NotEstimated(reason)));
                     continue;
                 }
-                FirmwareEstimateStatus::ConditionalPredictiveOffset => {
-                    TrainingIdentification::Resolved
-                }
-                FirmwareEstimateStatus::MatchedSupportBelowRule => {
-                    not_resolved(if entry.eligible_training_units < 2 {
-                        NotResolvedReason::SingleUnit
-                    } else {
-                        NotResolvedReason::NoMatchedSupport
-                    })
-                }
-                FirmwareEstimateStatus::DataRankDeficient => {
-                    not_resolved(NotResolvedReason::RankDeficient)
-                }
-                FirmwareEstimateStatus::DataInformationBudgetUnavailable
-                | FirmwareEstimateStatus::DataInformationUnavailable => {
-                    not_resolved(NotResolvedReason::NotEvaluated)
-                }
-            };
-            let offset = entry.offset?;
-            let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+                _ => {}
+            }
             arms.push((
                 entry.firmware.clone(),
                 FirmwareArm::Estimated {
-                    offset,
-                    evidence: FirmwareEvidence {
-                        native_units: count(entry.eligible_training_units),
-                        retained_rows: entry.retained_native_rows as u64,
-                        matched_units: Some(entry.matched_training_units.map(count)),
-                        rank: entry.rank.as_ref().map(|rank| count(rank.rank)),
-                        training_identification: identification,
-                    },
+                    offset: entry.offset?,
+                    evidence: entry.evidence(entry.retained_native_rows as u64),
                 },
             ));
         }
         arms.iter()
             .any(|(_, arm)| *arm == FirmwareArm::Reference)
             .then_some(arms)
+    }
+}
+
+impl LocalFirmwareEntry {
+    /// What the unit, matched-support and rank rules found for an estimated arm, on either fit
+    /// path (docs/02 §4.2). A status that records no comparison reads as not evaluated. When
+    /// several reasons apply, the most basic obstacle is named: a shared unit, then a single
+    /// unit, then no matched support, then rank.
+    pub(super) fn evidence(&self, retained_rows: u64) -> looklab_schema::FirmwareEvidence {
+        use looklab_schema::{
+            EvidenceConditioning, FirmwareEvidence, NotResolvedReason, TrainingIdentification,
+        };
+        let units = if self.eligible_training_units == 0 && self.shared_training_units > 0 {
+            Some(NotResolvedReason::SharedUnit)
+        } else if self.eligible_training_units < 2 {
+            Some(NotResolvedReason::SingleUnit)
+        } else {
+            None
+        };
+        let not_resolved = |reason| TrainingIdentification::NotResolved { reason };
+        let (identification, evaluated) = match self.status {
+            FirmwareEstimateStatus::ConditionalPredictiveOffset => {
+                (TrainingIdentification::Resolved, true)
+            }
+            FirmwareEstimateStatus::MatchedSupportBelowRule => (
+                not_resolved(units.unwrap_or(NotResolvedReason::NoMatchedSupport)),
+                true,
+            ),
+            FirmwareEstimateStatus::DataRankDeficient => {
+                (not_resolved(NotResolvedReason::RankDeficient), true)
+            }
+            _ => (
+                not_resolved(units.unwrap_or(NotResolvedReason::NotEvaluated)),
+                false,
+            ),
+        };
+        let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        FirmwareEvidence {
+            native_units: count(self.eligible_training_units),
+            retained_rows,
+            matched_units: evaluated.then(|| self.matched_training_units.map(count)),
+            rank: self.rank.as_ref().map(|rank| count(rank.rank)),
+            conditioned_on: evaluated.then_some(EvidenceConditioning::EndpointLookHeld),
+            training_identification: identification,
+        }
     }
 }
 
@@ -301,6 +322,7 @@ fn initial_report(
     }
     let units = training.counts();
     let captures = training.capture_counts();
+    let shared = training.shared_counts();
     let entries = offered
         .into_iter()
         .map(|(firmware, offered_native_images)| {
@@ -321,6 +343,7 @@ fn initial_report(
             LocalFirmwareEntry {
                 eligible_training_units: units.get(&firmware).copied().unwrap_or(0),
                 eligible_native_captures: captures.get(&firmware).copied().unwrap_or(0),
+                shared_training_units: shared.get(&firmware).copied().unwrap_or(0),
                 firmware,
                 offset: None,
                 status,
@@ -678,51 +701,57 @@ fn estimator_covariance(
     })
 }
 
+/// One realization's arms after [`assess_arms`]: its data pass and the equality tangent the
+/// conditional path's estimator covariance reuses.
+struct ArmInformation<'a> {
+    objective: BodyObjective,
+    states: Vec<RealizationState>,
+    body_state: BodyState,
+    data: DataPass<'a>,
+    constraints: Vec<Vec<(usize, f64)>>,
+    held: Vec<bool>,
+    n: usize,
+}
+
+/// Matched support, data-only contrast rank and boundary-dependent rank of each non-reference
+/// arm of `body`'s one realization, recorded in `report` (docs/02 §4.2). They are evaluated at
+/// the certified endpoint with the family Look, the body and every other realization held at
+/// their endpoint values; the conditional and family paths share this one rule. `None` when no
+/// comparison ran; the report's statuses then say why.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assess_local_firmware(
-    input: &HierInput,
-    state_indices: &[Vec<usize>],
-    body_states: &[BodyState],
+fn assess_arms<'a>(
+    body: &'a BodyData,
+    state_indices: &[usize],
     realization_states: &[RealizationState],
+    body_state: &BodyState,
+    gauge: &ComponentGauge,
+    designated: bool,
     looks: &BTreeMap<LookId, Look>,
     fixed_firmware: &BTreeMap<FamilyFirmwareId, [f64; 2]>,
-    _groups: &[Vec<usize>],
-    gauges: &[ComponentGauge],
-    designated: &[bool],
     sigma: &[f64],
     contributors: &[ContributorId],
     options: &HierOptions,
-    native_certified: bool,
+    local: &'a LocalFirmwareState,
+    training: &TrainingSupport,
+    report: &mut LocalFirmwareReport,
     remaining: &mut f64,
-) -> Result<Vec<LocalFirmwareReport>> {
-    if options.local_firmware.is_empty() {
-        return Ok(Vec::new());
-    }
-    let body = &input.bodies[0];
+) -> Result<Option<ArmInformation<'a>>> {
     let realization = &body.realizations[0];
-    let index = state_indices[0][0];
-    let state = &realization_states[index];
-    let local = state
-        .local_firmware
-        .as_ref()
-        .expect("local firmware owner initialized");
-    let training = training_support(realization, &body_states[0], options)?;
-    let mut report = initial_report(realization, &training, local);
     let Some(reference) = &local.reference else {
-        return Ok(vec![report]);
+        return Ok(None);
     };
-    if !native_certified || !local.offsets.contains_key(reference) {
-        return Ok(vec![report]);
+    if !local.offsets.contains_key(reference) {
+        return Ok(None);
     }
     let mut states = realization_states.to_vec();
-    let mut body_state = body_states[0].clone();
+    let mut body_state = body_state.clone();
     let objective = build_body_objective(
         body,
-        &state_indices[0],
+        state_indices,
         &mut states,
         &mut body_state,
-        &gauges[0],
-        designated[0],
+        gauge,
+        designated,
         false,
         options,
         false,
@@ -730,7 +759,7 @@ pub(super) fn assess_local_firmware(
         &options.pinned_lambdas,
     )?;
     let Some(block) = objective.blocks.first() else {
-        return Ok(vec![report]);
+        return Ok(None);
     };
     let mut retained = BTreeMap::<&FirmwareId, usize>::new();
     for sample in &block.problem.samples {
@@ -763,10 +792,10 @@ pub(super) fn assess_local_firmware(
                 row.status = FirmwareEstimateStatus::MatchedSupportBelowRule;
             }
         }
-        return Ok(vec![report]);
+        return Ok(None);
     }
     if block.layout.firmware.is_empty() {
-        return Ok(vec![report]);
+        return Ok(None);
     }
     if *remaining < objective.sample_cost {
         for row in &mut report.entries {
@@ -774,7 +803,7 @@ pub(super) fn assess_local_firmware(
                 row.status = FirmwareEstimateStatus::DataInformationBudgetUnavailable;
             }
         }
-        return Ok(vec![report]);
+        return Ok(None);
     }
     *remaining -= objective.sample_cost;
     let layout = &block.layout;
@@ -906,7 +935,6 @@ pub(super) fn assess_local_firmware(
         .any(|&v| v)
         .then(|| tangent_basis(n, &constraints, &data.units, &held))
         .transpose()?;
-    let mut reserve = Vec::new();
     for row in &mut report.entries {
         if &row.firmware == reference {
             row.status = FirmwareEstimateStatus::StructuralReference;
@@ -937,27 +965,197 @@ pub(super) fn assess_local_firmware(
         let rank = match rank {
             Ok(rank) => rank,
             Err(error) => {
-                tracing::warn!(%error, "conditional firmware rank unavailable");
+                tracing::warn!(%error, "firmware arm rank unavailable");
                 row.status = FirmwareEstimateStatus::DataInformationUnavailable;
                 continue;
             }
         };
-        if rank.rank == 2 {
-            row.status = FirmwareEstimateStatus::ConditionalPredictiveOffset;
-            if heldout::reserve_eligible(
+        row.status = if rank.rank == 2 {
+            FirmwareEstimateStatus::ConditionalPredictiveOffset
+        } else {
+            FirmwareEstimateStatus::DataRankDeficient
+        };
+        row.rank = Some(rank);
+    }
+    Ok(Some(ArmInformation {
+        objective,
+        states,
+        body_state,
+        data,
+        constraints,
+        held,
+        n,
+    }))
+}
+
+/// The certified native endpoint of a family fit, at which its member realizations' arms are
+/// assessed.
+pub(super) struct FamilyEndpoint<'a> {
+    pub(super) certified: bool,
+    pub(super) state_indices: &'a [Vec<usize>],
+    pub(super) body_states: &'a [BodyState],
+    pub(super) realization_states: &'a [RealizationState],
+    pub(super) looks: &'a BTreeMap<LookId, Look>,
+    pub(super) groups: &'a [Vec<usize>],
+    pub(super) gauges: &'a [ComponentGauge],
+    pub(super) designated: &'a [bool],
+    pub(super) sigma: &'a [f64],
+    pub(super) contributors: &'a [ContributorId],
+}
+
+/// One family member realization's firmware entries under the shared rule of [`assess_arms`].
+/// The realization's family arms take their endpoint offsets, so the assessment sees the fitted
+/// state; units come from the support inventory, as on the conditional path.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assess_member_arms(
+    endpoint: &FamilyEndpoint<'_>,
+    body: &BodyData,
+    body_index: usize,
+    realization_index: usize,
+    reference: &FirmwareId,
+    firmware: &BTreeMap<FamilyFirmwareId, [f64; 2]>,
+    options: &HierOptions,
+    remaining: &mut f64,
+) -> Result<Vec<LocalFirmwareEntry>> {
+    let realization = &body.realizations[realization_index];
+    let body_state = &endpoint.body_states[body_index];
+    let mut offsets: BTreeMap<FirmwareId, [f64; 2]> = realization
+        .images
+        .iter()
+        .filter(|tag| tag.image.intent == ImageIntent::Native)
+        .map(|tag| {
+            let key = realization.firmware_key(&tag.firmware);
+            (
+                tag.firmware.clone(),
+                firmware.get(&key).copied().unwrap_or([0.0; 2]),
+            )
+        })
+        .collect();
+    offsets.insert(reference.clone(), [0.0; 2]);
+    let local = LocalFirmwareState {
+        reference: Some(reference.clone()),
+        offsets,
+    };
+    let training = training_support(realization, body_state, options)?;
+    let mut report = initial_report(realization, &training, &local);
+    if endpoint.certified {
+        let member = BodyData {
+            realizations: vec![realization.clone()],
+            ..body.clone()
+        };
+        let mut state = endpoint.realization_states
+            [endpoint.state_indices[body_index][realization_index]]
+            .clone();
+        state.local_firmware = Some(local.clone());
+        let component = endpoint
+            .groups
+            .iter()
+            .position(|group| group.contains(&body_index))
+            .ok_or_else(|| info_error("family member body outside every component"))?;
+        assess_arms(
+            &member,
+            &[0],
+            &[state],
+            body_state,
+            &endpoint.gauges[component],
+            endpoint.designated[body_index],
+            endpoint.looks,
+            firmware,
+            endpoint.sigma,
+            endpoint.contributors,
+            options,
+            &local,
+            &training,
+            &mut report,
+            remaining,
+        )?;
+    }
+    Ok(report.entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assess_local_firmware(
+    input: &HierInput,
+    state_indices: &[Vec<usize>],
+    body_states: &[BodyState],
+    realization_states: &[RealizationState],
+    looks: &BTreeMap<LookId, Look>,
+    fixed_firmware: &BTreeMap<FamilyFirmwareId, [f64; 2]>,
+    _groups: &[Vec<usize>],
+    gauges: &[ComponentGauge],
+    designated: &[bool],
+    sigma: &[f64],
+    contributors: &[ContributorId],
+    options: &HierOptions,
+    native_certified: bool,
+    remaining: &mut f64,
+) -> Result<Vec<LocalFirmwareReport>> {
+    if options.local_firmware.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = &input.bodies[0];
+    let realization = &body.realizations[0];
+    let local = realization_states[state_indices[0][0]]
+        .local_firmware
+        .as_ref()
+        .expect("local firmware owner initialized");
+    let training = training_support(realization, &body_states[0], options)?;
+    let mut report = initial_report(realization, &training, local);
+    if !native_certified {
+        return Ok(vec![report]);
+    }
+    let Some(ArmInformation {
+        objective,
+        states,
+        body_state,
+        data,
+        constraints,
+        held,
+        n,
+    }) = assess_arms(
+        body,
+        &state_indices[0],
+        realization_states,
+        &body_states[0],
+        &gauges[0],
+        designated[0],
+        looks,
+        fixed_firmware,
+        sigma,
+        contributors,
+        options,
+        local,
+        &training,
+        &mut report,
+        remaining,
+    )?
+    else {
+        return Ok(vec![report]);
+    };
+    let reference = local
+        .reference
+        .as_ref()
+        .expect("assessed arms have a reference");
+    let block = objective
+        .blocks
+        .first()
+        .expect("assessed arms have a block");
+    let layout = &block.layout;
+    let state = &states[block.state_index];
+    let mut reserve = Vec::new();
+    for row in &report.entries {
+        if row.status == FirmwareEstimateStatus::ConditionalPredictiveOffset
+            && heldout::reserve_eligible(
                 realization,
                 &body_state,
                 options,
                 reference,
                 &row.firmware,
-                &matched.support,
-            )? {
-                reserve.push(row.firmware.clone());
-            }
-        } else {
-            row.status = FirmwareEstimateStatus::DataRankDeficient;
+                &data.matches[&row.firmware].support,
+            )?
+        {
+            reserve.push(row.firmware.clone());
         }
-        row.rank = Some(rank);
     }
     let baseline = if reserve.is_empty() || *remaining <= 0.0 {
         None

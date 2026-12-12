@@ -130,6 +130,8 @@ jobs:
         run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(=bootstrap::tests::uncertified_refits_preserve_only_available_uncertainty)' --ignore-default-filter
       - name: Thin firmware arm beside a control response
         run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(hierarchical::control_response_tests::a_one_capture_firmware_arm_at_)' --ignore-default-filter
+      - name: Firmware arm conditioning on a whole-family member
+        run: nix develop -c cargo nextest run --locked -p looklab-fit --features long-tests --release --profile long --lib -E 'test(=hierarchical::family_arm_tests::a_whole_family_member_is_no_more_resolved_than_beside_a_second_body)' --ignore-default-filter
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

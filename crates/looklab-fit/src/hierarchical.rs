@@ -44,6 +44,8 @@ use conditional_firmware::{FirmwareDataRow, FirmwareDataSink, LocalFirmwareState
 mod concurrency;
 #[cfg(all(test, feature = "synth"))]
 mod control_response_tests;
+#[cfg(all(test, feature = "synth"))]
+mod family_arm_tests;
 mod native_endpoint;
 mod native_stage;
 #[cfg(all(feature = "replay", not(target_arch = "wasm32")))]
@@ -7376,19 +7378,21 @@ fn family_firmware_offsets(
         .collect()
 }
 
-/// The family path's arms. It computes units and weighted rows but not the matched-support or
-/// rank rules, so no arm here is `resolved`. A held reference with no row in the pool is still
-/// the table's structural zero.
+/// The family path's arms. Each member realization's non-reference arms get the conditional
+/// path's unit, matched-support and rank rules through
+/// [`conditional_firmware::assess_member_arms`], at the certified endpoint with the family Look,
+/// the body and every other realization held (docs/02 §4.2). A held reference with no row in
+/// the pool is still the table's structural zero.
 fn family_firmware_arms(
     family: &LookId,
     pool: &FamilyPool<'_>,
     firmware: &BTreeMap<FamilyFirmwareId, [f64; FIRMWARE_PARAMETERS]>,
     bodies: &[BodyData],
+    endpoint: &conditional_firmware::FamilyEndpoint<'_>,
     options: &HierOptions,
+    remaining: &mut f64,
 ) -> Result<Vec<(FamilyFirmwareId, FirmwareArm)>> {
-    use looklab_schema::{
-        FirmwareEvidence, NotEstimatedReason, NotResolvedReason, TrainingIdentification,
-    };
+    use looklab_schema::NotEstimatedReason;
     let references: BTreeMap<&BodyRealizationId, FirmwareId> = bodies
         .iter()
         .flat_map(|body| &body.realizations)
@@ -7399,19 +7403,45 @@ fn family_firmware_arms(
         })
         .collect();
     let mut rows = BTreeMap::<&FamilyFirmwareId, u64>::new();
-    let mut units =
-        BTreeMap::<&FamilyFirmwareId, BTreeSet<(Option<crate::HoldoutGroupId>, usize)>>::new();
     if !pool.images.is_empty() {
         let problem = Problem::new_with_rows(&pool.images, &pool.rows, &options.fit)?;
         for sample in problem.samples.iter().filter(|sample| sample.weight > 0.0) {
-            let index = sample.image as usize;
-            let key = &pool.firmware[index];
-            *rows.entry(key).or_default() += 1;
-            // An image without a holdout group is its own unit.
-            let unit = pool.images[index]
-                .holdout_group
-                .map_or((None, index), |group| (Some(group), 0));
-            units.entry(key).or_default().insert(unit);
+            *rows
+                .entry(&pool.firmware[sample.image as usize])
+                .or_default() += 1;
+        }
+    }
+    let estimated = |key: &FamilyFirmwareId| {
+        references.get(&key.realization) != Some(&key.firmware)
+            && rows.get(key).is_some_and(|weighted| *weighted > 0)
+            && firmware.contains_key(key)
+    };
+    let mut entries = BTreeMap::new();
+    for (body_index, body) in bodies.iter().enumerate() {
+        for (realization_index, realization) in body.realizations.iter().enumerate() {
+            let Some(reference) = references.get(&realization.id) else {
+                continue;
+            };
+            if &realization.target.family != family
+                || !pool
+                    .firmware
+                    .iter()
+                    .any(|key| key.realization == realization.id && estimated(key))
+            {
+                continue;
+            }
+            for entry in conditional_firmware::assess_member_arms(
+                endpoint,
+                body,
+                body_index,
+                realization_index,
+                reference,
+                firmware,
+                options,
+                remaining,
+            )? {
+                entries.insert(realization.firmware_key(&entry.firmware), entry);
+            }
         }
     }
     let mut arms: Vec<_> = pool
@@ -7426,31 +7456,21 @@ fn family_firmware_arms(
             } else if weighted == 0 {
                 FirmwareArm::NotEstimated(NotEstimatedReason::NoRowWeight)
             } else if let Some(offset) = firmware.get(key) {
-                let native_units = units.get(key).map_or(0, BTreeSet::len);
+                let entry = entries.get(key).ok_or_else(|| {
+                    FitError::Hierarchy("family firmware arm without its assessment".to_owned())
+                })?;
                 FirmwareArm::Estimated {
                     offset: *offset,
-                    evidence: FirmwareEvidence {
-                        native_units: u32::try_from(native_units).unwrap_or(u32::MAX),
-                        retained_rows: weighted,
-                        matched_units: None,
-                        rank: None,
-                        training_identification: TrainingIdentification::NotResolved {
-                            reason: if native_units < 2 {
-                                NotResolvedReason::SingleUnit
-                            } else {
-                                NotResolvedReason::NotEvaluated
-                            },
-                        },
-                    },
+                    evidence: entry.evidence(weighted),
                 }
             } else {
                 // No reference anchors the arm, or no estimate was ever accepted: it stayed at
                 // the reference composition.
                 FirmwareArm::NotEstimated(NotEstimatedReason::NoFreeArm)
             };
-            (key.clone(), arm)
+            Ok((key.clone(), arm))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     for realization in bodies
         .iter()
         .flat_map(|body| &body.realizations)
@@ -9554,6 +9574,7 @@ fn finish_recipe(
     let family_certificate = joint_certificate;
     let certified_families = joint_converged;
     let (native_realization_states, contributors, mut sigma) = start.unpack_rows(input, options);
+    let native_sigma = sigma.clone();
     let mut body_states = native_body_states.clone();
     let mut realization_states = native_realization_states.clone();
 
@@ -9661,6 +9682,18 @@ fn finish_recipe(
 
     let mut families = Vec::new();
     let mut firmware_arms = Vec::new();
+    let endpoint = conditional_firmware::FamilyEndpoint {
+        certified: certified_families,
+        state_indices,
+        body_states: native_body_states,
+        realization_states: &native_realization_states,
+        looks: look_map,
+        groups,
+        gauges,
+        designated,
+        sigma: &native_sigma,
+        contributors: &contributors,
+    };
     for family in &input.families {
         let family_id = &family.target.family;
         let Some(result) = native_results.get(family_id) else {
@@ -9685,7 +9718,9 @@ fn finish_recipe(
             &pool,
             firmware,
             &input.bodies,
+            &endpoint,
             options,
+            &mut remaining,
         )?);
         let mut provenance = Vec::new();
         for (body_index, body) in input.bodies.iter().enumerate() {
