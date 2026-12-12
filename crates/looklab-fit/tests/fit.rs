@@ -13,6 +13,9 @@ use looklab_fit::{FitOptions, Verdict, fit};
 #[cfg(feature = "full-scale")]
 use looklab_model::LookInput;
 use looklab_model::probes::v1 as probes_v1;
+use looklab_prep::{Image3, MaskOptions, SampleParams, build_mask, select_pixels};
+use rand_chacha::ChaCha20Rng;
+use rand_chacha::rand_core::SeedableRng;
 
 fn options(seed: u64) -> FitOptions {
     FitOptions {
@@ -97,6 +100,43 @@ fn supported_coverage(
         }
     }
     (count, inside as f64 / count.max(1) as f64)
+}
+
+/// Pixels per image of the sampled coverage gate: 1,200 rows from 48,000 pixels, the row-weight
+/// study's selected share (docs/02 §4.1).
+const SAMPLED_WIDTH: u32 = 240;
+const SAMPLED_HEIGHT: u32 = 200;
+
+/// Prep's mask and density sampler as a [`synth::sampled_dataset`] row selector, so rows carry
+/// production-like stored inclusion weights.
+fn prep_rows(
+    seed: u64,
+    max_samples: u32,
+) -> impl FnMut(usize, synth::Pixels<'_>) -> Vec<(usize, f32)> {
+    move |index, pixels| {
+        let image =
+            Image3::new(pixels.width, pixels.height, pixels.camera.to_vec()).expect("image");
+        let mask = build_mask(
+            &image,
+            &MaskOptions {
+                border_fraction: 0.0,
+                gradient_percentile: 1.0,
+            },
+        );
+        let params = SampleParams {
+            max_samples,
+            ..SampleParams::default()
+        };
+        let mut rng = ChaCha20Rng::seed_from_u64(seed.wrapping_mul(1_000) + index as u64);
+        let selection =
+            select_pixels(&image, &mask, pixels.transform, &params, &mut rng).expect("selection");
+        selection
+            .indices()
+            .iter()
+            .copied()
+            .zip(selection.density_w().iter().copied())
+            .collect()
+    }
 }
 
 fn training(seed: u64) -> SynthConfig {
@@ -447,7 +487,12 @@ fn sandwich_covers_the_true_probe_error() {
         samples_per_image: 1200,
         ..SynthConfig::default()
     };
-    let data = synth::dataset(&config);
+    let data = synth::sampled_dataset(
+        &config,
+        SAMPLED_WIDTH,
+        SAMPLED_HEIGHT,
+        prep_rows(config.seed, config.samples_per_image as u32),
+    );
     let options = FitOptions {
         hessian_samples: 8_000,
         sweep_budget: 8_000_000.0,
@@ -461,7 +506,11 @@ fn sandwich_covers_the_true_probe_error() {
         result.diagnostics.sweeps, result.diagnostics.stationarity
     );
     assert_eq!(result.diagnostics.hessian_samples, options.hessian_samples);
-    assert_eq!(
+    // docs/02 §5: all active rows, or the `hessian_samples` subset above the retained-row bound.
+    assert!(
+        result.diagnostics.operator_rows == result.diagnostics.objective_samples
+            || result.diagnostics.operator_rows == options.hessian_samples,
+        "operator rows {} of {} objective rows",
         result.diagnostics.operator_rows,
         result.diagnostics.objective_samples
     );

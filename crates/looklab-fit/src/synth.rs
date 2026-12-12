@@ -82,6 +82,8 @@ struct Scene {
     xyz: Vec<Xyz>,
     /// Camera RGB with the sampled exposure and WB removed.
     rgb: Vec<[f64; 3]>,
+    /// Stored inclusion weight per row.
+    density: Vec<f32>,
     transform: Mat3,
     nuisance: Nuisance,
 }
@@ -299,6 +301,7 @@ fn build_scenes(config: &SynthConfig) -> Vec<Scene> {
         scenes.push(Scene {
             xyz,
             rgb,
+            density: vec![1.0; config.samples_per_image],
             transform,
             nuisance: Nuisance {
                 exposure,
@@ -368,7 +371,7 @@ fn render(
             );
             in_rgb.push(scene.rgb[position].map(|value| value as f32));
             out_rgb.push(clipped.to_array().map(|value| value as f32));
-            density.push(1.0_f32);
+            density.push(scene.density[position]);
             flags.push(SampleFlags::NONE);
         }
         let samples = SampleSet::new(header(n, config.space), in_rgb, out_rgb, density, flags)
@@ -413,6 +416,114 @@ pub fn dataset_with(
 ) -> SyntheticDataset {
     let scenes = build_scenes(config);
     render(config, &scenes, truth, selector, config.seed)
+}
+
+fn uniform(rng: &mut ChaCha12Rng) -> f64 {
+    (rng.next_u32() as f64 + 0.5) / (u32::MAX as f64 + 1.0)
+}
+
+/// A Rec.2020-linear mix of grey and a random colour at a natural luminance: about 3% of pixels
+/// have input chroma at least 20, and 0.5% at least 30 (the row-weight study's population).
+fn natural_colour(rng: &mut ChaCha12Rng) -> Xyz {
+    let pick = uniform(rng);
+    let t = if pick < 0.30 {
+        0.04 * uniform(rng)
+    } else if pick < 0.985 {
+        let u = uniform(rng);
+        0.5 * u * u
+    } else {
+        0.5 + 0.5 * uniform(rng)
+    };
+    let colour = [uniform(rng), uniform(rng), uniform(rng)];
+    let grey = RgbSpace::Rec2020
+        .rgb_linear_to_xyz(Rgb::from_array(colour))
+        .y;
+    let mixed: [f64; 3] = core::array::from_fn(|c| (1.0 - t) * grey + t * colour[c]);
+    let xyz = RgbSpace::Rec2020.rgb_linear_to_xyz(Rgb::from_array(mixed));
+    let s = (-0.7 + 1.4 * gaussian(rng)).clamp(-6.0, 2.5);
+    xyz.scale(0.18 * libm::exp2(s) / xyz.y.max(1e-12))
+}
+
+/// One synthetic image's pixels, for a caller-supplied row sampler.
+pub struct Pixels<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Camera RGB with the image's exposure and WB removed, row-major.
+    pub camera: &'a [[f32; 3]],
+    /// Camera RGB to XYZ.
+    pub transform: &'a Mat3,
+}
+
+/// [`dataset`]'s nuisances, cameras, truth and noise over natural-scene pixel images of
+/// `width × height` [`natural_colour`]s, with rows chosen by `select` as `(pixel index, stored
+/// inclusion weight)`. Prep's density sampler as `select` gives the fit production-like row
+/// weights (docs/02 §4.1). `config.samples_per_image` is not read.
+pub fn sampled_dataset(
+    config: &SynthConfig,
+    width: u32,
+    height: u32,
+    mut select: impl FnMut(usize, Pixels<'_>) -> Vec<(usize, f32)>,
+) -> SyntheticDataset {
+    let mut rng = ChaCha12Rng::seed_from_u64(config.seed ^ 0x5a3b_1ed0_9a11_e5ed);
+    let pixels = width as usize * height as usize;
+    let scenes: Vec<Scene> = (0..config.images)
+        .map(|index| {
+            let transform = camera_matrix(&mut rng);
+            let inverse = transform.inverse().unwrap_or(Mat3::IDENTITY);
+            let exposure = config.exposure_sd * gaussian(&mut rng);
+            let wb_log_r = config.wb_sd * gaussian(&mut rng);
+            let wb_log_b = config.wb_sd * gaussian(&mut rng);
+            let hint = exposure + config.hint_sd * gaussian(&mut rng);
+            let gain = libm::exp2(exposure);
+            let mut xyz = Vec::with_capacity(pixels);
+            let mut camera = Vec::with_capacity(pixels);
+            for _ in 0..pixels {
+                let colour = natural_colour(&mut rng);
+                let camera_xyz = inverse.mul_vec([colour.x, colour.y, colour.z]);
+                camera.push(
+                    [
+                        camera_xyz[0] / (gain * libm::exp(wb_log_r)),
+                        camera_xyz[1] / gain,
+                        camera_xyz[2] / (gain * libm::exp(wb_log_b)),
+                    ]
+                    .map(|value| value.clamp(-0.4, 32.0) as f32),
+                );
+                xyz.push(colour);
+            }
+            let rows = select(
+                index,
+                Pixels {
+                    width,
+                    height,
+                    camera: &camera,
+                    transform: &transform,
+                },
+            );
+            Scene {
+                xyz: rows.iter().map(|&(pixel, _)| xyz[pixel]).collect(),
+                rgb: rows
+                    .iter()
+                    .map(|&(pixel, _)| camera[pixel].map(f64::from))
+                    .collect(),
+                density: rows.iter().map(|&(_, weight)| weight).collect(),
+                transform,
+                nuisance: Nuisance {
+                    exposure,
+                    wb_log_r,
+                    wb_log_b,
+                    hint,
+                },
+            }
+        })
+        .collect();
+    let truth = truth_look(config.seed);
+    render(
+        config,
+        &scenes,
+        &truth,
+        &LookSelector::Single(&truth),
+        config.seed,
+    )
 }
 
 use looklab_model::realization::{ControlResponseModel, ControlValue, Delta, LayerKind, Settings};

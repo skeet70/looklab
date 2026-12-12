@@ -3141,6 +3141,7 @@ dependencies = [
  "looklab-body",
  "looklab-color",
  "looklab-model",
+ "looklab-prep",
  "looklab-samples",
  "looklab-schema",
  "postcard",
